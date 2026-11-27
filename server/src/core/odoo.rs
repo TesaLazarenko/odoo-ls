@@ -72,6 +72,20 @@ pub enum InitState {
     ODOO_READY,
 }
 
+/// What a module of the addons paths that is not loaded may provide (`modules_scope =
+/// "dependencies"`), see [`SyncOdoo::defer_to_unloaded`].
+#[derive(Debug, Clone, Copy)]
+pub enum Unloaded<'a> {
+    /// A module by name: `module.xml_id`, `@module/...` in JS, `module.Template`.
+    Module(&'a str),
+    /// A model by name: `env['model']`, a comodel, `_inherit`, the model of an XML/CSV record.
+    Model(&'a str),
+    /// A member (field, method) of a model: `record.member`.
+    Member { model: &'a str, name: &'a str },
+    /// A template by name: `static template = "..."`, `t-call`.
+    Template(&'a str),
+}
+
 #[derive(Debug, Clone)]
 pub struct TypeshedWeakReferences {
     dict: Wk<SymbolKey>,
@@ -206,6 +220,21 @@ pub struct SyncOdoo {
     pub tsserver_bridge: Option<TsServerBridge>,
     pub js_templates: HashMap<String, WeakSet<XmlTemplateKey>>,
     pub component_mgr: ComponentMgr,
+    /// Persistent index of all the modules of the addons paths (`modules_scope =
+    /// "dependencies"` only): knows the modules that are not loaded.
+    pub module_index: Option<crate::core::module_index::ModuleIndex>,
+    /// A module was created after the initial indexing (new dependency, opened file...):
+    /// the `auto_install` modules it triggers must be loaded too (`modules_scope = "dependencies"`).
+    pub modules_added_at_runtime: bool,
+    /// Directory of the persisted module index files; `None`: the index is not persisted.
+    pub module_index_cache_dir: Option<PathBuf>,
+    /// Modules of the index that the workspace code references and that are not loaded yet:
+    /// loaded once the build queues are empty (see [`SyncOdoo::defer_to_unloaded`]).
+    pub requested_modules: std::collections::BTreeSet<OYarn>,
+    /// The files to rebuild, and from which step, once a module of the index is loaded.
+    pub module_waiters: HashMap<OYarn, WeakMap<SourceFileKey, BuildSteps>>,
+    /// Modules of the index that could not be created (no longer on disk, name taken).
+    pub unloadable_modules: HashSet<OYarn>,
 }
 
 unsafe impl Send for SyncOdoo {}
@@ -259,6 +288,12 @@ impl Clone for SyncOdoo {
             tsserver_bridge: None,
             js_templates: self.js_templates.clone(),
             component_mgr: self.component_mgr.clone(),
+            module_index: self.module_index.clone(),
+            modules_added_at_runtime: self.modules_added_at_runtime,
+            module_index_cache_dir: self.module_index_cache_dir.clone(),
+            requested_modules: self.requested_modules.clone(),
+            module_waiters: self.module_waiters.clone(),
+            unloadable_modules: self.unloadable_modules.clone(),
         }
     }
 }
@@ -319,6 +354,12 @@ impl SyncOdoo {
             tsserver_bridge: None,
             js_templates: HashMap::default(),
             component_mgr: ComponentMgr::default(),
+            module_index: None,
+            modules_added_at_runtime: false,
+            module_index_cache_dir: crate::core::module_index::default_cache_dir(),
+            requested_modules: Default::default(),
+            module_waiters: HashMap::default(),
+            unloadable_modules: HashSet::default(),
         }
     }
 
@@ -343,6 +384,11 @@ impl SyncOdoo {
         //drop all entries, except entries of opened files
         session.sync_odoo.entry_point_mgr.reset_entry_points(&mut session.sync_odoo.symbol_table, false);
         session.sync_odoo.component_mgr = ComponentMgr::default();
+        session.sync_odoo.module_index = None;
+        session.sync_odoo.modules_added_at_runtime = false;
+        session.sync_odoo.requested_modules.clear();
+        session.sync_odoo.module_waiters = HashMap::default();
+        session.sync_odoo.unloadable_modules.clear();
         SyncOdoo::init(session, config);
     }
 
@@ -593,6 +639,22 @@ impl SyncOdoo {
         let result = SyncOdoo::build_base(session);
         if result {
             SyncOdoo::build_modules(session);
+            if session.sync_odoo.module_index.is_some() {
+                // modules_scope = "dependencies". The modules created while indexing (by an import
+                // of a module outside the closure) may trigger `auto_install` modules, as the
+                // modules created later do: a fresh start and a long session load the same.
+                session.sync_odoo.modules_added_at_runtime = true;
+                // Files opened while indexing, in modules outside the dependencies of the
+                // workspace, then what the workspace code references in unloaded modules.
+                let opened = SyncOdoo::load_modules_of_opened_files(session);
+                if opened | SyncOdoo::load_on_demand(session) {
+                    BuildScheduler::process_rebuilds(session, false);
+                    let total = session.sync_odoo.module_index.as_ref().map_or(0, |index| index.len());
+                    let message = format!("modules_scope = \"dependencies\": {} of {} modules loaded", session.sync_odoo.modules.len(), total);
+                    info!("{message}");
+                    session.log_message(MessageType::INFO, message);
+                }
+            }
         }
         crate::memprof::phase("done");
         crate::allocator::release_free_memory();
@@ -745,6 +807,7 @@ impl SyncOdoo {
             return;
         };
         let addons_path = session.st()[addons_symbol].paths();
+        let allowed_modules = SyncOdoo::modules_to_load(session, &addons_path);
         let mut modules = vec![];
         for addon_path in addons_path.iter() {
             info!("searching modules in {}", addon_path);
@@ -753,6 +816,7 @@ impl SyncOdoo {
                 for item in Path::new(addon_path).read_dir().expect("Unable to browse and odoo addon directory") {
                     if let Ok(item) = item
                         && item.file_type().unwrap().is_dir() && !session.sync_odoo.modules.contains_key(item.file_name().to_str().unwrap())
+                        && allowed_modules.as_ref().is_none_or(|allowed| item.file_name().to_str().is_some_and(|n| allowed.contains(n)))
                             && let Ok(module_symbol) = SymbolTable::create_module_from_path(session, &item.path(), addons_symbol) {
                                 modules.push(module_symbol);
                             }
@@ -820,9 +884,368 @@ impl SyncOdoo {
         info!("Symbol table compacted in {} ms", shrink_start.elapsed().as_millis());
         let modules_count = session.sync_odoo.modules.len();
         reporter.end();
-        info!("End building modules. {} modules loaded", modules_count);
-        session.log_message(MessageType::INFO, format!("End building modules. {} modules loaded", modules_count));
+        let message = match session.sync_odoo.module_index.as_ref() {
+            Some(index) => format!("End building modules. {} modules loaded, of {} in the addons paths", modules_count, index.len()),
+            None => format!("End building modules. {} modules loaded", modules_count),
+        };
+        info!("{message}");
+        session.log_message(MessageType::INFO, message);
         session.sync_odoo.state_init = InitState::ODOO_READY;
+    }
+
+    /// With `modules_scope = "dependencies"`, the names of the modules to load: what Odoo
+    /// would install for the modules found in the workspace (see
+    /// [`ModuleIndex::install_closure`]). `None` means all of them: the other scope, or no
+    /// module in the workspace (e.g. a workspace that is Odoo itself, or a single file).
+    fn modules_to_load(session: &mut SessionInfo, addons_paths: &[String]) -> Option<std::collections::HashSet<String>> {
+        use crate::core::module_index::{self, ModuleIndex};
+        if !session.sync_odoo.config.load_only_dependencies() {
+            session.sync_odoo.module_index = None;
+            return None;
+        }
+        let dirs: Vec<PathBuf> = addons_paths.iter().map(PathBuf::from).collect();
+        // Addons paths in the temporary directory (throwaway checkouts) would leave a new file
+        // in the user cache at every run: not persisted there.
+        let default_dir = module_index::default_cache_dir();
+        let cache_dir = session.sync_odoo.module_index_cache_dir.clone()
+            .filter(|dir| Some(dir) != default_dir.as_ref() || !dirs.iter().any(|d| module_index::is_temporary(d)));
+        let index = ModuleIndex::load_or_build(&dirs, cache_dir.as_deref());
+        let workspace_modules = SyncOdoo::workspace_modules(session, &index);
+        let allowed = if workspace_modules.is_empty() {
+            let message = format!("modules_scope = \"dependencies\": no module of the addons paths is in the workspace folders, so all of them ({}) are loaded, as with \"all\".", index.len());
+            info!("{message}");
+            session.log_message(MessageType::INFO, message);
+            None
+        } else {
+            let closure = index.install_closure(workspace_modules.iter().map(String::as_str), session.sync_odoo.version >= (18, 0));
+            if closure.len() >= index.len() {
+                let message = format!("modules_scope = \"dependencies\": the modules of the workspace folders need every module of the addons paths ({}), so all of them are loaded, as with \"all\". Open the folder of your own modules as the workspace to load only what they need.", index.len());
+                info!("{message}");
+                session.log_message(MessageType::INFO, message);
+                None
+            } else {
+                let message = format!("modules_scope = \"dependencies\": loading {} of {} modules ({} in the workspace)", closure.len(), index.len(), workspace_modules.len());
+                info!("{message}");
+                session.log_message(MessageType::INFO, message);
+                Some(closure)
+            }
+        };
+        session.sync_odoo.module_index = Some(index);
+        allowed
+    }
+
+    /// The modules of the index that lie in a workspace folder. Paths are compared canonically:
+    /// addons paths are canonicalized by the configuration, workspace folders are not (a
+    /// workspace opened through a symlink would match nothing).
+    fn workspace_modules(session: &SessionInfo, index: &crate::core::module_index::ModuleIndex) -> Vec<String> {
+        let workspace_dirs = SyncOdoo::canonical_workspace_dirs(session);
+        index.iter()
+            .filter(|e| {
+                let path = std::fs::canonicalize(&e.path).unwrap_or_else(|_| PathBuf::from(&e.path));
+                workspace_dirs.iter().any(|w| path.starts_with(w))
+            })
+            .map(|e| e.name.clone())
+            .collect()
+    }
+
+    fn canonical_workspace_dirs(session: &SessionInfo) -> Vec<PathBuf> {
+        session.file_mgr().get_processed_workspace_folders().into_iter()
+            .map(|(_, path)| std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path)))
+            .collect()
+    }
+
+    pub fn is_module_loaded(session: &SessionInfo, addons: NamespaceKey, name: &str) -> bool {
+        session.st()[addons].get_child(name).is_some_and(|s| matches!(s, SymbolKey::Module(_)))
+    }
+
+    /// `modules_scope = "dependencies"`: the modules of the addons paths that provide `what` and
+    /// are not loaded (nor known to be impossible to load). Empty with `"all"`, for a name the
+    /// index does not know, or when every provider is loaded: a model "declared by a module
+    /// that is not loaded" only when that module really is not loaded.
+    pub fn unloaded_providers(session: &SessionInfo, what: &Unloaded) -> Vec<OYarn> {
+        let (Some(index), Some(addons)) = (session.sync_odoo.module_index.as_ref(), session.sync_odoo.addons_namespace()) else {
+            return vec![];
+        };
+        let candidates: Vec<String> = match what {
+            Unloaded::Module(name) => index.get(name).map(|e| vec![e.name.clone()]).unwrap_or_default(),
+            Unloaded::Model(model) => index.modules_declaring_model(model).to_vec(),
+            Unloaded::Member { model, name } => index.modules_adding_member(model, name),
+            Unloaded::Template(name) => index.modules_declaring_template(name).to_vec(),
+        };
+        candidates.into_iter()
+            .filter(|m| !SyncOdoo::is_module_loaded(session, addons, m) && !session.sync_odoo.unloadable_modules.contains(m.as_str()))
+            .map(OYarn::from)
+            .collect()
+    }
+
+    /// The single entry point of the validators for a check whose answer depends on what is
+    /// loaded ("does this model / module / XML id / member exist anywhere?"), before they
+    /// report that something is not found. True if `what` is provided by modules that are not
+    /// loaded: they are requested, `requester` is rebuilt from `step` once they are loaded, and
+    /// the caller reports nothing for `what` now. The rebuild runs the same check with the
+    /// symbols of these modules, so the diagnostic is the one of `modules_scope = "all"`.
+    /// Only for builds: a read-only request (hover, completion...) never loads modules.
+    pub fn defer_to_unloaded(session: &mut SessionInfo, what: Unloaded, requester: SourceFileKey, step: BuildSteps) -> bool {
+        if session.sync_odoo.module_index.is_none() {
+            return false;
+        }
+        // Only for the files whose diagnostics are shown: the files of the other loaded modules
+        // (built, not validated) do not load more modules.
+        let path = session.st().file_path(requester);
+        if !SyncOdoo::is_in_workspace_or_entry(session, path) && !session.sync_odoo.opened_files.iter().any(|p| p == path) {
+            return false;
+        }
+        let providers = SyncOdoo::unloaded_providers(session, &what);
+        if providers.is_empty() {
+            return false;
+        }
+        // a step the requester has: XML and CSV files have no ARCH_EVAL, JS files only VALIDATION
+        let step = match requester {
+            SourceFileKey::JsFile(_) => BuildSteps::VALIDATION,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) if step != BuildSteps::ARCH => BuildSteps::VALIDATION,
+            _ => step,
+        };
+        for module in providers {
+            let waiters = session.sync_odoo.module_waiters.entry(module.clone()).or_default();
+            match waiters.entry(requester) {
+                std::collections::hash_map::Entry::Occupied(mut e) => if step < *e.get() { e.insert(step); },
+                std::collections::hash_map::Entry::Vacant(e) => { e.insert(step); },
+            }
+            if session.sync_odoo.requested_modules.insert(module.clone()) {
+                info!("modules_scope = dependencies: {module} is needed for {what:?} ({})", session.st().debug_path(requester.into()));
+            }
+        }
+        true
+    }
+
+    /// [`SyncOdoo::defer_to_unloaded`] for a qualified XML id (`module.id`): its module.
+    pub fn defer_xml_id(session: &mut SessionInfo, xml_id: &str, requester: SourceFileKey, step: BuildSteps) -> bool {
+        match xml_id.split_once('.') {
+            Some((module, id)) if !module.is_empty() && !id.contains('.') => SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module), requester, step),
+            _ => false,
+        }
+    }
+
+    /// [`SyncOdoo::defer_to_unloaded`] for a template name: the modules whose XML files declare
+    /// it (the index of the template names; its prefix need not be its module).
+    pub fn defer_template_name(session: &mut SessionInfo, t_name: &str, requester: SourceFileKey, step: BuildSteps) -> bool {
+        SyncOdoo::defer_to_unloaded(session, Unloaded::Template(t_name), requester, step)
+    }
+
+    /// `modules_scope = "dependencies"`, when the build queues are empty: (1) rebuild the files
+    /// that waited for modules that are loaded (and fully built) now, or that cannot be loaded;
+    /// (2) otherwise load the modules referenced by the workspace code and the `auto_install`
+    /// modules that the loaded set triggers. Returns true if work may have been queued.
+    pub fn load_on_demand(session: &mut SessionInfo) -> bool {
+        if session.sync_odoo.module_index.is_none() || session.sync_odoo.state_init != InitState::ODOO_READY {
+            return false;
+        }
+        let Some(addons) = session.sync_odoo.addons_namespace() else { return false };
+        let ready: Vec<OYarn> = session.sync_odoo.module_waiters.keys()
+            .filter(|m| SyncOdoo::is_module_loaded(session, addons, m) || session.sync_odoo.unloadable_modules.contains(*m))
+            .cloned()
+            .collect();
+        let mut to_rebuild: Vec<(SourceFileKey, BuildSteps)> = vec![];
+        for module in ready {
+            if let Some(waiters) = session.sync_odoo.module_waiters.remove(&module) {
+                to_rebuild.extend(waiters.iter_valid(session.st()).map(|(file, step)| (file, *step)));
+            }
+        }
+        if !to_rebuild.is_empty() {
+            for (file, step) in to_rebuild {
+                SymbolTable::invalidate(session, file, step);
+            }
+            return true;
+        }
+        let requested: Vec<String> = std::mem::take(&mut session.sync_odoo.requested_modules).into_iter()
+            .map(|m| m.to_string())
+            .collect();
+        let loaded = SyncOdoo::load_index_modules(session, requested, "referenced by the workspace") > 0;
+        loaded | SyncOdoo::load_triggered_auto_install(session)
+    }
+
+    /// `modules_scope = "dependencies"`, Find References: load the modules that are not loaded
+    /// and whose files (Python, XML, CSV; with `js`, their JS files) spell one of `needles` (a
+    /// reference spells the name of its target), so that the references found are those of
+    /// `"all"`. True if modules were loaded.
+    pub fn load_modules_mentioning(session: &mut SessionInfo, needles: &[String], js: bool) -> bool {
+        let (Some(index), Some(addons)) = (session.sync_odoo.module_index.as_ref(), session.sync_odoo.addons_namespace()) else {
+            return false;
+        };
+        let unloaded: Vec<String> = index.iter()
+            .filter(|e| !SyncOdoo::is_module_loaded(session, addons, &e.name) && !session.sync_odoo.unloadable_modules.contains(e.name.as_str()))
+            .map(|e| e.name.clone())
+            .collect();
+        let found = index.modules_mentioning(&unloaded, needles, js);
+        SyncOdoo::load_index_modules(session, found, "Find References") > 0
+    }
+
+    /// `modules_scope = "dependencies"`: create the modules `names` of the index that are not
+    /// loaded yet and queue them for building (their own dependencies are loaded by the build).
+    /// Returns the number of modules created; the caller processes the rebuilds.
+    fn load_index_modules(session: &mut SessionInfo, names: impl IntoIterator<Item = String>, reason: &str) -> usize {
+        let Some(addons) = session.sync_odoo.addons_namespace() else { return 0 };
+        let Some(index) = session.sync_odoo.module_index.as_ref() else { return 0 };
+        let mut to_create: Vec<(String, Option<PathBuf>)> = names.into_iter()
+            .map(|name| { let path = index.get(&name).map(|e| PathBuf::from(&e.path)); (name, path) })
+            .collect();
+        to_create.retain(|(name, _)| !SyncOdoo::is_module_loaded(session, addons, name));
+        to_create.sort();
+        to_create.dedup();
+        let mut created = vec![];
+        let mut created_keys = vec![];
+        for (name, path) in to_create {
+            let Some(path) = path else {
+                session.sync_odoo.unloadable_modules.insert(OYarn::from(name));
+                continue;
+            };
+            match SymbolTable::create_module_from_path(session, &path, addons) {
+                Ok(module) => {
+                    created_keys.push(module);
+                    created.push(name);
+                    continue;
+                },
+                Err(CreateError::NothingOnDisk) => warn!("module {name} is no longer at {}", path.sanitize_cow()),
+                Err(CreateError::Existing(existing)) => warn!("unable to load module {name}: {:?} already holds the name", existing.typ()),
+            }
+            // its waiters are rebuilt (and report what is not found), and it is not asked again
+            session.sync_odoo.unloadable_modules.insert(OYarn::from(name));
+        }
+        // built one after the other in the load order, as with "all" (`build_modules`): a module
+        // reading a constant of another one (`from odoo.addons.cst.models.consts import NAME`)
+        // finds it evaluated. Validation is left to the scheduler.
+        let main_entry = session.sync_odoo.get_main_entry();
+        for module in SyncOdoo::sort_modules(session.st(), created_keys) {
+            match PythonArchBuilder::new(session.st(), main_entry, module.into()) {
+                Some(mut builder) => BuildScheduler::defer_invalidations(session, |session| builder.load_arch(session)),
+                None => BuildScheduler::queue(session, BuildableSymbolKey::Module(module)),
+            }
+            while BuildScheduler::build_one(session, main_entry, false) {
+                if session.sync_odoo.terminate_rebuild.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
+        if !created.is_empty() {
+            info!("modules_scope = dependencies: loading {} more module(s) ({reason}): {}", created.len(), created.join(", "));
+            session.log_message(MessageType::INFO, format!("Loading {} more module(s) ({reason}): {}", created.len(), created.join(", ")));
+        }
+        created.len()
+    }
+
+    /// `modules_scope = "dependencies"`, after modules were added at runtime: load the
+    /// `auto_install` modules that the loaded set now triggers, as Odoo would install them
+    /// (e.g. `sale_crm` once a module of the workspace depends on both `sale` and `crm`).
+    /// Returns true if modules were queued.
+    pub fn load_triggered_auto_install(session: &mut SessionInfo) -> bool {
+        if !std::mem::take(&mut session.sync_odoo.modules_added_at_runtime) || session.sync_odoo.state_init != InitState::ODOO_READY {
+            return false;
+        }
+        let Some(addons) = session.sync_odoo.addons_namespace() else { return false };
+        let Some(index) = session.sync_odoo.module_index.as_ref() else { return false };
+        let loaded: Vec<String> = index.iter()
+            .filter(|e| SyncOdoo::is_module_loaded(session, addons, &e.name))
+            .map(|e| e.name.clone())
+            .collect();
+        let missing: Vec<String> = index.install_closure(loaded.iter().map(String::as_str), session.sync_odoo.version >= (18, 0)).into_iter()
+            .filter(|name| !SyncOdoo::is_module_loaded(session, addons, name))
+            .collect();
+        SyncOdoo::load_index_modules(session, missing, "auto_install") > 0
+    }
+
+    /// `modules_scope = "dependencies"`: load the module of the index that contains `path`, if
+    /// it is not loaded yet (a file of a module outside the dependencies of the workspace was
+    /// opened). Returns true if it was queued.
+    pub fn load_module_of_path(session: &mut SessionInfo, path: &Path) -> bool {
+        let Some(index) = session.sync_odoo.module_index.as_ref() else { return false };
+        let Some(name) = index.module_of_path(path).map(|e| e.name.clone()) else { return false };
+        SyncOdoo::load_index_modules(session, [name], "file opened") > 0
+    }
+
+    /// [`SyncOdoo::load_module_of_path`] for the files opened while indexing.
+    fn load_modules_of_opened_files(session: &mut SessionInfo) -> bool {
+        let opened = session.sync_odoo.opened_files.clone();
+        let mut loaded = false;
+        for path in opened {
+            loaded |= SyncOdoo::load_module_of_path(session, Path::new(&path));
+        }
+        loaded
+    }
+
+    /// `modules_scope = "dependencies"`, after the workspace folders changed: load what Odoo
+    /// would install for the modules now in the workspace. Modules of removed folders stay
+    /// loaded until the next restart. Returns true if modules were queued.
+    pub fn load_workspace_closure(session: &mut SessionInfo) -> bool {
+        if session.sync_odoo.state_init != InitState::ODOO_READY {
+            return false;
+        }
+        let Some(index) = session.sync_odoo.module_index.as_ref() else { return false };
+        let workspace_modules = SyncOdoo::workspace_modules(session, index);
+        if workspace_modules.is_empty() {
+            return false;
+        }
+        let closure = index.install_closure(workspace_modules.iter().map(String::as_str), session.sync_odoo.version >= (18, 0));
+        SyncOdoo::load_index_modules(session, closure, "workspace folders changed") > 0
+    }
+
+    /// `modules_scope = "dependencies"`: a module directory `dir` appeared under an addons path
+    /// while the server runs. It is indexed, and loaded only if Odoo would install it with the
+    /// workspace: it lies in a workspace folder, a loaded module needs it (a dependency that was
+    /// missing, or an `auto_install` it completes), or the workspace code references it already.
+    /// Otherwise the files that miss one of its models look for it again, and load it through
+    /// [`SyncOdoo::defer_to_unloaded`] if they really reference it. Returns true if the module
+    /// may be created (always with `"all"`).
+    fn accept_new_module(session: &mut SessionInfo, dir: &Path) -> bool {
+        let Some(index) = session.sync_odoo.module_index.as_mut() else { return true };
+        let Some(name) = index.refresh_module(dir).map(|e| e.name.clone()) else { return true };
+        let Some(addons) = session.sync_odoo.addons_namespace() else { return true };
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if SyncOdoo::canonical_workspace_dirs(session).iter().any(|w| canonical.starts_with(w))
+            || session.sync_odoo.requested_modules.contains(name.as_str()) {
+            return true;
+        }
+        let index = session.sync_odoo.module_index.as_ref().unwrap();
+        let loaded: Vec<String> = index.iter()
+            .filter(|e| SyncOdoo::is_module_loaded(session, addons, &e.name))
+            .map(|e| e.name.clone())
+            .collect();
+        if index.install_closure(loaded.iter().map(String::as_str), session.sync_odoo.version >= (18, 0)).contains(&name) {
+            return true;
+        }
+        let models = index.models_of_module(&name);
+        let templates = index.templates_of_module(&name);
+        info!("modules_scope = dependencies: new module {name} is not loaded (not needed by the workspace)");
+        SyncOdoo::rebuild_waiters_of(session, models, templates);
+        false
+    }
+
+    /// `modules_scope = "dependencies"`: a file of a module of the index that is not loaded was
+    /// created, changed or deleted on disk. Index that module again (with `"all"` the change is
+    /// seen at once), and let the files that miss one of its models look for it again.
+    pub fn refresh_unloaded_module_of_path(session: &mut SessionInfo, path: &Path) {
+        let Some(addons) = session.sync_odoo.addons_namespace() else { return };
+        let Some(index) = session.sync_odoo.module_index.as_ref() else { return };
+        let Some(entry) = index.module_of_path(path) else { return };
+        if SyncOdoo::is_module_loaded(session, addons, &entry.name) {
+            return;
+        }
+        let dir = PathBuf::from(&entry.path);
+        let Some(index) = session.sync_odoo.module_index.as_mut() else { return };
+        let Some(name) = index.refresh_module(&dir).map(|e| e.name.clone()) else { return };
+        let models = index.models_of_module(&name);
+        let templates = index.templates_of_module(&name);
+        SyncOdoo::rebuild_waiters_of(session, models, templates);
+    }
+
+    /// The files that miss one of these models or templates look for it again.
+    fn rebuild_waiters_of(session: &mut SessionInfo, models: Vec<String>, templates: Vec<String>) {
+        let main_entry = session.sync_odoo.get_main_entry();
+        for model in models {
+            EntryPoint::search_rebuild_for_models(session, main_entry, OYarn::from(model));
+        }
+        for template in templates {
+            EntryPoint::search_rebuild_for_data_id(session, main_entry, crate::constants::MissingDataSource::TEMPLATE(OYarn::from(template)));
+        }
     }
 
     /// Sort modules by load order
@@ -2018,12 +2441,17 @@ impl Odoo {
     }
 
     pub fn handle_did_change_workspace_folders(session: &mut SessionInfo, params: DidChangeWorkspaceFoldersParams) {
-        let file_mgr = session.file_mgr_mut();
-        for added in params.event.added {
-            file_mgr.add_workspace_folder(added.name.clone(), added.uri);
+        {
+            let file_mgr = session.file_mgr_mut();
+            for added in params.event.added {
+                file_mgr.add_workspace_folder(added.name.clone(), added.uri);
+            }
+            for removed in params.event.removed {
+                file_mgr.remove_workspace_folder(removed.name.clone(), removed.uri);
+            }
         }
-        for removed in params.event.removed {
-            file_mgr.remove_workspace_folder(removed.name.clone(), removed.uri);
+        if SyncOdoo::load_workspace_closure(session) {
+            BuildScheduler::process_rebuilds(session, false);
         }
     }
 
@@ -2077,6 +2505,7 @@ impl Odoo {
                 continue; //config file update, handled by the config file handler
             }
             session.log_message(MessageType::INFO, format!("File update: {}", path.sanitize_cow()));
+            SyncOdoo::refresh_unloaded_module_of_path(session, &path);
             let file_extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             let (valid, updated) = Odoo::update_file_cache(session, &path.sanitize_cow(), file_extension, None, -100);
             if valid && updated {
@@ -2140,6 +2569,13 @@ impl Odoo {
                                         .contains_key(sanitized_path.as_ref())
                             });
                             if needs_custom_entry {
+                                // modules_scope = "dependencies": a file of a module that is not
+                                // loaded (outside the dependencies of the workspace). Load the
+                                // module rather than making the file a custom entry point.
+                                if SyncOdoo::load_module_of_path(session, &path) {
+                                    BuildScheduler::process_rebuilds(session, false);
+                                    return;
+                                }
                                 // A didOpen can arrive before didCreate. If path is a new asset,
                                 // load it here so it doesn't become a custom entry point
                                 if ModuleSymbol::load_path_assets(session, &path) {
@@ -2246,6 +2682,7 @@ impl Odoo {
     }
 
     pub fn on_new_path(session: &mut SessionInfo, path: &str) {
+        SyncOdoo::refresh_unloaded_module_of_path(session, Path::new(path));
         ModuleSymbol::load_path_assets(session, Path::new(path));
         Self::search_symbols_to_rebuild(session, path);
         Self::create_module_if_in_addons(session, path);
@@ -2288,6 +2725,9 @@ impl Odoo {
             return;
         };
         if !session.st()[addons].directories().iter().any(|d| d.path == parent_path) {
+            return;
+        }
+        if !SyncOdoo::accept_new_module(session, &path_for_tree) {
             return;
         }
         if let Some(module_symbol) = Self::create_or_replace_module(session, &path_for_tree, addons) {
@@ -2364,6 +2804,7 @@ impl Odoo {
         for f in params.files.iter() {
             let path = FileMgr::uri2pathname(&f.uri);
             session.log_message(MessageType::INFO, format!("Deleting {}", path));
+            SyncOdoo::refresh_unloaded_module_of_path(session, Path::new(&path));
             let file_mgr = session.file_mgr();
             let is_open_file = file_mgr.get_file_info(&path).is_some_and(|fi| file_mgr[fi].opened);
             if !is_open_file {

@@ -26,6 +26,8 @@ pub fn setup_server(with_odoo: bool) -> (SyncOdoo, ConfigEntry) {
     };
     let mut server = SyncOdoo::new();
     server.load_odoo_addons = false;
+    // modules_scope = "dependencies": never write the module index into the user cache
+    server.module_index_cache_dir = None;
 
     let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
     info!("Test addons path: {:?}", test_addons_path);

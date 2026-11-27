@@ -72,7 +72,8 @@ impl XmlArchBuilder {
                 },
                 "groups" => {
                     let missing_groups = attr.value().split(",")
-                        .filter(|group| !SyncOdoo::is_group_xml_id(session, self.xml_symbol.into(), group.trim_start_matches("-"), attr.text_range(), diagnostics))
+                        .filter(|group| !SyncOdoo::defer_xml_id(session, group.trim_start_matches("-"), self.xml_symbol.into(), crate::constants::BuildSteps::ARCH)
+                            && !SyncOdoo::is_group_xml_id(session, self.xml_symbol.into(), group.trim_start_matches("-"), attr.text_range(), diagnostics))
                         .collect::<Vec<&str>>()
                         .join(",");
                     if !missing_groups.is_empty() {
@@ -86,8 +87,9 @@ impl XmlArchBuilder {
                             diagnostics.extend(create_diag(session, DiagnosticCode::OLS05009, &[], sub_menu.text_range()));
                         }
                     }
-                    //check that action exists
-                    if SyncOdoo::get_xml_ids(session, self.xml_symbol.into(), attr.value(), attr_range, diagnostics).is_empty(&session.sync_odoo.symbol_table) {
+                    //check that action exists (in its module, loaded first if it is not)
+                    if !SyncOdoo::defer_xml_id(session, attr.value(), self.xml_symbol.into(), crate::constants::BuildSteps::ARCH)
+                        && SyncOdoo::get_xml_ids(session, self.xml_symbol.into(), attr.value(), attr_range, diagnostics).is_empty(&session.sync_odoo.symbol_table) {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS05053, &[attr.value()], attr_range));
                     }
                 }
@@ -95,8 +97,9 @@ impl XmlArchBuilder {
                     if is_submenu {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS05012, &[], attr_range));
                     } else {
-                        //check that parent exists
-                        if SyncOdoo::get_xml_ids(session, self.xml_symbol.into(), attr.value(), attr_range, diagnostics).is_empty(&session.sync_odoo.symbol_table) {
+                        //check that parent exists (in its module, loaded first if it is not)
+                        if !SyncOdoo::defer_xml_id(session, attr.value(), self.xml_symbol.into(), crate::constants::BuildSteps::ARCH)
+                            && SyncOdoo::get_xml_ids(session, self.xml_symbol.into(), attr.value(), attr_range, diagnostics).is_empty(&session.sync_odoo.symbol_table) {
                             diagnostics.extend(create_diag(session, DiagnosticCode::OLS05052, &[attr.value()], attr_range));
                         }
                     }
@@ -566,6 +569,9 @@ impl XmlArchBuilder {
             let Some((ref_key, ref_range)) = field_sym.ref_key.clone() else {
                 return;
             };
+            if SyncOdoo::defer_xml_id(session, &ref_key, self.xml_symbol.into(), crate::constants::BuildSteps::ARCH) {
+                return;
+            }
             let xml_ids = SyncOdoo::get_xml_ids(
                 session,
                 self.xml_symbol.into(),

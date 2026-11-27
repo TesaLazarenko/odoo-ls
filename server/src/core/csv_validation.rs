@@ -48,10 +48,13 @@ impl CsvValidator {
         let csv_module = session.st().find_module(csv_symbol);
         let mut rdr = csv::ReaderBuilder::new().from_reader(data.as_bytes());
         let Some(model_key) = session.model_mgr().get_model_key(model_name) else {
-            // End of first line, or end of file as fallback
-            let first_line_end = data.find(['\n', '\r']).unwrap_or(data.len());
-            let range = range_to_text_range(0..first_line_end);
-            diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[model_name], range));
+            // declared by a module that is not loaded: loaded, then this file validated again
+            if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(model_name), csv_symbol.into(), BuildSteps::VALIDATION) {
+                // End of first line, or end of file as fallback
+                let first_line_end = data.find(['\n', '\r']).unwrap_or(data.len());
+                let range = range_to_text_range(0..first_line_end);
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[model_name], range));
+            }
             self.finalize_validation(session, csv_symbol, file_info, diagnostics);
             return;
         };
@@ -90,7 +93,7 @@ impl CsvValidator {
             }
             if session.st()[csv_symbol].headers.contains(&Sy!("id")) {
                 for result in rdr.records().filter_map(Result::ok) {
-                    self.validate_record(session, csv_module, &header_is_xml, &result, &mut diagnostics, &data);
+                    self.validate_record(session, csv_symbol, csv_module, &header_is_xml, &result, &mut diagnostics, &data);
                 }
             }
         }
@@ -103,7 +106,7 @@ impl CsvValidator {
         FileInfo::publish_diagnostics(session, file_info);
     }
 
-    fn validate_record(&self, session: &mut SessionInfo, csv_module: ModuleKey, headers_is_xml: &[bool], record: &StringRecord, diagnostics: &mut Vec<Diag>, data: &str) {
+    fn validate_record(&self, session: &mut SessionInfo, csv_symbol: CsvFileKey, csv_module: ModuleKey, headers_is_xml: &[bool], record: &StringRecord, diagnostics: &mut Vec<Diag>, data: &str) {
         let Some(field_iter) = CsvFieldIter::new(record, data) else { return; };
         for (idx, (range, field)) in field_iter.enumerate() {
             let Some(&should_be_xml_id) = headers_is_xml.get(idx) else { break;};
@@ -121,7 +124,11 @@ impl CsvValidator {
                     continue;
                 }
                 let Some(&module_symbol) = session.sync_odoo.modules.get(module_name) else {
-                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS05003, &[], id_range));
+                    // a module of the addons paths that is not loaded: loaded, then validated again
+                    let module_name = module_name.to_string();
+                    if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Module(&module_name), csv_symbol.into(), BuildSteps::VALIDATION) {
+                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS05003, &[], id_range));
+                    }
                     continue;
                 };
                 let complete_id = oyarn!("{}.{}", module_name, id_split.last().unwrap());

@@ -10,7 +10,7 @@ use crate::core::file_mgr::FileInfoKey;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
-use crate::core::odoo::SyncOdoo;
+use crate::core::odoo::{SyncOdoo, Unloaded};
 use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, PythonBuildableSymbolKey, SourceFileKey, SymbolKey};
 use crate::{constants::*, oyarn};
 use crate::core::symbols::{ModuleSymbol};
@@ -458,7 +458,7 @@ impl PythonValidator {
                                 } else {
                                     break 'comodel_check;
                                 }
-                            } else {
+                            } else if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(comodel_field_name), file_symbol, BuildSteps::ARCH_EVAL) {
                                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03016, &[comodel_field_name], special_arg_range));
                             }
                             let file_key = file_symbol.unwrap_file_key();
@@ -472,6 +472,7 @@ impl PythonValidator {
                         // an entry may be negated with '!', and a lone '.' is odoo.fields.NO_ACCESS
                         let missing_groups = groups.split(',').map(|group| group.trim().trim_start_matches('!'))
                             .filter(|group| !group.is_empty() && *group != "."
+                                && !SyncOdoo::defer_xml_id(session, group, file_symbol, BuildSteps::ARCH_EVAL)
                                 && !SyncOdoo::is_group_xml_id(session, file_symbol, group, TextRange::default(), &mut vec![]))
                             .collect::<Vec<_>>();
                         if !missing_groups.is_empty()
@@ -766,12 +767,15 @@ impl PythonValidator {
             if !found_one {
                 if !main_modules.is_empty() {
                     self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03004, &[], range));
-                } else {
+                } else if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(model_name), file, BuildSteps::ARCH_EVAL) {
                     self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03005, &[], range));
                 }
             }
         } else {
-            self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range));
+            let file = session.st().get_file(class_key.into()).unwrap();
+            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(model_name), file, BuildSteps::ARCH_EVAL) {
+                self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range));
+            }
             let Some(file_symbol) = session.st().get_file(class_key.into()) else {
               return;
             };

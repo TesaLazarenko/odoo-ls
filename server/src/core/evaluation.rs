@@ -2,7 +2,7 @@ use crate::core::build_scheduler::BuildScheduler;
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
-use crate::core::odoo::SyncOdoo;
+use crate::core::odoo::{SyncOdoo, Unloaded};
 use crate::core::python_odoo_builder::ACCESS_OPERATOR_OPTIONS;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
 use crate::core::symbols::symbol_keys::{FunctionKey, KeyValidator, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, Wk};
@@ -1125,10 +1125,24 @@ impl Evaluation {
                             } else if is_in_validation && module.is_some() {
                                     // Retry unfiltered: if it resolves at all, it's only reachable through
                                     // a module outside our dependencies ("indirect inheritance").
-                                    let (indirect_syms, _) = SymbolTable::get_member_symbol(session, base_loc, &expr.attr, None, false, false, false, false, is_super);
-                                    if let Some(indirect_module) = indirect_syms.first().and_then(|&sym| session.st().find_module(sym)) {
-                                        let dir_name = session.st()[indirect_module].dir_name.as_str();
-                                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS03028, &[&expr.attr, dir_name], expr.range()));
+                                    let (indirect_syms, _) = SymbolTable::get_member_symbol(session, base_loc, &expr.attr, None, false, false, false, true, is_super);
+                                    // a module that is not loaded may add it to the model too: that module is
+                                    // loaded and this file validated again, so that the module named is that of "all"
+                                    let model_name = match base_loc {
+                                        SymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|m| m.name.clone()),
+                                        _ => None,
+                                    };
+                                    let deferred = match (model_name, session.st().get_file(parent)) {
+                                        (Some(model_name), Some(file)) => SyncOdoo::defer_to_unloaded(session, Unloaded::Member { model: &model_name, name: &expr.attr }, file, BuildSteps::ARCH_EVAL),
+                                        _ => false,
+                                    };
+                                    // the first module by name: the same whatever the load order
+                                    let indirect_module = indirect_syms.iter()
+                                        .filter_map(|&sym| session.st().find_module(sym))
+                                        .map(|module| session.st()[module].dir_name.clone())
+                                        .min();
+                                    if !deferred && let Some(dir_name) = indirect_module {
+                                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS03028, &[&expr.attr, &dir_name], expr.range()));
                                     }
                                 }
                         }

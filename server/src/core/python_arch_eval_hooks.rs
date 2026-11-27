@@ -15,7 +15,7 @@ use ruff_text_size::TextRange;
 use crate::core::diagnostics::DiagnosticCode;
 use crate::core::evaluation::GetSymbolHook;
 use crate::core::evaluation::GetSymbolHookCallable;
-use crate::core::odoo::SyncOdoo;
+use crate::core::odoo::{SyncOdoo, Unloaded};
 use crate::core::evaluation_context::Context;
 use crate::constants::*;
 use crate::tree::OYarnExt;
@@ -1024,7 +1024,12 @@ impl PythonArchEvalHooks {
             if let Some(first_class) = symbols.next() {
                 return Some(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(first_class, Some(true), false)));
             }
-            if in_validation && has_class_in_parents { //we don't want to show error for functions outside of a model body
+            drop(symbols);
+            if in_validation && has_class_in_parents //we don't want to show error for functions outside of a model body
+                // declared by a module that is not loaded: it is loaded, and this file validated again
+                && !scope.and_then(|scope| session.st().get_file(scope))
+                    .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file, BuildSteps::ARCH_EVAL)) {
+                let model = &session.model_mgr()[model_key];
                 if from_module.is_some() {
                     //retry without from_module to see if model exists elsewhere
                     let symbols = model.get_main_symbols(session, None).collect::<Vec<_>>();
@@ -1048,16 +1053,23 @@ impl PythonArchEvalHooks {
                 }
             }
         } else if in_validation && has_class_in_parents {
-            // Model Unknown
-            let range = context.get(ContextKey::Range).unwrap().as_text_range();
-            diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range));
             let Some(file_symbol) = scope.and_then(|scope| session.st().get_file(scope)) else {
               return res
             };
+            // Model Unknown, unless declared by a module that is not loaded: loaded, then validated again
+            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file_symbol, BuildSteps::ARCH_EVAL) {
+                let range = context.get(ContextKey::Range).unwrap().as_text_range();
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range));
+            }
             let f = file_symbol.unwrap_file_key();
             session.st_mut()[f].not_found_models.insert(Sy!(s.clone()), BuildSteps::VALIDATION);
             let main_entry = session.sync_odoo.get_main_entry();
             session.ep_mgr_mut()[main_entry].not_found_symbols_for_models.insert(file_symbol);
+        } else if in_validation && !matches!(context.get(ContextKey::Module), Some(ContextValue::MODULE(_)))
+            && let Some(file_symbol) = scope.and_then(|scope| session.st().get_file(scope)) {
+            // a file of no module (a script): "all" resolves the model there too, so its module is
+            // loaded (no diagnostic, as with "all" outside a class)
+            SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file_symbol, BuildSteps::ARCH_EVAL);
         }
         res
     }
@@ -1373,7 +1385,10 @@ impl PythonArchEvalHooks {
             return diagnostics;
         }
         let Some(model) = session.model_mgr().get_model_key(returns_str) else {
-            diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], expr.range()));
+            if !session.st().get_file(func_sym.into())
+                .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Model(returns_str), file, BuildSteps::ARCH_EVAL)) {
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], expr.range()));
+            }
             return diagnostics;
         };
         let Some(main_model_sym) = session.model_mgr()[model]
@@ -1461,7 +1476,9 @@ impl PythonArchEvalHooks {
         }
         let module = session.sync_odoo.modules.get(module_name);
         if module.is_none() {
-            if in_validation {
+            // a module of the addons paths that is not loaded: loaded, then this file validated again
+            if in_validation && !scope.and_then(|scope| session.st().get_file(scope))
+                .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), file, BuildSteps::ARCH_EVAL)) {
                 if xml_id.is_empty() {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05002, &[], xml_id_expr.range()));
                 } else {

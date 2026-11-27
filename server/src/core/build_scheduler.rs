@@ -318,7 +318,12 @@ impl BuildScheduler {
         loop {
             // nothing is being built here: apply the invalidations requested by the previous build
             SymbolTable::apply_pending_invalidations(session);
-            if session.sync_odoo.need_rebuild || !Self::has_work(session) {
+            // modules_scope = "dependencies", once everything is built: rebuild the files that waited
+            // for a module, load the modules referenced by the workspace code and the `auto_install`
+            // modules triggered by the modules created by this rebuild (a new dependency...), in the
+            // same rebuild. Not in a rebuild for a request (no_validation): requests never load modules.
+            if session.sync_odoo.need_rebuild
+                || (!Self::has_work(session) && (no_validation || !crate::core::odoo::SyncOdoo::load_on_demand(session))) {
                 break;
             }
             if DEBUG_THREADS {

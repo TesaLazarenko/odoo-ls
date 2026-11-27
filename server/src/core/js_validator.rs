@@ -47,7 +47,8 @@ impl JsValidator {
             return;
         };
         let template_refs: Vec<_> = session.sync_odoo.component_mgr.template_refs_by_file(&session.file_mgr()[file_info].uri).cloned().collect();
-        self.validate_import_scope(session, &js_ast.js_imports, &mut diagnostics);
+        let js_imports = js_ast.js_imports.clone();
+        self.validate_import_scope(session, &js_imports, &mut diagnostics);
 
         if session.sync_odoo.entry_point_mgr[session.sync_odoo.symbol_table.get_entry(self.js_symbol)].is_main() {
             for template_ref in template_refs.iter() {
@@ -55,7 +56,10 @@ impl JsValidator {
                     session.st_mut()[self.js_symbol].not_found_data_ids.insert(MissingDataSource::TEMPLATE(Sy!(template_ref.t_name.clone())), BuildSteps::VALIDATION);
                         let main_entry = session.sync_odoo.get_main_entry();
                         session.ep_mgr_mut()[main_entry].not_found_data_ids.insert(self.js_symbol.into());
-                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS06000, &[], template_ref.range));
+                    // declared by a module that is not loaded: loaded, then validated again
+                    if !crate::core::odoo::SyncOdoo::defer_template_name(session, &template_ref.t_name, self.js_symbol.into(), BuildSteps::VALIDATION) {
+                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS06000, &[], template_ref.range));
+                    }
                 } else if let Some(imps) = session.sync_odoo.js_templates.get_mut(&template_ref.t_name) {
                     for template_imp in imps.iter_valid(&session.sync_odoo.symbol_table) {
                         let xml_file = session.st().get_file(template_imp.into()).expect("Template should be in a file");
@@ -70,17 +74,19 @@ impl JsValidator {
     }
 
     /// Whether `mod` in "import from @mod/some/path" is part of the current module's dependencies
-    fn validate_import_scope(&self, session: &SessionInfo, imports: &[JsImport], diagnostics: &mut Vec<Diag>) {
+    fn validate_import_scope(&self, session: &mut SessionInfo, imports: &[JsImport], diagnostics: &mut Vec<Diag>) {
         let Some(module) = session.st().find_module(self.js_symbol) else {
             return;
         };
         for import in imports.iter() {
             // `@mail/core/store` -> `mail`.
-            let target = import.specifier.strip_prefix('@')
-                .and_then(|rest| rest.split_once('/'))
-                .and_then(|(name, _sub_path)| session.sync_odoo.modules.get(name))
-                .and_then(|module| module.upgrade(session.st()));
+            let Some((name, _sub_path)) = import.specifier.strip_prefix('@').and_then(|rest| rest.split_once('/')) else {
+                continue;
+            };
+            let target = session.sync_odoo.modules.get(name).and_then(|module| module.upgrade(session.st()));
             let Some(target) = target else {
+                // a module of the addons paths that is not loaded: loaded, then validated again
+                crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Module(name), self.js_symbol.into(), BuildSteps::VALIDATION);
                 continue;
             };
             let target_name = session.st()[target].dir_name.clone();

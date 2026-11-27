@@ -74,6 +74,9 @@ impl CsvArchBuilder {
                             let module_name = *id_split.first().unwrap();
                             if let Some(module) = session.sync_odoo.modules.get(module_name).and_then(|m| m.upgrade(session.st())) {
                                 csv_module = module;
+                            } else {
+                                // the id of a module that is not loaded: loaded, then this file built again
+                                crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Module(module_name), csv_symbol.into(), crate::constants::BuildSteps::ARCH);
                             }
                         }
                         data_hooks::on_record_creation(session, csv_symbol.into(), record_key);

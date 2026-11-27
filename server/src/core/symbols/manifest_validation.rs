@@ -29,7 +29,10 @@ impl ModuleSymbol {
             let maybe_model = session.model_mgr().get_model(&model_name);
             let model_exists = maybe_model.map(|m| m.has_symbols(session.st())).unwrap_or(false);
             if !model_exists {
-                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&model_name], *data_range));
+                // declared by a module that is not loaded: loaded, then this module validated again
+                if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(&model_name), module_key.into(), BuildSteps::VALIDATION) {
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&model_name], *data_range));
+                }
                 session.st_mut()[module_key].not_found_models.insert(model_name.clone(), BuildSteps::VALIDATION);
                 let main_entry = session.sync_odoo.get_main_entry();
                 session.ep_mgr_mut()[main_entry].not_found_symbols_for_models.insert(module_key.into());

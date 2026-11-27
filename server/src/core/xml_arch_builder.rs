@@ -80,6 +80,9 @@ impl XmlArchBuilder {
                 let module_name = Sy!(id_split.first().unwrap().to_string());
                 if let Some(module) = session.sync_odoo.modules.get(&module_name).and_then(|m| m.upgrade(session.st())) {
                     xml_module = module;
+                } else {
+                    // the id of a module that is not loaded: loaded, then this file built again
+                    crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Module(&module_name), self.xml_symbol.into(), BuildSteps::ARCH);
                 }
             }
             if let XmlDataKey::XmlRecord(record) = xml_data {

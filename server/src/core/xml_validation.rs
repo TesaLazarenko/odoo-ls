@@ -1,4 +1,4 @@
-use crate::{constants::BuildStatus, core::{diagnostics::{Diag, create_diag}, entry_point::EntryPointMgr, file_mgr::{FileInfo, FileMgr}, model::ModelKey, odoo::SyncOdoo, symbols::{ModuleSymbol, storage::xml::xml_field_symbol::XmlFieldName}}, utils::{HashMap, HashSet, range_to_text_range}};
+use crate::{constants::BuildStatus, core::{diagnostics::{Diag, create_diag}, entry_point::EntryPointMgr, file_mgr::{FileInfo, FileMgr}, model::ModelKey, odoo::{SyncOdoo, Unloaded}, symbols::{ModuleSymbol, storage::xml::xml_field_symbol::XmlFieldName}}, utils::{HashMap, HashSet, range_to_text_range}};
 
 use tracing::info;
 
@@ -90,9 +90,12 @@ impl XmlValidator {
         let model_exists = maybe_model.map(|m| session.model_mgr()[m].has_symbols(session.st())).unwrap_or(false);
         if !model_exists {
             missing_model_dependencies.insert(model_name.clone());
-            let range = range_to_text_range(model_range.clone());
-            diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[model_name], range));
-            info!("Model '{}' does not exist", model_name);
+            let (model_name, model_range) = (model_name.clone(), model_range.clone());
+            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(&model_name), self.xml_symbol.into(), BuildSteps::VALIDATION) {
+                let range = range_to_text_range(model_range);
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&model_name], range));
+                info!("Model '{}' does not exist", model_name);
+            }
             return;
         }
         let Some(model) = maybe_model else {unreachable!();};
@@ -196,7 +199,8 @@ impl XmlValidator {
                     },
                     2 => {
                         let module_name = xml_id_split[0];
-                        if !session.sync_odoo.modules.contains_key(module_name) {
+                        if !session.sync_odoo.modules.contains_key(module_name)
+                            && !SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), self.xml_symbol.into(), BuildSteps::VALIDATION) {
                             diagnostics.extend(create_diag(session, DiagnosticCode::OLS05003, &[], ref_key_range));
                         }
                     },
@@ -219,7 +223,10 @@ impl XmlValidator {
                         let model_exists = model.map(|m| m.has_symbols(session.st())).unwrap_or(false);
                         if !model_exists {
                             missing_model_dependencies.insert(Sy!(field_text.clone()));
-                            diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[field_text, &record.model.0], field_text_range));
+                            let (field_text, record_model) = (field_text.clone(), record.model.0.clone());
+                            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(&field_text), self.xml_symbol.into(), BuildSteps::VALIDATION) {
+                                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&field_text, &record_model], field_text_range));
+                            }
                         } else {
                             let model_in_deps = model
                                 .is_some_and(|m| m.model_in_deps(session, self.module));
@@ -267,6 +274,10 @@ impl XmlValidator {
         let Some((t_name, _)) = session.st()[xml_data_template].t_name.clone() else {
             return;
         };
+        // a template of the same name may be declared by a module that is not loaded
+        if SyncOdoo::defer_template_name(session, &t_name, self.xml_symbol.into(), BuildSteps::VALIDATION) {
+            return;
+        }
         let Some(templates) = session.sync_odoo.js_templates.get(t_name.as_str()) else {
             return;
         };
@@ -289,6 +300,10 @@ impl XmlValidator {
         for (t_call_name, t_call_range) in &t_calls {
             let t_call_str = t_call_name.as_str();
             if t_call_str.contains("{{") || t_call_str.contains("#{") {
+                continue;
+            }
+            // declared by a module that is not loaded: loaded, then validated again
+            if SyncOdoo::defer_template_name(session, t_call_str, self.xml_symbol.into(), BuildSteps::VALIDATION) {
                 continue;
             }
             let Some(templates) = session.sync_odoo.js_templates.get(t_call_str) else {continue};
@@ -332,6 +347,9 @@ impl XmlValidator {
         for (t_call_name, t_call_range) in t_calls {
             let t_call_str = t_call_name.as_str();
             if t_call_str.contains("{{") || t_call_str.contains("#{") {
+                continue;
+            }
+            if SyncOdoo::defer_xml_id(session, t_call_str, self.xml_symbol.into(), BuildSteps::VALIDATION) {
                 continue;
             }
             let xml_ids = SyncOdoo::get_xml_ids(session, file, t_call_str, t_call_range, diagnostics);

@@ -1,5 +1,6 @@
 use crate::constants::{BuildSteps, PackageType};
 use crate::core::build_scheduler::BuildScheduler;
+use crate::core::odoo::SyncOdoo;
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
 use crate::core::file_mgr::{Ast, AstKind, FileInfo, FileInfoKey};
 use crate::core::symbols::symbol_table_impl::MemberCache;
@@ -64,29 +65,93 @@ impl ReferenceFeature {
         result
     }
 
+    /// modules_scope = "dependencies": the modules whose frontend files spell the template name
+    /// are loaded (and built), so that its uses are those of "all".
+    fn load_modules_mentioning_template(session: &mut SessionInfo, template_name: &str) {
+        if session.sync_odoo.module_index.is_some() && SyncOdoo::load_modules_mentioning(session, &[template_name.to_string()], true) {
+            BuildScheduler::process_rebuilds(session, true);
+        }
+    }
+
+    /// The identifier (`[A-Za-z0-9_$]+`) at the position, if any.
+    fn identifier_at(session: &SessionInfo, file_info: FileInfoKey, line: u32, character: u32) -> Option<String> {
+        let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
+        let text = session.file_mgr()[file_info].text_document()?.contents();
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let offset = offset.min(text.len());
+        let start = text[..offset].char_indices().rev().take_while(|(_, c)| is_ident(*c)).last().map_or(offset, |(i, _)| i);
+        let end = offset + text[offset..].chars().take_while(|c| is_ident(*c)).map(char::len_utf8).sum::<usize>();
+        let word = &text[start..end];
+        (!word.is_empty() && !word.chars().next().is_some_and(|c| c.is_ascii_digit())).then(|| word.to_string())
+    }
+
+    /// What the position refers to (the definitions to search the references of).
+    fn definition_sources(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<crate::features::goto_utils::GotoSource>> {
+        Some(match session.file_mgr()[file_info].file_info_ast.ast.kind() {
+            AstKind::Pending | AstKind::JsAst => return None,
+            AstKind::PythonAst => GotoUtils::get_symbols(session, GotoRequest::Definition, file_symbol, file_info, line, character),
+            AstKind::XmlAst => GotoUtils::get_symbols_xml(session, file_symbol, file_info, line, character),
+            AstKind::CsvAst => GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character),
+        })
+    }
+
+    /// The names a reference to one of `definitions` spells: the name of the symbol, also the
+    /// model of a class (`env['model']`), the directory of a module, the XML id (unqualified).
+    fn spelled_names(session: &SessionInfo, definitions: &[crate::features::goto_utils::GotoSource]) -> Vec<String> {
+        let mut names = vec![];
+        for definition in definitions {
+            let GotoSourceType::SymbolKey(symbol) = definition.source else { continue };
+            match symbol.typ() {
+                SymType::CLASS => {
+                    names.push(session.st().name(symbol).to_string());
+                    if let SymbolKey::Class(class) = symbol && let Some(model) = &session.st()[class]._model {
+                        names.push(model.name.to_string());
+                    }
+                },
+                // a local of a function is referenced in its file only
+                SymType::FUNCTION | SymType::VARIABLE if session.st().parent(symbol).is_some_and(|p| p.typ() == SymType::FUNCTION) => {},
+                SymType::FUNCTION | SymType::VARIABLE | SymType::FILE => names.push(session.st().name(symbol).to_string()),
+                SymType::PACKAGE(PackageType::MODULE) => names.push(session.st()[symbol.unwrap_module_key()].dir_name.to_string()),
+                SymType::XML_ASSET | SymType::XML_DELETE | SymType::XML_RECORD | SymType::XML_MENUITEM | SymType::XML_TEMPLATE => {
+                    if let Some(xml_id) = symbol.as_xml_data_key().and_then(|k| session.st().get_xml_id(k)) {
+                        names.push(xml_id.rsplit('.').next().unwrap_or(&xml_id).to_string());
+                    }
+                },
+                _ => {},
+            }
+        }
+        names.sort();
+        names.dedup();
+        names.retain(|n| !n.is_empty());
+        names
+    }
+
     fn get_references_impl(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         if matches!(session.file_mgr()[file_info].file_info_ast.ast, Ast::JsAst(_)) {
+            // modules_scope = "dependencies": the modules whose JS spells the identifier are
+            // loaded, so that the import graph that tsserver searches is that of "all"
+            if session.sync_odoo.module_index.is_some()
+                && let Some(word) = ReferenceFeature::identifier_at(session, file_info, line, character)
+                && SyncOdoo::load_modules_mentioning(session, &[word], true) {
+                BuildScheduler::process_rebuilds(session, true);
+                crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
+            }
             return ReferenceFeature::get_reference_js(session, file_info, line, character);
         }
         //We want to search for references of the definition, and not the current symbol. Let's use definition feature for that
         BuildScheduler::process_rebuilds(session, false);
         // the rebuilds may have evicted the AST of this file again
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
-        let ast_kind = session.file_mgr()[file_info].file_info_ast.ast.kind();
-        let def_sources = match ast_kind {
-            AstKind::Pending => return None,
-            AstKind::PythonAst => {
-                GotoUtils::get_symbols(session, GotoRequest::Definition, file_symbol, file_info, line, character)
-            },
-            AstKind::XmlAst => {
-                GotoUtils::get_symbols_xml(session, file_symbol, file_info, line, character)
-            },
-            AstKind::CsvAst => {
-                GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character)
-            },
-            AstKind::JsAst => unreachable!(),
-        };
+        let mut def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
+        // modules_scope = "dependencies": the modules that are not loaded and spell the name of
+        // the target are loaded and built, so that their references are found as with "all"
+        if session.sync_odoo.module_index.is_some()
+            && SyncOdoo::load_modules_mentioning(session, &ReferenceFeature::spelled_names(session, &def_sources), false) {
+            BuildScheduler::process_rebuilds(session, true);
+            crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
+            def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
+        }
 
 
         let mut locations = Vec::new();
@@ -305,13 +370,16 @@ impl ReferenceFeature {
         // sites, and no tsserver string-literal noise).
         let encoding = session.sync_odoo.encoding;
         let file_path = session.file_mgr()[file_info].uri.clone();
-        let template_refs = session.sync_odoo.component_mgr.template_refs_by_file(&file_path);
-        for template_ref in template_refs {
-            let range = session.file_mgr()[file_info].text_range_to_range(template_ref.range, encoding);
-            if Self::position_in_lsp_range(line, character, &range) {
-                let refs = Self::collect_template_name_references(session, &template_ref.t_name);
-                return if refs.is_empty() { None } else { Some(refs) };
-            }
+        let under_cursor = session.sync_odoo.component_mgr.template_refs_by_file(&file_path)
+            .find(|template_ref| {
+                let range = session.file_mgr()[file_info].text_range_to_range(template_ref.range, encoding);
+                Self::position_in_lsp_range(line, character, &range)
+            })
+            .map(|template_ref| template_ref.t_name.clone());
+        if let Some(t_name) = under_cursor {
+            Self::load_modules_mentioning_template(session, &t_name);
+            let refs = Self::collect_template_name_references(session, &t_name);
+            return if refs.is_empty() { None } else { Some(refs) };
         }
 
         // Everything else: JS references unioned with OWL-template uses, all handled by
@@ -332,6 +400,7 @@ impl ReferenceFeature {
         let (_attr_name, template_name, _range) =
             DefinitionFeature::find_template_name_attr(document.root_element(), offset)?;
 
+        Self::load_modules_mentioning_template(session, &template_name);
         let locations = Self::collect_template_name_references(session, &template_name);
         if locations.is_empty() { None } else { Some(locations) }
     }

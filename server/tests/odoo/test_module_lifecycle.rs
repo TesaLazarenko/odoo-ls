@@ -17,6 +17,16 @@ use crate::common;
 /// appears, and the namespace it replaces must be unloaded rather than left in the arena.
 #[test]
 fn test_namespace_becomes_module_when_manifest_is_created() {
+    namespace_becomes_module_when_manifest_is_created("all");
+}
+
+/// Same, with the default `modules_scope = "dependencies"`: `importer` is in a workspace folder.
+#[test]
+fn test_namespace_becomes_module_when_manifest_is_created_dependencies() {
+    namespace_becomes_module_when_manifest_is_created("dependencies");
+}
+
+fn namespace_becomes_module_when_manifest_is_created(scope: &str) {
     let temp = TempDir::new().unwrap();
     // `foo` is a bare directory: with no `__init__.py` and no `__manifest__.py`, the import
     // resolver can only index it as a namespace.
@@ -33,6 +43,11 @@ fn test_namespace_becomes_module_when_manifest_is_created() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
     let (mut odoo, mut config) = common::setup_server(true);
     config.set_string_list(ConfigKey::AddonsPaths, [fixtures.sanitize(), addons_path.sanitize()]);
+    config.set_str(ConfigKey::ModulesScope, scope.to_string());
+    if scope == "dependencies" {
+        // `importer` is loaded with "dependencies" only if it is in the workspace (or a dependency of it)
+        odoo.file_mgr.add_workspace_folder("temp".to_string(), FileMgr::pathname2uri(&addons_path.sanitize()));
+    }
     let mut session = common::create_init_session(&mut odoo, config);
 
     let addons = session.sync_odoo.addons_namespace().expect("odoo/addons namespace should exist");
