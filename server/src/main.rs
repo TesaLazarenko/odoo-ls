@@ -109,6 +109,7 @@ fn main() {
         let backend = CliBackend::new(cli);
         backend.run();
     } else {
+        odoo_ls_server::memprof::init();
         let mut serv = if use_debug {
             info!(tag = "test", "starting server (debug mode)");
             Server::new_tcp().expect("Unable to start tcp connection")

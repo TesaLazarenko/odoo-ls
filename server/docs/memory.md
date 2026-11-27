@@ -64,4 +64,7 @@ parsed again for its validation. Diagnostics are identical to before in both sce
 
 ## Measuring
 
-The test suite can be run with a given AST budget with `OLS_TEST_AST_CACHE_SIZE=<MB>`.
+`OLS_MEMPROF=<file.csv> odoo_ls_server [--parse …]` writes jemalloc statistics every 200 ms
+and at each build phase (LSP mode too); with `--parse` it then frees the state part by part
+at the end of the run to attribute the retained memory (`server/src/memprof.rs`). The test suite can be run with a
+given AST budget with `OLS_TEST_AST_CACHE_SIZE=<MB>`.

@@ -1172,6 +1172,59 @@ impl FileMgr {
         debug!("AST cache: evicted {} files, ~{} MB kept", evicted, total / (1024 * 1024));
     }
 
+    /// Memory profiling (`OLS_MEMPROF`, see `memprof`): what the file cache holds.
+    pub fn memprof_report(&self) -> Vec<String> {
+        let (mut n, mut with_text, mut with_ast, mut text_bytes) = (0usize, 0usize, 0usize, 0usize);
+        let (mut tokens, mut index_nodes, mut stmts) = (0usize, 0usize, 0usize);
+        let mut by_ext: HashMap<String, (usize, usize)> = HashMap::default();
+        for (path, &key) in self.files.iter() {
+            n += 1;
+            let fia = &self.file_arena[key].file_info_ast;
+            let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+            let entry = by_ext.entry(ext).or_default();
+            entry.0 += 1;
+            if let Some(td) = fia.text_document.get() {
+                with_text += 1;
+                text_bytes += td.contents().len();
+                entry.1 += td.contents().len();
+            }
+            if let Ast::PythonAst(indexed_module) = &fia.ast {
+                with_ast += 1;
+                tokens += indexed_module.parsed.tokens().len();
+                index_nodes += indexed_module.index_len();
+                stmts += indexed_module.parsed.syntax().body.len();
+            }
+        }
+        let mut lines = vec![format!("files:{n}:with_text={with_text}:with_py_ast={with_ast}:text_bytes={text_bytes}")];
+        lines.extend(by_ext.into_iter().map(|(ext, (count, bytes))| format!("files_ext:{ext}:count={count}:text_bytes={bytes}")));
+        lines.push(format!("pyast:tokens={tokens}:tok_size={}:index_nodes={index_nodes}:idx_elem={}:top_stmts={stmts}",
+            std::mem::size_of::<ruff_python_ast::token::Token>(), std::mem::size_of::<usize>() * 2));
+        lines
+    }
+
+    /// Memory profiling: drop all the Python ASTs (destructive, at the very end of a run).
+    pub fn memprof_drop_python_asts(&mut self) {
+        for file in self.file_arena.values_mut() {
+            if matches!(file.file_info_ast.ast, Ast::PythonAst(_)) {
+                file.file_info_ast.ast = Ast::Pending;
+            }
+        }
+    }
+
+    /// Memory profiling: drop all the texts (destructive, at the very end of a run).
+    pub fn memprof_drop_texts(&mut self) {
+        for file in self.file_arena.values_mut() {
+            file.file_info_ast.text_document = OnceCell::new();
+        }
+    }
+
+    /// Memory profiling: drop all the file infos (destructive, at the very end of a run).
+    pub fn memprof_drop_file_infos(&mut self) {
+        self.files.clear();
+        self.untitled_files.clear();
+        self.clear_file_infos();
+    }
+
     /// Whether the file at `path` is open in the editor (without touching it, see [`Self::get_file_info`])
     pub fn is_opened(&self, path: &str) -> bool {
         let files = if Self::is_untitled(path) { &self.untitled_files } else { &self.files };

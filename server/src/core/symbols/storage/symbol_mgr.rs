@@ -31,6 +31,12 @@ impl SectionSymbols {
             Err(i) => self.0.insert(i, (section, smallvec::smallvec![key])),
         }
     }
+    /// Heap bytes owned (for memory reports); 0 when everything is inline.
+    pub fn heap_bytes(&self) -> usize {
+        let outer = if self.0.spilled() { self.0.capacity() * std::mem::size_of::<(u32, smallvec::SmallVec<[SymbolKey; 1]>)>() } else { 0 };
+        outer + self.0.iter().filter(|(_, k)| k.spilled()).map(|(_, k)| k.capacity() * std::mem::size_of::<SymbolKey>()).sum::<usize>()
+    }
+    pub fn len_keys(&self) -> usize { self.0.iter().map(|(_, k)| k.len()).sum() }
     pub fn shrink_to_fit(&mut self) {
         for (_, keys) in self.0.iter_mut() {
             keys.shrink_to_fit();
