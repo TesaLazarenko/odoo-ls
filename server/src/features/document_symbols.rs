@@ -10,6 +10,7 @@ pub struct DocumentSymbolFeature;
 impl DocumentSymbolFeature {
 
     pub fn get_symbols(session: &mut SessionInfo, file_info: FileInfoKey) -> Option<DocumentSymbolResponse> {
+        crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let mut results = vec![];
 
         // JS/TS: delegate to tsserver navtree.
@@ -33,7 +34,7 @@ impl DocumentSymbolFeature {
                 DocumentSymbolFeature::visit_stmt(session, stmt, &mut results, file_info);
             }
         } else if file_info_bw.uri.ends_with(".xml") {
-            let data = file_info_ast.text_document.as_ref()?.contents();
+            let data = file_info_bw.text_document()?.contents();
             let document = roxmltree::Document::parse(data);
             if let Ok(document) = document {
                 DocumentSymbolFeature::visit_xml_document(session, document, &mut results, file_info);

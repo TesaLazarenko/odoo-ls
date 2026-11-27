@@ -1,3 +1,4 @@
+use crate::core::file_mgr::FileMgr;
 use std::{path::Path, sync::atomic::Ordering};
 
 use lsp_types::MessageType;
@@ -69,6 +70,7 @@ impl BuildScheduler {
     /// Returns true if an item was built, false if all queues are empty.
     pub fn build_one(session: &mut SessionInfo, entry: EntryPointKey, validation: bool) -> bool {
         // nothing is being built between two items
+        FileMgr::enforce_ast_budget(session);
         SymbolTable::apply_pending_invalidations(session);
         Self::defer_invalidations(session, |session| Self::build_one_impl(session, entry, validation))
     }
@@ -333,6 +335,7 @@ impl BuildScheduler {
                 }
                 return false;
             }
+            FileMgr::enforce_ast_budget(session);
             let sym = BuildScheduler::pop_item(session, BuildSteps::ARCH);
             if let Some(sym_key) = sym {
                 if DEBUG_STEPS {

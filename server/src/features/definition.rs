@@ -19,6 +19,7 @@ impl DefinitionFeature {
         line: u32,
         character: u32
     ) -> Option<GotoDefinitionResponse> {
+        crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let ast_kind = session.file_mgr()[file_info].file_info_ast.ast.kind();
         let definitions_sources = match ast_kind {
             AstKind::Pending => return None,
@@ -83,8 +84,8 @@ impl DefinitionFeature {
         character: u32,
     ) -> Option<GotoDefinitionResponse> {
         let encoding = session.sync_odoo.encoding;
-        let data = session.file_mgr()[file_info].file_info_ast
-            .text_document.as_ref()?.contents();
+        let data = session.file_mgr()[file_info]
+            .text_document()?.contents();
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, encoding);
         let document = roxmltree::Document::parse(data).ok()?;
 

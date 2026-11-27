@@ -8,14 +8,15 @@ use lsp_types::notification::{Notification, PublishDiagnostics};
 use ruff_source_file::{LineIndex, OneIndexed, PositionEncoding, SourceLocation};
 use rustc_hash::FxHasher;
 use slotmap::{SlotMap, new_key_type};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 use std::path::Path;
 use crate::core::{diagnostics::{Diag, create_diag}, js_arch_builder::{ImportSource, JsDeclaration, JsExportKind, JsImportKind, span_to_range}};
 use crate::core::js_arch_builder::ComponentDescriptor;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc, OnceLock};
+use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Arc, OnceLock};
 use std::{fs};
+use std::cell::{Cell, OnceCell};
 use crate::utils::{HashMap, HashSet};
 use crate::core::{config::{DiagnosticFilter, DiagnosticFilterPathType}, js_arch_builder, js_utils};
 use crate::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
@@ -305,8 +306,13 @@ pub enum AstKind {
 /// Holds the text document of a [`FileInfo`] and its AST
 #[derive(Debug, Clone)]
 pub struct FileInfoAst {
+    /// Hash of the text the AST was built from (0 when there is no AST to compare)
     pub text_hash: u64,
-    pub text_document: Option<TextDocument>,
+    /// Hash of the content the file was last indexed with ([`FileInfo::update`]): not changed by an
+    /// eviction or by [`FileInfo::prepare_ast`], so an update brings new content only if it differs from it.
+    indexed_hash: u64,
+    /// Read through [`FileInfo::text_document`], which reloads an evicted text from disk.
+    text_document: OnceCell<TextDocument>,
     pub ast: Ast,
 }
 
@@ -324,7 +330,18 @@ pub struct FileInfo {
     diagnostic_filters: Vec<DiagnosticFilter>,
 
     pub diag_test_comments: Vec<(u32, Vec<String>)>, //for tests: line and list of codes
+    /// Logical time of the last access, for the LRU eviction of cached ASTs/texts.
+    last_used: Cell<u64>,
 }
+
+/// Monotonic clock for [`FileInfo::touch`].
+static FILE_ACCESS_TICK: AtomicU64 = AtomicU64::new(1);
+/// Estimated bytes of evictable ASTs/texts loaded since the last budget scan; lets
+/// [`FileMgr::enforce_ast_budget`] skip the scan when little was loaded.
+static AST_BYTES_SINCE_SCAN: AtomicUsize = AtomicUsize::new(0);
+/// Measured on Odoo 20.0 with ruff 0.17: 582 MB of `IndexedModule`s for 62.5 MB of
+/// Python source, i.e. ~9.3 bytes of AST (nodes, tokens, node index) per source byte.
+const AST_BYTES_PER_SOURCE_BYTE: usize = 10;
 
 impl FileInfo {
     pub fn new(uri: String) -> Self {
@@ -336,7 +353,8 @@ impl FileInfo {
             need_push: false,
             file_info_ast: FileInfoAst {
                 text_hash: 0,
-                text_document: None,
+                indexed_hash: 0,
+                text_document: OnceCell::new(),
                 ast: Ast::Pending,
             },
             diagnostics: HashMap::default(),
@@ -344,7 +362,83 @@ impl FileInfo {
             noqas_lines: HashMap::default(),
             diagnostic_filters: Vec::new(),
             diag_test_comments: vec![],
+            last_used: Cell::new(0),
         }
+    }
+
+    /// Mark this file as just used (LRU order of the AST/text cache).
+    pub fn touch(&self) {
+        self.last_used.set(FILE_ACCESS_TICK.fetch_add(1, Ordering::Relaxed));
+    }
+
+    /// Estimated RAM held by data of this file that can be dropped and rebuilt from disk:
+    /// the parsed Python AST and the source text. Opened files are never evictable,
+    /// because their content comes from the editor, not from disk.
+    fn evictable_bytes(&self) -> usize {
+        if self.opened {
+            return 0;
+        }
+        let text_len = self.file_info_ast.text_document.get().map(|td| td.contents().len()).unwrap_or(0);
+        match &self.file_info_ast.ast {
+            Ast::PythonAst(_) => text_len * (1 + AST_BYTES_PER_SOURCE_BYTE),
+            // Data and asset files: their symbols are built, only the text stays around.
+            // A Python file without AST: a text reloaded by `text_document` (positions, diagnostics).
+            Ast::XmlAst | Ast::CsvAst | Ast::JsAst(_) | Ast::Pending => text_len,
+        }
+    }
+
+    /// Drop the Python AST and source text (only the text for XML/CSV/JS files). They are
+    /// reloaded by [`Self::prepare_ast`] or [`Self::text_document`] when needed. Also what
+    /// `file_cache = false` does to a file after its validation.
+    /// The hash of the indexed content is kept: an eviction is not a change (see [`Self::update`]).
+    pub fn evict_ast(&mut self) {
+        let fia = &mut self.file_info_ast;
+        if matches!(fia.ast, Ast::PythonAst(_)) {
+            fia.ast = Ast::Pending;
+            fia.text_hash = 0; // rebuilt with the AST by `prepare_ast`
+        }
+        // XML/CSV/JS keep their AST and their (still valid) hash: only the text is reloaded,
+        // by `text_document`, which does not rebuild anything.
+        fia.text_document = OnceCell::new();
+    }
+
+    /// A text was just loaded (for a data/asset file, its symbols are built from it).
+    fn record_loaded_text(&self) {
+        self.touch();
+        let len = self.file_info_ast.text_document.get().map(|td| td.contents().len()).unwrap_or(0);
+        AST_BYTES_SINCE_SCAN.fetch_add(len, Ordering::Relaxed);
+    }
+
+    fn record_loaded_python_ast(&self) {
+        self.touch();
+        let len = self.file_info_ast.text_document.get().map(|td| td.contents().len()).unwrap_or(0);
+        AST_BYTES_SINCE_SCAN.fetch_add(len * (1 + AST_BYTES_PER_SOURCE_BYTE), Ordering::Relaxed);
+    }
+
+    /// Replace the text (and drop the text read from disk on demand, if any).
+    fn set_text_document(&mut self, text_document: TextDocument) {
+        self.file_info_ast.text_document = OnceCell::from(text_document);
+    }
+
+    /// The text of the file. An evicted text is reloaded from disk (not for opened or untitled
+    /// files, whose text only lives in memory and is never evicted): `None` only if the file
+    /// cannot be read.
+    pub fn text_document(&self) -> Option<&TextDocument> {
+        if let Some(text_document) = self.file_info_ast.text_document.get() {
+            return Some(text_document);
+        }
+        if self.opened || FileMgr::is_untitled(&self.uri) {
+            return None;
+        }
+        let content = fs::read_to_string(&self.uri).ok()?;
+        let text_document = self.file_info_ast.text_document.get_or_init(|| TextDocument::new(content, self.version.unwrap_or(-1)));
+        self.record_loaded_text();
+        Some(text_document)
+    }
+
+    /// Whether the text is present, after reloading it from disk if it was evicted (see [`Self::text_document`]).
+    pub fn ensure_text_document(&self) -> bool {
+        self.text_document().is_some()
     }
     pub fn update(session: &mut SessionInfo, key: FileInfoKey, path: &str, content: Option<&[TextDocumentContentChangeEvent]>, version: Option<i32>, is_external: bool, force: bool, is_untitled: bool) -> bool {
         // update the file info with the given information.
@@ -383,9 +477,11 @@ impl FileInfo {
             let encoding = session.sync_odoo.encoding;
             let file = &mut session.file_mgr_mut()[key];
             if content.len() == 1 && content[0].range.is_none() {
-                file.file_info_ast.text_document = Some(TextDocument::new(content[0].text.clone(), file.version.expect("Expected version on file did Open")));
+                let text_document = TextDocument::new(content[0].text.clone(), file.version.expect("Expected version on file did Open"));
+                file.set_text_document(text_document);
             } else {
-                file.file_info_ast.text_document.as_mut().unwrap().apply_changes(content, version.unwrap(), encoding);
+                // a change of an opened file, whose text is never evicted
+                file.file_info_ast.text_document.get_mut().unwrap().apply_changes(content, version.unwrap(), encoding);
             }
         } else if is_untitled {
             session.log_message(MessageType::ERROR, format!("Attempt to update untitled file {}, without changes", path));
@@ -410,7 +506,8 @@ impl FileInfo {
                         session.file_mgr_mut()[key].version = Some(-100);
                     }
                     let file = &mut session.file_mgr_mut()[key];
-                    file.file_info_ast.text_document = Some(TextDocument::new(content, file.version.unwrap_or(-1)));
+                    let text_document = TextDocument::new(content, file.version.unwrap_or(-1));
+                    file.set_text_document(text_document);
                 },
                 Err(e) => {
                     session.log_message(MessageType::ERROR, format!("Failed to read file {}, with error {}", path, e));
@@ -420,14 +517,18 @@ impl FileInfo {
         }
         let (old_hash, new_hash) = {
             let file = &session.file_mgr()[key];
-            let old_hash = file.file_info_ast.text_hash;
-            let new_hash = hash_text_document(file.file_info_ast.text_document.as_ref().unwrap());
+            let old_hash = file.file_info_ast.indexed_hash;
+            let new_hash = hash_text_document(file.file_info_ast.text_document.get().unwrap());
             (old_hash, new_hash)
         };
         if old_hash == new_hash {
+            // Same content as indexed (also after an eviction): the AST, if evicted, is rebuilt
+            // on demand by `prepare_ast`, and the text loaded here is a candidate for eviction.
+            session.file_mgr()[key].record_loaded_text();
             return false;
         }
         session.file_mgr_mut()[key].file_info_ast.text_hash = new_hash;
+        session.file_mgr_mut()[key].file_info_ast.indexed_hash = new_hash;
         session.file_mgr_mut()[key].clear_diagnostics();
         Self::_build_ast(session, key, is_external);
         true
@@ -438,12 +539,15 @@ impl FileInfo {
         match ext.as_deref() {
             Some("xml") => {
                 session.file_mgr_mut()[key].file_info_ast.ast = Ast::XmlAst;
+                session.file_mgr()[key].record_loaded_text();
             }
             Some("csv") => {
                 session.file_mgr_mut()[key].file_info_ast.ast = Ast::CsvAst;
+                session.file_mgr()[key].record_loaded_text();
             }
             Some("js") | Some("ts") => {
                 FileInfo::build_js_ast(session, key, is_external);
+                session.file_mgr()[key].record_loaded_text();
             }
             _ => {
                 FileInfo::build_python_ast(session, key, is_external);
@@ -455,18 +559,21 @@ impl FileInfo {
         let source_type = python_source_type(&session.file_mgr()[key].uri);
         let parsed = {
             let file = &session.file_mgr()[key];
-            parse_python(file.file_info_ast.text_document.as_ref().unwrap(), source_type, session.sync_odoo.encoding, session.sync_odoo.test_mode, is_external)
+            // the builders run right after the text is set (`update`, `prepare_ast`)
+            parse_python(file.file_info_ast.text_document.get().unwrap(), source_type, session.sync_odoo.encoding, session.sync_odoo.test_mode, is_external)
         };
         if !is_external {
             let file = &mut session.file_mgr_mut()[key];
             file.noqas_blocs = parsed.noqas_blocs;
             file.noqas_lines = parsed.noqas_lines;
-            file.diag_test_comments.extend(parsed.diag_test_comments);
+            // Assign, not extend: the AST can be rebuilt after an eviction.
+            file.diag_test_comments = parsed.diag_test_comments;
         }
         let (valid, diagnostics) = Self::syntax_diagnostics(session, &parsed.indexed_module.parsed);
         session.file_mgr_mut()[key].valid = valid;
         session.file_mgr_mut()[key].file_info_ast.ast = Ast::PythonAst(parsed.indexed_module);
         session.file_mgr_mut()[key].replace_diagnostics(DiagnosticSource::PY_SYNTAX, diagnostics);
+        session.file_mgr()[key].record_loaded_python_ast();
     }
 
     /// Build the SYNTAX-step diagnostics (OLS01000) for a parsed Python module.
@@ -500,31 +607,37 @@ impl FileInfo {
                 {
                     let fia = &mut session.file_mgr_mut()[key].file_info_ast;
                     fia.text_hash = text_hash;
-                    fia.text_document = Some(text_document);
+                    fia.indexed_hash = text_hash;
+                    fia.text_document = OnceCell::from(text_document);
                     fia.ast = Ast::PythonAst(parsed.indexed_module);
                 }
                 session.file_mgr_mut()[key].replace_diagnostics(DiagnosticSource::PY_SYNTAX, diagnostics);
+                session.file_mgr()[key].record_loaded_python_ast();
             }
             PreloadedFile::DataFile { text_hash, text_document, ast } => {
                 let fia = &mut session.file_mgr_mut()[key].file_info_ast;
                 fia.text_hash = text_hash;
-                fia.text_document = Some(text_document);
+                fia.indexed_hash = text_hash;
+                fia.text_document = OnceCell::from(text_document);
                 fia.ast = ast;
+                session.file_mgr()[key].record_loaded_text();
             }
             PreloadedFile::Js { text_hash, text_document, parsed } => {
                 {
                     let fia = &mut session.file_mgr_mut()[key].file_info_ast;
                     fia.text_hash = text_hash;
-                    fia.text_document = Some(text_document);
+                    fia.indexed_hash = text_hash;
+                    fia.text_document = OnceCell::from(text_document);
                 }
                 FileInfo::apply_parsed_js(session, key, parsed);
+                session.file_mgr()[key].record_loaded_text();
             }
         }
     }
 
     fn build_js_ast(session: &mut SessionInfo, key: FileInfoKey, _is_external: bool) {
         let parsed = {
-            let contents = session.file_mgr()[key].file_info_ast.text_document.as_ref().unwrap().contents();
+            let contents = session.file_mgr()[key].file_info_ast.text_document.get().unwrap().contents();
             parse_js(contents, &session.file_mgr()[key].uri)
         };
         FileInfo::apply_parsed_js(session, key, parsed);
@@ -608,17 +721,13 @@ impl FileInfo {
     /* if ast has been set to none to lower memory usage, try to reload it */
     pub fn prepare_ast(session: &mut SessionInfo, key: FileInfoKey) {
         let file = &mut session.file_mgr_mut()[key];
-        if file.file_info_ast.text_document.is_none() { //can already be set in xml files
-            match fs::read_to_string(&file.uri) {
-                Ok(content) => {
-                    file.file_info_ast.text_document = Some(TextDocument::new(content, file.version.unwrap_or(-1)));
-                },
-                Err(_) => {
-                    return;
-                },
-            };
-        }
-        file.file_info_ast.text_hash = hash_text_document(file.file_info_ast.text_document.as_ref().unwrap());
+        let Some(text_hash) = file.text_document().map(hash_text_document) else {
+            return;
+        };
+        // The hash of this text, not of the indexed content: if the file changed on disk since, the
+        // guards see that the AST no longer matches the symbols, and the next update of the file
+        // still sees a change (see `update`).
+        file.file_info_ast.text_hash = text_hash;
         let is_external = session.ep_mgr().is_public_only_path(&session.file_mgr()[key].uri);
         FileInfo::_build_ast(session, key, is_external);
     }
@@ -760,10 +869,16 @@ impl FileInfo {
     }
 
     pub fn publish_diagnostics(session: &mut SessionInfo, key: FileInfoKey) {
-        let file = &session.file_mgr()[key];
-        if !file.need_push {
+        if !session.file_mgr()[key].need_push {
             return;
         }
+        // Diagnostics keep offsets; converting them to positions needs the text,
+        // which may have been evicted from the AST/text cache.
+        let has_diagnostics = !session.file_mgr()[key].diagnostics.values().all(|d| d.is_empty());
+        if has_diagnostics && !session.file_mgr()[key].ensure_text_document() {
+            return;
+        }
+        let file = &session.file_mgr()[key];
         let mut all_diagnostics = Vec::new();
         let is_js = file.file_info_ast.ast.kind() == AstKind::JsAst;
         let diagnostics = if is_js {
@@ -856,12 +971,18 @@ impl FileInfo {
         Some(Position::new(line, character))
     }
 
+    /// The position of `offset`, reloading an evicted text (see [`Self::text_document`]); the start of the
+    /// file if it cannot be read.
     pub fn offset_to_position(&self, offset: u32, encoding: PositionEncoding) -> Position {
-        FileInfo::offset_to_position_with_text_document(self.file_info_ast.text_document.as_ref().expect("no text_document provided"), offset, encoding)
+        let Some(text_document) = self.text_document() else {
+            warn!("No text for {}: position of offset {offset} unknown", self.uri);
+            return Position::default();
+        };
+        FileInfo::offset_to_position_with_text_document(text_document, offset, encoding)
     }
 
     fn try_offset_to_position(&self, offset: u32, encoding: PositionEncoding) -> Option<Position> {
-        FileInfo::try_offset_to_position_with_text_document(self.file_info_ast.text_document.as_ref()?, offset, encoding)
+        FileInfo::try_offset_to_position_with_text_document(self.text_document()?, offset, encoding)
     }
 
     pub fn text_range_to_range(&self, range: TextRange, encoding: PositionEncoding) -> Range {
@@ -889,14 +1010,20 @@ impl FileInfo {
         position_to_offset_with_line_index(text_document.index(), text_document.contents(), line, char, encoding)
     }
 
+    /// The offset of a position, reloading an evicted text (see [`Self::text_document`]); 0 if the file
+    /// cannot be read.
     pub fn position_to_offset(&self, line: u32, char: u32, encoding: PositionEncoding) -> usize {
-        FileInfo::position_to_offset_with_text_document(self.file_info_ast.text_document.as_ref().expect("no text_document provided"), line, char, encoding)
+        let Some(text_document) = self.text_document() else {
+            warn!("No text for {}: offset of {line}:{char} unknown", self.uri);
+            return 0;
+        };
+        FileInfo::position_to_offset_with_text_document(text_document, line, char, encoding)
     }
 
     /// Returns the offset of the end of the line preceding the line that `offset` is on
     /// (excluding the newline character), using the document's `LineIndex`.
     pub fn prev_line_end(&self, offset: TextSize) -> Option<TextSize> {
-        let td = self.file_info_ast.text_document.as_ref()?;
+        let td = self.text_document()?;
         let index = td.index();
         let line = index.line_index(offset);
         let prev_line = line.checked_sub(OneIndexed::new(1).unwrap()).unwrap_or(line);
@@ -987,11 +1114,68 @@ impl FileMgr {
     }
 
     pub fn get_file_info(&self, path: &str) -> Option<FileInfoKey> {
-        if Self::is_untitled(path) {
+        let file_info = if Self::is_untitled(path) {
             self.untitled_files.get(path).cloned()
         } else {
             self.files.get(path).cloned()
+        };
+        if let Some(file_info) = file_info {
+            self.file_arena[file_info].touch();
         }
+        file_info
+    }
+
+    /// Make sure `file_info` has its AST and text, rebuilding them from disk if they were
+    /// evicted from the AST/text cache. Called at the entry of the LSP features.
+    pub fn ensure_ast(session: &mut SessionInfo, file_info: FileInfoKey) {
+        if !session.file_mgr()[file_info].file_info_ast.ast.is_built() {
+            FileInfo::prepare_ast(session, file_info);
+        }
+        session.file_mgr()[file_info].ensure_text_document();
+        session.file_mgr()[file_info].touch();
+    }
+
+    /// Keep the estimated RAM of evictable ASTs/texts (files not opened in the editor)
+    /// within `ast_cache_size`: drop the least recently used ones down to 3/4 of the
+    /// budget. Called between two build items and between two LSP messages, where no
+    /// AST is being walked (a walker holding the `Arc` of an AST keeps it alive anyway).
+    pub fn enforce_ast_budget(session: &mut SessionInfo) {
+        let Some(budget) = session.sync_odoo.config.ast_cache_size_bytes() else { return };
+        if AST_BYTES_SINCE_SCAN.load(Ordering::Relaxed) < budget / 4 {
+            return;
+        }
+        AST_BYTES_SINCE_SCAN.store(0, Ordering::Relaxed);
+        let file_mgr = session.file_mgr_mut();
+        let mut total = 0usize;
+        let mut candidates: Vec<(u64, usize, FileInfoKey)> = Vec::new();
+        for &key in file_mgr.files.values() {
+            let bytes = file_mgr.file_arena[key].evictable_bytes();
+            if bytes > 0 {
+                total += bytes;
+                candidates.push((file_mgr.file_arena[key].last_used.get(), bytes, key));
+            }
+        }
+        if total <= budget {
+            return;
+        }
+        candidates.sort_unstable_by_key(|(last_used, _, _)| *last_used);
+        let target = budget / 4 * 3;
+        let mut evicted = 0usize;
+        for (_, bytes, key) in candidates {
+            if total <= target {
+                break;
+            }
+            file_mgr.file_arena[key].evict_ast();
+            total -= bytes;
+            evicted += 1;
+        }
+        debug!("AST cache: evicted {} files, ~{} MB kept", evicted, total / (1024 * 1024));
+    }
+
+    /// Whether the file at `path` is open in the editor (without touching it, see [`Self::get_file_info`])
+    pub fn is_opened(&self, path: &str) -> bool {
+        let files = if Self::is_untitled(path) { &self.untitled_files } else { &self.files };
+        files.get(path).is_some_and(|&key| self.file_arena[key].opened)
     }
 
     pub fn iter_file_keys(&self) -> impl Iterator<Item = &FileInfoKey> {
@@ -1013,9 +1197,7 @@ impl FileMgr {
             session.file_mgr().files.get(path)
         };
         if let Some(&file) = file {
-            if session.file_mgr()[file].file_info_ast.text_document.is_none() {
-                FileInfo::prepare_ast(session, file);
-            }
+            // only the text is needed: an evicted Python AST is not rebuilt for this
             return session.file_mgr()[file].text_range_to_range(range, session.sync_odoo.encoding);
         }
         // For untitled, never try to read from disk
@@ -1045,9 +1227,7 @@ impl FileMgr {
             session.file_mgr().files.get(path)
         };
         if let Some(&file) = file {
-            if session.file_mgr()[file].file_info_ast.text_document.is_none() {
-                FileInfo::prepare_ast(session, file);
-            }
+            // only the text is needed: an evicted Python AST is not rebuilt for this
             return session.file_mgr()[file].std_range_to_range(range, session.sync_odoo.encoding);
         }
         // For untitled, never try to read from disk
@@ -1351,6 +1531,16 @@ pub enum PreloadedFile {
         text_document: TextDocument,
         parsed: ParsedJs,
     },
+}
+
+impl PreloadedFile {
+    /// Estimated RAM held by this payload, to bound the pre-parse cache.
+    pub fn estimated_bytes(&self) -> usize {
+        match self {
+            PreloadedFile::Python { text_document, .. } => text_document.contents().len() * (1 + AST_BYTES_PER_SOURCE_BYTE),
+            PreloadedFile::DataFile { text_document, .. } | PreloadedFile::Js { text_document, .. } => text_document.contents().len(),
+        }
+    }
 }
 
 pub fn hash_text_document(text: &TextDocument) -> u64 {

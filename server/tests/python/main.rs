@@ -2,6 +2,7 @@
 mod common;
 
 mod test_instance_attributes;
+mod test_ast_cache;
 mod test_isinstance_narrowing;
 mod test_basics;
 mod test_buildsteps;
@@ -17,6 +18,10 @@ mod test_untitled;
 
 use crate::{
     common::{build_once_run_isolated, setup_server},
+    test_ast_cache::{
+        test_change_on_disk_during_eviction_is_seen, test_did_open_of_evicted_file_is_not_a_change,
+        test_watcher_event_of_unchanged_evicted_file_is_not_a_change,
+    },
     test_basics::{
         test_ann_assign_invalid_target, test_assigns, test_custom_entry_point, test_no_main_entry,
         test_sections, test_star_import_on_disk_dir_does_not_panic,
@@ -71,6 +76,9 @@ fn test_file_lifecycle() {
         &test_standalone_python_create_open_close_lifecycle,
         &test_standalone_python_rename_defers_entry_to_reopen,
         &test_hover_on_unopened_standalone_file_builds_lazily,
+        &test_did_open_of_evicted_file_is_not_a_change,
+        &test_watcher_event_of_unchanged_evicted_file_is_not_a_change,
+        &test_change_on_disk_during_eviction_is_seen,
         &test_did_delete_on_never_opened_standalone_file_is_a_noop,
     ]);
 }

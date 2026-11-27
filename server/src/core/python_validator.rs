@@ -7,7 +7,6 @@ use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::EntryPointKey;
 use crate::core::evaluation_context::{ContextKey, ContextValue};
 use crate::core::file_mgr::FileInfoKey;
-use crate::core::file_mgr::Ast;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
@@ -112,6 +111,10 @@ impl PythonValidator {
                 let Some(parent_file) = session.st().get_file(symbol) else {
                     panic!("Parent file not found on validating function")
                 };
+                // Reload an evicted AST first: an evicted file has text_hash 0.
+                if !session.file_mgr()[file_info_key].file_info_ast.ast.is_built() {
+                    FileInfo::prepare_ast(session, file_info_key);
+                }
                 let text_hash = session.file_mgr()[file_info_key].file_info_ast.text_hash;
                 if text_hash != session.st_mut().get_processed_text_hash(parent_file) {
                     session.st_mut().set_build_status(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::INVALID);
@@ -122,9 +125,6 @@ impl PythonValidator {
                 }
                 self.diagnostics = vec![];
                 session.st_mut().set_build_status(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::IN_PROGRESS);
-                if !session.file_mgr()[file_info_key].file_info_ast.ast.is_built() {
-                    FileInfo::prepare_ast(session, file_info_key);
-                }
                 if let Some(py_ast) = session.file_mgr()[file_info_key].file_info_ast.ast.as_py_ast().cloned() {
                     let func_index = session.st()[f].node_index.load();
                     if func_index.as_u32().is_some() {
@@ -173,18 +173,12 @@ impl PythonValidator {
                     let manifest_path = Path::new(&session.st()[m].path).join("__manifest__.py");
                     if let Some(manifest_file) = session.file_mgr().get_file_info(&manifest_path.sanitize_cow())
                         && !session.file_mgr()[manifest_file].opened {
-                            let manifest_file = &mut session.file_mgr_mut()[manifest_file];
-                            manifest_file.file_info_ast.ast = Ast::Pending;
-                            manifest_file.file_info_ast.text_document = None;
-                            manifest_file.file_info_ast.text_hash = 0;
+                            session.file_mgr_mut()[manifest_file].evict_ast();
                         }
                 }
                 if let Some(file) = self.file_info
                     && ! session.file_mgr()[file].opened {
-                        let f = &mut session.file_mgr_mut()[file];
-                        f.file_info_ast.ast = Ast::Pending;
-                        f.file_info_ast.text_document = None;
-                        f.file_info_ast.text_hash = 0;
+                        session.file_mgr_mut()[file].evict_ast();
                     }
             }
         }

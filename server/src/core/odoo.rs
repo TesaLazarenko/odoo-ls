@@ -592,6 +592,7 @@ impl SyncOdoo {
         if result {
             SyncOdoo::build_modules(session);
         }
+        crate::allocator::release_free_memory();
         if DEBUG_SYMBOL_TABLE_METRICS {
             log_symbol_counts(session.st());
             log_slotmap_capacities(session.st());
@@ -786,7 +787,12 @@ impl SyncOdoo {
 
             // Update pre_parser on module build progress
             pre_parser.on_module_built(i);
+            // Release build slack regularly so that it does not pile up until the end.
+            if i % 64 == 63 {
+                session.sync_odoo.symbol_table.shrink_to_fit();
+            }
         }
+        session.sync_odoo.symbol_table.shrink_to_fit();
         // Module-build phase done: tear down the pool (joins workers) and drop the cache.
         session.sync_odoo.pre_parse_cache = None;
         drop(pre_parser);
@@ -803,6 +809,9 @@ impl SyncOdoo {
             reporter.report_progress(BUILD_PHASE_WEIGHT + total_items.saturating_sub(items_left) * (VALIDATION_PHASE_WEIGHT) / total_items);
         }
         session.sync_odoo.import_cache = None;
+        let shrink_start = std::time::Instant::now();
+        session.sync_odoo.symbol_table.shrink_to_fit();
+        info!("Symbol table compacted in {} ms", shrink_start.elapsed().as_millis());
         let modules_count = session.sync_odoo.modules.len();
         reporter.end();
         info!("End building modules. {} modules loaded", modules_count);

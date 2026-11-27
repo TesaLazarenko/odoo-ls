@@ -6,6 +6,7 @@ mod test_object_members;
 mod test_xml_id_completion;
 mod self_propagation_tests;
 mod test_arch_eval_hooks;
+mod test_ast_cache;
 mod test_completion;
 mod test_controller;
 mod test_env_attributes;
@@ -52,6 +53,7 @@ use crate::{
     test_ls::{test_import_found_again_after_rename, test_imports_after_dependency_edit, test_structure},
     test_xml_fields::{test_xml_fields_def_hover_completion, test_xml_fields_diagnostics},
     test_references::test_references,
+    test_ast_cache::{test_references_to_symbol_of_evicted_file, test_workspace_symbols_of_evicted_file},
     test_semantic_tokens::test_semantic_tokens_python,
 };
 
@@ -122,6 +124,8 @@ fn test_features() {
     let (odoo, config) = setup_server(true);
     build_once_run_isolated(odoo, config, &[
         &test_references,
+        &test_references_to_symbol_of_evicted_file,
+        &test_workspace_symbols_of_evicted_file,
         &test_semantic_tokens_python,
         // completion
         &|mut s| test_depends_kwarg_nested_field_completion(&mut s),
