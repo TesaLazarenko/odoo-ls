@@ -27,11 +27,14 @@ pub fn test_ols03009_version_operators(mut session: SessionInfo) {
     let _ = get_diagnostics_for_path(&mut session, &path);
 
     // (version, operators, whether they get OLS03009)
-    let cases = [
-        (OdooVersion::new(18, 1, 0), ["not =like", "not =ilike"], true),
-        (OdooVersion::new(18, 2, 0), ["not =like", "not =ilike"], false),
-        (OdooVersion::new(19, 0, 0), ["any!", "not any!"], true),
-    ];
+    let mut cases = vec![];
+    let versions = [OdooVersion::new(18, 1, 0), OdooVersion::new(18, 2, 0)];
+    for version in session_versions(&session, &versions, "test_ols03009_version_operators") {
+        cases.push((version, ["not =like", "not =ilike"], version < (18, 2)));
+    }
+    for version in session_versions(&session, &[OdooVersion::new(19, 0, 0)], "test_ols03009_version_operators") {
+        cases.push((version, ["any!", "not any!"], true));
+    }
     let mut failures = vec![];
     for (version, operators, invalid) in cases {
         session.sync_odoo.version = version;

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lsp_types::{NumberOrString, TextDocumentContentChangeEvent};
+use lsp_types::{Diagnostic, NumberOrString, TextDocumentContentChangeEvent};
 use odoo_ls_server::core::file_mgr::FileMgr;
 use odoo_ls_server::core::odoo::Odoo;
 use odoo_ls_server::odoo_version::OdooVersion;
@@ -27,30 +27,28 @@ pub fn test_ols03018_compute_sql_method(mut session: SessionInfo) {
     let source = fs::read_to_string(&path).expect("unable to read compute_sql.py");
     let _ = get_diagnostics_for_path(&mut session, &path);
 
-    // the kwarg is not a field argument before 19.1, so nothing it names may be checked
-    session.sync_odoo.version = OdooVersion::new(19, 0, 0);
-    reload(&mut session, &path, format!("{source}\n"), 2);
-    let diagnostics = get_diagnostics_for_path(&mut session, &path);
-    let on_missing = diag_on_line(&diagnostics, MISSING_COMPUTE_SQL_LINE);
-    assert!(on_missing.is_empty(), "expected no diagnostic on line {} for version 19.0, got: {:?}", MISSING_COMPUTE_SQL_LINE + 1, on_missing);
+    let versions = [OdooVersion::new(19, 0, 0), OdooVersion::new(19, 1, 0), OdooVersion::new(20, 0, 0)];
+    for (index, version) in session_versions(&session, &versions, "test_ols03018_compute_sql_method").into_iter().enumerate() {
+        session.sync_odoo.version = version;
+        // a new text each time, so that the file is reloaded
+        reload(&mut session, &path, format!("{source}{}", "\n".repeat(index + 1)), index as i32 + 2);
+        let diagnostics = get_diagnostics_for_path(&mut session, &path);
+        // the kwarg is not a field argument before 19.1 (compute_sql) and 20.0 (init_storage),
+        // so nothing it names may be checked
+        check_line(&diagnostics, MISSING_COMPUTE_SQL_LINE, version >= (19, 1), version);
+        check_line(&diagnostics, MISSING_INIT_STORAGE_LINE, version >= (20, 0), version);
+        // a compute_sql naming an existing method stays clean
+        check_line(&diagnostics, VALID_COMPUTE_SQL_LINE, false, version);
+    }
+}
 
-    session.sync_odoo.version = OdooVersion::new(19, 1, 0);
-    reload(&mut session, &path, source.clone(), 3);
-    let diagnostics = get_diagnostics_for_path(&mut session, &path);
-    let on_missing = diag_on_line(&diagnostics, MISSING_COMPUTE_SQL_LINE);
-    assert_eq!(on_missing.len(), 1, "expected exactly one diagnostic on line {} for version 19.1, got: {:?}", MISSING_COMPUTE_SQL_LINE + 1, on_missing);
-    assert!(matches!(&on_missing[0].code, Some(NumberOrString::String(c)) if c == "OLS03018"), "expected OLS03018 on line {}, got: {:?}", MISSING_COMPUTE_SQL_LINE + 1, on_missing[0].code);
-    let on_missing_init = diag_on_line(&diagnostics, MISSING_INIT_STORAGE_LINE);
-    assert!(on_missing_init.is_empty(), "expected no diagnostic on line {} for version 19.1, got: {:?}", MISSING_INIT_STORAGE_LINE + 1, on_missing_init);
-
-    // a compute_sql naming an existing method stays clean on the version that checks it
-    let on_valid = diag_on_line(&diagnostics, VALID_COMPUTE_SQL_LINE);
-    assert!(on_valid.is_empty(), "expected no diagnostic on line {} for an existing compute_sql method, got: {:?}", VALID_COMPUTE_SQL_LINE + 1, on_valid);
-
-    session.sync_odoo.version = OdooVersion::new(20, 0, 0);
-    reload(&mut session, &path, format!("{source}\n\n"), 4);
-    let diagnostics = get_diagnostics_for_path(&mut session, &path);
-    let on_missing_init = diag_on_line(&diagnostics, MISSING_INIT_STORAGE_LINE);
-    assert_eq!(on_missing_init.len(), 1, "expected exactly one diagnostic on line {} for version 20.0, got: {:?}", MISSING_INIT_STORAGE_LINE + 1, on_missing_init);
-    assert!(matches!(&on_missing_init[0].code, Some(NumberOrString::String(c)) if c == "OLS03018"), "expected OLS03018 on line {}, got: {:?}", MISSING_INIT_STORAGE_LINE + 1, on_missing_init[0].code);
+/// Exactly one OLS03018 on `line` if `missing`, else no diagnostic
+fn check_line(diagnostics: &[Diagnostic], line: u32, missing: bool, version: OdooVersion) {
+    let on_line = diag_on_line(diagnostics, line);
+    if !missing {
+        assert!(on_line.is_empty(), "expected no diagnostic on line {} for version {version}, got: {:?}", line + 1, on_line);
+        return;
+    }
+    assert_eq!(on_line.len(), 1, "expected exactly one diagnostic on line {} for version {version}, got: {:?}", line + 1, on_line);
+    assert!(matches!(&on_line[0].code, Some(NumberOrString::String(c)) if c == "OLS03018"), "expected OLS03018 on line {} for version {version}, got: {:?}", line + 1, on_line[0].code);
 }

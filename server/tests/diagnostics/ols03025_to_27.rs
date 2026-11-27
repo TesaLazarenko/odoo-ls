@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use lsp_types::NumberOrString;
+use lsp_types::{Diagnostic, NumberOrString};
 use odoo_ls_server::core::odoo::SyncOdoo;
 use odoo_ls_server::odoo_version::OdooVersion;
 use odoo_ls_server::threads::SessionInfo;
@@ -24,42 +24,52 @@ pub fn test_ols03025_to_27_access_operator(mut session: SessionInfo) {
     // drain initial diagnostics so the next process_rebuilds publishes a clean set
     let _ = get_diagnostics_for_path(&mut session, &path);
 
-    // version < 19.3 → exactly one OLS03025 on the search line
-    session.sync_odoo.version = OdooVersion::new(19, 2, 0);
-    revalidate(&mut session, file_sym);
-    let diagnostics = get_diagnostics_for_path(&mut session, &path);
-    let on_line = diag_on_line(&diagnostics, ACCESS_LINE);
+    let versions = [OdooVersion::new(19, 2, 0), OdooVersion::new(19, 3, 0)];
+    for version in session_versions(&session, &versions, "test_ols03025_to_27_access_operator") {
+        session.sync_odoo.version = version;
+        revalidate(&mut session, file_sym);
+        let diagnostics = get_diagnostics_for_path(&mut session, &path);
+        if version < (19, 3) {
+            check_before_access_operator(&diagnostics, version);
+        } else {
+            check_access_operator(&diagnostics, version);
+        }
+    }
+}
+
+/// version < 19.3 → exactly one OLS03025 on the search line
+fn check_before_access_operator(diagnostics: &[Diagnostic], version: OdooVersion) {
+    let on_line = diag_on_line(diagnostics, ACCESS_LINE);
     assert_eq!(
         on_line.len(),
         1,
-        "expected exactly one diagnostic on line {} for version 19.2, got: {:?}",
+        "expected exactly one diagnostic on line {} for version {version}, got: {:?}",
         ACCESS_LINE + 1,
         on_line
     );
     let only = on_line[0];
     assert!(
         matches!(&only.code, Some(NumberOrString::String(c)) if c == "OLS03025"),
-        "expected OLS03025 on line {} for version 19.2, got: {:?}",
+        "expected OLS03025 on line {} for version {version}, got: {:?}",
         ACCESS_LINE + 1,
         only.code
     );
+}
 
+fn check_access_operator(diagnostics: &[Diagnostic], version: OdooVersion) {
     // version >= 19.3 → no diagnostic at all on that line: 'access' is a valid operator,
     // so no OLS03009 or OLS03025 should be raised
-    session.sync_odoo.version = OdooVersion::new(19, 3, 0);
-    revalidate(&mut session, file_sym);
-    let diagnostics = get_diagnostics_for_path(&mut session, &path);
-    let on_line = diag_on_line(&diagnostics, ACCESS_LINE);
+    let on_line = diag_on_line(diagnostics, ACCESS_LINE);
     assert!(
         on_line.is_empty(),
-        "expected no diagnostics on line {} for version 19.3 (neither OLS03025 nor OLS03009), got: {:?}",
+        "expected no diagnostics on line {} for version {version} (neither OLS03025 nor OLS03009), got: {:?}",
         ACCESS_LINE + 1,
         on_line
     );
 
     // ('name', 'access', 'read') → 'name' is a Char field, not a Many2one/Id, so
     // exactly one OLS03027 should be raised
-    let on_line = diag_on_line(&diagnostics, ACCESS_INVALID_FIELD_LINE);
+    let on_line = diag_on_line(diagnostics, ACCESS_INVALID_FIELD_LINE);
     assert_eq!(
         on_line.len(),
         1,
@@ -76,7 +86,7 @@ pub fn test_ols03025_to_27_access_operator(mut session: SessionInfo) {
 
     // ('shop_id', 'access', 'delete') → 'shop_id' is a valid Many2one, but 'delete'
     // is not one of read/write/create/unlink, so exactly one OLS03026 should be raised
-    let on_line = diag_on_line(&diagnostics, ACCESS_INVALID_VALUE_LINE);
+    let on_line = diag_on_line(diagnostics, ACCESS_INVALID_VALUE_LINE);
     assert_eq!(
         on_line.len(),
         1,
@@ -94,7 +104,7 @@ pub fn test_ols03025_to_27_access_operator(mut session: SessionInfo) {
     // ('name', 'access', 'read') on a model where 'name' is redeclared by an
     // `_inherit`ing class: the field resolves to more than one candidate symbol.
     // Regression test: this must still raise exactly one OLS03027, not one per candidate.
-    let on_line = diag_on_line(&diagnostics, ACCESS_INVALID_FIELD_MULTI_CANDIDATE_LINE);
+    let on_line = diag_on_line(diagnostics, ACCESS_INVALID_FIELD_MULTI_CANDIDATE_LINE);
     assert_eq!(
         on_line.len(),
         1,

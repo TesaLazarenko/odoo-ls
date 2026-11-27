@@ -97,7 +97,8 @@ pub fn test_registry_hooks(mut session: SessionInfo) {
     assert_eq!(partner_class.len(), 1, "Expected to find the `{}` model class", partner_class_name);
     let partner_class = partner_class[0];
 
-    let registry_class = session.sync_odoo.get_symbol(&odoo_path, (&["odoo", "orm", "registry"], &["Registry"]), u32::MAX);
+    let registry_module = common::REGISTRY_MODULE(session.sync_odoo.version);
+    let registry_class = session.sync_odoo.get_symbol(&odoo_path, (registry_module, &["Registry"]), u32::MAX);
     assert_eq!(registry_class.len(), 1, "Expected to find the `Registry` class");
     let registry_class = registry_class[0];
 
@@ -161,6 +162,10 @@ pub fn test_ids_and_id_field_hooks(mut session: SessionInfo) {
 /// alone cannot discover. The corresponding file hooks wire the top-level
 /// `odoo.<name>` attribute to the real symbol imported in `odoo/init.py`.
 pub fn test_odoo_init_symbol_hooks(mut session: SessionInfo) {
+    // odoo/init.py
+    if common::skip_before(&session, (18, 1), "test_odoo_init_symbol_hooks") {
+        return;
+    }
     let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
     let test_file = test_addons_path.join("module_1").join("models").join("arch_eval_hooks_model.py").sanitize();
 
@@ -225,7 +230,8 @@ pub fn test_ir_rule_global_field_hook(mut session: SessionInfo) {
     assert_eq!(global_sym.len(), 1, "Expected the arch builder to synthesize a single `IrRule.global` member");
 
     // ...and the eval hook should have wired its evaluation to the real `Boolean` field class.
-    let boolean_class = session.sync_odoo.get_symbol(&odoo_path, (&["odoo", "orm", "fields_misc"], &["Boolean"]), u32::MAX);
+    let boolean_module = common::BOOLEAN_FIELD_MODULE(session.sync_odoo.version);
+    let boolean_class = session.sync_odoo.get_symbol(&odoo_path, (boolean_module, &["Boolean"]), u32::MAX);
     assert_eq!(boolean_class.len(), 1, "Expected to find the `Boolean` field class");
     let resolved = common::resolve_symbol_types(&mut session, global_sym[0]);
     assert!(

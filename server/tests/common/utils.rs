@@ -18,6 +18,68 @@ pub fn position_after(content: &str, needle: &str) -> lsp_types::Position {
     lsp_types::Position::new(line as u32, character as u32)
 }
 
+/// Whether the Odoo sources the tests run on are older than `min`, for a test of something these sources do
+/// not have (`odoo/init.py`, the translations of a field): logs that it is skipped.
+pub fn skip_before(session: &SessionInfo, min: (u32, u32), test: &str) -> bool {
+    let skip = session.sync_odoo.version < min;
+    if skip {
+        tracing::warn!("Skipping {test}: it needs the Odoo sources of {}.{} or later, got {:?}", min.0, min.1, session.sync_odoo.version);
+    }
+    skip
+}
+
+/// The versions among `versions` that a test can set on the session. From 18.1 the server looks for the
+/// ORM classes in `odoo.orm` (`BaseModel`, the field classes), which older sources do not have: on them,
+/// the versions of 18.1 or later are replaced by the version of the sources (logged), so the test checks
+/// what this version does.
+pub fn session_versions(session: &SessionInfo, versions: &[OdooVersion], test: &str) -> Vec<OdooVersion> {
+    let sources = session.sync_odoo.version;
+    if sources >= (18, 1) {
+        return versions.to_vec();
+    }
+    let (mut kept, replaced): (Vec<OdooVersion>, Vec<OdooVersion>) = versions.iter().partition(|version| **version < (18, 1));
+    if !replaced.is_empty() {
+        tracing::warn!("{test}: versions {replaced:?} need the sources of 18.1 or later, checked on {sources:?} instead");
+        if !kept.contains(&sources) {
+            kept.push(sources);
+        }
+    }
+    kept
+}
+
+/// The module of the `Registry` class: `odoo.orm.registry` from 18.1, `odoo.modules.registry` before
+pub static REGISTRY_MODULE: LazyLock<fn(OdooVersion) -> &'static [&'static str]> = LazyLock::new(|| {
+    |version: OdooVersion| {
+        if version >= (18, 1) {
+            &["odoo", "orm", "registry"]
+        } else {
+            &["odoo", "modules", "registry"]
+        }
+    }
+});
+
+/// The module of the `Boolean` field class: `odoo.orm.fields_misc` from 18.1, `odoo.fields` before
+pub static BOOLEAN_FIELD_MODULE: LazyLock<fn(OdooVersion) -> &'static [&'static str]> = LazyLock::new(|| {
+    |version: OdooVersion| {
+        if version >= (18, 1) {
+            &["odoo", "orm", "fields_misc"]
+        } else {
+            &["odoo", "fields"]
+        }
+    }
+});
+
+/// Returns the correct class name for CountryState/ResCountryState depending on Odoo version
+pub static COUNTRY_STATE_CLASS_NAME: LazyLock<fn(OdooVersion) -> &'static str> = LazyLock::new(|| {
+    |version: OdooVersion| {
+        if version >= (18, 1) {
+            "ResCountryState"
+        } else {
+            "CountryState"
+        }
+    }
+});
+
 /// Returns the correct class name for Partner/ResPartner depending on Odoo version
 pub static PARTNER_CLASS_NAME: LazyLock<fn(OdooVersion) -> &'static str> = LazyLock::new(|| {
     |version: OdooVersion| {

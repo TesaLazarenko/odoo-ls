@@ -260,8 +260,10 @@ pub fn test_domain_operator_completion(session: &mut SessionInfo) {
     let character = (text.find(before_cursor).unwrap() + before_cursor.len()) as u32;
 
     let mut failures = vec![];
-    // (version, whether `not =like` and `not =ilike` are offered)
-    for (test_version, offered) in [(OdooVersion::new(18, 1, 0), false), (OdooVersion::new(18, 2, 0), true)] {
+    let versions = [OdooVersion::new(18, 1, 0), OdooVersion::new(18, 2, 0)];
+    for test_version in crate::common::session_versions(session, &versions, "test_domain_operator_completion") {
+        // `not =like` and `not =ilike` are offered from 18.2
+        let offered = test_version >= (18, 2);
         session.sync_odoo.version = test_version;
         let labels = labels(CompletionFeature::autocomplete(session, file_symbol, file_info, None, line as u32, character));
         for operator in ["=like", "not =like", "not =ilike"] {
