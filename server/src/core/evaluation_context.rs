@@ -68,6 +68,8 @@ pub enum ContextKey {
     /// Type arguments of the object a member was found on (`Box[Item]().clone()` with
     /// `-> Self` keeps `[[Item]]`), see `generics`.
     ReceiverTypeArgs,
+    /// Signature of a callable type (`Callable[[A], R]`), see `generics`.
+    Signature,
     // placeholder after removal (tombstone) - should not be used as key
     EMPTY,
 }
@@ -106,7 +108,8 @@ impl ContextKey {
             | ContextKey::Selection
             | ContextKey::TypeArgs
             | ContextKey::TypeBindings
-            | ContextKey::ReceiverTypeArgs => true,
+            | ContextKey::ReceiverTypeArgs
+            | ContextKey::Signature => true,
             ContextKey::Range
             | ContextKey::ComodelNameArgRange
             | ContextKey::RelatedArgRange
@@ -136,6 +139,8 @@ pub enum ContextValue {
     TypeArgs(Vec<Vec<EvaluationSymbolPtr>>),
     /// Type variable -> its possible types.
     TypeBindings(Vec<(Wk<SymbolKey>, Vec<EvaluationSymbolPtr>)>),
+    /// Signature of a callable type, shared: contexts are cloned often.
+    Signature(std::sync::Arc<crate::core::generics::CallableSignature>),
     // empty value after removal - should not be used as value
     EMPTY,
 }
@@ -153,6 +158,14 @@ impl Hash for ContextValue {
             // Equal values have the same shape: hashing it is enough for a valid Hash.
             ContextValue::TypeArgs(args) => args.iter().map(Vec::len).for_each(|l| l.hash(state)),
             ContextValue::TypeBindings(bindings) => bindings.iter().for_each(|(var, types)| { var.hash(state); types.len().hash(state) }),
+            ContextValue::Signature(signature) => {
+                match &signature.params {
+                    crate::core::generics::CallableParams::Positional(params) => params.iter().map(Vec::len).for_each(|l| l.hash(state)),
+                    crate::core::generics::CallableParams::ParamSpec(var) | crate::core::generics::CallableParams::Of(var) => var.hash(state),
+                    crate::core::generics::CallableParams::Any => 0.hash(state),
+                }
+                signature.returns.len().hash(state);
+            },
             ContextValue::EMPTY => 0.hash(state),
         }
     }

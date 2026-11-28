@@ -125,8 +125,17 @@ definition, completion, references, document/workspace symbols і semantic token
     `zip`, прив'язка з іменованих аргументів, точний елемент `tuple[A, B][1]`, `dict(pairs)`;
   - [ ] об'єднання кількох типів (`A | B`) не моделюються: без звуження за `isinstance`/`match`
     виклики перевірялися б на кожному з них (хибні OLS01009 на ключах `cryptography` в Odoo 20);
-  - [ ] ParamSpec, TypeVarTuple, межі TypeVar, `Callable[..., R]`, `Literal`;
-  - [ ] декоратори, що змінюють сигнатуру (`decorator.decorator`: OLS01007 у `rabbitmq/rabbit/controller.py`).
+  - [ ] TypeVarTuple, межі TypeVar, `Literal`; `Callable[...]` і `ParamSpec` обчислюються, але
+    аргументи виклику `Callable`-значень не перевіряються, а прив'язка через параметри `Callable`
+    (`map(f, ...)`, `defaultdict(lambda: ...)`) робиться лише для декораторів, викликів значень
+    типу `Callable` і того, що декоратор зробив із функцією;
+  - [x] декоратори, що змінюють сигнатуру: зроблено, опис у [server/docs/decorators.md](server/docs/decorators.md),
+    код у `server/src/core/decorators.rs`. Ім'я декорованої функції означає результат декоратора для
+    викликів і атрибутів; зник хибний OLS01007 у `rabbitmq/rabbit/controller.py` і `odoo/api.py` Odoo 18.
+    Hover показує «decorated: …»; обгортка `functools.wraps` над обгорткою з іншою сигнатурою
+    перевіряється за внутрішньою обгорткою; декоратори класів лишають клас (усі в Odoo 18/20
+    повертають аргумент). Виклик об'єкта дає результат його `__call__` (на всьому Odoo 18/19/20
+    жодна діагностика не змінилась).
 - [ ] **Кілька можливих значень.** Коли за викликаним виразом стоїть кілька функцій, аргументи
   перевіряються для кожної, а за розбіжності дається OLS01009. Результати кандидатів об'єднуються
   без відбору за сигнатурою (`TODO actually we only evaluate if there is only one function behind

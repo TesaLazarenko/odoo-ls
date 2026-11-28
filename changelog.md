@@ -14,6 +14,8 @@
 - The interpreter is run once per start instead of twice (one probe for the version, `EXTENSION_SUFFIXES` and `sys.path`).
 - Generic types, see `server/docs/generics.md`: type arguments are kept (`list[Item]`, `dict[str, Item]`) and substituted in methods, indexing (`x[0]`, `d["k"]`, `.get()`), `for` loops (also `for k, v in d.items()`, `enumerate`) and inherited bases (`class C(Box[Item])`); `Optional[X]`, `X | None`, `type[X]`, typing aliases (`List`, `Dict`...); generic functions and constructors bind their type variables from the arguments; PEP 695 (`class C[T]`, `def f[T]`). Hover shows the type arguments.
 - No more false OLS01001 `//Unhandled// not found` on `Generic[...]`, `Protocol[...]` and `List[...]` bases; an unresolved base is reported with its expression (`Unknown[int]`, `a.b`).
+- Decorators, see `server/docs/decorators.md`: the name of a decorated function means what its decorators made of it (`@d def f` is `f = d(f)`) for calls and attributes. A decorator giving the function back (`def d(f: T) -> T`, `return f`, `Callable[[T], T]`, `functools.wraps`, a `*args, **kwargs` wrapper) keeps its checks; `contextlib.contextmanager` keeps the parameters and gives `with f() as x` its type; `functools.cache` gives `f.cache_clear()`; `decorator.decorator` and other decorators changing the signature no longer give a false OLS01007 (Odoo 18 `api.py`, `rabbitmq`). A precise stub of `decorator` in `additional_stubs`, now searched before typeshed's stubs.
+- `Callable[[A, B], R]`, `Callable[..., R]` and `Callable[P, R]` annotations are evaluated: a call of such a value gives `R` (its arguments are not checked); hover shows the signature.
 
 ## [1.6.2] - 2026/11/04 - Fixes
 

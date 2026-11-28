@@ -46,8 +46,9 @@ Hover shows the type arguments: `dict[str, Item]`, `tuple[int, Item]`.
   narrowing that `isinstance`/`match` give at run time, every call would be checked against
   each of them (on Odoo 20 this gave false OLS01009 on `cryptography` key types and OLS03014
   on `mapped() -> list | BaseModel`). Only `X | None` and `Optional[X]` are modeled.
-- Not modeled: ParamSpec, TypeVarTuple, bounds and constraints of type variables, variance,
-  `Callable[..., R]`, `Literal`.
+- Not modeled: TypeVarTuple, bounds and constraints of type variables, variance, `Literal`.
+  `Callable[...]` and `ParamSpec`: see `decorators.md` (the arguments of a callable value are
+  not checked; `P.args`/`P.kwargs` and `Concatenate` are not modeled).
 - Structural protocols: a member counts only when it returns the type variable itself
   (`SupportsNext.__next__ -> T`), and only for a class that has every method of the
   protocol. `Iterable.__iter__ -> Iterator[T]` does not bind, so a class with `__iter__` that

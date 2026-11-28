@@ -399,19 +399,21 @@ impl SyncOdoo {
         }
     }
 
+    /// The stub directories, in search order: `additional_stubs` first, so that its corrections
+    /// of typeshed (`decorator`) are found before typeshed's own stubs.
     pub fn default_stubs() -> Vec<String> {
         let mut result = vec![];
-        let next_to_exe = env::current_exe().unwrap().parent().unwrap().join("typeshed").join("stubs");
-        if next_to_exe.exists() {
-            result.push(next_to_exe.sanitize());
-        } else {
-            result.push(env::current_dir().unwrap().join("typeshed").join("stubs").sanitize());
-        }
         let next_to_exe = env::current_exe().unwrap().parent().unwrap().join("additional_stubs");
         if next_to_exe.exists() {
             result.push(next_to_exe.sanitize());
         } else {
             result.push(env::current_dir().unwrap().join("additional_stubs").sanitize());
+        }
+        let next_to_exe = env::current_exe().unwrap().parent().unwrap().join("typeshed").join("stubs");
+        if next_to_exe.exists() {
+            result.push(next_to_exe.sanitize());
+        } else {
+            result.push(env::current_dir().unwrap().join("typeshed").join("stubs").sanitize());
         }
         result
     }

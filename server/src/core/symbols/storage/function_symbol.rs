@@ -47,6 +47,17 @@ pub struct FunctionSymbol {
     pub args: Vec<Argument>,
     pub is_overloaded: bool, //used for @overload decorator. Only indicates if the decorator is present. Use is_overloaded() to know if this function is overloaded
     pub is_class_method: bool, //used for @classmethod decorator
+    /// Decorated with `functools.wraps(...)`: presents the signature of the function it wraps.
+    pub is_wrapper: bool,
+    /// What its decorators make of the name, when not the function itself (see `core::decorators`).
+    pub decorated: Option<Box<crate::core::decorators::Decorated>>,
+    /// What its decorators made of it, when not the function itself, also when its own calls
+    /// are those of the function (`decorated` is `None`): what calling it as a decorator gives.
+    pub decorated_value: Option<Box<[crate::core::evaluation::EvaluationSymbolPtr]>>,
+    /// The positional parameters (`POS_ONLY` and `ARG`, by index) its body returns as they are
+    /// (`return func`), also when annotated or with a default, whose evaluations then hide
+    /// them. Read by `core::decorators`; local aliases (`g = func; return g`) are not recorded.
+    pub returned_params: Vec<usize>,
     pub noqas: NoqaInfo,
 
     //Trait SymbolMgr
@@ -80,6 +91,10 @@ impl FunctionSymbol {
             args: vec![],
             is_overloaded: false,
             is_class_method: false,
+            is_wrapper: false,
+            decorated: None,
+            decorated_value: None,
+            returned_params: vec![],
             noqas: NoqaInfo::None,
         };
         if name == "__new__" {
@@ -98,6 +113,16 @@ impl FunctionSymbol {
      */
     pub fn add_return_evaluations(function: FunctionKey, session: &mut SessionInfo, evals: Vec<Evaluation>) {
         for new_eval in evals {
+            let returned = new_eval.symbol.get_symbol_ptr().upgrade_weak(session.st());
+            if let Some(SymbolKey::Variable(v)) = returned {
+                let index = session.st()[function].args.iter()
+                    .filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
+                    .position(|arg| arg.symbol.upgrade(session.st()) == Some(v));
+                let function_symbol = &mut session.sync_odoo.symbol_table[function];
+                if let Some(index) = index && !function_symbol.returned_params.contains(&index) {
+                    function_symbol.returned_params.push(index);
+                }
+            }
             let out_scope = new_eval.get_eval_out_of_function_scope(session, function);
             let function_symbol = &mut session.sync_odoo.symbol_table[function];
             for new_eval in out_scope {

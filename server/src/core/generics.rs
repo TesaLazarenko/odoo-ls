@@ -47,8 +47,77 @@ pub enum SpecialForm {
     Generic,
     /// `Protocol[T, ...]`: declares type parameters of a protocol.
     Protocol,
-    /// `Literal[...]`, `Callable[...]`...: not modeled, evaluates to nothing as before.
+    /// `Callable[[A, B], R]`, `Callable[..., R]`: an instance of `builtins.function` with its
+    /// signature (`ContextKey::Signature`).
+    Callable,
+    /// `Literal[...]`, `Concatenate[...]`...: not modeled, evaluates to nothing as before.
     Opaque,
+}
+
+/// The parameters of a callable type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallableParams {
+    /// `...`, `Concatenate[...]`: any parameters.
+    Any,
+    /// `[A, B]`: one list of possible types per positional parameter.
+    Positional(Vec<Vec<EvaluationSymbolPtr>>),
+    /// `P`: a `ParamSpec`.
+    ParamSpec(Wk<SymbolKey>),
+    /// Those of this function (a `ParamSpec` bound to it).
+    Of(Wk<SymbolKey>),
+}
+
+/// The signature of a callable type (`Callable[[A, B], R]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallableSignature {
+    pub params: CallableParams,
+    /// Possible types of the result.
+    pub returns: Vec<EvaluationSymbolPtr>,
+}
+
+/// Whether `sym` is a `ParamSpec`: `P = ParamSpec("P")`.
+pub fn is_param_spec(session: &SessionInfo, sym: SymbolKey) -> bool {
+    let SymbolKey::Variable(v) = resolve_imports(session, sym) else { return false };
+    session.st()[v].evaluations.iter().any(|eval| {
+        let ptr = eval.symbol.get_symbol_ptr();
+        ptr.has_weak()
+            && ptr.get_weak().instance == Some(true)
+            && ptr.upgrade_weak(session.st()).is_some_and(|class| {
+                matches!(class, SymbolKey::Class(_))
+                    && session.st().name(class) == "ParamSpec"
+                    && TYPING_MODULES
+                        .iter()
+                        .any(|module| session.sync_odoo.match_tree_from_any_entry(class, (&[module], &["ParamSpec"])))
+            })
+    })
+}
+
+/// `ptr`, an instance of a callable type, with this signature.
+fn with_signature(mut ptr: EvaluationSymbolPtr, signature: CallableSignature) -> EvaluationSymbolPtr {
+    if ptr.has_weak() {
+        ptr.get_mut_weak().context.insert(ContextKey::Signature, ContextValue::Signature(std::sync::Arc::new(signature)));
+    }
+    ptr
+}
+
+/// The signature of the callable type `ptr` is an instance of, if any.
+pub fn signature(ptr: &EvaluationSymbolPtr) -> Option<&CallableSignature> {
+    if !ptr.has_weak() {
+        return None;
+    }
+    match ptr.get_weak().context.get(ContextKey::Signature) {
+        Some(ContextValue::Signature(signature)) => Some(signature),
+        _ => None,
+    }
+}
+
+/// An instance of `builtins.function` with this signature (`instance` as for the other types:
+/// `true` in an annotation).
+pub fn callable_type(session: &SessionInfo, signature: CallableSignature, instance: Option<bool>) -> Option<EvaluationSymbolPtr> {
+    let &function = session.sync_odoo.get_symbol("", (&["builtins"], &["function"]), u32::MAX).last()?;
+    let mut ptr = weak(function, instance);
+    ptr.get_mut_weak().context.insert(ContextKey::Signature, ContextValue::Signature(std::sync::Arc::new(signature)));
+    Some(ptr)
 }
 
 const TYPING_MODULES: [&str; 2] = ["typing", "typing_extensions"];
@@ -76,7 +145,8 @@ pub fn special_form(session: &SessionInfo, sym: SymbolKey) -> Option<SpecialForm
         "ChainMap" => SpecialForm::Alias("collections", "ChainMap"),
         "Generic" => SpecialForm::Generic,
         "Protocol" => SpecialForm::Protocol,
-        "Literal" | "Callable" | "Concatenate" | "TypeGuard" | "TypeIs" | "Unpack" => SpecialForm::Opaque,
+        "Callable" => SpecialForm::Callable,
+        "Literal" | "Concatenate" | "TypeGuard" | "TypeIs" | "Unpack" => SpecialForm::Opaque,
         _ => return None,
     };
     TYPING_MODULES
@@ -267,6 +337,19 @@ pub fn substitute(session: &SessionInfo, ptr: &EvaluationSymbolPtr, bindings: &B
     if bindings.is_empty() {
         return vec![ptr.clone()];
     }
+    // `Callable[P, R]`: its parameters and result; a `ParamSpec` bound to a function gives its parameters.
+    if let Some(callable) = signature(ptr) {
+        let params = match &callable.params {
+            CallableParams::Positional(params) => CallableParams::Positional(params.iter().map(|alts| substitute_all(session, alts, bindings)).collect()),
+            CallableParams::ParamSpec(var) => match bindings.iter().find(|(v, _)| v == var).and_then(|(_, values)| values.first()) {
+                Some(function) if matches!(function.upgrade_weak(session.st()), Some(SymbolKey::Function(_))) => CallableParams::Of(function.get_weak().weak),
+                _ => callable.params.clone(),
+            },
+            other => other.clone(),
+        };
+        let returns = substitute_all(session, &callable.returns, bindings);
+        return vec![with_signature(ptr.clone(), CallableSignature { params, returns })];
+    }
     if let Some(var) = type_var_of(session, ptr) {
         return match bindings.iter().find(|(v, _)| *v == var) {
             // `-> type[T]`: the class itself.
@@ -428,6 +511,14 @@ pub fn optional_union(session: &SessionInfo, alternatives: Vec<EvaluationSymbolP
 pub fn has_type_vars(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
     type_var_of(session, ptr).is_some()
         || type_args(ptr).is_some_and(|args| args.iter().flatten().any(|arg| has_type_vars(session, arg)))
+        || signature(ptr).is_some_and(|callable| {
+            callable.returns.iter().any(|r| has_type_vars(session, r))
+                || match &callable.params {
+                    CallableParams::Positional(params) => params.iter().flatten().any(|p| has_type_vars(session, p)),
+                    CallableParams::ParamSpec(_) => true,
+                    _ => false,
+                }
+        })
 }
 
 fn push_binding(bindings: &mut Bindings, var: Wk<SymbolKey>, value: EvaluationSymbolPtr) {
@@ -500,6 +591,17 @@ fn structural_bindings(session: &mut SessionInfo, class: SymbolKey, args: Option
 /// type of the argument given to it): `T` <- arg; `Iterable[T]` <- `list[Item]` through the
 /// bases of `list`, or structurally for a protocol.
 pub fn bind_param(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &EvaluationSymbolPtr, out: &mut Bindings, depth: u32) {
+    bind_param_impl(session, param, arg, out, depth, false);
+}
+
+/// `bind_param`, also through the parameters of callable type (`Callable[P, R]` given a
+/// function binds `P` and `R`). Used to apply decorators only: in other calls (`sorted(key=...)`,
+/// `defaultdict(lambda: ...)`) the types it gives change what follows, see `docs/decorators.md`.
+pub fn bind_param_with_callables(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &EvaluationSymbolPtr, out: &mut Bindings) {
+    bind_param_impl(session, param, arg, out, 0, true);
+}
+
+fn bind_param_impl(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &EvaluationSymbolPtr, out: &mut Bindings, depth: u32, callables: bool) {
     if depth > 8 {
         return;
     }
@@ -514,6 +616,12 @@ pub fn bind_param(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &
         }
         if value.has_weak() || matches!(value, EvaluationSymbolPtr::NONE) {
             push_binding(out, var, value);
+        }
+        return;
+    }
+    if let Some(callable) = signature(param).cloned() {
+        if callables {
+            bind_callable(session, &callable, arg, out, depth);
         }
         return;
     }
@@ -535,7 +643,7 @@ pub fn bind_param(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &
         for (alternatives, values) in param_args.iter().zip(arg_args) {
             for alternative in alternatives {
                 for value in values {
-                    bind_param(session, alternative, value, out, depth + 1);
+                    bind_param_impl(session, alternative, value, out, depth + 1, callables);
                 }
             }
         }
@@ -550,8 +658,44 @@ pub fn bind_param(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &
         let (Some((_, values)), Some(alternatives)) = (env.iter().find(|(v, _)| v == var).cloned(), param_args.get(index)) else { continue };
         for alternative in alternatives {
             for value in values.iter() {
-                bind_param(session, alternative, value, out, depth + 1);
+                bind_param_impl(session, alternative, value, out, depth + 1, callables);
             }
+        }
+    }
+}
+
+/// The type variables of function `f` bound from the types of the positional arguments of a
+/// call (`skip_first`: the first parameter is bound, `self` or `cls`).
+/// A parameter of callable type `callable` given `arg`: a function (its parameters for a
+/// `ParamSpec`, its results for the result type) or a value of callable type.
+fn bind_callable(session: &mut SessionInfo, callable: &CallableSignature, arg: &EvaluationSymbolPtr, out: &mut Bindings, depth: u32) {
+    let (arg_params, arg_returns): (Option<Vec<Vec<EvaluationSymbolPtr>>>, Vec<EvaluationSymbolPtr>) = if let Some(arg_callable) = signature(arg) {
+        let params = match &arg_callable.params {
+            CallableParams::Positional(params) => Some(params.clone()),
+            _ => None,
+        };
+        (params, arg_callable.returns.clone())
+    } else if let Some(SymbolKey::Function(f)) = arg.upgrade_weak(session.st()) {
+        if let CallableParams::ParamSpec(var) = &callable.params {
+            push_binding(out, *var, arg.clone());
+        }
+        // Its results as they are: they are not forced here.
+        (None, session.st()[f].evaluations.iter().filter(|eval| eval.symbol.get_symbol_hook.is_none()).map(|eval| eval.symbol.get_symbol_ptr().clone()).collect())
+    } else {
+        return;
+    };
+    if let (CallableParams::Positional(params), Some(arg_params)) = (&callable.params, arg_params) {
+        for (param_types, arg_types) in params.iter().zip(arg_params.iter()) {
+            for param in param_types {
+                for arg in arg_types {
+                    bind_param_impl(session, param, arg, out, depth + 1, true);
+                }
+            }
+        }
+    }
+    for param in callable.returns.iter() {
+        for result in arg_returns.iter() {
+            bind_param_impl(session, param, result, out, depth + 1, true);
         }
     }
 }
@@ -560,6 +704,15 @@ pub fn bind_param(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &
 /// `positional` by position (`skip_first`: the first parameter is bound, `self` or `cls`) and
 /// `keywords` by name.
 pub fn infer_call_bindings(session: &mut SessionInfo, f: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], keywords: &[(String, Vec<EvaluationSymbolPtr>)], skip_first: bool) -> Bindings {
+    infer_call_bindings_impl(session, f, positional, keywords, skip_first, false)
+}
+
+/// `infer_call_bindings` for a decorator, also through its parameters of callable type.
+pub fn infer_decorator_bindings(session: &mut SessionInfo, f: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], skip_first: bool) -> Bindings {
+    infer_call_bindings_impl(session, f, positional, &[], skip_first, true)
+}
+
+fn infer_call_bindings_impl(session: &mut SessionInfo, f: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], keywords: &[(String, Vec<EvaluationSymbolPtr>)], skip_first: bool, callables: bool) -> Bindings {
     let mut out = vec![];
     let func = &session.st()[f];
     let skip = usize::from(skip_first);
@@ -597,7 +750,7 @@ pub fn infer_call_bindings(session: &mut SessionInfo, f: FunctionKey, positional
     for (param_types, arg_types) in pairs.iter() {
         for param in param_types {
             for arg in arg_types {
-                bind_param(session, param, arg, &mut out, 0);
+                bind_param_impl(session, param, arg, &mut out, 0, callables);
             }
         }
     }
@@ -606,10 +759,18 @@ pub fn infer_call_bindings(session: &mut SessionInfo, f: FunctionKey, positional
 
 /// `list[Item]`, `dict[str, Item | None]`: the type arguments of `context` after `name`.
 pub fn display_with_type_args(session: &SessionInfo, name: &str, context: &Context) -> String {
+    if let Some(ContextValue::Signature(callable)) = context.get(ContextKey::Signature) {
+        return display_signature(session, callable, 0);
+    }
     let Some(ContextValue::TypeArgs(args)) = context.get(ContextKey::TypeArgs) else {
         return name.to_string();
     };
     format!("{name}[{}]", args.iter().map(|alternatives| display_alternatives(session, alternatives, 0)).collect::<Vec<_>>().join(", "))
+}
+
+/// `Callable[[int], str]`, `Box[Item] | None`: possible values, as hover shows them.
+pub fn display_values(session: &SessionInfo, values: &[EvaluationSymbolPtr]) -> String {
+    display_alternatives(session, values, 0)
 }
 
 fn display_alternatives(session: &SessionInfo, alternatives: &[EvaluationSymbolPtr], depth: u32) -> String {
@@ -625,6 +786,9 @@ fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> 
     match ptr {
         EvaluationSymbolPtr::NONE => "None".to_string(),
         EvaluationSymbolPtr::WEAK(w) | EvaluationSymbolPtr::SELF(w) => {
+            if let Some(callable) = signature(ptr) && depth < 4 {
+                return display_signature(session, callable, depth);
+            }
             let Some(sym) = w.weak.upgrade(session.st()) else { return "Any".to_string() };
             let name = session.st().name(sym).to_string();
             let name = if name == "ellipsis" { "...".to_string() } else { name };
@@ -635,4 +799,17 @@ fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> 
         }
         _ => "Any".to_string(),
     }
+}
+
+/// `Callable[[A, B], R]`, `Callable[..., R]`.
+fn display_signature(session: &SessionInfo, callable: &CallableSignature, depth: u32) -> String {
+    let params = match &callable.params {
+        CallableParams::Positional(params) => format!("[{}]", params.iter().map(|p| display_alternatives(session, p, depth + 1)).collect::<Vec<_>>().join(", ")),
+        CallableParams::Of(function) => match function.upgrade(session.st()) {
+            Some(function) => format!("<parameters of {}>", session.st().name(function)),
+            None => "...".to_string(),
+        },
+        CallableParams::Any | CallableParams::ParamSpec(_) => "...".to_string(),
+    };
+    format!("Callable[{params}, {}]", display_alternatives(session, &callable.returns, depth + 1))
 }

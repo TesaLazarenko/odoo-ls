@@ -1,0 +1,100 @@
+# Decorators
+
+In Python, `@d def f` means `f = d(f)`: after the definition, the name `f` is what the
+decorator returned. The server applies the decorators of each `def` and uses the result for
+calls and attributes of the name; definition and references still lead to the `def`, and hover
+shows the `def` with a line `decorated: <value>`.
+Code: `server/src/core/decorators.rs`, tests: `server/tests/python/test_decorators.rs` on
+`tests/data/python/expressions/decorators.py`, and `tests/data/python/diagnostics/ols01007_decorators.py`.
+
+## How a decorator is applied
+
+When a function is built (ARCH_EVAL), its decorators are evaluated in the scope and at the
+position of the `def`, from the bottom one up, and each is called with the current value:
+
+- a function: its result, with a returned parameter replaced by the argument given to it (also
+  through local variables: `lookup = ...; return lookup`) and its type variables bound from
+  the argument (`def d(f: T) -> T`, `Callable[P, R]` given a function binds `P` to its
+  parameters and `R` to its results);
+- a class: an instance of it;
+- an object: its `__call__`, with the type arguments of its class;
+- a value of callable type (`Callable[[A], R]`): `R`, its type variables bound from the argument.
+
+A decorator that is itself decorated (`@decorator def safe(func, *args, **kwargs)`) is called
+as what its decorators made of it, not by its body: `@safe def target` is `safe(target)`.
+
+Binding through a parameter of callable type (`Callable[P, R]` given a function) is done for
+decorators, for calls of a value of callable type and for calls of what a decorator made of a
+function, not for other calls (`defaultdict(lambda: ...)`, `map(self.browse, ids)`): there the
+types it gives change what follows them; on Odoo 18/19/20 it made an OLS03028 disappear from
+`pos_sale` tests.
+
+The flags read by the builder (`staticmethod`, `classmethod`, `property`, `cached_property`,
+`lazy_property`, `overload`...) are not applied. A result of which any alternative says
+nothing (unknown, `Any`, `None`, a type variable left unbound, a variable without value, a
+decorator giving nothing) leaves the name as it was: `def register(func=None)` giving `deco`
+or `deco(func)` is the function itself. A returned parameter is recognized also when it is
+annotated or has a default (`def hook(func: Callable[..., Any]): return func`).
+
+## What the name becomes
+
+| Result | Example | Calls | Attributes |
+|---|---|---|---|
+| the function itself | `def d(f: T) -> T`, `return f`, `api.model`, `ormcache` (Odoo 18 and 20) | checked against `f`, result of `f` | of `f` |
+| a callable type with the parameters of `f` (`Callable[P, R]`) | `contextlib.contextmanager` | checked against `f`, result of the callable type | of `f` |
+| a callable type with as many positional parameters as `f` | `api.model_create_multi` (Odoo 19/20) | as for `f` itself | of `f` |
+| a wrapper made with `functools.wraps`, or passing everything through (`def wrapper(*args, **kwargs)`, as pyright reads it) | `http.route` | checked against `f`, result of `f` | of `f` |
+| another function with parameters of its own, the only possible one | `def wrapper(a, b)` | checked against it (with the `staticmethod`/`classmethod` flags of `f`, reported under the name of `f`), its result when it says something, else that of `f` | of `f` |
+| several possible wrappers | `return first if cond else second` | as for `f` itself | of `f` |
+| an object whose `__call__` passes everything through (`(self, *args, **kwargs)`) | `functools.cache`, `functools.singledispatch` | checked against `f`; result of the object, else of `f` | of the object (`f.cache_clear()`) |
+| another object, or a callable type with other parameters | `Callable[..., int]`, `decorator.decorator` without the stub below | not checked; result of the object (`__call__`) or of the callable type, else of `f` | of the object |
+
+A candidate whose call is not checked takes no part in the comparison of the candidates
+(OLS01009). When several values give different result types, the result is unknown (as for
+the overloads of a generic call, `generics::merge_alternatives`).
+
+A wrapper that keeps the signature of its argument (`functools.wraps`, `(*args, **kwargs)`)
+keeps the meaning of that argument when it is not the function itself: `@logged
+@inject_cursor def m(self, cr, x)` is checked against the wrapper of `inject_cursor`.
+
+Class decorators are not applied: the name stays the class. Every class decorator of Odoo
+18/20 and of the addons checked gives back its argument (`tagged`, `dataclass`,
+`freeze_time`, `patch.object`, `total_ordering`...); one annotated with a base class
+(`def register(cls: type[Base]) -> type[Base]`) would narrow the class to its base.
+
+## Callable types
+
+`Callable[[A, B], R]`, `Callable[..., R]` and `Callable[P, R]` (from `typing` or
+`collections.abc`) are instances of `builtins.function` with their signature
+(`ContextKey::Signature`). Calling one gives `R`; its arguments are never checked. Hover shows
+`Callable[[A, B], R]`. A forward reference in it (`Callable[[int], "Item"]`) is unknown, as in
+other type arguments.
+
+Calling an object (`Registry()(f)`, `self.env(su=True)`) gives the result of its `__call__`, with
+the type arguments of the object and the type variables of the method bound from the arguments;
+the arguments are not checked. On an object of a stub or a library without type arguments, only
+a result bound from the arguments is given. On the whole of Odoo 18/19/20 this changes no
+diagnostic. `with x as y`
+uses the `__enter__` of `x` with its type arguments (`contextmanager`); on an object of a stub
+or a library without type arguments (`open(...)`) it says nothing, as the other methods of
+stubs do (see `generics.md`).
+
+## Stubs
+
+`server/additional_stubs/decorator/decorator.pyi` replaces typeshed's stub of the `decorator`
+library with precise overloads: `decorator(caller)` gives `Callable[[_Func], _Func]` and
+`decorator(caller, func)` gives `func`'s type (typeshed: `Callable[[Callable[..., Any]],
+Callable[..., Any]]` for both). The built-in `additional_stubs` directory is searched before
+typeshed's stubs (`SyncOdoo::default_stubs`); the directories of the `additional_stubs` setting
+come after both, and `no_typeshed_stubs` removes both built-in directories, so this stub too
+(the false OLS01007 on calls of functions made by `decorator` then comes back).
+
+## Not supported
+
+Checking the arguments of a callable type; `P.args`/`P.kwargs` and `Concatenate`;
+`functools.update_wrapper`; descriptors with `__get__` other than the flags above; decorators
+in libraries without stubs (their bodies are not evaluated).
+
+A pass-through wrapper that adds or drops arguments (`return f(cr, *args, **kwargs)`) is
+checked against `f`. Returned parameters are recognized directly (`return func`), not through
+a local alias (`g = func; return g`) when the parameter is annotated.

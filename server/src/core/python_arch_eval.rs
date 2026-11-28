@@ -12,7 +12,7 @@ use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::{ModuleSymbol, SymbolMgr};
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, ModuleKey, PythonBuildableSymbolKey, SourceFileKey, SymbolKey, VariableKey, Wk};
-use crate::core::generics;
+use crate::core::{decorators, generics};
 use crate::{constants::*, oyarn};
 use crate::core::import_resolver::resolve_import_stmt;
 use crate::core::odoo::SyncOdoo;
@@ -124,6 +124,7 @@ impl PythonArchEval {
                 );
                 PythonArchEval::handle_function_returns(session, func_stmt, f, &ast.last().unwrap().range().end(), &mut self.diagnostics);
                 PythonArchEval::handle_func_evaluations(&mut session.sync_odoo.symbol_table, ast, f);
+                decorators::apply_decorators(session, func_stmt, f, self.file, self.current_step, self.file_mode);
             }
             session.current_noqa = old_noqa;
         }
@@ -1007,6 +1008,7 @@ impl PythonArchEval {
             PythonArchEval::handle_function_returns(session, func_stmt, f, &func_stmt.range.end(), &mut self.diagnostics);
             PythonArchEval::handle_func_evaluations(&mut session.sync_odoo.symbol_table, &func_stmt.body, f);
             session.st_mut().set_build_status(BuildableSymbolKey::Function(f), BuildSteps::ARCH_EVAL, BuildStatus::DONE);
+            decorators::apply_decorators(session, func_stmt, f, self.file, self.current_step, self.file_mode);
         }
     }
 
@@ -1281,11 +1283,17 @@ impl PythonArchEval {
                             let mut enter_evals = vec![];
                             for context_mgr_eval in context_mgr_evals.iter() {
                                 let symbol = context_mgr_eval.symbol.get_symbol_as_weak(session, None, &mut self.diagnostics, Some(session.st().parent_file_or_function(variable_key.into()).unwrap()));
-                                if let Some(symbol) = symbol.weak.upgrade(session.st()) {
-                                    let _enter_ = session.st().get_symbol(symbol, (&[], &["__enter__"]), u32::MAX);
+                                if let Some(symbol_key) = symbol.weak.upgrade(session.st()) {
+                                    let _enter_ = session.st().get_symbol(symbol_key, (&[], &["__enter__"]), u32::MAX);
                                     if let Some(&SymbolKey::Function(_enter_)) = _enter_.last() {
                                         SyncOdoo::ensure_func_evaluations(session, _enter_);
                                         enter_evals.extend(session.st()[_enter_].evaluations.clone());
+                                    } else if matches!(symbol_key, SymbolKey::Class(_)) && symbol.instance == Some(true) {
+                                        // An inherited `__enter__` (`@contextmanager` gives a `_GeneratorContextManager[T]`),
+                                        // with the type arguments of the object.
+                                        let ptr = EvaluationSymbolPtr::WEAK(symbol.clone());
+                                        let results = decorators::member_results(session, &ptr, "__enter__");
+                                        enter_evals.extend(results.iter().filter(|result| generics::type_var_of(session, result).is_none()).map(Evaluation::eval_from_ptr));
                                     }
                                 }
                             }

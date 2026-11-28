@@ -1,0 +1,124 @@
+//! Decorators: the name of a decorated function means what its decorators made of it, see
+//! `core::decorators`. Fixture: `decorators.py`; checks of the calls: `ols01007_decorators.py`.
+
+use crate::common;
+
+use odoo_ls_server::core::file_mgr::FileInfoKey;
+use odoo_ls_server::core::odoo::SyncOdoo;
+use odoo_ls_server::core::symbols::symbol_keys::SourceFileKey;
+use odoo_ls_server::threads::SessionInfo;
+use odoo_ls_server::utils::PathSanitizer;
+use std::env;
+use std::path::Path;
+
+fn fixture_path() -> String {
+    env::current_dir().unwrap().join("tests/data/python/expressions/decorators.py").sanitize()
+}
+
+struct Fixture {
+    file_info: FileInfoKey,
+    file_symbol: SourceFileKey,
+    content: String,
+}
+
+fn load(session: &mut SessionInfo) -> Fixture {
+    let path = fixture_path();
+    common::prepare_custom_entry_point(session, path.as_str());
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&path)).unwrap();
+    Fixture { file_info, file_symbol, content: std::fs::read_to_string(&path).unwrap() }
+}
+
+/// Position of the last character of the only line of the fixture that is exactly `probe`
+/// (indentation aside).
+fn probe_position(fixture: &Fixture, probe: &str) -> (u32, u32) {
+    let lines: Vec<(usize, &str)> = fixture.content.lines().enumerate().filter(|(_, l)| l.trim() == probe).collect();
+    assert_eq!(lines.len(), 1, "probe `{probe}` must be on exactly one line of decorators.py");
+    let (line, text) = lines[0];
+    (line as u32, (text.len() - 1) as u32)
+}
+
+fn resolved_names(session: &mut SessionInfo, fixture: &Fixture, probe: &str) -> Vec<String> {
+    let (line, character) = probe_position(fixture, probe);
+    let mut names: Vec<String> = common::get_resolved_symbols_at_position(session, fixture.file_symbol, fixture.file_info, line, character)
+        .into_iter()
+        .map(|s| session.st().name(s).to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn hover(session: &mut SessionInfo, fixture: &Fixture, probe: &str) -> String {
+    let (line, character) = probe_position(fixture, probe);
+    common::get_hover_markdown(session, fixture.file_symbol, fixture.file_info, line, character).unwrap_or_default()
+}
+
+/// The result of calling a decorated function.
+pub fn test_decorated_call_results(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let cases: &[(&str, &str, &str)] = &[
+        ("a", "Item", "`def d(f: T) -> T`: the function itself"),
+        ("b", "Item", "`return f`: the argument given back"),
+        ("c", "Item", "pass-through wrapper: the result of the function"),
+        ("d", "Item", "functools.wraps"),
+        ("e", "str", "`-> Callable[[int], str]`: the result of the callable type"),
+        ("f", "Item", "`-> Callable[..., Item]`"),
+        ("g", "Item", "functools.cache: the result of the function"),
+        ("h", "Item", "stacked decorators"),
+        ("m", "Item", "decorated method through self"),
+        ("cleared", "cache_clear", "attribute of the functools.cache wrapper"),
+        ("wrapped", "by_ident", "decorator.decorator: gives back the function decorated"),
+        ("cm", "Item", "contextmanager: `with f() as x` through `__enter__`"),
+        ("rg", "Item", "an object with `__call__` as decorator"),
+        ("dp", "Item", "`decorator(caller, func)`: the function decorated"),
+        ("wc", "Item", "a decorator class whose `__call__` gives back `decorator(caller, method)` (Odoo 18 ormcache)"),
+        ("p", "Item", "a wrapper whose result says nothing: the result of the function"),
+        ("wk", "Item", "a class decorator annotated with a base class leaves the class"),
+        ("called", "Item", "calling an object: the result of its `__call__`"),
+    ];
+    let mut failures = vec![];
+    for (probe, expected, case) in cases {
+        let names = resolved_names(&mut session, &fixture, probe);
+        if names != [*expected] {
+            failures.push(format!("{case} (`{probe}`): {names:?}, expected [{expected}]"));
+        }
+    }
+    assert!(failures.is_empty(), "wrong results:\n{}", failures.join("\n"));
+}
+
+/// Hover shows the signature of a callable type.
+pub fn test_hover_shows_callable_type(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let shown = hover(&mut session, &fixture, "cb");
+    assert!(shown.contains("Callable[[int], str]"), "hover: {shown}");
+}
+
+/// Hover of a decorated function shows what its decorators made of it.
+pub fn test_hover_shows_decorated_value(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let shown = hover(&mut session, &fixture, "by_to_str");
+    assert!(shown.contains("decorated: `Callable[[int], str]`"), "hover: {shown}");
+}
+
+/// `with` on an object of a stub without type arguments says nothing, as its other methods.
+pub fn test_with_on_stub_object_is_unknown(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let shown = hover(&mut session, &fixture, "opened");
+    assert!(shown.contains("opened: Any"), "hover: {shown}");
+}
+
+/// A forward reference in a callable type is unknown, not the type `str`.
+pub fn test_callable_forward_reference_is_unknown(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let shown = hover(&mut session, &fixture, "fw");
+    assert!(shown.contains("fw: Any"), "hover: {shown}");
+}
+
+/// The fixture is valid code: no diagnostic.
+pub fn test_decorators_have_no_diagnostics(mut session: SessionInfo) {
+    let path = fixture_path();
+    let _ = load(&mut session);
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    assert!(diagnostics.is_empty(), "unexpected diagnostics: {:?}", diagnostics.iter().map(|d| (d.range.start.line, &d.code, &d.message)).collect::<Vec<_>>());
+}

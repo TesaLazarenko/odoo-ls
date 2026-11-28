@@ -1,0 +1,413 @@
+//! Decorators: `@d def f` makes of the name `f` the result of `d(f)`.
+//!
+//! The decorators of a `def` are applied (from the bottom one up) when its function is built
+//! (ARCH_EVAL), in the scope and at the position of the `def`, and the result is classified:
+//!
+//! - same function (`None`): no decorator but the flags of the builder (`staticmethod`,
+//!   `property`...), a decorator giving back its argument (`def d(f: T) -> T`, `return f`,
+//!   `Callable[[T], T]`, a callable type with as many positional parameters as `f`), a wrapper
+//!   made with `functools.wraps` or passing everything through (`def wrapper(*args, **kwargs)`,
+//!   as pyright reads it), or a result that says nothing (unknown, `Any`, `None`). Calls are
+//!   checked and typed as before;
+//! - `Loose`: an instance (`functools.cache` gives a `_lru_cache_wrapper`) or a callable type
+//!   with other parameters (`decorator.decorator` gives `Callable[[Callable], Callable]`). Calls
+//!   are not checked, their result is that of the values when it says something, else that of
+//!   `f`; attributes are those of the values;
+//! - `Wrapper(g)`: another function with parameters of its own. Calls are checked
+//!   against `g` (with the flags of `f`), their result is that of `g` when it says something,
+//!   else that of `f`.
+//!
+//! Definition, references and hover still lead to the `def` itself.
+
+use ruff_python_ast::{Expr, StmtFunctionDef};
+
+use crate::constants::BuildSteps;
+use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
+use crate::core::generics::{self, CallableParams};
+use crate::core::odoo::SyncOdoo;
+use crate::core::symbols::function_symbol::{ArgumentType, FunctionSymbol};
+use crate::core::symbols::symbol_keys::{FunctionKey, SourceFileKey, SymbolKey, Wk};
+use crate::core::symbols::SymbolTable;
+use crate::threads::SessionInfo;
+
+#[derive(Debug, Clone)]
+pub enum Decorated {
+    /// A callable type with the parameters of the function (`Callable[P, R]` given it, as
+    /// `contextlib.contextmanager`), or an object whose `__call__` passes everything through
+    /// (`functools.cache`): calls are checked against the function, their result is that of
+    /// the value. The attributes are those of the objects among the values.
+    Typed(Vec<EvaluationSymbolPtr>),
+    /// An instance or a callable type with other parameters: calls are not checked.
+    Loose(Vec<EvaluationSymbolPtr>),
+    /// Another function, a wrapper: calls are checked against it.
+    Wrapper(Wk<SymbolKey>),
+}
+
+/// The decorators read by the builder as flags of the function (`python_arch_builder.rs`).
+fn is_flag_decorator(expression: &Expr) -> bool {
+    let name = match expression {
+        Expr::Name(name) => name.id.as_str(),
+        Expr::Attribute(attribute) => attribute.attr.id.as_str(),
+        _ => return false,
+    };
+    matches!(name, "staticmethod" | "classmethod" | "property" | "cached_property" | "lazy_property"
+        | "classproperty" | "lazy_classproperty" | "overload")
+}
+
+/// Applies the decorators of `func_stmt` to its function `f` and records the result on it.
+/// `file_mode`: built with its file (dependencies up to ARCH_EVAL), else on its own (up to VALIDATION).
+pub fn apply_decorators(session: &mut SessionInfo, func_stmt: &StmtFunctionDef, f: FunctionKey, file: SourceFileKey, step: BuildSteps, file_mode: bool) {
+    session.st_mut()[f].decorated = None;
+    session.st_mut()[f].decorated_value = None;
+    session.st_mut()[f].is_wrapper = false;
+    if func_stmt.decorator_list.is_empty() || session.st()[f].is_property {
+        return;
+    }
+    let parent: SymbolKey = session.st()[f].parent().into();
+    let mut value: Vec<EvaluationSymbolPtr> = vec![generics::weak(f, None)];
+    let mut is_wrapper = false;
+    for decorator in func_stmt.decorator_list.iter().rev() {
+        if is_flag_decorator(&decorator.expression) {
+            continue;
+        }
+        let mut deps = if file_mode { vec![vec![], vec![]] } else { vec![vec![], vec![], vec![]] };
+        // Its diagnostics are those of the decorator expression, reported elsewhere.
+        let (evals, _) = Evaluation::eval_from_ast(session, &decorator.expression, parent, &func_stmt.range.start(), false, &mut deps);
+        session.st_mut().insert_dependencies(file, &deps, step);
+        let mut callees = vec![];
+        for eval in evals.iter() {
+            if eval.symbol.get_symbol_hook.is_some() {
+                continue;
+            }
+            let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
+            callees.extend(SymbolTable::follow_ref(&ptr, session, None, true, false, None, None));
+        }
+        if callees.iter().any(|callee| is_functools_wrapper(session, callee)) {
+            is_wrapper = true;
+            continue;
+        }
+        let result = call_value(session, &callees, &value);
+        // A wrapper that keeps the signature of its argument (`functools.wraps`, `(*args,
+        // **kwargs)`) keeps its meaning too: `@logged @inject_cursor def m` is the wrapper of
+        // `inject_cursor`.
+        let keeps_argument = match result.as_slice() {
+            [only] => match only.upgrade_weak(session.st()) {
+                Some(SymbolKey::Function(g)) => session.st()[g].is_wrapper || is_pass_through(&session.st()[g]),
+                _ => false,
+            },
+            _ => false,
+        };
+        // A decorator whose result says nothing leaves the name as it was.
+        if !result.is_empty() && !keeps_argument {
+            value = result;
+        }
+    }
+    let decorated = classify(session, f, &value);
+    let changed = value.iter().any(|ptr| ptr.upgrade_weak(session.st()) != Some(f.into()));
+    let func = &mut session.st_mut()[f];
+    func.is_wrapper = is_wrapper;
+    func.decorated = decorated.map(Box::new);
+    func.decorated_value = changed.then(|| value.into_boxed_slice());
+}
+
+/// `functools.wraps(...)`: an instance of `functools._Wrapper`.
+fn is_functools_wrapper(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak()
+        && ptr.get_weak().instance == Some(true)
+        && ptr.upgrade_weak(session.st()).is_some_and(|class| {
+            matches!(class, SymbolKey::Class(_)) && session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["_Wrapper"]))
+        })
+}
+
+fn positional_count(function: &FunctionSymbol) -> usize {
+    function.args.iter().filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG)).count()
+}
+
+fn classify(session: &mut SessionInfo, f: FunctionKey, value: &[EvaluationSymbolPtr]) -> Option<Decorated> {
+    let f_key: SymbolKey = f.into();
+    let mut loose = vec![];
+    let mut typed = vec![];
+    let mut wrappers = vec![];
+    for ptr in value {
+        let Some(sym) = ptr.upgrade_weak(session.st()) else { continue };
+        if sym == f_key {
+            return None;
+        }
+        if let Some(signature) = generics::signature(ptr) {
+            match &signature.params {
+                CallableParams::Of(function) if *function == Wk::from(f_key) => typed.push(ptr.clone()),
+                CallableParams::Positional(params) if params.len() == positional_count(&session.st()[f]) => return None,
+                _ => loose.push(ptr.clone()),
+            }
+            continue;
+        }
+        match sym {
+            SymbolKey::Function(g) => {
+                // `functools.wraps`, or a pass-through wrapper (`def wrapper(*args, **kwargs)`, as
+                // pyright reads it): the signature of `f`.
+                if session.st()[g].is_wrapper || is_pass_through(&session.st()[g]) {
+                    return None;
+                }
+                if !wrappers.contains(&sym) {
+                    wrappers.push(sym);
+                }
+            }
+            // `functools.cache`: an object whose `__call__` passes everything through, checked
+            // against `f` like a callable type with its parameters.
+            _ if has_pass_through_call(session, ptr) => typed.push(ptr.clone()),
+            _ => loose.push(ptr.clone()),
+        }
+    }
+    if !loose.is_empty() {
+        return Some(Decorated::Loose(loose));
+    }
+    if !typed.is_empty() {
+        return Some(Decorated::Typed(typed));
+    }
+    // Several different wrappers: which one is called is not known, the function itself.
+    match wrappers.as_slice() {
+        [g] => Some(Decorated::Wrapper((*g).into())),
+        _ => None,
+    }
+}
+
+/// An instance of a class whose `__call__` takes anything after `self` (`(self, *args,
+/// **kwargs)`: `functools._lru_cache_wrapper`, `singledispatch`).
+fn has_pass_through_call(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    if !ptr.has_weak() || ptr.get_weak().instance != Some(true) {
+        return false;
+    }
+    let Some(class @ SymbolKey::Class(_)) = ptr.upgrade_weak(session.st()) else { return false };
+    let (members, _) = SymbolTable::get_member_symbol(session, class, "__call__", None, true, false, true, false, false);
+    let Some(&SymbolKey::Function(call)) = members.first() else { return false };
+    let args = &session.st()[call].args;
+    let rest = match args.first() {
+        Some(first) if matches!(first.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG) => &args[1..],
+        _ => &args[..],
+    };
+    rest.iter().any(|arg| arg.arg_type == ArgumentType::VARARG)
+        && rest.iter().all(|arg| matches!(arg.arg_type, ArgumentType::VARARG | ArgumentType::KWARG))
+}
+
+/// `def wrapper(*args, **kwargs)`: no parameter of its own.
+fn is_pass_through(function: &FunctionSymbol) -> bool {
+    function.args.iter().any(|arg| arg.arg_type == ArgumentType::VARARG)
+        && function.args.iter().all(|arg| matches!(arg.arg_type, ArgumentType::VARARG | ArgumentType::KWARG))
+}
+
+/// Whether `function` accepts `count` positional arguments.
+fn accepts_positional(function: &FunctionSymbol, count: usize) -> bool {
+    let (mut required, mut max, mut unbounded) = (0usize, 0usize, false);
+    for arg in function.args.iter() {
+        match arg.arg_type {
+            ArgumentType::VARARG => unbounded = true,
+            ArgumentType::POS_ONLY | ArgumentType::ARG => {
+                if arg.default_value.is_none() {
+                    required += 1;
+                }
+                max += 1;
+            }
+            ArgumentType::KWORD_ONLY if arg.default_value.is_none() => return false,
+            _ => {}
+        }
+    }
+    required <= count && (unbounded || count <= max)
+}
+
+/// The results of calling `callees` with one positional argument, `argument`. Nothing when one
+/// of the callees gives nothing or one of the results says nothing (see `is_informative`):
+/// the result is then unknown, not the part that is known.
+pub fn call_value(session: &mut SessionInfo, callees: &[EvaluationSymbolPtr], argument: &[EvaluationSymbolPtr]) -> Vec<EvaluationSymbolPtr> {
+    let positional = vec![argument.to_vec()];
+    let mut informative = vec![];
+    for callee in callees {
+        let results = call_one(session, callee, &positional, true);
+        if results.is_empty() {
+            return vec![];
+        }
+        for result in results {
+            for ptr in SymbolTable::follow_ref(&result, session, None, true, false, None, None) {
+                if !is_informative(session, &ptr) {
+                    return vec![];
+                }
+                if !informative.contains(&ptr) {
+                    informative.push(ptr);
+                }
+            }
+        }
+    }
+    informative
+}
+
+/// The results of calling one decorator, `callee`, with `positional`. `follow_decorated`: for a
+/// decorator that is itself decorated (`@decorator def safe(...)`), what its decorators made of
+/// it is called instead of its body.
+fn call_one(session: &mut SessionInfo, callee: &EvaluationSymbolPtr, positional: &[Vec<EvaluationSymbolPtr>], follow_decorated: bool) -> Vec<EvaluationSymbolPtr> {
+    if generics::signature(callee).is_some() {
+        return call_callable(session, callee, positional);
+    }
+    let Some(sym) = callee.upgrade_weak(session.st()) else { return vec![] };
+    let mut results = vec![];
+    match sym {
+        SymbolKey::Function(g) => {
+            let is_external = session.st().get_file(sym).is_some_and(|file| session.st().is_external(file.into()));
+            let ensure = |session: &mut SessionInfo, function: FunctionKey| if is_external {
+                SyncOdoo::ensure_generic_func_evaluations(session, function);
+            } else {
+                SyncOdoo::ensure_func_evaluations(session, function);
+            };
+            ensure(session, g);
+            if follow_decorated && let Some(values) = session.st()[g].decorated_value.clone() {
+                for value in values.iter() {
+                    results.extend(call_one(session, value, positional, false));
+                }
+                return results;
+            }
+            let overloads = if FunctionSymbol::is_func_overloaded(session.st(), g) {
+                generics::overload_chain(session, g)
+            } else {
+                vec![g]
+            };
+            for overload in overloads {
+                ensure(session, overload);
+                if !accepts_positional(&session.st()[overload], positional.len()) {
+                    continue;
+                }
+                results.extend(call_function(session, overload, positional, false));
+            }
+        }
+        // `@SomeClass`: an instance of the class.
+        SymbolKey::Class(_) if callee.get_weak().instance == Some(false) => {
+            results.push(generics::weak(sym, Some(true)));
+        }
+        // `@ormcache(...)`: the instance is called (`__call__`).
+        SymbolKey::Class(_) if callee.get_weak().instance == Some(true) => {
+            results.extend(call_instance(session, callee, positional));
+        }
+        _ => {}
+    }
+    results
+}
+
+/// The results of `function` called with `positional` (`skip_first`: a method called on an
+/// object): a returned parameter, also through local variables (`lookup = ...; return lookup`),
+/// is the argument given to it, type variables are bound from the arguments.
+fn call_function(session: &mut SessionInfo, function: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], skip_first: bool) -> Vec<EvaluationSymbolPtr> {
+    let params: Vec<Option<SymbolKey>> = session.st()[function].args.iter()
+        .filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
+        .skip(usize::from(skip_first))
+        .map(|arg| arg.symbol.upgrade(session.st()).map(SymbolKey::from))
+        .collect();
+    let mut results = vec![];
+    let evaluations: Vec<EvaluationSymbolPtr> = session.st()[function].evaluations.iter()
+        // A hook needs the arguments of a call in the source.
+        .filter(|eval| eval.symbol.get_symbol_hook.is_none())
+        .map(|eval| eval.symbol.get_symbol_ptr().clone())
+        .collect();
+    for ptr in evaluations {
+        let mut chain = vec![ptr.clone()];
+        chain.extend(SymbolTable::follow_ref(&ptr, session, None, true, false, None, None));
+        match chain.iter().find_map(|link| link.upgrade_weak(session.st()).and_then(|sym| params.iter().position(|param| *param == Some(sym)))) {
+            Some(index) => results.extend(positional.get(index).cloned().unwrap_or_default()),
+            None => results.push(ptr),
+        }
+    }
+    // A parameter returned as it is, hidden by its annotation or default in the evaluations.
+    let skip = usize::from(skip_first);
+    for index in session.st()[function].returned_params.clone() {
+        if let Some(argument) = index.checked_sub(skip).and_then(|i| positional.get(i)) {
+            results.extend(argument.iter().cloned());
+        }
+    }
+    if results.iter().any(|result| generics::has_type_vars(session, result)) {
+        let inferred = generics::infer_decorator_bindings(session, function, positional, skip_first);
+        if !inferred.is_empty() {
+            results = generics::substitute_all(session, &results, &inferred);
+        }
+    }
+    results
+}
+
+/// The results of calling a value of callable type, its type variables bound from the arguments.
+pub fn call_callable(session: &mut SessionInfo, callee: &EvaluationSymbolPtr, positional: &[Vec<EvaluationSymbolPtr>]) -> Vec<EvaluationSymbolPtr> {
+    let Some(callable) = generics::signature(callee).cloned() else { return vec![] };
+    let mut bindings = vec![];
+    if let CallableParams::Positional(params) = &callable.params {
+        for (param_types, arg_types) in params.iter().zip(positional) {
+            for param in param_types {
+                for arg in arg_types {
+                    generics::bind_param_with_callables(session, param, arg, &mut bindings);
+                }
+            }
+        }
+    }
+    generics::substitute_all(session, &callable.returns, &bindings)
+}
+
+/// The results of the method `name` of the object `object` called without argument, with the
+/// type variables of its class (`__enter__`).
+pub fn member_results(session: &mut SessionInfo, object: &EvaluationSymbolPtr, name: &str) -> Vec<EvaluationSymbolPtr> {
+    let Some(class) = object.upgrade_weak(session.st()) else { return vec![] };
+    let (members, _) = SymbolTable::get_member_symbol(session, class, name, None, true, false, true, false, false);
+    let Some(&SymbolKey::Function(method)) = members.first() else { return vec![] };
+    // As for calls (`SyncOdoo::readable_without_bindings`): a method of a stub or a library
+    // says something only on an object with type arguments.
+    if generics::type_args(object).is_none() && !SyncOdoo::readable_without_bindings(session, method) {
+        return vec![];
+    }
+    method_results(session, object, class, method, &[])
+}
+
+/// The results of `method` called on `object` of class `class` with `positional`.
+fn method_results(session: &mut SessionInfo, object: &EvaluationSymbolPtr, class: SymbolKey, method: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>]) -> Vec<EvaluationSymbolPtr> {
+    let is_external = session.st().get_file(method.into()).is_some_and(|file| session.st().is_external(file.into()));
+    if is_external {
+        SyncOdoo::ensure_generic_func_evaluations(session, method);
+    } else {
+        SyncOdoo::ensure_func_evaluations(session, method);
+    }
+    let results = call_function(session, method, positional, true);
+    let receiver_args = generics::type_args(object).cloned();
+    match generics::owner_class(session, method.into()) {
+        Some(owner) if generics::may_bind(session, class, owner, receiver_args.is_some()) => {
+            let bindings = generics::bindings_for(session, class, receiver_args.as_ref(), owner);
+            generics::substitute_all(session, &results, &bindings)
+        },
+        _ => results,
+    }
+}
+
+/// The results of calling an object through its `__call__`, with the type variables of its class.
+pub fn call_instance(session: &mut SessionInfo, callee: &EvaluationSymbolPtr, positional: &[Vec<EvaluationSymbolPtr>]) -> Vec<EvaluationSymbolPtr> {
+    let Some(class) = callee.upgrade_weak(session.st()) else { return vec![] };
+    let (members, _) = SymbolTable::get_member_symbol(session, class, "__call__", None, true, false, true, false, false);
+    let Some(&SymbolKey::Function(call)) = members.first() else { return vec![] };
+    // As for the other methods of stubs (`SyncOdoo::readable_without_bindings`): on an object
+    // without type arguments, only a result bound from the arguments (`def __call__(self, f: T) -> T`).
+    if generics::type_args(callee).is_none() && !SyncOdoo::readable_without_bindings(session, call) {
+        SyncOdoo::ensure_generic_func_evaluations(session, call);
+        if !session.st()[call].evaluations.iter().any(|eval| generics::has_type_vars(session, eval.symbol.get_symbol_ptr())) {
+            return vec![];
+        }
+    }
+    method_results(session, callee, class, call, positional)
+}
+
+/// Whether `ptr` says something about a value: not unknown, `Any`, `None`, unbound, a type
+/// variable left unbound or a variable without evaluation.
+pub fn is_informative(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    let EvaluationSymbolPtr::WEAK(_) = ptr else { return false };
+    let Some(sym) = ptr.upgrade_weak(session.st()) else { return false };
+    if generics::type_var_of(session, ptr).is_some() {
+        return false;
+    }
+    match sym {
+        SymbolKey::Variable(_) => false,
+        SymbolKey::Class(_) => {
+            let name = session.st().name(sym);
+            !((name == "Any" || name == "_SpecialForm")
+                && ["typing", "typing_extensions"].iter().any(|module| session.sync_odoo.match_tree_from_any_entry(sym, (&[module], &[name.as_str()]))))
+        }
+        _ => true,
+    }
+}

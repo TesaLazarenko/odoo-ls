@@ -41,6 +41,8 @@ pub fn build_markdown_description(
         sym_type_tag: String,
         from_module: Option<ModuleKey>,
         inferred_types: Vec<InferredType>,
+        /// What the decorators of a function made of its name (see `core::decorators`).
+        decorated: Option<String>,
     }
 
     let mut blocks = vec![];
@@ -160,7 +162,7 @@ pub fn build_markdown_description(
             if let EvaluationSymbolPtr::UNBOUND(name) = eval_symbol {
                 aggregator.entry(SymbolGroupKey { name: name.clone(), type_: SymType::VARIABLE }).or_default().push(
                     SymbolInfo {
-                        sym_type_tag: S!("variable"), from_module: None, inferred_types: vec![InferredType{ eval_ptr: EvaluationSymbolPtr::UNBOUND(name.clone()), eval_info: TypeInfo::VALUE(S!("Unbound"))}]
+                        sym_type_tag: S!("variable"), from_module: None, inferred_types: vec![InferredType{ eval_ptr: EvaluationSymbolPtr::UNBOUND(name.clone()), eval_info: TypeInfo::VALUE(S!("Unbound"))}], decorated: None,
                     }
                 );
             }
@@ -181,8 +183,12 @@ pub fn build_markdown_description(
         let return_types: Vec<TypeInfo> = evaluation_ptrs.iter().map(|eval| get_inferred_types(session, eval, Some(context), symbol_type)).unique().collect();
         let inferred_types = evaluation_ptrs.into_iter().zip(return_types).map(|(eval_ptr, eval_info)| InferredType{eval_ptr, eval_info}).collect();
 
+        let decorated = match symbol {
+            SymbolKey::Function(f) => session.st()[f].decorated_value.as_deref().map(|values| crate::core::generics::display_values(session, values)),
+            _ => None,
+        };
         aggregator.entry(SymbolGroupKey { name: symbol_name.clone(), type_: symbol_type }).or_default().push(
-            SymbolInfo { sym_type_tag, from_module, inferred_types}
+            SymbolInfo { sym_type_tag, from_module, inferred_types, decorated }
         );
     }
     for (id, info_pieces) in aggregator.iter(){
@@ -192,6 +198,10 @@ pub fn build_markdown_description(
         let from_modules = info_pieces.iter().filter_map(|info| info.from_module.map(|mk| session.st()[mk].name.clone())).unique().collect::<Vec<_>>();
         // BLOCK 1: (type) **name** -> inferred_type
         block += build_block_1(session, id.type_, &id.name, sym_type_tag, &inferred_types).as_str();
+        // what the decorators made of the name
+        for decorated in info_pieces.iter().filter_map(|info| info.decorated.as_ref()).unique() {
+            block += &format!("  \ndecorated: `{decorated}`");
+        }
         // BLOCK 2: documentation
         if let Some(documentation_block) = get_documentation_block(session, &from_modules, &inferred_types){
             block = block + "  \n***  \n" + &documentation_block;
