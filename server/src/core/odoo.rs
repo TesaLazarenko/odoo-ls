@@ -1314,16 +1314,50 @@ impl SyncOdoo {
 
     /// Ensure that a function symbol's evaluations are as fully populated
     pub fn ensure_func_evaluations(session: &mut SessionInfo, function_key: FunctionKey) {
+        SyncOdoo::ensure_evaluations(session, function_key, false);
+    }
+
+    /// Like `ensure_func_evaluations`, also for a function of an external file (stubs): the
+    /// members of generic classes (`list.__getitem__`, `dict.get`...) are typed by their
+    /// annotations, which the file's build does not evaluate for methods.
+    pub fn ensure_generic_func_evaluations(session: &mut SessionInfo, function_key: FunctionKey) {
+        SyncOdoo::ensure_evaluations(session, function_key, true);
+    }
+
+    /// Builds `function_key` up to ARCH_EVAL when it has no evaluation; `external`: also in an
+    /// external file (stubs, libraries).
+    fn ensure_evaluations(session: &mut SessionInfo, function_key: FunctionKey, external: bool) {
         let Some(func_file) = session.st().get_file(function_key.into()) else {
             return;
         };
-        if session.st()[function_key].evaluations.is_empty() && !session.st().is_external(func_file.into()) {
+        if session.st()[function_key].evaluations.is_empty() && (external || !session.st().is_external(func_file.into())) {
             // Run Arch eval on file, if possible, then run everything on the fn
             // until arch_eval
             BuildScheduler::build_now(session, func_file, BuildSteps::ARCH_EVAL);
             BuildScheduler::build_now(session, function_key, BuildSteps::ARCH);
             BuildScheduler::build_now(session, function_key, BuildSteps::ARCH_EVAL);
         }
+    }
+
+    /// Makes the evaluations of `f` ready for a call, an item or an iteration, and says whether
+    /// they may be read. A method of an external file (stubs, libraries) is evaluated on demand
+    /// when the receiver binds type variables (`bound`); without bindings it says nothing, as
+    /// before generic types, even when another call evaluated it: the result does not depend on
+    /// the order of the analysis.
+    pub fn ensure_evaluations_for_use(session: &mut SessionInfo, f: FunctionKey, bound: bool) -> bool {
+        if bound {
+            SyncOdoo::ensure_generic_func_evaluations(session, f);
+            return true;
+        }
+        SyncOdoo::ensure_func_evaluations(session, f);
+        SyncOdoo::readable_without_bindings(session, f)
+    }
+
+    /// Whether the evaluations of `f` may be read when the receiver binds no type variable:
+    /// not for a method of an external file (see `ensure_evaluations_for_use`).
+    pub fn readable_without_bindings(session: &SessionInfo, f: FunctionKey) -> bool {
+        let external = session.st().get_file(f.into()).is_some_and(|file| session.st().is_external(file.into()));
+        !(external && session.st().get_in_parents(f.into(), &[crate::constants::SymType::CLASS], true).is_some())
     }
 
     pub fn is_request_cancelled(&self) -> bool {

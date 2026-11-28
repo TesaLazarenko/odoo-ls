@@ -1533,7 +1533,18 @@ impl SymbolTable {
 
     fn next_refs_variable(session: &mut SessionInfo, key: VariableKey, context: Option<&Context>, symbol_context: &Context) -> Vec<EvaluationSymbolPtr> {
         let evaluations = session.sync_odoo.symbol_table[key].evaluations.clone();
-        Self::next_refs_of_evaluations(session, evaluations, context, symbol_context)
+        let refs = Self::next_refs_of_evaluations(session, evaluations, context, symbol_context);
+        Self::substitute_member_type(session, refs, symbol_context)
+    }
+
+    /// A data member or a property of a generic class (`value: T`, `@property -> T`) found on a
+    /// parameterized object (`ContextKey::TypeBindings`): its type with the values of the type
+    /// variables.
+    fn substitute_member_type(session: &SessionInfo, refs: Vec<EvaluationSymbolPtr>, symbol_context: &Context) -> Vec<EvaluationSymbolPtr> {
+        match crate::core::generics::bindings(symbol_context) {
+            Some(bindings) => refs.iter().flat_map(|next| crate::core::generics::substitute(session, next, bindings)).collect(),
+            None => refs,
+        }
     }
 
     /* A property (including cached_property/lazy_property) exposes the type of its return value
@@ -1542,7 +1553,8 @@ impl SymbolTable {
     fn next_refs_property_function(session: &mut SessionInfo, key: FunctionKey, context: Option<&Context>, symbol_context: &Context) -> Vec<EvaluationSymbolPtr> {
         SyncOdoo::ensure_func_evaluations(session, key);
         let evaluations = session.sync_odoo.symbol_table[key].evaluations.clone();
-        Self::next_refs_of_evaluations(session, evaluations, context, symbol_context)
+        let refs = Self::next_refs_of_evaluations(session, evaluations, context, symbol_context);
+        Self::substitute_member_type(session, refs, symbol_context)
     }
 
     fn next_refs_of_evaluations(session: &mut SessionInfo, evaluations: Vec<Evaluation>, context: Option<&Context>, symbol_context: &Context) -> Vec<EvaluationSymbolPtr> {
