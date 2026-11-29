@@ -1,0 +1,28 @@
+from odoo import fields, models
+
+
+class EnvRefProbe(models.Model):
+    _name = "module_1.env_ref_probe"
+    _description = "Env Ref Probe"
+
+    name = fields.Char()
+
+    def probe(self):
+        record = self.env.ref("module_1.inherits_concrete_probe_record")
+        view = self.env.ref("module_1.inherits_concrete_probe_view")
+        model = self.env.ref("module_1.model_module_1_env_ref_probe")
+        company = self.env.ref("base.main_company")
+        menu = self.env.ref("base.menu_administration")
+        module = self.env.ref("base.module_base")
+        field = self.env.ref("base.field_res_partner__name")
+        selection = self.env.ref("base.selection__res_partner__type__contact")
+        group = self.env.ref("base.group_user", raise_if_not_found=False)
+        positional = self.env.ref("base.group_user", False)
+        csv_row = self.env.ref("module_1.env_ref_csv_row")
+        asset = self.env.ref("module_1.env_ref_asset")
+        deleted = self.env.ref("module_1.env_ref_deleted")
+        multi = self.env.ref("module_1.env_ref_multi")
+        unknown = self.env.ref("module_1.no_such_record")
+        record.use_target_value
+        self.env.ref("base.main_company").currency_id
+        return record, view, model, company, menu, module, field, selection, group, positional, csv_row, asset, deleted, multi, unknown

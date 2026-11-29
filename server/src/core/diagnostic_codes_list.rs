@@ -603,6 +603,11 @@ OLS05076, DiagnosticSetting::Warning, "Duplicate declaration of field '{0}'. Onl
 */
 OLS05077, DiagnosticSetting::Warning, "With t-inherit-mode:'extend', t-name is irrelevant and can be removed",
 /**
+* `env.ref()` names an XML ID of a module that is not the current module nor one of its manifest
+* dependencies: the record only exists when that module happens to be installed too.
+*/
+OLS05078, DiagnosticSetting::Error, "XML ID of module '{0}', which is not in the dependencies of module '{1}'",
+/**
 * Template not found
 */
 OLS06000, DiagnosticSetting::Error, "Template not found",

@@ -6,6 +6,7 @@ use crate::core::evaluation::HookName;
 use crate::core::model::ModelKey;
 use crate::utils::HashMap;
 use lsp_types::Diagnostic;
+use std::path::Path;
 use std::sync::LazyLock;
 use ruff_python_ast::Arguments;
 use ruff_python_ast::Expr;
@@ -25,6 +26,7 @@ use crate::core::symbols::symbol_keys::FunctionKey;
 use crate::core::symbols::symbol_keys::SourceFileKey;
 use crate::core::symbols::symbol_keys::SymbolKey;
 use crate::core::symbols::symbol_keys::Wk;
+use crate::core::symbols::symbol_keys::XmlId;
 use crate::core::symbols::storage::SymbolTable;
 use crate::oyarn;
 use crate::threads::SessionInfo;
@@ -1462,22 +1464,21 @@ impl PythonArchEvalHooks {
         if !parameters.args[0].is_string_literal_expr() {
             return None;
         }
-        if parameters.find_argument_value("raise_if_not_found", 1)
-            .and_then(Expr::as_boolean_literal_expr).is_some_and(|literal| !literal.value) {
-            return None; // No need to process if the second argument (raise_if_not_found) is false
-        }
+        // with raise_if_not_found=False a missing xml_id is expected: the type, but no diagnostic
+        let report = in_validation && !parameters.find_argument_value("raise_if_not_found", 1)
+            .and_then(Expr::as_boolean_literal_expr).is_some_and(|literal| !literal.value);
         let xml_id_expr = parameters.args[0].as_string_literal_expr().unwrap();
         let xml_id_str = xml_id_expr.value.to_str();
         let mut xml_id_split = xml_id_str.split('.');
         let module_name = xml_id_split.next().unwrap();
         let xml_id = xml_id_split.collect::<Vec<&str>>().join(".");
-        if in_validation && xml_id.contains(".") { // invalid xml_id format, should not contain any dots, i.e. module.xml_id
+        if report && xml_id.contains(".") { // invalid xml_id format, should not contain any dots, i.e. module.xml_id
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS05051, &[], xml_id_expr.range()));
         }
         let module = session.sync_odoo.modules.get(module_name);
         if module.is_none() {
             // a module of the addons paths that is not loaded: loaded, then this file validated again
-            if in_validation && !scope.and_then(|scope| session.st().get_file(scope))
+            if report && !scope.and_then(|scope| session.st().get_file(scope))
                 .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), file, BuildSteps::ARCH_EVAL)) {
                 if xml_id.is_empty() {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05002, &[], xml_id_expr.range()));
@@ -1489,25 +1490,85 @@ impl PythonArchEvalHooks {
         }
         let module_key = module.unwrap().upgrade(session.st())?;
         // ir.model.data entries the registry builds at install time, never declared in the sources
-        let is_generated = (module_name == "base" && xml_id.starts_with("module_"))
-            || xml_id.starts_with("selection__")
-            || xml_id.strip_prefix("field_").is_some_and(|field| field.contains("__"));
-        if in_validation && !xml_id.is_empty() && !xml_id.contains('.') && !is_generated {
-            let is_known = ModuleSymbol::get_xml_id(session.st(), module_key, &xml_id)
-                .is_some_and(|xml_ids| xml_ids.iter_valid(session.st()).next().is_some());
-            if !is_known && let Some(diagnostic) = create_diag(session, DiagnosticCode::OLS05001, &[], xml_id_expr.range()) {
-                diagnostics.push(diagnostic);
-            }
+        let generated_model = if module_name == "base" && xml_id.starts_with("module_") {
+            Some("ir.module.module")
+        } else if xml_id.starts_with("selection__") {
+            Some("ir.model.fields.selection")
+        } else if xml_id.strip_prefix("field_").is_some_and(|field| field.contains("__")) {
+            Some("ir.model.fields")
+        } else {
+            None
+        };
+        // `module.xml_id`: other forms have their own diagnostics (OLS05002, OLS05051)
+        let well_formed = !xml_id.is_empty() && !xml_id.contains('.');
+        let records = if well_formed {
+            ModuleSymbol::get_xml_id(session.st(), module_key, &xml_id)
+        } else {
+            None
+        };
+        let is_unknown = well_formed && generated_model.is_none()
+            && !records.as_ref().is_some_and(|xml_ids| xml_ids.iter_valid(session.st()).next().is_some());
+        if report && is_unknown && let Some(diagnostic) = create_diag(session, DiagnosticCode::OLS05001, &[], xml_id_expr.range()) {
+            diagnostics.push(diagnostic);
         }
         if let Some(scope) = scope && let Some(file) = session.st_mut().get_file(scope)
             && file != module_key.into() {
                 session.st_mut().add_dependency(file, module_key.into(), BuildSteps::VALIDATION, BuildSteps::ARCH);
             }
-        //TODO => csv xml_id
-        //TODO check module dependencies
+        let from_module = match context.get(ContextKey::Module) {
+            Some(ContextValue::MODULE(m)) => m.upgrade(session.st()),
+            _ => None,
+        };
+        // the module of the xml_id is installed with the current one: its own, or one of its dependencies
+        let in_deps = from_module.is_some_and(|from_module| from_module == module_key
+            || ModuleSymbol::is_in_deps(session.st(), from_module, &session.st()[module_key].dir_name));
+        // else the record may be missing, as for env['model']. Not reported for an unknown or
+        // malformed xml_id (their own diagnostic), nor in the tests of the module: they refer to
+        // optional modules behind a runtime check (`skipTest`, `try`, `ensure_installed`...)
+        if report && well_formed && !is_unknown && !in_deps && let Some(from_module) = from_module {
+            let in_tests = scope.and_then(|scope| session.st().get_file(scope)).is_some_and(|file|
+                Path::new(session.st().path(file)).strip_prefix(&session.st()[from_module].path)
+                    .is_ok_and(|relative| relative.starts_with("tests")));
+            if !in_tests {
+                let from_name = session.st()[from_module].dir_name.clone();
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05078, &[module_name, &from_name], xml_id_expr.range()));
+            }
+        }
+        // the type of a record outside the dependencies is not given: whether its module is loaded
+        // depends on `modules_scope`
+        if !in_deps {
+            return None;
+        }
+        // the record is an instance of the model the xml_id is declared for
+        let model_name = match generated_model {
+            Some(model_name) => oyarn!("{}", model_name),
+            None => {
+                let mut model_names = records.iter().flat_map(|xml_ids| xml_ids.iter_valid(session.st()))
+                    .filter_map(|xml_id| PythonArchEvalHooks::xml_id_model(session.st(), xml_id));
+                let model_name = model_names.next()?;
+                if model_names.any(|other| other != model_name) {
+                    return None; // not one model: unknown
+                }
+                model_name
+            },
+        };
         //TODO in xml ONLY, ref can omit the 'module.' before the xml_id
-        //TODO implement base.model_'nameofmodel' - to test
-        None//TODO implement returned value
+        match PythonArchEvalHooks::eval_env_model(session, &model_name, Some(context), scope) {
+            Some(EvaluationSymbolPtr::WEAK(weak)) if weak.weak.upgrade(session.st()).is_some() => Some(EvaluationSymbolPtr::WEAK(weak)),
+            _ => None,
+        }
+    }
+
+    /// The model of the records an xml_id names: `None` for a deletion.
+    fn xml_id_model(st: &SymbolTable, xml_id: XmlId) -> Option<OYarn> {
+        match xml_id {
+            XmlId::XmlRecord(record) => Some(st[record].model.0.clone()),
+            XmlId::PythonClass(_) => Some(oyarn!("ir.model")),
+            XmlId::XmlMenuItem(_) => Some(oyarn!("ir.ui.menu")),
+            XmlId::XmlTemplate(_) => Some(oyarn!("ir.ui.view")),
+            XmlId::XmlAsset(_) => Some(oyarn!("ir.asset")),
+            XmlId::XmlDelete(_) => None,
+        }
     }
 
     fn validation_env_ref(symbol_table: &mut SymbolTable, func_sym: FunctionKey) -> Vec<Diagnostic> {

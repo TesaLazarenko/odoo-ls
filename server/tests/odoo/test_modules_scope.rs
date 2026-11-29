@@ -255,7 +255,11 @@ fn added_workspace_folder_loads_its_closure(session: &mut SessionInfo, fx: &Fixt
 const IDENTITY_FILES: &[(&str, &str)] = &[
     ("lib/near/__manifest__.py", "{'name': 'near', 'depends': ['base']}\n"),
     ("lib/near/__init__.py", "from . import models\n"),
-    ("lib/near/models.py", "from odoo import fields, models\n\n\nclass NearOrder(models.Model):\n    _name = 'near.order'\n    _description = 'near.order'\n\n    name = fields.Char()\n"),
+    ("lib/near/models.py", concat!(
+        "from odoo import fields, models\n\n\nclass NearOrder(models.Model):\n    _name = 'near.order'\n    _description = 'near.order'\n\n    name = fields.Char()\n\n",
+        // a record of a module outside the closure of `near`: loaded with "all" only
+        "    def _far(self):\n        return self.env.ref('far.group_far', raise_if_not_found=False)\n",
+    )),
     ("lib/far/__manifest__.py", "{\n    'name': 'far',\n    'depends': ['base'],\n    'data': ['data.xml'],\n    'assets': {'web.assets_backend': ['far/static/src/**/*']},\n}\n"),
     ("lib/far/__init__.py", "from . import models\n"),
     ("lib/far/models.py", concat!(
@@ -327,6 +331,9 @@ const IDENTITY_FILES: &[(&str, &str)] = &[
         "        return a, b, c, d, e, f, g, h, i, j, k, l, imp_models\n",
         "\n",
         "    rdep_target = fields.Char()\n",                                  // 35
+        "\n",
+        "    def f_lib_ref(self):\n",                                        // 37
+        "        self.env['near.order'].browse(1)._far().write({'no_such_field_x': 1})\n", // 38
     )),
     ("ws/ws_mod/views.xml", concat!(
         "<odoo>\n",                                                           // 0
@@ -436,8 +443,9 @@ const IDENTITY_ROWS: &[Row] = &[
     Row { before: Some((19, 0)), ..row("@api.returns of a model of an unloaded module", "models/models.py", 16, Some("OLS03001")) },
     row("E: env[] of a model also inherited by the workspace", "models/models.py", 21, Some("OLS03001")),
     row("F: env[] of a model of an unloaded module", "models/models.py", 22, Some("OLS03001")),
-    row("H: env.ref() of an existing XML id of an unloaded module", "models/models.py", 23, None),
+    row("H: env.ref() of an existing XML id of an unloaded module", "models/models.py", 23, Some("OLS05078")),
     row("G: env.ref() of an unknown XML id of an unloaded module", "models/models.py", 24, Some("OLS05001")),
+    row("env.ref() in a dependency, of an XML id outside its closure: no type", "models/models.py", 38, None),
     row("I: member added by an auto_install module outside the closure", "models/models.py", 25, Some("OLS03028")),
     row("J: model declared with _name = _description = ...", "models/models.py", 26, Some("OLS03001")),
     row("K: model of a file that is not imported", "models/models.py", 27, Some("OLS03002")),

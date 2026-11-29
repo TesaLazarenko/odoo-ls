@@ -15,20 +15,33 @@
 
 ## P1
 
-### 1. `env.ref()` не повертає тип запису
+### 1. ✅ `env.ref()` повертає тип запису
 
-**Проблема.** Хук `ref()` (`eval_env_ref` у `server/src/core/python_arch_eval_hooks.rs`) перевіряє
-xml_id — OLS05001 (невідомий xml_id), OLS05002 (не вказано модуль), OLS05003 (невідомий модуль),
-OLS05051 (зайва крапка) — і повертає `None`. Через це після `self.env.ref('module.xml_id')` немає
-автодоповнення і перевірки полів. Крім того, не перевіряється, чи модуль xml_id є в залежностях
-поточного модуля (`TODO check module dependencies`, не перевірено).
+Зроблено в `eval_env_ref` (`server/src/core/python_arch_eval_hooks.rs`), тести
+`test_env_ref_resolves_record_model`, `test_ols05000_2_3_py_file` і рядки `env.ref()` у
+`test_modules_scope_identity`.
 
-**Як вирішити.** Повертати екземпляр моделі запису: для `<record>` — з `model=`, для запису з
-CSV — з назви файлу, для `model_<name>` (реєструється для кожного класу моделі) — `ir.model`.
-Додати перевірку залежностей так само, як для `env['model']`.
+- `self.env.ref('module.xml_id')` — екземпляр моделі, для якої оголошено xml_id: `model=` у
+  `<record>`, модель файлу CSV, `ir.ui.menu` для `<menuitem>`, `ir.ui.view` для `<template>`,
+  `ir.asset` для `<asset>`, `ir.model` для `model_<name>`. Ідентифікатори, які створює реєстр,
+  теж мають тип: `base.module_*` — `ir.module.module`, `field_*__*` — `ir.model.fields`,
+  `selection__*` — `ir.model.fields.selection`. Невідомий xml_id, `<delete>` і xml_id, оголошений
+  для кількох різних моделей, лишаються без типу, як раніше.
+- Тип дається лише для xml_id самого модуля чи його залежностей: модуль поза ними може бути не
+  завантажений (`modules_scope = "dependencies"`), і тип залежав би від режиму.
+- З `raise_if_not_found=False` тип той самий, а діагностик немає.
+- Новий OLS05078: xml_id модуля, якого немає в залежностях поточного (так само, як OLS03001 для
+  `env['model']`). Не дається для невідомого чи некоректного xml_id (там OLS05001, OLS05002,
+  OLS05051) і в `<модуль>/tests/`: тести звертаються до необов'язкових модулів під перевіркою під
+  час виконання (`skipTest`, `try … except ValueError`, `ensure_installed`), і на Odoo 18/19/20
+  усі 92 такі місця були захищені.
 
-**Готово, коли** `self.env.ref('base.main_company').` пропонує поля `res.company`, а xml_id з
-модуля поза залежностями дає діагностику.
+**Лишилось:**
+- [ ] У XML `ref` може не мати префікса `module.` (`TODO in xml ONLY` у `eval_env_ref`).
+- [ ] Залежності модуля (`ModuleSymbol::is_in_deps`) не враховують `auto_install`-модулі, які
+  встановлюються разом із ними (`project_purchase_stock` завжди отримує `purchase_stock`), тож
+  OLS03001 і OLS05078 можуть спрацювати на такому модулі. У тестах OLS05078 вимкнено; посилання
+  на модуль поза залежностями у власних тестах не позначається.
 
 ## P2 — середовище
 

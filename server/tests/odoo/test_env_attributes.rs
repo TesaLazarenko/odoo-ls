@@ -3,7 +3,7 @@ use crate::common;
 use lsp_types::CompletionResponse;
 use odoo_ls_server::core::file_mgr::FileInfoKey;
 use odoo_ls_server::core::odoo::SyncOdoo;
-use odoo_ls_server::core::symbols::symbol_keys::{SourceFileKey};
+use odoo_ls_server::core::symbols::symbol_keys::{SourceFileKey, SymbolKey};
 use odoo_ls_server::features::completion::CompletionFeature;
 use odoo_ls_server::threads::SessionInfo;
 use odoo_ls_server::utils::PathSanitizer;
@@ -118,4 +118,68 @@ pub fn test_env_user_through_variable_resolves(mut session: SessionInfo) {
         labels.iter().any(|l| l == "has_group"),
         "completion on `user.` should list res.users members such as has_group, got: {labels:?}"
     );
+}
+
+/// `self.env.ref("module.xml_id")` is an instance of the model the xml_id is declared for: the
+/// model of a `<record>` or CSV row, `ir.ui.view` for a template, `ir.ui.menu` for a menu item,
+/// `ir.model` for `model_<name>`, and the models of the ids the registry generates.
+pub fn test_env_ref_resolves_record_model(mut session: SessionInfo) {
+    let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let test_file = test_addons_path
+        .join("module_1")
+        .join("models")
+        .join("env_ref_probe.py")
+        .sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    let file_mgr = session.file_mgr();
+    let file_info = file_mgr.get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file))
+        .expect("Failed to get file symbol");
+    let (return_line, return_text) = content.lines().enumerate().find(|(_, l)| l.contains("return record"))
+        .expect("return line in the probe");
+    // the models of the classes a variable of the return line resolves to
+    let mut models_of = |variable: &str| {
+        let character = return_text.find(&format!(" {variable},"))
+            .or_else(|| return_text.rfind(&format!(" {variable}")))
+            .unwrap() as u32 + 1;
+        let symbols = get_resolved_symbols_at_position(&mut session, file_symbol, file_info, return_line as u32, character);
+        symbols.iter().filter_map(|s| match s {
+            SymbolKey::Class(class) => session.st()[*class]._model.as_ref().map(|model| model.name.to_string()),
+            _ => None,
+        }).collect::<std::collections::BTreeSet<_>>()
+    };
+    for (variable, model) in [
+        ("record", Some("module_1.inherits_concrete_probe")),
+        ("view", Some("ir.ui.view")),
+        ("model", Some("ir.model")),
+        ("company", Some("res.company")),
+        ("menu", Some("ir.ui.menu")),
+        ("module", Some("ir.module.module")),
+        ("field", Some("ir.model.fields")),
+        ("selection", Some("ir.model.fields.selection")),
+        ("group", Some("res.groups")),
+        ("positional", Some("res.groups")),
+        ("csv_row", Some("module_1.env_ref_probe")),
+        ("asset", Some("ir.asset")),
+        // a deletion is no record, an xml_id declared for two models has no single type
+        ("deleted", None),
+        ("multi", None),
+        ("unknown", None),
+    ] {
+        let expected = model.into_iter().map(String::from).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(models_of(variable), expected, "{variable}: the models of its type");
+    }
+    // members of the model are found through the result
+    let (line, text) = content.lines().enumerate().find(|(_, l)| l.contains("record.use_target_value")).unwrap();
+    let names = resolved_names(&mut session, file_symbol, file_info, line as u32, (text.find("use_target_value").unwrap() + 3) as u32);
+    assert!(names.iter().any(|n| n == "use_target_value"), "record.use_target_value: got {names:?}");
+    // and completed after the call: `self.env.ref("base.main_company").` lists the res.company fields
+    let (line, text) = content.lines().enumerate().find(|(_, l)| l.contains("main_company\").currency_id")).unwrap();
+    let character = (text.find("currency_id").unwrap()) as u32;
+    let labels: Vec<String> = match CompletionFeature::autocomplete(&mut session, file_symbol, file_info, None, line as u32, character) {
+        Some(CompletionResponse::Array(items)) => items.into_iter().map(|i| i.label).collect(),
+        Some(CompletionResponse::List(list)) => list.items.into_iter().map(|i| i.label).collect(),
+        None => vec![],
+    };
+    assert!(labels.iter().any(|l| l == "currency_id"), "completion after env.ref() should list the res.company fields, got: {labels:?}");
 }

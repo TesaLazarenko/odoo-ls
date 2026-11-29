@@ -10,9 +10,13 @@ pub fn test_ols05000_2_3_py_file(mut session: SessionInfo) {
     let bikes_py_path = test_addons_path.join("module_for_diagnostics").join("models").join("bike_parts_wheel.py");
     assert!(Path::new(&bikes_py_path).exists(), "Test file does not exist: {}", bikes_py_path.display());
     let bikes_py_path_str = bikes_py_path.sanitize();
-    let bikes_py_diagnostics = get_diagnostics_for_path(&mut session, &bikes_py_path_str);
-    let doc_diags = get_diagnostics_test_comments(&mut session, &bikes_py_path_str);
-    verify_diagnostics_against_doc(&bikes_py_diagnostics, &doc_diags); // OLS05002 & OLS05003 & OLS05051
+    // OLS05078 is not reported in the tests of a module
+    let tests_py_path_str = test_addons_path.join("module_for_diagnostics").join("tests").join("test_env_ref.py").sanitize();
+    let mut diagnostics = get_diagnostics_for_paths(&mut session, &[bikes_py_path_str.clone(), tests_py_path_str.clone()]);
+    for path in [&bikes_py_path_str, &tests_py_path_str] {
+        let doc_diags = get_diagnostics_test_comments(&mut session, path);
+        verify_diagnostics_against_doc(&diagnostics.remove(path).unwrap_or_default(), &doc_diags); // OLS05001/2/3, OLS05051, OLS05078
+    }
 }
 
 pub fn test_ols05000s_xml_file(mut session: SessionInfo) {
