@@ -95,15 +95,26 @@ impl ProgressReporterPercentage {
 struct Notifier {
     progress_token: i32,
     sender: Sender<Message>,
+    /// The client supports work-done progress (`window.workDoneProgress`). Without it no
+    /// progress is created or sent: `window/workDoneProgress/create` would wait for a response
+    /// that never comes and, in `--parse` mode, take the oldest message of the channel instead.
+    enabled: bool,
 }
 
 impl Notifier {
     fn start_reporting(session: &mut SessionInfo, initial_percentage: Option<u32>, title: &str) -> Self {
         session.sync_odoo.progress_token += 1;
+        let enabled = session.sync_odoo.capabilities.window.as_ref()
+            .and_then(|window| window.work_done_progress)
+            .unwrap_or(false);
         let notifier = Self {
             progress_token: session.sync_odoo.progress_token,
             sender: session.clone_sender(),
+            enabled,
         };
+        if !enabled {
+            return notifier;
+        }
         let _ = session.send_request::<WorkDoneProgressCreateParams, ()>(WorkDoneProgressCreate::METHOD, WorkDoneProgressCreateParams {
             token: ProgressToken::Number(notifier.progress_token)
         });
@@ -123,6 +134,9 @@ impl Notifier {
     }
 
     fn send(&self, progress: WorkDoneProgress) {
+        if !self.enabled {
+            return;
+        }
         let Ok(params) = serde_json::to_value(ProgressParams {
             token: ProgressToken::Number(self.progress_token),
             value: ProgressParamsValue::WorkDone(progress),
@@ -140,5 +154,29 @@ impl Notifier {
 impl Drop for Notifier {
     fn drop(&mut self) {
         self.send(WorkDoneProgress::End(WorkDoneProgressEnd { message: None }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::odoo::SyncOdoo;
+    use lsp_types::MessageType;
+
+    /// Without `window.workDoneProgress` (the `--parse` mode, a client that does not support
+    /// it) nothing is sent, and no message already in the channel is taken.
+    #[test]
+    fn no_progress_without_client_support() {
+        let mut sync_odoo = SyncOdoo::new();
+        let (s, r) = crossbeam_channel::unbounded();
+        let mut session = SessionInfo::new_from_custom_channel(s, r.clone(), None, &mut sync_odoo);
+        session.log_message(MessageType::INFO, "before".to_string());
+        {
+            let mut reporter = ProgressReporterPercentage::start(&mut session, "Indexing");
+            reporter.report_progress(50);
+        }
+        let messages: Vec<Message> = r.try_iter().collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(matches!(&messages[0], Message::Notification(n) if n.params["message"] == "before"));
     }
 }
