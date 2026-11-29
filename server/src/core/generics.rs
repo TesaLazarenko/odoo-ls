@@ -11,11 +11,15 @@
 //! - The special forms of `typing` (`Optional`, `Union`, `List`, `Type`...) are recognized
 //!   by name in `typing`/`typing_extensions`.
 
+use std::sync::Arc;
+
 use crate::constants::SymType;
-use crate::core::evaluation::{EvaluationSymbolPtr, EvaluationSymbolWeak};
+use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak};
 use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
+use crate::core::odoo::SyncOdoo;
+use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::{Argument, ArgumentType};
-use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey, Wk};
+use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey, VariableKey, Wk};
 use crate::threads::SessionInfo;
 use crate::utils::HashSet;
 
@@ -80,23 +84,31 @@ pub fn is_param_spec(session: &SessionInfo, sym: SymbolKey) -> bool {
     let SymbolKey::Variable(v) = resolve_imports(session, sym) else { return false };
     session.st()[v].evaluations.iter().any(|eval| {
         let ptr = eval.symbol.get_symbol_ptr();
-        ptr.has_weak()
-            && ptr.get_weak().instance == Some(true)
-            && ptr.upgrade_weak(session.st()).is_some_and(|class| {
-                matches!(class, SymbolKey::Class(_))
-                    && session.st().name(class) == "ParamSpec"
-                    && TYPING_MODULES
-                        .iter()
-                        .any(|module| session.sync_odoo.match_tree_from_any_entry(class, (&[module], &["ParamSpec"])))
-            })
+        if !(ptr.has_weak() && ptr.get_weak().instance == Some(true)) {
+            return false;
+        }
+        ptr.upgrade_weak(session.st()).is_some_and(|class| {
+            if !matches!(class, SymbolKey::Class(_)) {
+                return false;
+            }
+            if session.st().name(class) != "ParamSpec" {
+                return false;
+            }
+            TYPING_MODULES
+                .iter()
+                .any(|module| session.sync_odoo.match_tree_from_any_entry(class, (&[module], &["ParamSpec"])))
+        })
     })
 }
 
 /// `ptr`, an instance of a callable type, with this signature.
 fn with_signature(mut ptr: EvaluationSymbolPtr, signature: CallableSignature) -> EvaluationSymbolPtr {
-    if ptr.has_weak() {
-        ptr.get_mut_weak().context.insert(ContextKey::Signature, ContextValue::Signature(std::sync::Arc::new(signature)));
+    if !ptr.has_weak() {
+        return ptr;
     }
+    let context = &mut ptr.get_mut_weak().context;
+    let signature = Arc::new(signature);
+    context.insert(ContextKey::Signature, ContextValue::Signature(signature));
     ptr
 }
 
@@ -116,7 +128,7 @@ pub fn signature(ptr: &EvaluationSymbolPtr) -> Option<&CallableSignature> {
 pub fn callable_type(session: &SessionInfo, signature: CallableSignature, instance: Option<bool>) -> Option<EvaluationSymbolPtr> {
     let &function = session.sync_odoo.get_symbol("", (&["builtins"], &["function"]), u32::MAX).last()?;
     let mut ptr = weak(function, instance);
-    ptr.get_mut_weak().context.insert(ContextKey::Signature, ContextValue::Signature(std::sync::Arc::new(signature)));
+    ptr.get_mut_weak().context.insert(ContextKey::Signature, ContextValue::Signature(Arc::new(signature)));
     Some(ptr)
 }
 
@@ -181,15 +193,20 @@ pub fn is_type_var(session: &SessionInfo, sym: SymbolKey) -> bool {
     }
     var.evaluations.iter().any(|eval| {
         let ptr = eval.symbol.get_symbol_ptr();
-        ptr.has_weak()
-            && ptr.get_weak().instance == Some(true)
-            && ptr.upgrade_weak(session.st()).is_some_and(|class| {
-                matches!(class, SymbolKey::Class(_))
-                    && session.st().name(class) == "TypeVar"
-                    && TYPING_MODULES
-                        .iter()
-                        .any(|module| session.sync_odoo.match_tree_from_any_entry(class, (&[module], &["TypeVar"])))
-            })
+        if !(ptr.has_weak() && ptr.get_weak().instance == Some(true)) {
+            return false;
+        }
+        ptr.upgrade_weak(session.st()).is_some_and(|class| {
+            if !matches!(class, SymbolKey::Class(_)) {
+                return false;
+            }
+            if session.st().name(class) != "TypeVar" {
+                return false;
+            }
+            TYPING_MODULES
+                .iter()
+                .any(|module| session.sync_odoo.match_tree_from_any_entry(class, (&[module], &["TypeVar"])))
+        })
     })
 }
 
@@ -340,10 +357,14 @@ pub fn substitute(session: &SessionInfo, ptr: &EvaluationSymbolPtr, bindings: &B
     // `Callable[P, R]`: its parameters and result; a `ParamSpec` bound to a function gives its parameters.
     if let Some(callable) = signature(ptr) {
         let params = match &callable.params {
-            CallableParams::Positional(params) => CallableParams::Positional(params.iter().map(|alts| substitute_all(session, alts, bindings)).collect()),
-            CallableParams::ParamSpec(var) => match bindings.iter().find(|(v, _)| v == var).and_then(|(_, values)| values.first()) {
-                Some(function) if matches!(function.upgrade_weak(session.st()), Some(SymbolKey::Function(_))) => CallableParams::Of(function.get_weak().weak),
-                _ => callable.params.clone(),
+            CallableParams::Positional(params) => {
+                CallableParams::Positional(params.iter().map(|alts| substitute_all(session, alts, bindings)).collect())
+            },
+            CallableParams::ParamSpec(var) => {
+                match bindings.iter().find(|(v, _)| v == var).and_then(|(_, values)| values.first()) {
+                    Some(function) if matches!(function.upgrade_weak(session.st()), Some(SymbolKey::Function(_))) => CallableParams::Of(function.get_weak().weak),
+                    _ => callable.params.clone(),
+                }
             },
             other => other.clone(),
         };
@@ -553,14 +574,14 @@ fn structural_bindings(session: &mut SessionInfo, class: SymbolKey, args: Option
         .filter(|name| !matches!(name.as_str(), "__init__" | "__new__" | "__slots__" | "__class_getitem__" | "__subclasshook__"))
         .collect();
     for method in methods.iter() {
-        if crate::core::symbols::storage::SymbolTable::get_member_symbol(session, class, method, None, true, false, false, false, false).0.is_empty() {
+        if SymbolTable::get_member_symbol(session, class, method, None, true, false, false, false, false).0.is_empty() {
             return out;
         }
     }
     for name in STRUCTURAL_MEMBERS {
-        let (protocol_members, _) = crate::core::symbols::storage::SymbolTable::get_member_symbol(session, protocol, name, None, true, false, false, false, false);
+        let (protocol_members, _) = SymbolTable::get_member_symbol(session, protocol, name, None, true, false, false, false, false);
         let Some(&SymbolKey::Function(protocol_member)) = protocol_members.first() else { continue };
-        crate::core::odoo::SyncOdoo::ensure_generic_func_evaluations(session, protocol_member);
+        SyncOdoo::ensure_generic_func_evaluations(session, protocol_member);
         let returned: Vec<Wk<SymbolKey>> = session.st()[protocol_member].evaluations.iter()
             .filter_map(|eval| type_var_of(session, eval.symbol.get_symbol_ptr()))
             .filter(|var| params.contains(var))
@@ -568,12 +589,12 @@ fn structural_bindings(session: &mut SessionInfo, class: SymbolKey, args: Option
         if returned.is_empty() {
             continue;
         }
-        let (class_members, _) = crate::core::symbols::storage::SymbolTable::get_member_symbol(session, class, name, None, true, false, false, false, false);
+        let (class_members, _) = SymbolTable::get_member_symbol(session, class, name, None, true, false, false, false, false);
         let Some(&SymbolKey::Function(class_member)) = class_members.first() else { continue };
         let member_bindings = owner_class(session, class_member.into())
             .map(|owner| bindings_for(session, class, args, owner))
             .unwrap_or_default();
-        crate::core::odoo::SyncOdoo::ensure_generic_func_evaluations(session, class_member);
+        SyncOdoo::ensure_generic_func_evaluations(session, class_member);
         let values: Vec<EvaluationSymbolPtr> = session.st()[class_member].evaluations.clone().iter()
             .flat_map(|eval| substitute(session, eval.symbol.get_symbol_ptr(), &member_bindings))
             .filter(|value| type_var_of(session, value).is_none())
@@ -703,20 +724,33 @@ fn bind_callable(session: &mut SessionInfo, callable: &CallableSignature, arg: &
 /// The values of the type variables of `f` bound from the types of the arguments of a call:
 /// `positional` by position (`skip_first`: the first parameter is bound, `self` or `cls`) and
 /// `keywords` by name.
-pub fn infer_call_bindings(session: &mut SessionInfo, f: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], keywords: &[(String, Vec<EvaluationSymbolPtr>)], skip_first: bool) -> Bindings {
-    infer_call_bindings_impl(session, f, positional, keywords, skip_first, false)
+pub fn infer_call_bindings(
+    session: &mut SessionInfo,
+    func: FunctionKey,
+    positional: &[Vec<EvaluationSymbolPtr>],
+    keywords: &[(String, Vec<EvaluationSymbolPtr>)],
+    skip_first: bool,
+) -> Bindings {
+    infer_call_bindings_impl(session, func, positional, keywords, skip_first, false)
 }
 
 /// `infer_call_bindings` for a decorator, also through its parameters of callable type.
-pub fn infer_decorator_bindings(session: &mut SessionInfo, f: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], skip_first: bool) -> Bindings {
-    infer_call_bindings_impl(session, f, positional, &[], skip_first, true)
+pub fn infer_decorator_bindings(session: &mut SessionInfo, func: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], skip_first: bool) -> Bindings {
+    infer_call_bindings_impl(session, func, positional, &[], skip_first, true)
 }
 
-fn infer_call_bindings_impl(session: &mut SessionInfo, f: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>], keywords: &[(String, Vec<EvaluationSymbolPtr>)], skip_first: bool, callables: bool) -> Bindings {
+fn infer_call_bindings_impl(
+    session: &mut SessionInfo,
+    func: FunctionKey,
+    positional: &[Vec<EvaluationSymbolPtr>],
+    keywords: &[(String, Vec<EvaluationSymbolPtr>)],
+    skip_first: bool,
+    callables: bool,
+) -> Bindings {
     let mut out = vec![];
-    let func = &session.st()[f];
+    let func = &session.st()[func];
     let skip = usize::from(skip_first);
-    type Param = (Option<crate::core::symbols::symbol_keys::VariableKey>, Option<Box<ruff_python_ast::Expr>>);
+    type Param = (Option<VariableKey>, Option<Box<ruff_python_ast::Expr>>);
     let as_param = |arg: &Argument| -> Param { (arg.symbol.upgrade(session.st()), arg.annotation.clone()) };
     let positional_params: Vec<Param> = func.args.iter()
         .skip(skip)
@@ -735,7 +769,7 @@ fn infer_call_bindings_impl(session: &mut SessionInfo, f: FunctionKey, positiona
         // A stub evaluated before the modules it imports from (`builtins` and `collections.abc`)
         // may have left an annotation unevaluated: evaluate it now, once.
         if session.st()[variable].evaluations.is_empty() && let Some(annotation) = annotation {
-            let (evals, _) = crate::core::evaluation::Evaluation::eval_from_ast(session, &annotation, scope, &position, true, &mut vec![vec![], vec![]]);
+            let (evals, _) = Evaluation::eval_from_ast(session, &annotation, scope, &position, true, &mut vec![vec![], vec![]]);
             session.st_mut()[variable].evaluations = evals;
         }
         session.st()[variable].evaluations.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect()
@@ -782,6 +816,11 @@ fn display_alternatives(session: &SessionInfo, alternatives: &[EvaluationSymbolP
     names.join(" | ")
 }
 
+/// `int, str | None`: lists of possible values (type arguments, parameters), separated by commas.
+fn display_list(session: &SessionInfo, lists: &[Vec<EvaluationSymbolPtr>], depth: u32) -> String {
+    lists.iter().map(|alternatives| display_alternatives(session, alternatives, depth)).collect::<Vec<_>>().join(", ")
+}
+
 fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> String {
     match ptr {
         EvaluationSymbolPtr::NONE => "None".to_string(),
@@ -793,7 +832,7 @@ fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> 
             let name = session.st().name(sym).to_string();
             let name = if name == "ellipsis" { "...".to_string() } else { name };
             match type_args(ptr) {
-                Some(args) if depth < 4 => format!("{name}[{}]", args.iter().map(|a| display_alternatives(session, a, depth + 1)).collect::<Vec<_>>().join(", ")),
+                Some(args) if depth < 4 => format!("{name}[{}]", display_list(session, args, depth + 1)),
                 _ => name,
             }
         }
@@ -804,7 +843,7 @@ fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> 
 /// `Callable[[A, B], R]`, `Callable[..., R]`.
 fn display_signature(session: &SessionInfo, callable: &CallableSignature, depth: u32) -> String {
     let params = match &callable.params {
-        CallableParams::Positional(params) => format!("[{}]", params.iter().map(|p| display_alternatives(session, p, depth + 1)).collect::<Vec<_>>().join(", ")),
+        CallableParams::Positional(params) => format!("[{}]", display_list(session, params, depth + 1)),
         CallableParams::Of(function) => match function.upgrade(session.st()) {
             Some(function) => format!("<parameters of {}>", session.st().name(function)),
             None => "...".to_string(),
