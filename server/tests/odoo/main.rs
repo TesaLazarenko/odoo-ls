@@ -8,11 +8,13 @@ mod test_xml_id_completion;
 mod self_propagation_tests;
 mod test_arch_eval_hooks;
 mod test_ast_cache;
+mod test_code_actions;
 mod test_completion;
 mod test_controller;
 mod test_env_attributes;
 mod test_env_subscript;
 mod test_get_symbol;
+mod test_hierarchy;
 mod test_hooks;
 mod test_language;
 mod test_ls;
@@ -40,7 +42,7 @@ use crate::{
         test_ext_symbols_completion, test_call_argument_completion, test_order_completion_with_escape, test_order_completion_by_word, test_order_kwarg_completion, test_order_completion_annotated, test_order_completion_outside_model, test_object_members_completion,
     },
     test_controller::{test_request_env_definition, test_request_env_subscript, test_request_type_hover},
-    test_env_attributes::{test_env_attributes_resolve, test_env_ref_resolves_record_model, test_field_through_class_is_descriptor, test_mapped_gives_the_comodel, test_env_user_through_variable_resolves},
+    test_env_attributes::{test_env_attributes_resolve, test_env_ref_resolves_record_model, test_field_through_class_is_descriptor, test_mapped_gives_the_comodel, test_manifest_document_links, test_rename_field_and_model, test_env_user_through_variable_resolves},
     test_env_subscript::test_env_subscript_after_getitem_invalidation,
     test_get_symbol::{
         test_csv_quoted_commas, test_csv_ranges_quoted_crlf, test_csv_ranges_quoted_lf, test_csv_ranges_unquoted_crlf,
@@ -79,6 +81,14 @@ fn test_arch_eval_hooks() {
         &test_env_ref_resolves_record_model,
         &test_field_through_class_is_descriptor,
         &test_mapped_gives_the_comodel,
+        &test_manifest_document_links,
+        &test_rename_field_and_model,
+        &test_code_actions::test_code_action_typo,
+        &test_code_actions::test_code_action_add_dependency,
+        &test_hierarchy::test_implementation_and_type_hierarchy,
+        &test_hierarchy::test_call_hierarchy,
+        &test_hierarchy::test_inlay_hints,
+        &test_hierarchy::test_code_lens,
         &|mut s| test_request_type_hover(&mut s),
         &|mut s| test_request_env_definition(&mut s),
         &|mut s| test_request_env_subscript(&mut s),

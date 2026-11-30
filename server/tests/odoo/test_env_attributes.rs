@@ -224,3 +224,54 @@ pub fn test_mapped_gives_the_comodel(mut session: SessionInfo) {
     assert_eq!(of("names"), ["list"]);
     assert_eq!(of("currencies"), ["res.currency"]);
 }
+
+/// The files a manifest names open from it (document links), inside the quotes.
+pub fn test_manifest_document_links(mut session: SessionInfo) {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("__manifest__.py").sanitize();
+    let _ = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&manifest));
+    let links = odoo_ls_server::features::document_link::DocumentLinkFeature::get(&mut session, lsp_types::DocumentLinkParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: odoo_ls_server::core::file_mgr::FileMgr::pathname2uri(&manifest) },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }).expect("links");
+    let targets: Vec<String> = links.iter().filter_map(|l| l.target.as_ref().map(|t| t.to_string())).collect();
+    assert!(targets.iter().any(|t| t.ends_with("records/env_ref_probe.xml")), "links: {targets:?}");
+    let content = std::fs::read_to_string(&manifest).unwrap();
+    let link = links.iter().find(|l| l.target.as_ref().is_some_and(|t| t.to_string().ends_with("records/env_ref_probe.xml"))).unwrap();
+    let line = content.lines().nth(link.range.start.line as usize).unwrap();
+    assert_eq!(&line[link.range.start.character as usize..link.range.end.character as usize], "records/env_ref_probe.xml");
+}
+
+/// Renaming a field edits its declaration and its uses in Python (attributes, domains) and XML;
+/// renaming a model edits the strings that name it.
+pub fn test_rename_field_and_model(mut session: SessionInfo) {
+    use odoo_ls_server::features::rename::RenameFeature;
+    let test_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("env_ref_probe.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    let _ = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file));
+    let uri = odoo_ls_server::core::file_mgr::FileMgr::pathname2uri(&test_file);
+    let at = |needle: &str, delta: usize| {
+        let line = content.lines().position(|l| l.contains(needle)).unwrap();
+        lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
+            position: lsp_types::Position { line: line as u32, character: (content.lines().nth(line).unwrap().find(needle).unwrap() + delta) as u32 },
+        }
+    };
+    let rename = |session: &mut SessionInfo, position, new_name: &str| {
+        let edit = RenameFeature::rename(session, lsp_types::RenameParams { text_document_position: position, new_name: new_name.to_string(), work_done_progress_params: Default::default() })
+            .expect("an edit");
+        let mut edits: Vec<(String, u32)> = edit.changes.unwrap().into_iter()
+            .flat_map(|(uri, edits)| edits.into_iter().map(move |e| (uri.to_string().rsplit('/').next().unwrap().to_string(), e.range.start.line)))
+            .collect();
+        edits.sort();
+        edits
+    };
+    let field_edits = rename(&mut session, at("probe_amount = fields", 2), "probe_total");
+    let files: Vec<&str> = field_edits.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(files.iter().filter(|f| **f == "env_ref_probe.py").count(), 3, "declaration, domain, attribute: {field_edits:?}");
+    assert!(files.contains(&"env_ref_probe.xml"), "the XML field: {field_edits:?}");
+    let model_edits = rename(&mut session, at("_name = \"module_1.env_ref_probe\"", 10), "module_1.renamed_probe");
+    assert!(model_edits.iter().filter(|(f, _)| f == "env_ref_probe.py").count() >= 2, "_name and env[...]: {model_edits:?}");
+}

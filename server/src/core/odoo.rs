@@ -203,6 +203,11 @@ pub struct SyncOdoo {
     pub need_rebuild: bool, //if true, the next process_rebuilds will drop everything and rebuild everything
     pub import_cache: Option<ImportCache>,
     pub capabilities: lsp_types::ClientCapabilities,
+    /// The client pulls the diagnostics of the files it has open (`textDocument/diagnostic`) and
+    /// can be told to pull them again (`workspace/diagnostic/refresh`): they are not pushed.
+    pub pull_diagnostics: bool,
+    /// Diagnostics of an open file changed in pull mode: refresh asked at the end of the rebuild.
+    pub diagnostics_refresh_pending: bool,
     pub encoding: PositionEncoding,
     pub opened_files: Vec<String>,
     pub symbol_table: SymbolTable,
@@ -274,6 +279,8 @@ impl Clone for SyncOdoo {
             need_rebuild: self.need_rebuild,
             import_cache: self.import_cache.clone(),
             capabilities: self.capabilities.clone(),
+            pull_diagnostics: self.pull_diagnostics,
+            diagnostics_refresh_pending: false,
             encoding: self.encoding,
             opened_files: self.opened_files.clone(),
             symbol_table: self.symbol_table.clone(),
@@ -340,6 +347,8 @@ impl SyncOdoo {
             need_rebuild: false,
             import_cache: None,
             capabilities: lsp_types::ClientCapabilities::default(),
+            pull_diagnostics: false,
+            diagnostics_refresh_pending: false,
             encoding: PositionEncoding::Utf16,
             opened_files: vec![],
             symbol_table: SymbolTable::new(),
@@ -1692,10 +1701,22 @@ impl SyncOdoo {
             .is_some_and(|c| c.as_os_str().to_str().is_some_and(|s| s == "__manifest__.py"))
     }
 
-    pub fn load_capabilities(&mut self, capabilities: &lsp_types::ClientCapabilities) {
+    /// `raw`: the capabilities as the client sent them, for what `lsp_types` reads under another
+    /// name than the protocol (`workspace.diagnostics`, which it reads as `workspace.diagnostic`).
+    pub fn load_capabilities(&mut self, capabilities: &lsp_types::ClientCapabilities, raw: &serde_json::Value) {
         info!("Client capabilities: {:?}", capabilities);
         self.capabilities = capabilities.clone();
+        self.pull_diagnostics = Self::pulls_diagnostics(capabilities, raw);
         self.calculate_encoding();
+    }
+
+    /// The client pulls the diagnostics (`textDocument.diagnostic`) and can be asked to pull them
+    /// again (`workspace.diagnostics.refreshSupport`, LSP 3.17; also read as `workspace.diagnostic`).
+    pub fn pulls_diagnostics(capabilities: &lsp_types::ClientCapabilities, raw: &serde_json::Value) -> bool {
+        let refresh = ["/workspace/diagnostics/refreshSupport", "/workspace/diagnostic/refreshSupport"]
+            .iter()
+            .any(|pointer| raw.pointer(pointer).and_then(serde_json::Value::as_bool) == Some(true));
+        capabilities.text_document.as_ref().is_some_and(|t| t.diagnostic.is_some()) && refresh
     }
 
     fn calculate_encoding(&mut self) {
@@ -2188,6 +2209,7 @@ impl Odoo {
                 register_options: None,
             });
         }
+        registrations.extend(crate::features::lsp_requests::formatting_registrations(capabilities));
         if registrations.is_empty() {
             info!("Client does not support dynamic registration, relying on static capabilities");
             return;
@@ -2273,7 +2295,18 @@ impl Odoo {
         Ok(None)
     }
 
+    /// The semantic tokens of the whole file, remembered with an id for a later delta request
+    /// (`features::semantic_tokens_delta`).
     pub fn handle_semantic_tokens(session: &mut SessionInfo, params: SemanticTokensParams) -> Result<Option<SemanticTokensResult>, ResponseError> {
+        let uri = params.text_document.uri.clone();
+        Ok(match Self::semantic_tokens(session, params)? {
+            Some(SemanticTokensResult::Tokens(tokens)) => Some(SemanticTokensResult::Tokens(
+                crate::features::semantic_tokens_delta::SemanticTokensDeltaFeature::remember(&uri, tokens))),
+            other => other,
+        })
+    }
+
+    pub fn semantic_tokens(session: &mut SessionInfo, params: SemanticTokensParams) -> Result<Option<SemanticTokensResult>, ResponseError> {
         if session.sync_odoo.state_init == InitState::NOT_READY {
             return Ok(None);
         }
@@ -2661,6 +2694,13 @@ impl Odoo {
                         }]), params.text_document.version);
                         if valid {
                             session.sync_odoo.opened_files.push(sanitized_path.to_string());
+                            // pull diagnostics: the client pulls those of the file from now on,
+                            // the ones pushed while it was closed would show twice
+                            if session.sync_odoo.pull_diagnostics {
+                                session.send_notification(<lsp_types::notification::PublishDiagnostics as lsp_types::notification::Notification>::METHOD, lsp_types::PublishDiagnosticsParams {
+                                    uri: FileMgr::pathname2uri(&sanitized_path), diagnostics: vec![], version: None,
+                                });
+                            }
                             if session.sync_odoo.state_init == InitState::NOT_READY {
                                 return
                             }
@@ -2777,6 +2817,7 @@ impl Odoo {
             }
         };
         session.log_message(MessageType::INFO, format!("File closed: {path}"));
+        crate::features::semantic_tokens_delta::SemanticTokensDeltaFeature::forget(&params.text_document.uri);
         session.sync_odoo.opened_files.retain(|x| x != &path);
         if (path.ends_with(".js") || path.ends_with(".ts"))
             && let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
@@ -2795,6 +2836,10 @@ impl Odoo {
             FileMgr::delete_file_path(session, &path);
         } else if session.sync_odoo.has_only_external_symbols(Path::new(&path)) {
             FileMgr::delete_file_path(session, &path);
+        } else if session.sync_odoo.pull_diagnostics
+            && let Some(file_info) = session.file_mgr().get_file_info(&path) {
+            // the client no longer pulls the diagnostics of the file: they are pushed again
+            FileInfo::push_diagnostics_again(session, file_info);
         }
     }
 

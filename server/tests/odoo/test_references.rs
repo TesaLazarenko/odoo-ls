@@ -37,6 +37,11 @@ pub fn test_references(mut session: SessionInfo) {
     let mut references = get_references(&mut session, &test_file, Position::new(9, 8));
     assert_in_result(&mut references, "module_1/models/base_test_models.py", 9, 4);
     assert_in_result(&mut references, "module_1/models/base_test_models.py", 39, 18);
+    // in strings: `related=`, `@api.depends`, domains
+    assert_in_result(&mut references, "module_1/models/base_test_models.py", 10, 57);
+    assert_in_result(&mut references, "module_1/models/base_test_models.py", 29, 18);
+    assert_in_result(&mut references, "module_1/models/base_test_models.py", 33, 23);
+    assert_in_result(&mut references, "module_1/models/diagnostics.py", 80, 35);
     assert!(references.is_empty(), "Some references were not expected: {}",
         references.iter().map(|r| format!("{}:{}:{}", r.uri.as_str(), r.range.start.line + 1, r.range.start.character + 1)).collect::<Vec<String>>().join(", ")
     );

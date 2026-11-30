@@ -6,6 +6,7 @@ class EnvRefProbe(models.Model):
     _description = "Env Ref Probe"
 
     name = fields.Char()
+    probe_amount = fields.Integer()
 
     def probe(self):
         record = self.env.ref("module_1.inherits_concrete_probe_record")
@@ -37,3 +38,7 @@ class EnvRefProbe(models.Model):
         names = self.env["res.partner"].mapped("name")
         currencies = self.env["res.partner"].mapped("company_id.currency_id")
         return companies, names, currencies
+
+    def amount_probe(self):
+        self.search([("probe_amount", ">", 1)])
+        return self.env["module_1.env_ref_probe"].probe_amount

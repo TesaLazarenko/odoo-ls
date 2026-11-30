@@ -2559,12 +2559,13 @@ impl Evaluation {
                 let field_symbols =
                     deep_field_walker.get_model_fields(session, base_symbol, field_name);
                 if field_symbols.is_empty() {
+                    let fields: Vec<String> = SymbolTable::all_fields(base_symbol, session, from_module).into_keys().map(|f| f.to_string()).collect();
                     diagnostics.extend(create_diag(
                         session,
                         DiagnosticCode::OLS03011,
                         &[field_name, &session.st().repr(base_symbol)],
                         s.range()
-                    ));
+                    ).map(|d| d.with_suggestions(field_name, fields)));
                     break;
                 }
                 let mut access_field_valid = *field_name == "id";

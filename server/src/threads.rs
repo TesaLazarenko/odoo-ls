@@ -520,6 +520,13 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                             BuildScheduler::process_rebuilds(&mut session, true);
                             to_value::<SemanticTokensResult>(Odoo::handle_semantic_tokens(&mut session, serde_json::from_value(r.params).unwrap()))
                         },
+                        method if crate::features::lsp_requests::METHODS.contains(&method) => {
+                            let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
+                            if crate::features::lsp_requests::needs_rebuild(method) {
+                                BuildScheduler::process_rebuilds(&mut session, true);
+                            }
+                            crate::features::lsp_requests::dispatch(&mut session, method, r.params).unwrap_or((None, None))
+                        },
                         _ => {error!("Request not handled by main thread: {}", r.method); (None, Some(ResponseError{
                             code: 1,
                             message: S!("Request not handled by the server"),

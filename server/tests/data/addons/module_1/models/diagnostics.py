@@ -77,6 +77,7 @@ class ModelWithDiagnostics(models.Model):
         self.search(["!"]) # OLS03010
         self.search(["!", ("int_field", "=", 0), ("int_field", "=", 0)])
         self.search([("wrong_field", "=", 0)]) # OLS03011
+        self.search([("int_fild", "=", 0)]) # OLS03011
         self.search([("test_models.partner_id", "=", 0)])
         self.search([("test_models.wrong_field", "=", 0)]) # OLS03011
 

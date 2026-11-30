@@ -113,21 +113,45 @@
 ## P2 — можливості LSP, яких сервер не оголошує
 
 Сервер (`server/src/server.rs`, `ServerCapabilities`) зараз оголошує hover, declaration,
-definition, completion, references, document/workspace symbols і semantic tokens (лише full).
+definition, completion, references, document/workspace symbols і semantic tokens; можливості нижче додано.
 
-- [ ] **Rename** — перейменування поля, методу чи моделі разом із посиланнями в Python, XML і CSV.
-  Можна побудувати на основі наявного `references`.
-- [ ] **Code actions** — швидкі виправлення для діагностик: додати модуль у `depends`,
-  виправити опечатку в назві поля чи моделі.
-- [ ] **Signature help** — аргументи методів ORM і полів під час виклику.
-- [ ] **Go to implementation** — усі перевизначення методу через `_inherit`.
-  Пов'язане: type hierarchy для моделей, call hierarchy.
-- [ ] **Inlay hints** — тип записів для `env['...']` і результатів методів ORM.
-- [ ] **Code lens** — «N перевизначень» над методом моделі.
-- [ ] **Document highlight**, **folding ranges**, **document links** (шляхи в `__manifest__.py`).
-- [ ] **Semantic tokens range/delta** — зараз токени завжди рахуються для всього файлу.
-- [ ] **Pull diagnostics** (`textDocument/diagnostic`) — зараз діагностики лише надсилає сервер.
-- [ ] **Форматування** — найнижчий пріоритет, для Python це вже роблять ruff і black.
+- [x] **Rename** (з `prepareRename`) — символ робочого простору (функція, клас, змінна, поле, метод, назва моделі)
+  разом із посиланнями в Python, XML і CSV; змінюється лише саме ім'я (і всередині рядків та шляхів
+  `'partner_id.name'`); символи Python, бібліотек і самого Odoo не перейменовуються (`features/rename.rs`, тести
+  `test_rename`, `test_rename_field_and_model`). Для цього **Find References** тепер знаходить поле чи метод у
+  рядках (`related=`, `@api.depends`, домени, `mapped('x')`), розв'язуючи їх так само, як перехід до визначення.
+- [x] **Code actions** — швидкі виправлення: модуль поза залежностями (OLS03001, OLS03003, OLS03028, OLS05078,
+  OLS06001) — додати його в `depends` маніфесту; неіснуюча назва (OLS03002 модель, OLS03011/OLS03014 поле,
+  OLS05001 xml_id) — найближчі наявні назви, які діагностика несе в `data` (`features/code_action.rs`, тести
+  `test_code_action_typo`, `test_code_action_add_dependency`).
+- [x] **Signature help** — параметри функції, методу (без `self`) чи конструктора класу під курсором, активний — за
+  позицією чи ключовим словом (`features/signature_help.rs`, тест `test_signature_help`).
+- [x] **Go to implementation** — визначення методу чи поля в усіх класах моделі (перевизначення через `_inherit`) і в
+  підкласах Python; для класу — класи, що його розширюють. **Type hierarchy** (бази Python і моделі `_inherit`/
+  `_inherits`; нащадки — підкласи й класи, що успадковують модель) і **call hierarchy** (виклики функції — за її
+  посиланнями, згруповані за функцією, з якої викликають; виклики в її тілі) — `features/hierarchy.rs`, тести
+  `test_implementation_and_type_hierarchy`, `test_call_hierarchy`.
+- [x] **Inlay hints** — тип змінної після імені, коли значення його не показує (`env['...']`, результати методів ORM,
+  `mapped('field')`, змінна циклу `for`): модель записів або клас (`features/inlay_hints.rs`, тест `test_inlay_hints`).
+- [x] **Code lens** — над методом моделі «N other definitions in the model», якщо його визначають інші класи моделі;
+  показує їх (`editor.action.showReferences`) — `features/code_lens.rs`, тест `test_code_lens`.
+- [x] **Document highlight** (входження символу у файлі, без пошуку в інших), **folding ranges** (блоки Python,
+  імпорти, коментарі, багаторядкові вирази, елементи XML), **document links** (файли `data`/`demo`/`assets` у
+  `__manifest__.py`); тести `test_document_highlight`, `test_folding_ranges`, `test_manifest_document_links`.
+  Дорогою виправлено: виклик `f()` рахувався посиланням на локальну змінну, яку `f` повертає.
+- [x] **Semantic tokens range/delta** — токени діапазону (ті, що починаються в ньому, закодовані від початку файлу) і
+  дельта від останніх надісланих токенів документа: одне редагування між спільними початком і кінцем, з невідомим
+  id — усі токени (`features/semantic_tokens_delta.rs`, тест `test_semantic_tokens_range_and_delta`).
+- [x] **Pull diagnostics** (`textDocument/diagnostic`) — для клієнта, що їх підтримує разом із
+  `workspace/diagnostic/refresh`: діагностики відкритих файлів клієнт запитує (з `resultId`, незмінні — звітом
+  `unchanged`), після перебудови сервер просить запитати знову; закритих — надсилає як раніше, під час відкриття
+  прибирає надіслані, після закриття надсилає знову, тож нічого не двоїться й не губиться
+  (`features/pull_diagnostics.rs`, тест `test_pull_diagnostics`). Інші клієнти отримують діагностики як раніше.
+- [x] **Форматування** (`formatting`, `rangeFormatting`) файлів Python — форматером проєкту: `ruff format`, інакше
+  `black` (з `PATH`, потім модулем налаштованого інтерпретатора, якщо він на цій машині, а не в контейнері), з їхньою
+  конфігурацією за шляхом файлу; одне редагування на змінених рядках; помилку форматера сервер пише в лог. Клієнт із
+  динамічною реєстрацією отримує її лише для Python, тож інші файли лишаються своїм форматерам
+  (`features/formatting.rs`, тест `test_formatting`).
 
 **Готово, коли** можливість оголошено в `ServerCapabilities` і покрито тестом у `server/tests`.
 

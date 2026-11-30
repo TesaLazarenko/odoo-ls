@@ -16,6 +16,7 @@ mod regression_tests {
     pub mod test_workspace_symbol_duplicates;
 }
 mod test_runner;
+mod test_lsp_stdio;
 
 use crate::common::{build_once_run_isolated, setup_server};
 use crate::regression_tests::{

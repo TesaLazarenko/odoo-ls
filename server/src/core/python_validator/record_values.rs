@@ -41,7 +41,8 @@ pub(crate) fn validate_record_values_arg(
                 && let Some(diagnostic) =
                     create_diag(session, DiagnosticCode::OLS03014, &[], field_name.range())
             {
-                diagnostics.push(diagnostic);
+                let fields: Vec<String> = SymbolTable::all_fields(model.into(), session, from_module).into_keys().map(|f| f.to_string()).collect();
+                diagnostics.push(diagnostic.with_suggestions(field_name.value.to_str(), fields));
             }
         }
     }

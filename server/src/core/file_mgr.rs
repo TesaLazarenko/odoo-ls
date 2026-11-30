@@ -872,11 +872,33 @@ impl FileInfo {
         if !session.file_mgr()[key].need_push {
             return;
         }
+        // pull diagnostics: the client asks for those of the files it has open (see
+        // `features::pull_diagnostics`), told to ask again once the rebuild is over
+        if session.sync_odoo.pull_diagnostics && session.file_mgr()[key].opened {
+            session.file_mgr_mut()[key].need_push = false;
+            session.sync_odoo.diagnostics_refresh_pending = true;
+            return;
+        }
+        let Some((uri, diagnostics, version)) = Self::lsp_diagnostics(session, key) else { return };
+        session.send_notification(PublishDiagnostics::METHOD, PublishDiagnosticsParams { uri, diagnostics, version });
+        session.file_mgr_mut()[key].need_push = false;
+    }
+
+    /// Pushes the diagnostics of the file again, even if they did not change (a file the client
+    /// closed, whose diagnostics it pulled until then).
+    pub fn push_diagnostics_again(session: &mut SessionInfo, key: FileInfoKey) {
+        session.file_mgr_mut()[key].need_push = true;
+        Self::publish_diagnostics(session, key);
+    }
+
+    /// The diagnostics of the file as the client gets them (noqa and filters applied), with its
+    /// URI and version: `None` if its text cannot be read to place them.
+    pub fn lsp_diagnostics(session: &SessionInfo, key: FileInfoKey) -> Option<(Uri, Vec<lsp_types::Diagnostic>, Option<i32>)> {
         // Diagnostics keep offsets; converting them to positions needs the text,
         // which may have been evicted from the AST/text cache.
         let has_diagnostics = !session.file_mgr()[key].diagnostics.values().all(|d| d.is_empty());
         if has_diagnostics && !session.file_mgr()[key].ensure_text_document() {
-            return;
+            return None;
         }
         let file = &session.file_mgr()[key];
         let mut all_diagnostics = Vec::new();
@@ -952,12 +974,7 @@ impl FileInfo {
             }
             all_diagnostics.push(lsp_diag);
         }
-        session.send_notification(PublishDiagnostics::METHOD, PublishDiagnosticsParams {
-            uri,
-            diagnostics: all_diagnostics,
-            version: file.version,
-        });
-        session.file_mgr_mut()[key].need_push = false;
+        Some((uri, all_diagnostics, file.version))
     }
 
     fn offset_to_position_with_text_document(text_document: &TextDocument, offset: u32, encoding: PositionEncoding) -> Position {

@@ -4,6 +4,7 @@ mod common;
 mod test_instance_attributes;
 mod test_ast_cache;
 mod test_isinstance_narrowing;
+mod test_lsp_features;
 mod test_basics;
 mod test_buildsteps;
 mod test_call_candidates;
@@ -80,6 +81,13 @@ fn test_features() {
         &test_document_symbols::test_document_symbols_walrus_and_patterns,
         &test_static_conditions::test_platform_and_version_branches,
         &test_call_candidates::test_call_results_follow_the_fitting_candidates,
+        &test_lsp_features::test_signature_help,
+        &test_lsp_features::test_document_highlight,
+        &test_lsp_features::test_folding_ranges,
+        &test_lsp_features::test_rename,
+        &test_lsp_features::test_pull_diagnostics,
+        &test_lsp_features::test_semantic_tokens_range_and_delta,
+        &test_lsp_features::test_formatting,
     ]);
 }
 

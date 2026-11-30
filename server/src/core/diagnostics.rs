@@ -18,6 +18,8 @@ pub struct Diag {
     message: String,
     related_info: Vec<RelatedInfo>,
     tags: Vec<DiagnosticTag>,
+    /// For the code actions: `{"name": wrong, "suggestions": [...]}` of a name that does not exist.
+    data: Option<serde_json::Value>,
 }
 
 /// Equivalent to lsp_types::DiagnosticRelatedInformation, but:
@@ -32,11 +34,11 @@ pub struct RelatedInfo {
 impl Diag {
     /// A diagnostic from an outside tool (oxc, tsserver), with no OLS code listed in DiagnosticCode enum.
     pub fn external(code: String, message: String, range: TextRange, severity: DiagnosticSeverity) -> Self {
-        Self { code, message, severity, range, related_info: Vec::new(), tags: Vec::new() }
+        Self { code, message, severity, range, related_info: Vec::new(), tags: Vec::new(), data: None }
     }
     
     pub fn into_lsp(self, uri: &Uri, to_lsp_range: impl Fn(TextRange) -> Range) -> Diagnostic {
-        let Self { range, severity, code, message, related_info, tags } = self;
+        let Self { range, severity, code, message, related_info, tags, data } = self;
         Diagnostic {
             range: to_lsp_range(range),
             severity: Some(severity),
@@ -54,8 +56,17 @@ impl Diag {
             },
             tags: if tags.is_empty() { None } else { Some(tags) },
             code_description: None,
-            data: None,
+            data,
         }
+    }
+
+    /// The names closest to `name` among `candidates`, for the code actions (see `closest_names`).
+    pub fn with_suggestions(mut self, name: &str, candidates: impl IntoIterator<Item = String>) -> Self {
+        let suggestions = closest_names(name, candidates);
+        if !suggestions.is_empty() {
+            self.data = Some(serde_json::json!({"name": name, "suggestions": suggestions}));
+        }
+        self
     }
 
     pub fn code(&self) -> &str {
@@ -191,6 +202,30 @@ pub fn format_message(code: DiagnosticCode, params:&[&str]) -> String {
 
 /// Create a diagnostic, using the session's config for overrides
 /// returns None if the diagnostic is disabled by the session's noqa config or user config
+/// The candidates at most a third of the length away from `name` (one edit at least), the
+/// closest first, three at most.
+pub fn closest_names(name: &str, candidates: impl IntoIterator<Item = String>) -> Vec<String> {
+    fn levenshtein(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut previous: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut current = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                current.push((previous[j] + usize::from(ca != *cb)).min(previous[j + 1] + 1).min(current[j] + 1));
+            }
+            previous = current;
+        }
+        previous[b.len()]
+    }
+    let mut close: Vec<(usize, String)> = candidates.into_iter()
+        .map(|candidate| (levenshtein(name, &candidate), candidate))
+        .filter(|(distance, candidate)| *distance > 0 && *distance <= (name.chars().count().max(candidate.chars().count()) / 3).max(1))
+        .collect();
+    close.sort();
+    close.dedup_by(|a, b| a.1 == b.1);
+    close.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
 pub fn create_diag(
     session: &SessionInfo,
     code: DiagnosticCode,
@@ -211,5 +246,6 @@ pub fn create_diag(
         code: code_string,
         related_info: Vec::new(),
         tags: Vec::new(),
+        data: None,
     })
 }

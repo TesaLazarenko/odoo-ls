@@ -11,4 +11,7 @@
     <record id="env_ref_multi" model="res.company">
         <field name="name">Company</field>
     </record>
+    <record id="env_ref_amount" model="module_1.env_ref_probe">
+        <field name="probe_amount">3</field>
+    </record>
 </odoo>

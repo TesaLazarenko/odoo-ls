@@ -296,7 +296,12 @@ impl BuildScheduler {
     /// Build the queued symbols. The invalidations requested by a build are applied before the next one, and
     /// queue again the symbols to rebuild (see `SymbolTable::invalidate`).
     pub fn process_rebuilds(session: &mut SessionInfo, no_validation: bool) -> bool {
-        Self::defer_invalidations(session, |session| Self::process_rebuilds_impl(session, no_validation))
+        let done = Self::defer_invalidations(session, |session| Self::process_rebuilds_impl(session, no_validation));
+        // pull diagnostics: the diagnostics of an open file changed, the client pulls them again
+        if std::mem::take(&mut session.sync_odoo.diagnostics_refresh_pending) {
+            let _ = session.send_request::<(), ()>(<lsp_types::request::WorkspaceDiagnosticRefresh as lsp_types::request::Request>::METHOD, ());
+        }
+        done
     }
 
     fn process_rebuilds_impl(session: &mut SessionInfo, no_validation: bool) -> bool {

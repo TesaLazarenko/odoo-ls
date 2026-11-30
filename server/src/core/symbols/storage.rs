@@ -115,6 +115,11 @@ impl SymbolTable {
     pub fn iter_xml_templates(&self) -> impl Iterator<Item = (XmlTemplateKey, &XmlTemplateSymbol)> {
         self.xml_templates.iter()
     }
+
+    /// Every class: the reverse lookups of the hierarchies (`features/hierarchy.rs`).
+    pub fn iter_all_classes(&self) -> impl Iterator<Item = ClassKey> + '_ {
+        self.classes.keys()
+    }
 }
 
 /*

@@ -70,9 +70,9 @@ impl ReferenceFeature {
     pub fn get_references_in_file(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         if matches!(session.file_mgr()[file_info].file_info_ast.ast, Ast::JsAst(_)) {
-            let uri = session.file_mgr()[file_info].uri.clone();
+            let path = session.file_mgr()[file_info].uri.clone();
             return ReferenceFeature::get_reference_js(session, file_info, line, character)
-                .map(|locations| locations.into_iter().filter(|l| l.uri.as_str() == uri).collect());
+                .map(|locations| locations.into_iter().filter(|l| crate::core::file_mgr::FileMgr::uri2pathname(l.uri.as_str()) == path).collect());
         }
         let member_cache = MemberCache::start(session);
         let def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character);
@@ -107,10 +107,36 @@ impl ReferenceFeature {
                 _ => {},
             }
         }
+        // the declarations in the file
+        for definition in def_sources.iter().flatten() {
+            if let GotoSourceType::SymbolKey(source) = definition.source
+                && matches!(source.typ(), SymType::CLASS | SymType::FUNCTION | SymType::VARIABLE)
+                && session.st().get_file(source) == Some(file_symbol) {
+                    let range = match source {
+                        SymbolKey::Class(class) => session.st()[class].range,
+                        SymbolKey::Function(function) => session.st()[function].range,
+                        _ => session.st().range(source),
+                    };
+                    let text = session.file_mgr()[file_info].text_document().map(|td| td.contents().to_string()).unwrap_or_default();
+                    // the name itself: `def name`, `class Name`, the target of the assignment
+                    let name = session.st().name(source).to_string();
+                    let start = text.get(range.start().to_usize()..range.end().to_usize())
+                        .and_then(|declaration| declaration.find(name.as_str()))
+                        .map(|index| range.start().to_usize() + index);
+                    if let Some(start) = start {
+                        let name_range = ruff_text_size::TextRange::at(ruff_text_size::TextSize::new(start as u32), ruff_text_size::TextSize::new(name.len() as u32));
+                        locations.push(Location {
+                            uri: crate::core::file_mgr::FileMgr::pathname2uri(&session.file_mgr()[file_info].uri),
+                            range: session.file_mgr()[file_info].text_range_to_range(name_range, session.sync_odoo.encoding),
+                        });
+                    }
+                }
+        }
         MemberCache::end(session, member_cache);
-        let uri = session.file_mgr()[file_info].uri.clone();
+        let path = session.file_mgr()[file_info].uri.clone();
         let mut seen = HashSet::default();
-        locations.retain(|l| l.uri.as_str() == uri && seen.insert((l.range.start.line, l.range.start.character, l.range.end.line, l.range.end.character)));
+        locations.retain(|l| crate::core::file_mgr::FileMgr::uri2pathname(l.uri.as_str()) == path
+            && seen.insert((l.range.start.line, l.range.start.character, l.range.end.line, l.range.end.character)));
         Some(locations)
     }
 
@@ -135,7 +161,7 @@ impl ReferenceFeature {
     }
 
     /// What the position refers to (the definitions to search the references of).
-    fn definition_sources(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<crate::features::goto_utils::GotoSource>> {
+    pub(crate) fn definition_sources(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<crate::features::goto_utils::GotoSource>> {
         Some(match session.file_mgr()[file_info].file_info_ast.ast.kind() {
             AstKind::Pending | AstKind::JsAst => return None,
             AstKind::PythonAst => GotoUtils::get_symbols(session, GotoRequest::Definition, file_symbol, file_info, line, character),
@@ -528,12 +554,69 @@ impl ReferenceFeature {
         visitor.browse_file(session, file_symbol, py_ast.get_stmts());
         session.sync_odoo.evaluation_search = None;
         let mut locations = std::mem::take(&mut session.sync_odoo.evaluation_locations);
+        locations.extend(ReferenceFeature::references_in_strings(session, file_symbol, file_info, py_ast.get_stmts(), reference_target));
         // Innermost expressions are analyzed first, so stable-sort by position
         // and keep the first hit at each (uri, position) - that's the most
         // specific token. Replaces a per-push O(N) scan with one O(N log N).
         locations.sort_by(|a, b| (a.uri.as_str(), a.range.start.line, a.range.start.character)
             .cmp(&(b.uri.as_str(), b.range.start.line, b.range.start.character)));
         locations.dedup_by(|a, b| a.uri == b.uri && a.range.start == b.range.start);
+        locations
+    }
+
+    /// A field or a method named in a string (`[('partner_id.name', ...)]`, `@api.depends('x')`,
+    /// `related='a.b'`, `mapped('x')`): each occurrence of the name in a string literal is
+    /// resolved as go-to-definition resolves it there.
+    fn references_in_strings(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, stmts: &[Stmt], reference_target: &ReferenceTarget) -> Vec<Location> {
+        use ruff_python_ast::visitor::{self, Visitor};
+        let ReferenceTarget::Symbols(targets) = reference_target else { return vec![] };
+        // members of a class: fields and methods
+        let names: HashSet<String> = targets.iter()
+            .filter(|&&target| matches!(target.typ(), SymType::VARIABLE | SymType::FUNCTION)
+                && session.st().parent(target).is_some_and(|parent| parent.typ() == SymType::CLASS))
+            .map(|&target| session.st().name(target).to_string())
+            .collect();
+        if names.is_empty() {
+            return vec![];
+        }
+        struct Strings(Vec<TextRange>);
+        impl<'a> Visitor<'a> for Strings {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::StringLiteral(s) = expr {
+                    self.0.push(s.range());
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut strings = Strings(vec![]);
+        for stmt in stmts {
+            strings.visit_stmt(stmt);
+        }
+        let Some(text) = session.file_mgr()[file_info].text_document().map(|td| td.contents().to_string()) else { return vec![] };
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        let mut locations = vec![];
+        for range in strings.0 {
+            let Some(literal) = text.get(range.start().to_usize()..range.end().to_usize()) else { continue };
+            for name in names.iter() {
+                for (index, _) in literal.match_indices(name.as_str()) {
+                    let before = literal[..index].chars().next_back();
+                    let after = literal[index + name.len()..].chars().next();
+                    if before.is_some_and(is_name) || after.is_some_and(is_name) {
+                        continue;
+                    }
+                    let start = range.start().to_u32() + index as u32;
+                    let position = session.file_mgr()[file_info].offset_to_position(start + 1, session.sync_odoo.encoding);
+                    let sources = GotoUtils::get_symbols(session, GotoRequest::Definition, file_symbol, file_info, position.line, position.character);
+                    if sources.iter().any(|source| matches!(source.source, GotoSourceType::SymbolKey(symbol) if targets.contains(&symbol))) {
+                        let name_range = TextRange::at(TextSize::new(start), TextSize::new(name.len() as u32));
+                        locations.push(Location {
+                            uri: FileMgr::pathname2uri(&session.file_mgr()[file_info].uri),
+                            range: session.file_mgr()[file_info].text_range_to_range(name_range, session.sync_odoo.encoding),
+                        });
+                    }
+                }
+            }
+        }
         locations
     }
 

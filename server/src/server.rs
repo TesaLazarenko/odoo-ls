@@ -134,10 +134,11 @@ impl Server {
         let (id, params) = self.connection.as_ref().unwrap().initialize_start()?;
         info!("Starting connection initialization");
 
+        let raw_capabilities = params.get("capabilities").cloned().unwrap_or_default();
         let initialize_params: InitializeParams = serde_json::from_value(params)?;
         {
             let mut sync_odoo = self.sync_odoo.lock().unwrap();
-            sync_odoo.load_capabilities(&initialize_params.capabilities);
+            sync_odoo.load_capabilities(&initialize_params.capabilities, &raw_capabilities);
         }
         if let Some(initialize_params) = initialize_params.process_id {
             self.client_process_id = initialize_params;
@@ -154,7 +155,7 @@ impl Server {
             let file_mgr = &mut sync_odoo.file_mgr;
             file_mgr.add_workspace_folder(S!("_root"), root_uri.clone());
         }
-        let initialize_data = InitializeResult {
+        let mut initialize_data = InitializeResult {
             server_info: Some(ServerInfo {
                 name: "Odoo Language Server".to_string(),
                 version: Some(EXTENSION_VERSION.to_string())
@@ -266,7 +267,13 @@ impl Server {
             }
         };
 
-        self.connection.as_ref().unwrap().initialize_finish(id, serde_json::to_value(initialize_data).unwrap())?;
+        {
+            let sync_odoo = self.sync_odoo.lock().unwrap();
+            crate::features::lsp_requests::capabilities(&mut initialize_data.capabilities, &sync_odoo.capabilities, sync_odoo.pull_diagnostics);
+        }
+        let mut initialize_value = serde_json::to_value(initialize_data).unwrap();
+        crate::features::lsp_requests::extend_capabilities_json(&mut initialize_value);
+        self.connection.as_ref().unwrap().initialize_finish(id, initialize_value)?;
         let _ = self.connection.as_ref().unwrap().sender.send(Message::Notification(lsp_server::Notification {
             method: OdooNotification::SetPid.as_str().to_string(),
             params: json!({
@@ -430,6 +437,13 @@ impl Server {
                     HoverRequest::METHOD | GotoDefinition::METHOD | GotoDeclaration::METHOD | References::METHOD | DocumentSymbolRequest::METHOD |
                     WorkspaceSymbolRequest::METHOD | WorkspaceSymbolResolve::METHOD | Completion::METHOD | ResolveCompletionItem::METHOD |
                     SemanticTokensFullRequest::METHOD => {
+                        self.interrupt_rebuild_boolean.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if DEBUG_THREADS {
+                            info!("Sending request to main thread : {} - {}", r.method, r.id);
+                        }
+                        self.generic_sender_to_main.send(ThreadMessage::LSPMessage(Message::Request(r))).unwrap();
+                    },
+                    method if crate::features::lsp_requests::METHODS.contains(&method) => {
                         self.interrupt_rebuild_boolean.store(true, std::sync::atomic::Ordering::SeqCst);
                         if DEBUG_THREADS {
                             info!("Sending request to main thread : {} - {}", r.method, r.id);

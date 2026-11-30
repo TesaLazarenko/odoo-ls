@@ -1084,7 +1084,8 @@ impl PythonArchEvalHooks {
             // Model Unknown, unless declared by a module that is not loaded: loaded, then validated again
             if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file_symbol, BuildSteps::ARCH_EVAL) {
                 let range = context.get(ContextKey::Range).unwrap().as_text_range();
-                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range));
+                let models: Vec<String> = session.model_mgr().iter_models().map(|(name, _)| name.to_string()).collect();
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range).map(|d| d.with_suggestions(s, models)));
             }
             let f = file_symbol.unwrap_file_key();
             session.st_mut()[f].not_found_models.insert(Sy!(s.clone()), BuildSteps::VALIDATION);
@@ -1448,7 +1449,8 @@ impl PythonArchEvalHooks {
             let field_name = expr.value.to_str();
             let (syms, _) = SymbolTable::get_member_symbol(session, class_sym, field_name, from_module, false, true, false, true, false);
             if syms.is_empty() {
-                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[field_name, &model_name], expr.range()));
+                let fields: Vec<String> = SymbolTable::all_fields(class_sym, session, from_module).into_keys().map(|f| f.to_string()).collect();
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[field_name, &model_name], expr.range()).map(|d| d.with_suggestions(field_name, fields)));
             }
         }
         diagnostics
@@ -1525,7 +1527,8 @@ impl PythonArchEvalHooks {
         };
         let is_unknown = well_formed && !SyncOdoo::xml_id_is_known(session, module_key, &xml_id);
         if report && is_unknown && let Some(diagnostic) = create_diag(session, DiagnosticCode::OLS05001, &[], xml_id_expr.range()) {
-            diagnostics.push(diagnostic);
+            let ids: Vec<String> = session.st()[module_key].xml_ids.keys().map(|id| id.to_string()).collect();
+            diagnostics.push(diagnostic.with_suggestions(&xml_id, ids));
         }
         if let Some(scope) = scope && let Some(file) = session.st_mut().get_file(scope)
             && file != module_key.into() {
