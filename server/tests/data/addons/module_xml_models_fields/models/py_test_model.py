@@ -14,3 +14,15 @@ class DemoModel(models.Model):
         self.env["x_delegating_model"].create({"own_field": "x", "parent_only_field": "x", "parent_id": False})
         self.env["x_delegating_model"].write({"x_unknown_field": "x"}) # OLS03014
 
+
+    def magic_fields(self):
+        # A model defined in XML has the magic fields the registry gives every model
+        self.env["x_test_model_m2o"].search([("create_uid", "=", 1), ("write_date", "<", False), ("id", "=", 1), ("display_name", "=", "x")])
+        self.env["x_test_model_m2o"].search([("create_uid.login", "=", "admin"), ("write_uid.no_such_field", "=", 1)]) # OLS03011
+        self.env["x_test_model_m2o"].search([("no_magic_field", "=", 1)]) # OLS03011
+        return self.env["x_test_model_m2o"].create_uid
+
+    def twice_declared_comodel(self):
+        # the comodel is declared by two classes: the path goes through it all the same
+        self.env["x_test_model_m2o"].search([("x_twice_id.twice_name", "=", 1), ("x_twice_id.twice_other", "=", 1)])
+        self.env["x_test_model_m2o"].search([("x_twice_id.no_such_field", "=", 1)]) # OLS03011

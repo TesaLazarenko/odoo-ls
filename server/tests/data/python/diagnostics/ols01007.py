@@ -140,3 +140,49 @@ q(1, 2, x=3, y=4)
 q(1, 2) # OLS01010
 q(1, 2, 3) # OLS01007
 q(a=1, b=2, x=3)
+
+# Starred arguments: a literal gives its elements, anything else an unknown number of them
+def r(a, b, *, x=0):
+    pass
+
+pair = (1, 2)
+r(*pair)
+r(*pair, x=1)
+r(1, *pair)
+r(*(1, 2))
+r(*[1])  # OLS01007
+r(*(1, 2, 3))  # OLS01007
+r(*pair, 1, 2, 3)  # OLS01007
+r(*pair, y=1)  # OLS01008
+
+def s(a, *, x):
+    pass
+
+s(*pair)  # OLS01010
+r(*[s(1)])  # OLS01007, OLS01010
+r(*pair, *s(1))  # OLS01010
+
+
+# The narrowing of a body covers its first statement
+class Signer:
+    def sign(self, data, algorithm):
+        return b""
+
+
+def narrowed_first_statement(k):
+    if isinstance(k, Signer):
+        k.sign(b"", 1, 2) #OLS01007
+
+
+# A value of callable type: its parameters are positional only
+from typing import Callable
+
+
+def takes_callables(cb: Callable[[int, str], bool], any_cb: Callable[..., bool], rest: list):
+    cb(1, "a")
+    cb(1) #OLS01007
+    cb(1, "a", 2) #OLS01007
+    cb(1, s="a") #OLS01007, OLS01008
+    cb(*rest)
+    cb(*(1, "a"))
+    any_cb(1, 2, x=3)

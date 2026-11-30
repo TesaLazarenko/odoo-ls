@@ -42,13 +42,24 @@ Hover shows the type arguments: `dict[str, Item]`, `tuple[int, Item]`.
 
 ## Limits
 
-- A union of several types (`A | B`, `Union[A, B]`) stays unknown, as before: without the
-  narrowing that `isinstance`/`match` give at run time, every call would be checked against
-  each of them (on Odoo 20 this gave false OLS01009 on `cryptography` key types and OLS03014
-  on `mapped() -> list | BaseModel`). Only `X | None` and `Optional[X]` are modeled.
-- Not modeled: TypeVarTuple, bounds and constraints of type variables, variance, `Literal`.
-  `Callable[...]` and `ParamSpec`: see `decorators.md` (the arguments of a callable value are
-  not checked; `P.args`/`P.kwargs` and `Concatenate` are not modeled).
+- A union of several types (`A | B`, `Union[A, B]`, several overloads with different results)
+  is each of its types, marked as an alternative (`generics::union_of`): hover shows `A | B`, and
+  a call on such a value is reported only when its arguments fit none of the types, as without
+  the narrowing that `isinstance`/`match` give at run time the value may be of any. A union with
+  `Any` (`X | Any`, typeshed's `X | MaybeNone`) is open: a call on it is not reported.
+- `Literal[...]` is the type of its values (`Literal["a", 1]` is `str | int`).
+- A type variable with a bound or constraints (`TypeVar("T", bound=B)`, `TypeVar("T", A, B)`,
+  `def f[T: B]`, also a forward reference `bound="B"`): a value of type `T` in the body is what
+  the bound says (`follow_ref`). Without bound, unknown as before.
+- A value of callable type `Callable[[A, B], R]` named by a parameter or a variable is called
+  with exactly as many positional arguments and no keyword (OLS01007, OLS01008); `Callable[...,
+  R]` and `Callable[P, R]` take anything. An attribute declared `Callable[...]` is not checked:
+  subclasses often give it a function with defaults (the tests of `odoo.tools.mimetypes`). Type variables are bound through parameters of callable type for every call
+  (`map(f, xs)` is `map[R]`, `defaultdict(lambda: Item())`).
+- A TypeVarTuple (`Ts = TypeVarTuple("Ts")`, `def f[*Ts]`) given by `*args: *Ts` or
+  `*args: Unpack[Ts]` is the types of the other positional arguments, in order, and `tuple[*Ts]`
+  is a tuple of them (`pack(1, "a")` is `tuple[int, str]`).
+- Not modeled: variance, `P.args`/`P.kwargs` and `Concatenate` (see `decorators.md`).
 - Structural protocols: a member counts only when it returns the type variable itself
   (`SupportsNext.__next__ -> T`), and only for a class that has every method of the
   protocol. `Iterable.__iter__ -> Iterator[T]` does not bind, so a class with `__iter__` that

@@ -6,7 +6,6 @@ use crate::core::evaluation::HookName;
 use crate::core::model::ModelKey;
 use crate::utils::HashMap;
 use lsp_types::Diagnostic;
-use std::path::Path;
 use std::sync::LazyLock;
 use ruff_python_ast::Arguments;
 use ruff_python_ast::Expr;
@@ -423,6 +422,22 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::update_get_eval_func_relational(&mut odoo.symbol_table, symbol);
+    }},
+    PythonArchEvalFunctionHook {odoo_entry: true,
+                        tree: vec![((0, 0), (18, 1), (&["odoo", "models"], &["BaseModel", "mapped"])),
+                        ((18, 1), (999, 0), (&["odoo", "orm", "models"], &["BaseModel", "mapped"]))],
+                        if_exist_only: true,
+                        func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
+        odoo.symbol_table[symbol].evaluations = vec![Evaluation {
+            symbol: EvaluationSymbol::new_with_symbol(
+                symbol.into(),
+                Some(true),
+                Context::default(),
+                Some(GetSymbolHook{callable: PythonArchEvalHooks::eval_mapped, name: HookName::EvalMapped})
+            ),
+            value: None,
+            range: None
+        }];
     }},
     PythonArchEvalFunctionHook {
                         odoo_entry: true,
@@ -1046,7 +1061,15 @@ impl PythonArchEvalHooks {
                             None => Sy!("Unknown")
                         }).collect();
                         let range = context.get(ContextKey::Range).unwrap().as_text_range();
-                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS03001, &[&format!("{:?}", valid_modules)], range));
+                        // in the tests of the module, behind a check that a module declaring it is installed
+                        let guarded = match (scope.and_then(|scope| session.st().get_file(scope)), from_module) {
+                            (Some(file), Some(from_module)) => valid_modules.iter()
+                                .any(|module| crate::core::test_guards::is_guarded_in_tests(session, file, from_module, range.start(), module)),
+                            _ => false,
+                        };
+                        if !guarded {
+                            diagnostics.extend(create_diag(session, DiagnosticCode::OLS03001, &[&format!("{:?}", valid_modules)], range));
+                        }
                     }
                 } else {
                     // Model exists, but has no main symbols
@@ -1085,13 +1108,15 @@ impl PythonArchEvalHooks {
         result
     }
 
+    /// The value of a field read on a record. Read on the class (`ContextKey::ParentInstance` is
+    /// `false`), `__get__` gives the field itself: `follow_ref` stops on the descriptor before
+    /// calling this hook (`next_refs_class`), so here there is no value to give.
     fn eval_get(_session: &mut SessionInfo, evaluation_sym: &EvaluationSymbol, context: Option<&Context>, _diagnostics: &mut Vec<Diag>, _scope: Option<SymbolKey>) -> Option<EvaluationSymbolPtr>
     {
         if let Some(context) = context
-            && let Some(ContextValue::BOOLEAN(b)) = context.get(ContextKey::ParentInstance)
-            && !*b
+            && let Some(ContextValue::BOOLEAN(false)) = context.get(ContextKey::ParentInstance)
         {
-            todo!();//TODO
+            return None;
         }
         Some(EvaluationSymbolPtr::WEAK(evaluation_sym.get_weak().clone()))
     }
@@ -1490,15 +1515,7 @@ impl PythonArchEvalHooks {
         }
         let module_key = module.unwrap().upgrade(session.st())?;
         // ir.model.data entries the registry builds at install time, never declared in the sources
-        let generated_model = if module_name == "base" && xml_id.starts_with("module_") {
-            Some("ir.module.module")
-        } else if xml_id.starts_with("selection__") {
-            Some("ir.model.fields.selection")
-        } else if xml_id.strip_prefix("field_").is_some_and(|field| field.contains("__")) {
-            Some("ir.model.fields")
-        } else {
-            None
-        };
+        let generated_model = SyncOdoo::generated_xml_id_model(module_name, &xml_id);
         // `module.xml_id`: other forms have their own diagnostics (OLS05002, OLS05051)
         let well_formed = !xml_id.is_empty() && !xml_id.contains('.');
         let records = if well_formed {
@@ -1506,8 +1523,7 @@ impl PythonArchEvalHooks {
         } else {
             None
         };
-        let is_unknown = well_formed && generated_model.is_none()
-            && !records.as_ref().is_some_and(|xml_ids| xml_ids.iter_valid(session.st()).next().is_some());
+        let is_unknown = well_formed && !SyncOdoo::xml_id_is_known(session, module_key, &xml_id);
         if report && is_unknown && let Some(diagnostic) = create_diag(session, DiagnosticCode::OLS05001, &[], xml_id_expr.range()) {
             diagnostics.push(diagnostic);
         }
@@ -1523,13 +1539,12 @@ impl PythonArchEvalHooks {
         let in_deps = from_module.is_some_and(|from_module| from_module == module_key
             || ModuleSymbol::is_in_deps(session.st(), from_module, &session.st()[module_key].dir_name));
         // else the record may be missing, as for env['model']. Not reported for an unknown or
-        // malformed xml_id (their own diagnostic), nor in the tests of the module: they refer to
-        // optional modules behind a runtime check (`skipTest`, `try`, `ensure_installed`...)
+        // malformed xml_id (their own diagnostic), nor in the tests of the module behind a runtime
+        // check of the optional module (`skipTest`, `ensure_installed`, `try`...)
         if report && well_formed && !is_unknown && !in_deps && let Some(from_module) = from_module {
-            let in_tests = scope.and_then(|scope| session.st().get_file(scope)).is_some_and(|file|
-                Path::new(session.st().path(file)).strip_prefix(&session.st()[from_module].path)
-                    .is_ok_and(|relative| relative.starts_with("tests")));
-            if !in_tests {
+            let guarded = scope.and_then(|scope| session.st().get_file(scope))
+                .is_some_and(|file| crate::core::test_guards::is_guarded_in_tests(session, file, from_module, xml_id_expr.range().start(), module_name));
+            if !guarded {
                 let from_name = session.st()[from_module].dir_name.clone();
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS05078, &[module_name, &from_name], xml_id_expr.range()));
             }
@@ -1552,7 +1567,6 @@ impl PythonArchEvalHooks {
                 model_name
             },
         };
-        //TODO in xml ONLY, ref can omit the 'module.' before the xml_id
         match PythonArchEvalHooks::eval_env_model(session, &model_name, Some(context), scope) {
             Some(EvaluationSymbolPtr::WEAK(weak)) if weak.weak.upgrade(session.st()).is_some() => Some(EvaluationSymbolPtr::WEAK(weak)),
             _ => None,
@@ -1569,6 +1583,34 @@ impl PythonArchEvalHooks {
             XmlId::XmlAsset(_) => Some(oyarn!("ir.asset")),
             XmlId::XmlDelete(_) => None,
         }
+    }
+
+    /// `records.mapped('a.b')`: the records of the comodel of the last field when it is
+    /// relational, else a list (`BaseModel._mapped_func` and `mapped` in Odoo). With a function
+    /// the result depends on what it returns: unknown.
+    fn eval_mapped(session: &mut SessionInfo, _evaluation_sym: &EvaluationSymbol, context: Option<&Context>, _diagnostics: &mut Vec<Diag>, _scope: Option<SymbolKey>) -> Option<EvaluationSymbolPtr> {
+        let context = context?;
+        let parameters = context.get(ContextKey::Parameters).map(|ps| ps.as_arguments())?;
+        let path = parameters.find_argument_value("func", 0).and_then(Expr::as_string_literal_expr)?.value.to_str().to_string();
+        let receiver = context.get(ContextKey::BaseCall)?.as_symbol().upgrade(session.st())?;
+        let model = receiver.as_model_symbol_key()?;
+        let from_module = match context.get(ContextKey::Module) {
+            Some(ContextValue::MODULE(module)) => module.upgrade(session.st()),
+            _ => None,
+        };
+        let mut walker = crate::core::evaluation_utils::DeepFieldEvalWalker::new(model.into(), from_module);
+        for name in path.split('.') {
+            let base = walker.get_model_symbol(session)?;
+            if walker.get_model_fields(session, base, name).is_empty() {
+                return None;
+            }
+        }
+        if walker.last_field_is_relational(session) {
+            let comodel = walker.get_model_symbol(session)?;
+            return Some(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(Wk::from(comodel), Some(true), false)));
+        }
+        let &list = session.sync_odoo.get_symbol("", (&["builtins"], &["list"]), u32::MAX).last()?;
+        Some(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(Wk::from(list), Some(true), false)))
     }
 
     fn validation_env_ref(symbol_table: &mut SymbolTable, func_sym: FunctionKey) -> Vec<Diagnostic> {
@@ -1588,3 +1630,4 @@ impl PythonArchEvalHooks {
     }
 
 }
+

@@ -58,6 +58,11 @@ pub struct SymbolTable {
     ext_symbols: ExtSymbolStore,
     // secondary slotmaps
     xml_declared_models: SparseSecondaryMap<XmlRecordKey, OYarn>,
+    /// The `auto_install` modules, by directory name: what installs them (`depends` for
+    /// `auto_install: True`, the modules listed otherwise). See `ModuleSymbol::is_in_deps`.
+    pub(crate) auto_install_modules: crate::utils::HashMap<OYarn, Vec<OYarn>>,
+    /// XML ids that data files create through `ir.model.data._update_xmlids` (`module.id`).
+    pub(crate) dynamic_xml_ids: crate::utils::HashSet<OYarn>,
 }
 
 impl Default for SymbolTable {
@@ -90,6 +95,8 @@ impl SymbolTable {
             js_files: SlotMap::with_key(),
             ext_symbols: ExtSymbolStore::new(),
             xml_declared_models: SparseSecondaryMap::new(),
+            auto_install_modules: crate::utils::HashMap::default(),
+            dynamic_xml_ids: crate::utils::HashSet::default(),
         }
     }
 

@@ -469,7 +469,7 @@ mod tests {
         let ws1_expected = fs::canonicalize(ws1.path()).unwrap();
 
         assert!(
-            config.addons_paths().contains(ws1_expected.sanitize_cow().as_ref()),
+            config.addons_paths().iter().any(|path| path.as_str() == ws1_expected.sanitize_cow().as_ref()),
             "Expected ws1 to be in addons_paths after resolving template variable, got: {:?}",
             config.addons_paths()
         );
@@ -754,7 +754,7 @@ mod tests {
         let addons_expected = fs::canonicalize(addons_dir.path()).unwrap();
 
         assert!(
-            config.addons_paths().contains(addons_expected.sanitize_cow().as_ref()),
+            config.addons_paths().iter().any(|path| path.as_str() == addons_expected.sanitize_cow().as_ref()),
             "CLI --addons should add the directory to addons_paths, got: {:?}",
             config.addons_paths()
         );
@@ -813,12 +813,12 @@ mod tests {
         let cli_addons_expected = fs::canonicalize(cli_addons.path()).unwrap();
 
         assert!(
-            config.addons_paths().contains(config_addons_expected.sanitize_cow().as_ref()),
+            config.addons_paths().iter().any(|path| path.as_str() == config_addons_expected.sanitize_cow().as_ref()),
             "addons from config file must be present, got: {:?}",
             config.addons_paths()
         );
         assert!(
-            config.addons_paths().contains(cli_addons_expected.sanitize_cow().as_ref()),
+            config.addons_paths().iter().any(|path| path.as_str() == cli_addons_expected.sanitize_cow().as_ref()),
             "addons from CLI must be present, got: {:?}",
             config.addons_paths()
         );

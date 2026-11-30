@@ -367,7 +367,8 @@ const IDENTITY_FILES: &[(&str, &str)] = &[
         "    <t t-name=\"ws_mod.WsTpl3\"><t t-call=\"near.TplOwl\"/></t>\n",                 // 4
         "</templates>\n",
     )),
-    // the same member added by two modules: `bridge0` (auto_install, in the closure) and `a_twice`
+    // the same member added by two modules: `bridge0` (auto_install on near, so installed with
+    // ws_mod) and `a_twice`
     ("lib/bridge0/__manifest__.py", "{'name': 'bridge0', 'depends': ['near'], 'auto_install': True}\n"),
     ("lib/bridge0/__init__.py", "from . import models\n"),
     ("lib/bridge0/models.py", "from odoo import fields, models\n\n\nclass NearOrder(models.Model):\n    _inherit = 'near.order'\n\n    twice_ref = fields.Char()\n"),
@@ -450,13 +451,14 @@ const IDENTITY_ROWS: &[Row] = &[
     row("J: model declared with _name = _description = ...", "models/models.py", 26, Some("OLS03001")),
     row("K: model of a file that is not imported", "models/models.py", 27, Some("OLS03002")),
     row("model of no module (yet)", "models/models.py", 28, Some("OLS03002")),
-    row("member added by two modules outside the dependencies, one in the closure", "models/models.py", 29, Some("OLS03028")),
+    // bridge0 is `auto_install` on near, a dependency: installed with ws_mod
+    row("member added by two modules outside the dependencies, one installed with them", "models/models.py", 29, None),
     row("member of a mixin a module outside the dependencies links", "models/models.py", 30, Some("OLS03028")),
     row("model named by a constant of its file", "models/models.py", 31, Some("OLS03001")),
     row("model named by a constant of another module", "models/models.py", 32, Some("OLS03001")),
     row("U: record of a model of an unloaded module", "views.xml", 1, Some("OLS05055")),
     row("M: view model of an unloaded module", "views.xml", 6, Some("OLS05055")),
-    row("N: ref= to an unloaded module", "views.xml", 11, None),
+    row("N: ref= to an unloaded module, an XML id it does not declare", "views.xml", 11, Some("OLS05001")),
     row("O: menuitem parent= of an unloaded module", "views.xml", 13, None),
     row("P/Q: menuitem action= and groups= of an unloaded module", "views.xml", 14, None),
     row("R: backend t-call of an unloaded module", "views.xml", 15, Some("OLS05074")),
@@ -612,7 +614,8 @@ fn test_modules_scope_identity() {
     assert_rows(&all, version, &[]);
     // the module named in OLS03028: the first by name among those adding the member
     let message = |diags: &Diags, line: u32| diags["models/models.py"].iter().find(|d| d.0 == line).map(|d| d.5.clone()).unwrap_or_default();
-    assert!(message(&all, 29).contains("a_twice"), "{}", message(&all, 29));
+    // bridge0, installed with ws_mod (auto_install on near), adds it: no OLS03028
+    assert!(message(&all, 29).is_empty(), "{}", message(&all, 29));
     assert!(message(&all, 30).contains("mixmod"), "{}", message(&all, 30));
 
     // "dependencies", then a history of events in the same session
@@ -621,10 +624,11 @@ fn test_modules_scope_identity() {
     let mut deps = Diags::new();
     collect(&mut session, &fx, &mut deps);
     // what the workspace references is loaded, not the rest
-    for name in ["near", "far", "bridge", "imp", "a_twice", "mixmod", "linkmix", "cst", "cst2", "tpl"] {
+    for name in ["near", "far", "bridge", "imp", "mixmod", "linkmix", "cst", "cst2", "tpl"] {
         assert!(loaded(&session, name), "{name} is referenced by the workspace and should be loaded");
     }
-    for name in ["unused", "rdep", "rdepjs", "rnodep"] {
+    // a_twice adds `twice_ref` too, but bridge0, installed with ws_mod, already gives it
+    for name in ["unused", "rdep", "rdepjs", "rnodep", "a_twice"] {
         assert!(!loaded(&session, name), "{name} is referenced by nothing and should not be loaded");
     }
     assert_same(&all, &deps, "startup");

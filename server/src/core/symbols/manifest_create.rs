@@ -5,7 +5,7 @@ use ruff_python_ast::{Expr, ExprStringLiteral, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use tracing::info;
 
-use crate::{constants::{DEBUG_STEPS, DiagnosticSource}, core::{diagnostics::{Diag, DiagnosticCode, create_diag}, file_mgr::{FileInfo, FileMgr}, symbols::{ModuleSymbol, symbol_keys::ModuleKey}}, features::node_index_ast::IndexedModule, oyarn, threads::SessionInfo, utils::{HashSet, PathSanitizer}};
+use crate::{constants::{DEBUG_STEPS, DiagnosticSource, OYarn}, core::{diagnostics::{Diag, DiagnosticCode, create_diag}, file_mgr::{FileInfo, FileMgr}, symbols::{ModuleSymbol, symbol_keys::ModuleKey}}, features::node_index_ast::IndexedModule, oyarn, threads::SessionInfo, utils::{HashSet, PathSanitizer}};
 
 
 
@@ -46,6 +46,10 @@ impl ModuleSymbol {
         }
         let mut visited_keys = HashSet::default();
         let dict = &ast[0].as_expr_stmt().unwrap().value.clone().dict_expr().unwrap();
+        // `auto_install`: `True` (with all of `depends`) or the modules that trigger it; from 18.0 a
+        // localization (`countries`) is installed only for a company of one of its countries
+        let mut auto_install: Option<Option<Vec<OYarn>>> = None;
+        let mut has_countries = false;
         for (index, key) in dict.iter_keys().enumerate() {
             match key {
                 Some(key) => {
@@ -67,6 +71,14 @@ impl ModuleSymbol {
                                 ModuleSymbol::load_manifest_data(session, module_key, &mut res, key_literal, value, true);
                             } else if key_str == "assets" {
                                 ModuleSymbol::load_manifest_assets(session, &mut res, key_literal, value);
+                            } else if key_str == "auto_install" {
+                                auto_install = match value {
+                                    Expr::BooleanLiteral(b) if b.value => Some(None),
+                                    Expr::List(list) => Some(Some(list.elts.iter().filter_map(|e| e.as_string_literal_expr()).map(|s| oyarn!("{}", s.value.to_str())).collect())),
+                                    _ => None,
+                                };
+                            } else if key_str == "countries" {
+                                has_countries = true;
                             } else if key_str == "active"
                                 && let Some(mut diagnostic) = create_diag(session, DiagnosticCode::OLS03302, &[], key_literal.range()) {
                                     diagnostic.add_tag(DiagnosticTag::DEPRECATED);
@@ -84,6 +96,17 @@ impl ModuleSymbol {
                     return res;
                 }
             }
+        }
+        let dir_name = session.st()[module_key].dir_name.clone();
+        let triggers = match auto_install {
+            Some(_) if has_countries && session.sync_odoo.version >= (18, 0) => None,
+            Some(Some(modules)) => Some(modules),
+            Some(None) => Some(session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect()),
+            None => None,
+        };
+        match triggers {
+            Some(triggers) => { session.st_mut().auto_install_modules.insert(dir_name, triggers); },
+            None => { session.st_mut().auto_install_modules.remove(&dir_name); },
         }
         res
     }

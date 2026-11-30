@@ -208,6 +208,13 @@ OLS03028, DiagnosticSetting::Warning, "'{0}' is only defined through indirect in
 */
 OLS03029, DiagnosticSetting::Error, "Invalid order: {0}",
 /**
+* A path through a `Properties` field names one property of it, and nothing after: `properties.my_prop`.
+* The name of a property has only lowercase letters, digits and `_` (`check_property_field_value_name`).
+* Before 18.1, a property is compared with `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `like`,
+* `ilike`, `not like` and `not ilike` only.
+*/
+OLS03030, DiagnosticSetting::Error, "Invalid search domain field: {0}",
+/**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */
 OLS03301, DiagnosticSetting::Warning, "Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form",
@@ -301,6 +308,12 @@ OLS04019, DiagnosticSetting::Error, "Unknown action value for a tuple element. V
 * Unknown action value for a tuple element.
 */
 OLS04020, DiagnosticSetting::Error, "Unexpected tuple length. Tuple should be {0} elements long.",
+/**
+* Odoo loads the first module of a name it finds in the addons paths (`odoo/addons`, the addons paths
+* of the configuration, then the `addons` folder of Odoo if they do not list it): a module of the
+* same name in a later path is not loaded, and the server does not analyze it either.
+*/
+OLS04021, DiagnosticSetting::Warning, "Module {0} is not loaded: the addons path {1} comes first and has a module of the same name",
 /**
 * Parsing error in XML file
 */

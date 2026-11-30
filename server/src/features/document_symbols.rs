@@ -1,6 +1,7 @@
 use lsp_types::{DocumentSymbol, DocumentSymbolResponse, Range, SymbolKind};
-use ruff_python_ast::{Expr, Stmt, StmtAnnAssign, StmtAssign, StmtAugAssign, StmtClassDef, StmtFor, StmtFunctionDef, StmtGlobal, StmtIf, StmtImport, StmtImportFrom, StmtMatch, StmtNonlocal, StmtTry, StmtTypeAlias, StmtWhile, StmtWith};
-use ruff_text_size::Ranged;
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Expr, ExprName, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssign, StmtAugAssign, StmtClassDef, StmtFor, StmtFunctionDef, StmtGlobal, StmtIf, StmtImport, StmtImportFrom, StmtMatch, StmtNonlocal, StmtTry, StmtTypeAlias, StmtWhile, StmtWith};
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::{S, core::{file_mgr::{Ast, FileInfoKey}, python_utils::{Assign, AssignTargetType, unpack_assign}}, threads::SessionInfo};
 
@@ -47,6 +48,12 @@ impl DocumentSymbolFeature {
     }
 
     fn visit_stmt(session: &SessionInfo, stmt: &Stmt, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey) {
+        // the compound statements take the names bound in their own expressions in order, clause by clause
+        if !matches!(stmt, Stmt::For(_) | Stmt::While(_) | Stmt::If(_) | Stmt::With(_) | Stmt::Match(_) | Stmt::Try(_)) {
+            let mut bound = BoundNames::default();
+            visitor::walk_stmt(&mut bound, stmt);
+            DocumentSymbolFeature::push_names(session, results, file_info, bound.names);
+        }
         match stmt {
             Stmt::FunctionDef(stmt_function_def) => {DocumentSymbolFeature::visit_function(session, results, file_info, stmt_function_def)},
             Stmt::ClassDef(stmt_class_def) => {DocumentSymbolFeature::visit_class(session, results, file_info, stmt_class_def)},
@@ -73,7 +80,7 @@ impl DocumentSymbolFeature {
             return;
         }
         let mut children_symbols: Vec<DocumentSymbol> = vec![];
-        for arg in stmt_function_def.parameters.kwonlyargs.iter().map(|x| &x.parameter)
+        for arg in stmt_function_def.parameters.posonlyargs.iter().map(|x| &x.parameter)
             .chain(stmt_function_def.parameters.args.iter().map(|x| &x.parameter))
             .chain(stmt_function_def.parameters.vararg.iter().map(|x| &**x))
             .chain(stmt_function_def.parameters.kwonlyargs.iter().map(|x| &x.parameter))
@@ -183,7 +190,32 @@ impl DocumentSymbolFeature {
         });
     }
 
+    /// Variables for names bound in an expression or a pattern (`(x := f())`, `case Point(x=a)`).
+    fn push_names(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, names: Vec<(String, TextRange)>) {
+        for (name, range) in names {
+            let range = session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding);
+            results.push(DocumentSymbol{
+                name,
+                detail: None,
+                kind: SymbolKind::VARIABLE,
+                tags: None,
+                #[allow(deprecated)]
+                deprecated: None,
+                range,
+                selection_range: range,
+                children: None
+            });
+        }
+    }
+
+    fn push_expr_names(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, expr: &Expr) {
+        let mut bound = BoundNames::default();
+        bound.visit_expr(expr);
+        DocumentSymbolFeature::push_names(session, results, file_info, bound.names);
+    }
+
     fn visit_for(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, stmt_for: &StmtFor) {
+        DocumentSymbolFeature::push_expr_names(session, results, file_info, &stmt_for.iter);
         let unpacked = unpack_assign(&[*stmt_for.target.clone()], None, None);
         DocumentSymbolFeature::build_assign_results(session, results, file_info, unpacked);
         for child in stmt_for.body.iter() {
@@ -196,7 +228,7 @@ impl DocumentSymbolFeature {
     }
 
     fn visit_while(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, stmt_while: &StmtWhile) {
-        //TODO search for walrus operator in condition
+        DocumentSymbolFeature::push_expr_names(session, results, file_info, &stmt_while.test);
         for child in stmt_while.body.iter() {
             DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
         }
@@ -207,12 +239,15 @@ impl DocumentSymbolFeature {
     }
 
     fn visit_if(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, stmt_if: &StmtIf) {
-        //TODO search for walrus operator in condition
+        DocumentSymbolFeature::push_expr_names(session, results, file_info, &stmt_if.test);
         for child in stmt_if.body.iter() {
             DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
         }
         //TODO should split evaluations as in if
         for _else in stmt_if.elif_else_clauses.iter() {
+            if let Some(test) = &_else.test {
+                DocumentSymbolFeature::push_expr_names(session, results, file_info, test);
+            }
             for child in _else.body.iter() {
                 DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
             }
@@ -221,6 +256,7 @@ impl DocumentSymbolFeature {
 
     fn visit_with(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, stmt_with: &StmtWith) {
         for item in stmt_with.items.iter() {
+            DocumentSymbolFeature::push_expr_names(session, results, file_info, &item.context_expr);
             if let Some(var) = &item.optional_vars {
                 let name = match **var {
                     Expr::Name(ref name) => name.clone(),
@@ -245,8 +281,14 @@ impl DocumentSymbolFeature {
     }
 
     fn visit_match(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, stmt_match: &StmtMatch) {
+        DocumentSymbolFeature::push_expr_names(session, results, file_info, &stmt_match.subject);
         for case in stmt_match.cases.iter() {
-            //TODO handle pattern
+            let mut bound = BoundNames::default();
+            bound.visit_pattern(&case.pattern);
+            if let Some(guard) = &case.guard {
+                bound.visit_expr(guard);
+            }
+            DocumentSymbolFeature::push_names(session, results, file_info, bound.names);
             for child in case.body.iter() {
                 DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
             }
@@ -425,4 +467,45 @@ impl DocumentSymbolFeature {
         });
     }
 
+}
+
+/// The names an expression or a pattern binds in the enclosing scope: targets of `:=` (also inside
+/// comprehensions, PEP 572), captures of `case` patterns. Nested statements and lambdas, which have
+/// their own scope, are not entered.
+#[derive(Default)]
+struct BoundNames {
+    names: Vec<(String, TextRange)>,
+}
+
+impl BoundNames {
+    fn push(&mut self, name: &Identifier) {
+        self.names.push((name.id.to_string(), name.range()));
+    }
+}
+
+impl<'a> Visitor<'a> for BoundNames {
+    fn visit_stmt(&mut self, _stmt: &'a Stmt) {}
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Lambda(_) => {},
+            Expr::Named(named) => {
+                if let Expr::Name(ExprName { id, range, .. }) = &*named.target {
+                    self.names.push((id.to_string(), *range));
+                }
+                self.visit_expr(&named.value);
+            },
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+
+    fn visit_pattern(&mut self, pattern: &'a Pattern) {
+        visitor::walk_pattern(self, pattern);
+        match pattern {
+            Pattern::MatchAs(p) => if let Some(name) = &p.name { self.push(name) },
+            Pattern::MatchStar(p) => if let Some(name) = &p.name { self.push(name) },
+            Pattern::MatchMapping(p) => if let Some(rest) = &p.rest { self.push(rest) },
+            _ => {},
+        }
+    }
 }

@@ -1,5 +1,5 @@
 use ruff_python_ast::{
-    Alias, AnyRootNodeRef, BoolOp, CmpOp, Expr, ExprBoolOp, ExprIf, ExprNamed, ExprTuple, FStringPartRef, Identifier, Parameters,
+    Alias, AnyRootNodeRef, BoolOp, Expr, ExprBoolOp, ExprIf, ExprNamed, FStringPartRef, Identifier, Parameters,
     Pattern, Stmt, StmtAnnAssign, StmtAssign, StmtClassDef, StmtFor, StmtFunctionDef, StmtIf,
     StmtMatch, StmtTry, StmtWhile, StmtWith,
 };
@@ -19,6 +19,7 @@ use crate::core::file_mgr::FileInfoKey;
 use crate::core::import_resolver::resolve_import_stmt;
 use crate::core::python_arch_builder_hooks::PythonArchBuilderHooks;
 use crate::core::python_utils;
+use crate::core::static_condition::StaticTarget;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::utils::HashSet;
 use crate::core::type_narrowing::{loop_exit_anchor, match_narrowing_checks, narrowing_anchor_after, narrowing_range, IsinstanceCheck};
@@ -139,6 +140,9 @@ impl PythonArchBuilder {
                     &[]
                 }
             };
+            if self.file_mode {
+                PythonArchBuilder::collect_created_xml_ids(session, self.file, ast);
+            }
             let old_stack_noqa = session.noqas_stack.clone();
             session.noqas_stack.clear();
             let old_noqa = if self.file_mode {
@@ -179,6 +183,42 @@ impl PythonArchBuilder {
         }
         if self.file_mode {
             PythonArchBuilderHooks::on_file_done(session, self.file);
+        }
+    }
+
+    /// A file of a module that creates XML ids itself (`ir.model.data._update_xmlids`, as the
+    /// demo data of `point_of_sale` does): the XML ids of the module it spells (`'module.id'`)
+    /// may exist once the module is installed, without being declared in its data.
+    fn collect_created_xml_ids(session: &mut SessionInfo, file: SourceFileKey, stmts: &[Stmt]) {
+        use ruff_python_ast::visitor::{self, Visitor};
+        let Some(module) = session.st().find_module(SymbolKey::from(file)) else { return };
+        let prefix = format!("{}.", session.st()[module].dir_name);
+        let path = session.st().path(file).to_string();
+        let creates = session.file_mgr().get_file_info(&path)
+            .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().contains("_update_xmlids")))
+            .unwrap_or(false);
+        if !creates {
+            return;
+        }
+        struct Ids<'p>(&'p str, Vec<String>);
+        impl<'a> Visitor<'a> for Ids<'_> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::StringLiteral(s) = expr {
+                    let text = s.value.to_str();
+                    if let Some(id) = text.strip_prefix(self.0)
+                        && !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                            self.1.push(text.to_string());
+                        }
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut ids = Ids(&prefix, vec![]);
+        for stmt in stmts {
+            ids.visit_stmt(stmt);
+        }
+        for id in ids.1 {
+            session.st_mut().dynamic_xml_ids.insert(oyarn!("{}", id));
         }
     }
 
@@ -542,7 +582,7 @@ impl PythonArchBuilder {
             Expr::NoneLiteral(_expr_none_literal) => {},
             Expr::EllipsisLiteral(_expr_ellipsis_literal) => {},
             Expr::Attribute(_expr_attribute) => {},
-            Expr::Starred(_expr_starred) => {},
+            Expr::Starred(expr_starred) => self.visit_expr(session, &expr_starred.value),
             Expr::IpyEscapeCommand(_expr_ipy_escape_command) => {},
             Expr::Name(_expr_name) => {},
         }
@@ -771,6 +811,8 @@ impl PythonArchBuilder {
                 match attr.attr.id.as_str() {
                     "cached_property" | "lazy_property" => func_sym.is_property = true,
                     "overload" => func_sym.is_overloaded = true,
+                    // `@x.setter def x`: `x` is still the property, of the getter
+                    "setter" | "deleter" if attr.value.as_name_expr().is_some_and(|n| n.id == func_def.name.id) => func_sym.is_property_accessor = true,
                     _ => {}
                 }
             }
@@ -854,100 +896,6 @@ impl PythonArchBuilder {
         }
     }
 
-    fn check_tuples(&self, version: &[u64], op: &CmpOp, tuple: &ExprTuple) -> bool {
-        let mut tuple = tuple.elts.iter().map(|elt| {
-            if let Expr::NumberLiteral(num) = elt {
-                if num.value.is_int() {
-                    num.value.as_int().unwrap().as_u64().unwrap()
-                } else {
-                    0_u64
-                }
-            } else {
-                0_u64 // If not a number, treat as 0
-            }
-        }).collect::<Vec<u64>>();
-        // ensure that the vec is sized of 3
-        tuple.resize(3, 0_u64);
-        match op {
-            CmpOp::Gt => {
-                version[0] > tuple[0] ||
-                (version[0] == tuple[0] && version[1] > tuple[1]) ||
-                (version[0] == tuple[0] && version[1] == tuple[1] && version[2] > tuple[2])
-            },
-            CmpOp::GtE => {
-                version[0] >= tuple[0] ||
-                (version[0] == tuple[0] && version[1] >= tuple[1]) ||
-                (version[0] == tuple[0] && version[1] == tuple[1] && version[2] >= tuple[2])
-            },
-            CmpOp::Lt => {
-                version[0] < tuple[0] ||
-                (version[0] == tuple[0] && version[1] < tuple[1]) ||
-                (version[0] == tuple[0] && version[1] == tuple[1] && version[2] < tuple[2])
-            },
-            CmpOp::LtE => {
-                version[0] <= tuple[0] ||
-                (version[0] == tuple[0] && version[1] <= tuple[1]) ||
-                (version[0] == tuple[0] && version[1] == tuple[1] && version[2] <= tuple[2])
-            },
-            CmpOp::Eq => {
-                version[0] == tuple[0] &&
-                version[1] == tuple[1] &&
-                version[2] == tuple[2]
-            },
-            CmpOp::NotEq => {
-                version[0] != tuple[0] ||
-                version[1] != tuple[1] ||
-                version[2] != tuple[2]
-            },
-            _ => {
-                false
-            }
-        }
-    }
-
-    /** returns
-    * first bool: true if we can go in the condition, because no version check is preventing it
-    * second bool: true if there was a version check or false if the condition was unrelated
-    */
-    fn _check_sys_version_condition(&self, session: &mut SessionInfo, expr: &Expr) -> (bool, bool) {
-        if session.sync_odoo.python_version[0] == 0 {
-            return (true, false); //unknown python version
-        }
-        if let Expr::Compare(expr_comp) = expr
-            && expr_comp.comparators().len() == 1 {
-                let p1 = expr_comp.first_operand();
-                let p2 = expr_comp.comparators().first().unwrap();
-                if !p1.is_tuple_expr() && !p2.is_tuple_expr() {
-                    return (true, false);
-                }
-                if !p1.is_attribute_expr() && !p2.is_attribute_expr() {
-                    return (true, false);
-                }
-                let (tuple, attr) = if p1.is_tuple_expr() {
-                    (p1.as_tuple_expr().unwrap(), p2.as_attribute_expr().unwrap())
-                } else {
-                    (p2.as_tuple_expr().unwrap(), p1.as_attribute_expr().unwrap())
-                };
-                if attr.value.is_name_expr() && attr.value.as_name_expr().unwrap().id == "sys"
-                    && attr.attr.id == "version_info" {
-                        let mut op = expr_comp.ops.first().unwrap();
-                        if p1.is_tuple_expr() { //invert if tuple is in front
-                            if op.is_gt() {
-                                op = &CmpOp::Lt;
-                            } else if op.is_gt_e() {
-                                op = &CmpOp::LtE;
-                            } else if op.is_lt() {
-                                op = &CmpOp::Gt;
-                            } else if op.is_lt_e() {
-                                op = &CmpOp::GtE;
-                            }
-                        }
-                        return (self.check_tuples(&session.sync_odoo.python_version, op, tuple), true)
-                    }
-            }
-        (true, false)
-    }
-
     /// Declares what `test` implies when it evaluated to `!want_negated`, in a section of its
     /// own. Returns it to chain what follows from, or `None` when there is nothing to narrow.
     fn declare_narrowing_at(&self, session: &mut SessionInfo, scope: SymbolKey, test: &Expr, anchor: TextSize, parent: Option<SectionIndex>, want_negated: bool) -> Option<SectionIndex> {
@@ -1008,7 +956,8 @@ impl PythonArchBuilder {
     }
 
     fn visit_if(&mut self, session: &mut SessionInfo, if_stmt: &StmtIf) {
-        //TODO check platform condition (sys.version > 3.12, etc...)
+        // a branch the version or the platform of the interpreter rules out is not built
+        let reachable = crate::core::static_condition::reachable_bodies(if_stmt, StaticTarget::of(session.sync_odoo));
         let scope = *self.sym_stack.last().unwrap();
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let prefix_section = scope_as_sym_mgr.get_last_index();
@@ -1020,7 +969,6 @@ impl PythonArchBuilder {
         let mut last_test: &Expr = if_stmt.test.as_ref();
 
         let body_prev = self.visit_condition(session, if_stmt.test.as_ref());
-        let mut body_version_ok = false; //if true, it means we found a condition that is true and contained a version check. Used to avoid else clause
         let mut stmt_sections = if if_stmt.body.is_empty() {
             vec![]
         } else {
@@ -1029,11 +977,7 @@ impl PythonArchBuilder {
                 if_stmt.body[0].range().start(),
                 narrow_section.or(body_prev)
             );
-            let check_version = self._check_sys_version_condition(session, if_stmt.test.as_ref());
-            if check_version.0 {
-                if check_version.1 {
-                    body_version_ok = true;
-                }
+            if reachable[0] {
                 self.visit_node(session, &if_stmt.body);
                 if Self::body_always_exits(&if_stmt.body) {
                     vec![]
@@ -1047,7 +991,7 @@ impl PythonArchBuilder {
 
         let mut else_clause_exists = false;
 
-        for elif_else_clause in if_stmt.elif_else_clauses.iter() {
+        for (clause_index, elif_else_clause) in if_stmt.elif_else_clauses.iter().enumerate() {
             // An `and`-chain's last operand section, so the body sees what earlier ones bound
             let mut test_prev = None;
             match elif_else_clause.test {
@@ -1079,18 +1023,10 @@ impl PythonArchBuilder {
                 elif_else_clause.body[0].range().start(),
                 Some(narrow_section.unwrap_or(clause_body_prev))
             );
-            if let Some(test_clause) = &elif_else_clause.test {
-                let version_check = self._check_sys_version_condition(session, test_clause);
-                if version_check.0 {
-                    if version_check.1 {
-                        body_version_ok = true;
-                    }
-                    self.visit_node(session, &elif_else_clause.body);
-                }
+            if !reachable[clause_index + 1] {
+                continue;
             }
-            else if !body_version_ok { //else clause
-                self.visit_node(session, &elif_else_clause.body);
-            }
+            self.visit_node(session, &elif_else_clause.body);
             if !Self::body_always_exits(&elif_else_clause.body) {
                 stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
             }
@@ -1116,6 +1052,8 @@ impl PythonArchBuilder {
 
     fn visit_for(&mut self, session: &mut SessionInfo, for_stmt: &StmtFor) {
         let scope = *self.sym_stack.last().unwrap();
+        // the iterable is evaluated before the loop: its lambdas and `:=` targets
+        self.visit_expr(session, &for_stmt.iter);
         let unpacked = python_utils::unpack_assign(&[*for_stmt.target.clone()], None, None);
         for assign in unpacked {
             if let Some(ref expr) = assign.value {

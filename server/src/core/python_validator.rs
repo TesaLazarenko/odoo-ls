@@ -233,13 +233,19 @@ impl PythonValidator {
                     self.validate_expr(session, &e.value, &e.value.start());
                 },
                 Stmt::If(i) => {
+                    // a branch the interpreter rules out is not run: nothing in it is reported
+                    let reachable = crate::core::static_condition::reachable_bodies(i, crate::core::static_condition::StaticTarget::of(session.sync_odoo));
                     self.validate_expr(session, &i.test, &i.test.start());
-                    self.validate_body(session, &i.body);
-                    for elses in i.elif_else_clauses.iter() {
+                    if reachable[0] {
+                        self.validate_body(session, &i.body);
+                    }
+                    for (clause_index, elses) in i.elif_else_clauses.iter().enumerate() {
                         if let  Some(test) = &elses.test {
                             self.validate_expr(session, test, &test.start());
                         }
-                        self.validate_body(session, &elses.body);
+                        if reachable[clause_index + 1] {
+                            self.validate_body(session, &elses.body);
+                        }
                     }
                 },
                 Stmt::Break(_) => {},

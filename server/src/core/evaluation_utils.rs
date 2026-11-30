@@ -1,8 +1,8 @@
 use crate::{
     core::symbols::{
-        SymbolTable, VariableSymbol,
+        ModuleSymbol, SymbolTable, VariableSymbol,
         storage::xml::xml_field_symbol::XmlFieldName,
-        symbol_keys::{ModuleKey, SymbolKey},
+        symbol_keys::{ModelSymbolKey, ModuleKey, SymbolKey},
     },
     threads::SessionInfo,
 };
@@ -36,6 +36,10 @@ impl DeepFieldEvalWalker {
             Some(field_symbols) => field_symbols,
             None => return Some(self.base_object), // First iteration, use the initial base object
         };
+        // the comodel of each definition of the field (a model may have several main symbols: a
+        // class and an `ir.model` record, or classes of modules declaring the same `_name`)
+        let field_symbols = field_symbols.clone();
+        let mut comodels: Vec<(SymbolKey, Vec<ModelSymbolKey>)> = vec![];
         for field_symbol_key in field_symbols.iter() {
             let model_symbols = match field_symbol_key {
                 SymbolKey::XmlRecord(key) => {
@@ -73,12 +77,30 @@ impl DeepFieldEvalWalker {
                 }
                 _ => vec![],
             };
-            //only handle it if there is only one main symbol for this model
-            if model_symbols.len() == 1 {
-                return Some(model_symbols[0].into()); // TODO; handle multuple values
+            if !model_symbols.is_empty() {
+                comodels.push((*field_symbol_key, model_symbols));
             }
         }
-        None
+        let model_name = |session: &SessionInfo, symbol: ModelSymbolKey| match symbol {
+            ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|m| m.name.clone()),
+            ModelSymbolKey::XmlRecord(record) => session.st().get_declared_model(record).cloned(),
+        };
+        let mut names: Vec<_> = comodels.iter().flat_map(|(_, symbols)| symbols.iter().map(|&s| model_name(session, s))).collect();
+        names.dedup();
+        if names.len() <= 1 {
+            // one model: any of its main symbols stands for it, the classes first
+            return comodels.first().and_then(|(_, symbols)| symbols.first()).map(|&s| s.into());
+        }
+        // Redefinitions with different comodels: the one of the module loaded last, which overrides
+        // the others (it is the one that depends on them).
+        let module_of = |session: &SessionInfo, field: SymbolKey| session.st().find_module(field);
+        let last = comodels.iter().find(|(field, _)| {
+            let Some(module) = module_of(session, *field) else { return false };
+            comodels.iter().all(|(other, _)| other == field || module_of(session, *other).is_some_and(|other_module| {
+                other_module != module && ModuleSymbol::is_in_deps(session.st(), module, session.st().name(other_module))
+            }))
+        });
+        last.and_then(|(_, symbols)| symbols.first()).map(|&s| s.into())
     }
 
     /// Returns true if any field symbol from the previous get_model_fields call is relational.

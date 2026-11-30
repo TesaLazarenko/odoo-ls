@@ -10,7 +10,7 @@ pub fn test_ols05000_2_3_py_file(mut session: SessionInfo) {
     let bikes_py_path = test_addons_path.join("module_for_diagnostics").join("models").join("bike_parts_wheel.py");
     assert!(Path::new(&bikes_py_path).exists(), "Test file does not exist: {}", bikes_py_path.display());
     let bikes_py_path_str = bikes_py_path.sanitize();
-    // OLS05078 is not reported in the tests of a module
+    // OLS05078 in the tests of a module only without a runtime check of the module (see `core::test_guards`)
     let tests_py_path_str = test_addons_path.join("module_for_diagnostics").join("tests").join("test_env_ref.py").sanitize();
     let mut diagnostics = get_diagnostics_for_paths(&mut session, &[bikes_py_path_str.clone(), tests_py_path_str.clone()]);
     for path in [&bikes_py_path_str, &tests_py_path_str] {
@@ -100,6 +100,18 @@ pub fn test_ols05000s_xml_file(mut session: SessionInfo) {
         check_xml_diag("OLS05057", 121);
     }
     check_xml_warning("OLS05076", 123);
+    // `ref` of another module: the record must exist, in a module installed with this one;
+    // `eval="ref('...')"` as `ref` (the module may be omitted)
+    check_xml_diag("OLS05001", 128);
+    check_xml_diag("OLS05078", 129);
+    assert!(diag_on_line(&bikes_xml_diagnostics, 130).is_empty(), "ref('bike_wheel_2') of this module is valid");
+    check_xml_diag("OLS05001", 131);
+    check_xml_diag("OLS05078", 132);
+    // XML ids that exist without a declaration: created by `_update_xmlids`, the parent record of
+    // an `_inherits` model, built by the registry
+    for line in 133..140 {
+        assert!(diag_on_line(&bikes_xml_diagnostics, line).is_empty(), "line {line}: {:?}", diag_on_line(&bikes_xml_diagnostics, line));
+    }
     assert!(diag_on_line(&bikes_xml_diagnostics, 126).is_empty());
     assert!(diag_on_line(&bikes_xml_diagnostics, 127).is_empty());
 }

@@ -19,6 +19,8 @@ mod test_ls;
 mod test_module_lifecycle;
 mod test_references;
 mod test_semantic_tokens;
+mod test_shadowed_modules;
+mod test_auto_install_deps;
 mod test_start_server;
 mod test_xml_fields;
 
@@ -38,7 +40,7 @@ use crate::{
         test_ext_symbols_completion, test_call_argument_completion, test_order_completion_with_escape, test_order_completion_by_word, test_order_kwarg_completion, test_order_completion_annotated, test_order_completion_outside_model, test_object_members_completion,
     },
     test_controller::{test_request_env_definition, test_request_env_subscript, test_request_type_hover},
-    test_env_attributes::{test_env_attributes_resolve, test_env_ref_resolves_record_model, test_env_user_through_variable_resolves},
+    test_env_attributes::{test_env_attributes_resolve, test_env_ref_resolves_record_model, test_field_through_class_is_descriptor, test_mapped_gives_the_comodel, test_env_user_through_variable_resolves},
     test_env_subscript::test_env_subscript_after_getitem_invalidation,
     test_get_symbol::{
         test_csv_quoted_commas, test_csv_ranges_quoted_crlf, test_csv_ranges_quoted_lf, test_csv_ranges_unquoted_crlf,
@@ -52,7 +54,7 @@ use crate::{
         test_no_false_positives_from_res_lang_csv,
     },
     test_ls::{test_import_found_again_after_rename, test_imports_after_dependency_edit, test_structure},
-    test_xml_fields::{test_xml_fields_def_hover_completion, test_xml_fields_diagnostics},
+    test_xml_fields::{test_xml_fields_def_hover_completion, test_xml_fields_diagnostics, test_xml_model_magic_fields},
     test_references::test_references,
     test_ast_cache::{test_references_to_symbol_of_evicted_file, test_workspace_symbols_of_evicted_file},
     test_semantic_tokens::test_semantic_tokens_python,
@@ -75,6 +77,8 @@ fn test_arch_eval_hooks() {
         &test_env_attributes_resolve,
         &test_env_user_through_variable_resolves,
         &test_env_ref_resolves_record_model,
+        &test_field_through_class_is_descriptor,
+        &test_mapped_gives_the_comodel,
         &|mut s| test_request_type_hover(&mut s),
         &|mut s| test_request_env_definition(&mut s),
         &|mut s| test_request_env_subscript(&mut s),
@@ -118,6 +122,7 @@ fn test_xml() {
         // xml fields
         &test_xml_fields_diagnostics,
         &test_xml_fields_def_hover_completion,
+        &test_xml_model_magic_fields,
     ]);
 }
     

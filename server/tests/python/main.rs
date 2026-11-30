@@ -6,13 +6,16 @@ mod test_ast_cache;
 mod test_isinstance_narrowing;
 mod test_basics;
 mod test_buildsteps;
+mod test_call_candidates;
 mod test_cached_property;
 mod test_decorators;
 mod test_completion_trigger_kind;
 mod test_delete_dir_while_open;
+mod test_document_symbols;
 mod test_follow_ref;
 mod test_generics;
 mod test_standalone_file_lifecycle;
+mod test_static_conditions;
 mod test_type_hints;
 mod test_unicode;
 mod test_unpack;
@@ -71,6 +74,16 @@ fn test_expressions() {
 }
 
 #[test]
+fn test_features() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_document_symbols::test_document_symbols_walrus_and_patterns,
+        &test_static_conditions::test_platform_and_version_branches,
+        &test_call_candidates::test_call_results_follow_the_fitting_candidates,
+    ]);
+}
+
+#[test]
 fn test_generics() {
     let (odoo, config) = setup_server(false);
     build_once_run_isolated(odoo, config, &[
@@ -82,6 +95,9 @@ fn test_generics() {
         &test_generics::test_generic_bases_have_no_diagnostics,
         &test_generics::test_negative_probes,
         &test_generics::test_analysis_order_does_not_matter,
+        &test_generics::test_bounds_literals_and_unions,
+        &test_generics::test_bindings_through_callables,
+        &test_generics::test_type_var_tuples,
     ]);
 }
 

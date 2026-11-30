@@ -169,6 +169,8 @@ impl std::fmt::Display for OdooNotification {
 pub struct SyncOdoo {
     pub version: OdooVersion,
     pub python_version: Vec<u64>,
+    /// `sys.platform` of the configured interpreter, if it could be run.
+    pub python_platform: Option<String>,
     /// Filename suffixes the configured Python interpreter accepts for C
     /// extension modules, in CPython's own probe order (the value of
     /// `importlib.machinery.EXTENSION_SUFFIXES`). Used to detect compiled
@@ -244,6 +246,7 @@ impl Clone for SyncOdoo {
         Self {
             version: self.version,
             python_version: self.python_version.clone(),
+            python_platform: self.python_platform.clone(),
             python_ext_suffixes: self.python_ext_suffixes.clone(),
             config: self.config.clone(),
             config_file: self.config_file.clone(),
@@ -309,6 +312,7 @@ impl SyncOdoo {
         Self {
             version: OdooVersion::default(),
             python_version: vec![0, 0, 0],
+            python_platform: None,
             python_ext_suffixes: Vec::new(),
             config: ConfigEntry::new(),
             selected_config: None,
@@ -491,6 +495,7 @@ impl SyncOdoo {
             if env.version.len() >= 3 {
                 session.sync_odoo.python_version = env.version.iter().take(3).copied().collect();
             }
+            session.sync_odoo.python_platform = Some(env.platform);
             session.sync_odoo.python_ext_suffixes = env.ext_suffixes;
             info!("Detected python version: {}.{}.{}", session.sync_odoo.python_version[0], session.sync_odoo.python_version[1], session.sync_odoo.python_version[2]);
             info!("Detected python EXTENSION_SUFFIXES: {:?}", session.sync_odoo.python_ext_suffixes);
@@ -503,7 +508,7 @@ impl SyncOdoo {
             session.clone_sender_to_main().map(|sender| {
                 let tsserver_cmd = session.sync_odoo.config.tsserver_command();
                 let odoo_path = session.sync_odoo.config.odoo_path().clone();
-                let addons_paths = session.sync_odoo.config.addons_paths().iter().cloned().collect::<Vec<_>>();
+                let addons_paths = session.sync_odoo.config.addons_paths().to_vec();
                 let ts_check = session.sync_odoo.config.ts_check();
                 std::thread::spawn(move || {
                     let bridge = SyncOdoo::setup_and_start_tsserver(tsserver_cmd, sender, odoo_path, addons_paths, ts_check);
@@ -627,6 +632,7 @@ impl SyncOdoo {
         let result = SyncOdoo::build_base(session);
         if result {
             SyncOdoo::build_modules(session);
+            SyncOdoo::report_shadowed_modules(session);
             if session.sync_odoo.module_index.is_some() {
                 // modules_scope = "dependencies". The modules created while indexing (by an import
                 // of a module outside the closure) may trigger `auto_install` modules, as the
@@ -766,8 +772,21 @@ impl SyncOdoo {
                 return false;
             }
         };
+        // The order of `odoo.addons.__path__` (`initialize_sys_path`), where the first module of a
+        // name wins: `odoo/addons` (the package itself), the addons paths of the configuration,
+        // then the `addons` folder of Odoo if they do not list it.
+        let addons_paths = session.sync_odoo.config.addons_paths().clone();
+        let odoo_addons_listed = addons_paths.iter().any(|addon| Path::new(addon).sanitize() == odoo_addon_path.sanitize());
+        for addon in addons_paths {
+            let addon_path = Path::new(&addon);
+            if addon_path.exists() {
+                session.st_mut()[addon_symbol].add_path(addon_path.sanitize());
+                EntryPointMgr::add_entry_to_addons(session, addon,
+                    vec![Sy!("odoo"), Sy!("addons")]);
+            }
+        }
         if odoo_addon_path.exists() {
-            if session.sync_odoo.load_odoo_addons {
+            if session.sync_odoo.load_odoo_addons && !odoo_addons_listed {
                 let path = odoo_addon_path.sanitize();
                 session.st_mut()[addon_symbol].add_path(path.clone());
                 EntryPointMgr::add_entry_to_addons(session, path,
@@ -776,15 +795,46 @@ impl SyncOdoo {
         } else {
             session.log_message(MessageType::WARNING, format!("Unable to find odoo addons path at {}. You can ignore this message if you use a nightly build or if your community addons are in another addon paths.", odoo_addon_path.sanitize_cow()));
         }
-        for addon in session.sync_odoo.config.addons_paths().clone() {
-            let addon_path = Path::new(&addon);
-            if addon_path.exists() {
-                session.st_mut()[addon_symbol].add_path(addon_path.sanitize());
-                EntryPointMgr::add_entry_to_addons(session, addon,
-                    vec![Sy!("odoo"), Sy!("addons")]);
+        true
+    }
+
+    /// A module whose name an earlier addons path also has is not loaded by Odoo
+    /// (`get_module_path` takes the first): said on its manifest.
+    fn report_shadowed_modules(session: &mut SessionInfo) {
+        let Some(addons_symbol) = session.sync_odoo.addons_namespace() else {
+            return;
+        };
+        let mut first_dir: HashMap<String, String> = HashMap::default();
+        let mut seen_paths = HashSet::default();
+        for addons_path in session.st()[addons_symbol].paths() {
+            if !seen_paths.insert(addons_path.clone()) {
+                continue;
+            }
+            let Ok(entries) = Path::new(&addons_path).read_dir() else {
+                continue;
+            };
+            let mut names: Vec<String> = entries.flatten()
+                .filter(|e| e.path().join("__manifest__.py").is_file())
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect();
+            names.sort();
+            for name in names {
+                match first_dir.get(&name) {
+                    None => {
+                        first_dir.insert(name, addons_path.clone());
+                    },
+                    Some(first) => {
+                        let manifest = Path::new(&addons_path).join(&name).join("__manifest__.py").sanitize();
+                        let first = first.clone();
+                        let diags = create_diag(session, DiagnosticCode::OLS04021, &[&name, &first], TextRange::default());
+                        let (_, file_info) = FileMgr::update_file_info(session, &manifest, None, None, false);
+                        session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::PY_ARCH, diags.into_iter().collect());
+                        FileInfo::publish_diagnostics(session, file_info);
+                        warn!("module {name} of {addons_path} is not loaded: {first} comes first in the addons paths");
+                    },
+                }
             }
         }
-        true
     }
 
     fn build_modules(session: &mut SessionInfo) {
@@ -1701,6 +1751,51 @@ impl SyncOdoo {
             return WeakSet::new();
         };
         ModuleSymbol::get_xml_id(session.st(), module_key, id_split.last().unwrap()).unwrap_or_default()
+    }
+
+    /// The model of the records of the `ir.model.data` entries the registry builds at install
+    /// time, never declared in the sources: `base.module_<name>` (`ir.module.module`),
+    /// `base.module_category_<name>`, `field_<model>__<field>`, `selection__<model>__...`.
+    pub fn generated_xml_id_model(module_name: &str, xml_id: &str) -> Option<&'static str> {
+        if module_name == "base" && xml_id.starts_with("module_category_") {
+            Some("ir.module.category")
+        } else if module_name == "base" && xml_id.starts_with("module_") {
+            Some("ir.module.module")
+        } else if xml_id.starts_with("selection__") {
+            Some("ir.model.fields.selection")
+        } else if xml_id.strip_prefix("field_").is_some_and(|field| field.contains("__")) {
+            Some("ir.model.fields")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the record `xml_id` of `module` exists once the module is installed: declared in
+    /// its data, built by the registry (`generated_xml_id_model`, `model_<model>`), created by
+    /// `ir.model.data._update_xmlids` in a data file, or the parent record of an `_inherits`
+    /// model (`<id>_<parent_model>`, as `BaseModel._load_records` names it).
+    pub fn xml_id_is_known(session: &SessionInfo, module: ModuleKey, xml_id: &str) -> bool {
+        let st = session.st();
+        let module_name = st[module].dir_name.clone();
+        if ModuleSymbol::get_xml_id(st, module, xml_id).is_some_and(|ids| !ids.is_empty(st))
+            || SyncOdoo::generated_xml_id_model(&module_name, xml_id).is_some()
+            || xml_id.starts_with("model_")
+            || st.dynamic_xml_ids.contains(&crate::oyarn!("{}.{}", module_name, xml_id)) {
+            return true;
+        }
+        // `<id>_<parent>`: a record of a model with `_inherits = {'parent.model': ...}`
+        xml_id.match_indices('_').any(|(index, _)| {
+            let (base, suffix) = (&xml_id[..index], &xml_id[index + 1..]);
+            ModuleSymbol::get_xml_id(st, module, base).is_some_and(|ids| ids.iter_valid(st).any(|id| match id {
+                XmlId::XmlRecord(record) => session.model_mgr().get_model(&st[record].model.0).is_some_and(|model| {
+                    model.get_model_symbols(st, None).any(|symbol| match symbol {
+                        crate::core::symbols::symbol_keys::ModelSymbolKey::Class(class) => st[class]._model.as_ref().is_some_and(|m| m.inherits.iter().any(|(parent, _)| parent.replace('.', "_") == suffix)),
+                        _ => false,
+                    })
+                }),
+                _ => false,
+            }))
+        })
     }
 
     /// Xml ids matching a qualified prefix (`module.id` or a partial module name), as (module, local id, in deps).
@@ -2765,9 +2860,15 @@ impl Odoo {
             Err(CreateError::NothingOnDisk) => return None, // not a module dir
             Err(CreateError::Existing(existing)) => existing,
         };
-        if matches!(existing, SymbolKey::Module(_)) {
+        if let SymbolKey::Module(loaded) = existing {
             // Two addons paths declare the same module name: keep first one
             warn!("module {} is already loaded, ignoring {}", session.st().name(existing), path.sanitize_cow());
+            let name = session.st()[loaded].dir_name.to_string();
+            let first = Path::new(&session.st()[loaded].path).parent().map(|p| p.sanitize()).unwrap_or_default();
+            let diags = create_diag(session, DiagnosticCode::OLS04021, &[&name, &first], TextRange::default());
+            let (_, file_info) = FileMgr::update_file_info(session, &path.join("__manifest__.py").sanitize(), None, None, false);
+            session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::PY_ARCH, diags.into_iter().collect());
+            FileInfo::publish_diagnostics(session, file_info);
             return None;
         }
         let existing_fs_key = FileSystemSymbolKey::try_from(existing).ok()?;

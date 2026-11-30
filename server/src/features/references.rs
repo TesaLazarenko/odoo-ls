@@ -65,6 +65,55 @@ impl ReferenceFeature {
         result
     }
 
+    /// The references of what is at the position that are in the file itself (document
+    /// highlight): no other file is read, nor module loaded.
+    pub fn get_references_in_file(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
+        crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
+        if matches!(session.file_mgr()[file_info].file_info_ast.ast, Ast::JsAst(_)) {
+            let uri = session.file_mgr()[file_info].uri.clone();
+            return ReferenceFeature::get_reference_js(session, file_info, line, character)
+                .map(|locations| locations.into_iter().filter(|l| l.uri.as_str() == uri).collect());
+        }
+        let member_cache = MemberCache::start(session);
+        let def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character);
+        let mut targets = vec![];
+        let symbols: HashSet<SymbolKey> = def_sources.iter().flatten().filter_map(|definition| match definition.source {
+            GotoSourceType::SymbolKey(symbol) if matches!(symbol.typ(), SymType::CLASS | SymType::FUNCTION | SymType::VARIABLE | SymType::FILE) => Some(symbol),
+            _ => None,
+        }).collect();
+        if !symbols.is_empty() {
+            targets.push(ReferenceTarget::Symbols(symbols));
+        }
+        for definition in def_sources.iter().flatten() {
+            if let GotoSourceType::SymbolKey(source) = definition.source
+                && let Some(xml_data_key) = source.as_xml_data_key()
+                && let Some(xml_id) = session.st().get_xml_id(xml_data_key)
+                && let Some(module) = session.st().get_file(source).and_then(|file| session.st().find_module(file)) {
+                    targets.push(ReferenceTarget::String(format!("{}.{}", session.st()[module].dir_name, xml_id)));
+                }
+        }
+        let mut locations = vec![];
+        for target in targets.iter() {
+            match file_symbol {
+                SourceFileKey::File(_) | SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_) => {
+                    locations.extend(ReferenceFeature::references_in_file(session, file_symbol, file_info, target));
+                },
+                SourceFileKey::XmlFile(xml_file) => {
+                    let Some(data) = session.file_mgr()[file_info].text_document().map(|td| td.contents().to_string()) else { continue };
+                    if let Ok(document) = roxmltree::Document::parse(&data) {
+                        locations.extend(XmlAstReferenceVisitor::search_target(session, xml_file, document.root_element(), target));
+                    }
+                },
+                _ => {},
+            }
+        }
+        MemberCache::end(session, member_cache);
+        let uri = session.file_mgr()[file_info].uri.clone();
+        let mut seen = HashSet::default();
+        locations.retain(|l| l.uri.as_str() == uri && seen.insert((l.range.start.line, l.range.start.character, l.range.end.line, l.range.end.character)));
+        Some(locations)
+    }
+
     /// modules_scope = "dependencies": the modules whose frontend files spell the template name
     /// are loaded (and built), so that its uses are those of "all".
     fn load_modules_mentioning_template(session: &mut SessionInfo, template_name: &str) {

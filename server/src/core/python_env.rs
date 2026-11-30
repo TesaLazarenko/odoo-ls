@@ -46,7 +46,7 @@ def ls(d):
     except OSError:
         return None
 p = [p for p in sys.path if p and utf8(p) and os.path.isdir(p)]
-r = {'version_info': list(sys.version_info)[:3], 'ext_suffixes': list(importlib.machinery.EXTENSION_SUFFIXES), 'sys_path': p}
+r = {'version_info': list(sys.version_info)[:3], 'platform': sys.platform, 'ext_suffixes': list(importlib.machinery.EXTENSION_SUFFIXES), 'sys_path': p}
 if 'entries' in sys.argv[1:]:
     r['entries'] = {d: e for d in p for e in [ls(d)] if e is not None}
 print(json.dumps(r))"#;
@@ -68,6 +68,9 @@ const NOT_COPIED_PACKAGES: &[&str] = &["odoo"];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PythonEnv {
     pub version: Vec<u64>,
+    /// `sys.platform`. Environments cached before it was probed are those of containers.
+    #[serde(default = "linux")]
+    pub platform: String,
     pub ext_suffixes: Vec<String>,
     /// `sys.path` directories, as paths of this machine, in the interpreter's order.
     pub sys_path: Vec<String>,
@@ -354,6 +357,8 @@ pub fn unrecognized_container_command(command: &[String]) -> Option<String> {
 #[derive(Debug, Deserialize)]
 struct Probe {
     version_info: Vec<u64>,
+    #[serde(default = "linux")]
+    platform: String,
     ext_suffixes: Vec<String>,
     sys_path: Vec<String>,
     #[serde(default)]
@@ -409,6 +414,10 @@ fn image_dir_name(image_id: &str) -> String {
     image_id.rsplit(':').next().unwrap_or(image_id).chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
+fn linux() -> String {
+    S!("linux")
+}
+
 fn read_cache(file: &Path) -> Option<CachedEnv> {
     let cached: CachedEnv = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
     (cached.format == CACHE_FORMAT).then_some(cached)
@@ -445,7 +454,7 @@ fn resolve_local(command: &[String], mappings: &[PathMapping]) -> Result<Resolve
         }
     }
     Ok(ResolvedPythonEnv {
-        env: PythonEnv { version: probe.version_info, ext_suffixes: probe.ext_suffixes, sys_path },
+        env: PythonEnv { version: probe.version_info, platform: probe.platform, ext_suffixes: probe.ext_suffixes, sys_path },
         from_cache: false,
         notes,
     })
@@ -556,7 +565,7 @@ fn resolve_docker(container: &ContainerCommand, command: &[String], mappings: &[
             notes.push(format!("sys.path entry '{path}' skipped: no cache directory to copy it to"));
         }
     }
-    let env = PythonEnv { version: probe.version_info, ext_suffixes: probe.ext_suffixes, sys_path };
+    let env = PythonEnv { version: probe.version_info, platform: probe.platform, ext_suffixes: probe.ext_suffixes, sys_path };
     if let (Some(root), Some(file)) = (cache_root, &cache_file) {
         // Written also when incomplete: it keeps the copies of this image referenced, so
         // another server does not remove them, and it is the fallback of the next start.
@@ -1220,7 +1229,7 @@ esac
             mappings: vec![],
             image_id: S("sha256:xxx"),
             complete: false,
-            env: PythonEnv { version: vec![3, 12, 0], ext_suffixes: vec![], sys_path: vec![] },
+            env: PythonEnv { version: vec![3, 12, 0], platform: linux(), ext_suffixes: vec![], sys_path: vec![] },
             notes: vec![],
         };
         fs::write(root.join("envs/a.json"), serde_json::to_vec(&cached).unwrap()).unwrap();

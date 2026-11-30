@@ -156,6 +156,47 @@ impl XmlValidator {
         }
     }
 
+    /// An xml_id given to `ref`: `id` of the current module, or `module.id` of an installed one.
+    fn validate_ref(&self, session: &mut SessionInfo, ref_key_val: &str, ref_key_range: ruff_text_size::TextRange, diagnostics: &mut Vec<Diag>) {
+        let xml_id_split: Vec<_> = ref_key_val.split('.').collect();
+        match xml_id_split.len() {
+            0 => {}, // Should not happen
+            1 => { // Local reference, check that it is not empty
+                let ref_xml_id = xml_id_split[0];
+                if ref_xml_id.is_empty() {
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS05039, &[], ref_key_range));
+                } else if let Some(module) = session.st().find_module(crate::core::symbols::symbol_keys::SymbolKey::from(self.xml_symbol))
+                    && !SyncOdoo::xml_id_is_known(session, module, ref_xml_id) {
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS05001, &[], ref_key_range));
+                }
+            },
+            2 => {
+                let module_name = xml_id_split[0];
+                if !session.sync_odoo.modules.contains_key(module_name) {
+                    if !SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), self.xml_symbol.into(), BuildSteps::VALIDATION) {
+                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS05003, &[], ref_key_range));
+                    }
+                    return;
+                }
+                // the record must exist, in a module installed with the current one
+                let known = session.sync_odoo.modules.get(module_name).and_then(|m| m.upgrade(session.st()))
+                    .is_some_and(|module| SyncOdoo::xml_id_is_known(session, module, xml_id_split[1]));
+                if !known {
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS05001, &[], ref_key_range));
+                    return;
+                }
+                if let Some(from_module) = session.st().find_module(crate::core::symbols::symbol_keys::SymbolKey::from(self.xml_symbol))
+                    && !ModuleSymbol::is_in_deps(session.st(), from_module, &oyarn!("{}", module_name)) {
+                        let from_name = session.st()[from_module].dir_name.clone();
+                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS05078, &[module_name, &from_name], ref_key_range));
+                    }
+            },
+            _ => { // >= 2
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05051, &[ref_key_val], ref_key_range));
+            }
+        }
+    }
+
     fn validate_fields(
         &self,
         session: &mut SessionInfo,
@@ -181,33 +222,11 @@ impl XmlValidator {
                     }
                 }
             }
-            // Validate field ref_key
+            // Validate field ref_key, and the `ref('...')` of its eval
             let ref_key = session.st()[*field_key].ref_key.clone();
-            if let Some((ref_key_val, ref_key_range)) = ref_key {
-                let xml_id_split: Vec<_> = ref_key_val.split('.').collect();
-                match xml_id_split.len() {
-                    0 => {}, // Should not happen
-                    1 => { // Local reference, check that it is not empty
-                        let ref_xml_id = xml_id_split[0];
-                        if ref_xml_id.is_empty() {
-                            diagnostics.extend(create_diag(session, DiagnosticCode::OLS05039, &[], ref_key_range));
-                        } else {
-                            if SyncOdoo::get_xml_ids(session, self.xml_symbol.into(), ref_xml_id, ref_key_range, diagnostics).is_empty(&session.sync_odoo.symbol_table) {
-                                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05001, &[], ref_key_range));
-                            }
-                        }
-                    },
-                    2 => {
-                        let module_name = xml_id_split[0];
-                        if !session.sync_odoo.modules.contains_key(module_name)
-                            && !SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), self.xml_symbol.into(), BuildSteps::VALIDATION) {
-                            diagnostics.extend(create_diag(session, DiagnosticCode::OLS05003, &[], ref_key_range));
-                        }
-                    },
-                    _ => { // >= 2
-                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS05051, &[&ref_key_val], ref_key_range));
-                    }
-                }
+            let eval_refs = session.st()[*field_key].eval_refs.clone();
+            for (ref_key_val, ref_key_range) in ref_key.into_iter().chain(eval_refs) {
+                self.validate_ref(session, &ref_key_val, ref_key_range, diagnostics);
             }
             let field = &session.st()[*field_key];
             //Check that the field belong to the model

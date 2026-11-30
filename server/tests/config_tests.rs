@@ -1411,7 +1411,7 @@ fn merge_different_odoo_paths_and_addons_paths() {
         canonicalized(ws1_addons.path()),
         canonicalized(ws2_addons.path()),
     ].into_iter().collect::<HashSet<_>>();
-    assert_eq!(c.default().addons_paths().clone(), expected);
+    assert_eq!(c.default().addons_paths().into_iter().collect::<HashSet<_>>(), expected);
 
     // Shared addons path is sourced from both ws1 and ws2 odools.toml.
     let view = c.view();
@@ -1471,8 +1471,8 @@ fn addons_merge_default_merges_override_drops_parent() {
         "[[config]]\nname = \"default\"\naddons_paths = [\"{}\"]\naddons_merge = \"override\"\n",
         canonicalized(child_addons.path())
     ));
-    let paths = c.default().addons_paths().clone();
-    assert_eq!(paths, [canonicalized(child_addons.path())].into_iter().collect::<HashSet<_>>());
+    let paths = c.default().addons_paths();
+    assert_eq!(paths, [canonicalized(child_addons.path())]);
 }
 
 /// addons_merge = "override" with no addons_paths set: workspace is auto-detected if
@@ -1544,7 +1544,7 @@ fn addons_merge_control_key_in_parent_is_ignored() {
 
     let expected = [canonicalized(parent_addons.path()), canonicalized(ws_addons.path())]
         .into_iter().collect::<HashSet<_>>();
-    assert_eq!(c.default().addons_paths().clone(), expected,
+    assert_eq!(c.default().addons_paths().into_iter().collect::<HashSet<_>>(), expected,
         "addons_merge set only in the parent must be ignored, so the lists merge");
 }
 

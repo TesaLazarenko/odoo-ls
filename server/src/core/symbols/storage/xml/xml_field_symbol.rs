@@ -11,6 +11,9 @@ pub struct XmlFieldSymbol {
     pub text: Option<String>,
     pub text_range: Option<TextRange>,
     pub ref_key: Option<(String, TextRange)>,
+    /// The xml_ids of the `ref('...')` calls of its `eval` (the module may be omitted, as in
+    /// `ref`), with their ranges.
+    pub eval_refs: Vec<(String, TextRange)>,
     pub is_external: bool,
 
     parent: XmlFieldParent,
@@ -32,6 +35,7 @@ impl XmlFieldSymbol {
             text,
             text_range,
             ref_key,
+            eval_refs: vec![],
             parent,
             is_external,
         }

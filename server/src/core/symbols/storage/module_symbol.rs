@@ -114,9 +114,28 @@ impl ModuleSymbol {
         self.parent
     }
 
+    /// Whether `dir_name` is installed whenever the module is: the module itself, one of its
+    /// dependencies, or an `auto_install` module they trigger (`project_purchase_stock` always
+    /// has `purchase_stock`, which `auto_install`s with `purchase` and `stock`).
     pub fn is_in_deps(symbol_table: &SymbolTable, module_key: ModuleKey, dir_name: &OYarn) -> bool {
         let module = &symbol_table[module_key];
         module.dir_name == *dir_name || module.all_depends.contains(dir_name)
+            || Self::is_auto_installed_with(symbol_table, module, dir_name, &mut vec![])
+    }
+
+    fn is_auto_installed_with(symbol_table: &SymbolTable, module: &ModuleSymbol, dir_name: &OYarn, visiting: &mut Vec<OYarn>) -> bool {
+        let Some(triggers) = symbol_table.auto_install_modules.get(dir_name) else {
+            return false;
+        };
+        if visiting.contains(dir_name) {
+            return false;
+        }
+        visiting.push(dir_name.clone());
+        let installed = triggers.iter().all(|trigger| module.dir_name == *trigger
+            || module.all_depends.contains(trigger)
+            || Self::is_auto_installed_with(symbol_table, module, trigger, visiting));
+        visiting.pop();
+        installed
     }
 
     pub fn get_all_depends(&self) -> &HashSet<OYarn> {

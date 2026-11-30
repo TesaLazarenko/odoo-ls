@@ -369,7 +369,7 @@ impl PythonArchEval {
             Expr::NoneLiteral(_expr_none_literal) => {},
             Expr::EllipsisLiteral(_expr_ellipsis_literal) => {},
             Expr::Attribute(_expr_attribute) => {},
-            Expr::Starred(_expr_starred) => {},
+            Expr::Starred(expr_starred) => self.visit_expr(session, &expr_starred.value),
             Expr::IpyEscapeCommand(_expr_ipy_escape_command) => {},
             Expr::Name(_expr_name) => {},
         }
@@ -555,6 +555,19 @@ impl PythonArchEval {
                         for dep in dep_to_add {
                             session.st_mut().add_dependency(self.file, dep, self.current_step, BuildSteps::ARCH);
                         }
+                        // `T = TypeVar("T", bound=B)`, `TypeVar("T", A, B)`: what a value of type T is
+                        let bound_exprs: Vec<Expr> = match &assign.value {
+                            Some(Expr::Call(call)) if assign.index.is_none() && generics::is_type_var(session, variable_key.into()) => {
+                                let bound: Vec<Expr> = call.arguments.keywords.iter()
+                                    .filter(|k| k.arg.as_ref().is_some_and(|a| a.id == "bound"))
+                                    .map(|k| k.value.clone())
+                                    .collect();
+                                if bound.is_empty() { call.arguments.args.iter().skip(1).cloned().collect() } else { bound }
+                            },
+                            _ => vec![],
+                        };
+                        let bound = Self::eval_type_var_bound(session, &bound_exprs, parent.into(), self.file, self.current_step);
+                        session.st_mut()[variable_key].type_var_bound = bound;
                     } else {
                         debug!("Symbol not found");
                     }
@@ -796,6 +809,48 @@ impl PythonArchEval {
             .collect()
     }
 
+    /// The types of the bound or constraints of a type variable, as instances. A forward reference
+    /// (`bound="Model"`) is read as the expression it holds, anywhere in the file.
+    fn eval_type_var_bound(session: &mut SessionInfo, exprs: &[Expr], scope: SymbolKey, file: SourceFileKey, step: BuildSteps) -> Vec<EvaluationSymbolPtr> {
+        let mut bound = vec![];
+        for expr in exprs {
+            let parsed;
+            let expr = match expr {
+                Expr::StringLiteral(string) => match ruff_python_parser::parse_expression(string.value.to_str()) {
+                    Ok(p) => { parsed = p.into_expr(); &parsed },
+                    Err(_) => continue,
+                },
+                other => other,
+            };
+            let mut deps = vec![vec![], vec![]];
+            let (evals, _) = Evaluation::eval_from_ast(session, expr, scope, &TextSize::new(u32::MAX), true, &mut deps);
+            session.st_mut().insert_dependencies(file, &deps, step);
+            for eval in evals {
+                let ptr = eval.symbol.get_symbol_ptr().clone();
+                if ptr.has_weak() && generics::type_var_of(session, &ptr).is_none() && !bound.contains(&ptr) {
+                    bound.push(ptr);
+                }
+            }
+        }
+        bound
+    }
+
+    /// The bounds of the PEP 695 type parameters `[T: B]`, `[T: (A, B)]` of `scope`.
+    fn eval_pep695_bounds(&mut self, session: &mut SessionInfo, scope: SymbolKey, type_params: Option<&ruff_python_ast::TypeParams>) {
+        let Some(type_params) = type_params else { return };
+        for type_param in type_params.type_params.iter() {
+            let ruff_python_ast::TypeParam::TypeVar(t) = type_param else { continue };
+            let Some(SymbolKey::Variable(variable)) = session.st().get_positioned_symbol(scope, t.name.as_str(), &t.range) else { continue };
+            let exprs: Vec<Expr> = match t.bound.as_deref() {
+                Some(Expr::Tuple(tuple)) => tuple.elts.clone(),
+                Some(bound) => vec![bound.clone()],
+                None => vec![],
+            };
+            let bound = Self::eval_type_var_bound(session, &exprs, scope, self.file, self.current_step);
+            session.st_mut()[variable].type_var_bound = bound;
+        }
+    }
+
     /// The PEP 695 type parameters of a class or function, and the position after them.
     fn pep695_type_params(session: &SessionInfo, scope: SymbolKey, type_params: Option<&ruff_python_ast::TypeParams>) -> Option<(Vec<Wk<SymbolKey>>, TextSize)> {
         let type_params = type_params?;
@@ -826,6 +881,7 @@ impl PythonArchEval {
         session.st_mut()[loc_sym].generics = None;
         // `class C[T](Base[T])`: the bases see the type parameters, declared in the class.
         let pep695 = Self::pep695_type_params(session, loc_sym.into(), class_stmt.type_params.as_deref());
+        self.eval_pep695_bounds(session, loc_sym.into(), class_stmt.type_params.as_deref());
         if pep695.is_some() {
             self.sym_stack.push(loc_sym.into());
         }
@@ -936,6 +992,7 @@ impl PythonArchEval {
         };
         let f = function_sym_key.unwrap_function_key();
         // `def f[T](x: T) -> T`: the annotations see the type parameters, declared in the function.
+        self.eval_pep695_bounds(session, f.into(), func_stmt.type_params.as_deref());
         let (annotation_scope, annotation_position) = match Self::pep695_type_params(session, f.into(), func_stmt.type_params.as_deref()) {
             Some((_, end)) => (SymbolKey::from(f), end),
             None => (scope, func_stmt.range.start()),
@@ -1013,14 +1070,18 @@ impl PythonArchEval {
     }
 
     fn _visit_if(&mut self, session: &mut SessionInfo, if_stmt: &StmtIf) {
+        // as in the builder, a branch the interpreter rules out is not evaluated
+        let reachable = crate::core::static_condition::reachable_bodies(if_stmt, crate::core::static_condition::StaticTarget::of(session.sync_odoo));
         self.visit_expr(session, &if_stmt.test);
         if let Some(first_stmt) = if_stmt.body.first() {
             self.resolve_narrowing_at(session, &if_stmt.test, first_stmt.range().start(), false);
         }
-        self.visit_sub_stmts(session, &if_stmt.body);
+        if reachable[0] {
+            self.visit_sub_stmts(session, &if_stmt.body);
+        }
         let mut last_test: &Expr = if_stmt.test.as_ref();
         let mut else_clause_exists = false;
-        for elif_clause in if_stmt.elif_else_clauses.iter() {
+        for (clause_index, elif_clause) in if_stmt.elif_else_clauses.iter().enumerate() {
             if let Some(test_clause) = elif_clause.test.as_ref() {
                 self.resolve_narrowing_at(session, last_test, test_clause.range().start(), true);
                 self.visit_expr(session, test_clause);
@@ -1034,7 +1095,9 @@ impl PythonArchEval {
                     self.resolve_narrowing_at(session, last_test, first_stmt.range().start(), true);
                 }
             }
-            self.visit_sub_stmts(session, &elif_clause.body);
+            if reachable[clause_index + 1] {
+                self.visit_sub_stmts(session, &elif_clause.body);
+            }
         }
         if !else_clause_exists {
             self.resolve_narrowing_at(session, last_test, narrowing_anchor_after(if_stmt.range().end()), true);

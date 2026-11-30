@@ -169,6 +169,7 @@ pub enum HookName {
     EvalEnvRef,
     EvalEnvUser,
     EvalEnvCompany,
+    EvalMapped,
 }
 
 
@@ -669,6 +670,47 @@ impl Evaluation {
         context: {}
         diagnostics: vec![]
      */
+    /// `Literal["a", 1, Color.RED, None]`: the types of the values (`str | int | Color | None`).
+    fn eval_literal_type(session: &mut SessionInfo, slice: &Expr, parent: SymbolKey, max_infer: &TextSize, required_dependencies: &mut Vec<Vec<SourceFileKey>>, for_annotation: bool) -> Vec<EvaluationSymbolPtr> {
+        let elements: Vec<&Expr> = match slice {
+            Expr::Tuple(tuple) => tuple.elts.iter().collect(),
+            other => vec![other],
+        };
+        let builtin = |session: &SessionInfo, name: &str| session.sync_odoo.get_symbol("", (&["builtins"], &[name]), u32::MAX).last().map(|&class| generics::weak(class, Some(for_annotation)));
+        let mut types: Vec<EvaluationSymbolPtr> = vec![];
+        for element in elements {
+            let found: Vec<EvaluationSymbolPtr> = match element {
+                Expr::StringLiteral(_) => builtin(session, "str").into_iter().collect(),
+                Expr::BytesLiteral(_) => builtin(session, "bytes").into_iter().collect(),
+                Expr::BooleanLiteral(_) => builtin(session, "bool").into_iter().collect(),
+                Expr::NumberLiteral(_) | Expr::UnaryOp(_) => builtin(session, "int").into_iter().collect(),
+                Expr::NoneLiteral(_) => vec![EvaluationSymbolPtr::NONE],
+                // `Literal[Color.RED]`: the enum class
+                Expr::Attribute(attribute) => {
+                    let (evals, _) = Evaluation::eval_from_ast(session, &attribute.value, parent, max_infer, true, required_dependencies);
+                    evals.iter().map(|eval| {
+                        let mut ptr = eval.symbol.get_symbol_ptr().clone();
+                        if ptr.has_weak() {
+                            ptr.get_mut_weak().instance = Some(for_annotation);
+                        }
+                        ptr
+                    }).collect()
+                },
+                // `Literal[Literal["a"], "b"]`, an alias of a literal type
+                other => {
+                    let (evals, _) = Evaluation::eval_from_ast(session, other, parent, max_infer, for_annotation, required_dependencies);
+                    evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect()
+                },
+            };
+            for ptr in found {
+                if !types.contains(&ptr) {
+                    types.push(ptr);
+                }
+            }
+        }
+        generics::optional_union(session, types)
+    }
+
     /// The type arguments of a subscript (`[A, B | C]` -> `[[A], [B, C]]`), as instances.
     fn eval_type_args(session: &mut SessionInfo, slice: &Expr, parent: SymbolKey, max_infer: &TextSize, context: &mut Context, required_dependencies: &mut Vec<Vec<SourceFileKey>>, diagnostics: &mut Vec<Diag>) -> generics::TypeArgs {
         let elements: Vec<&Expr> = match slice {
@@ -734,6 +776,7 @@ impl Evaluation {
             SpecialForm::Optional => args.into_iter().next().unwrap_or_default().into_iter().chain([EvaluationSymbolPtr::NONE]).collect(),
             SpecialForm::Union => generics::optional_union(session, args.into_iter().flatten().collect()),
             SpecialForm::Unwrap => args.into_iter().next().unwrap_or_default(),
+            SpecialForm::Unpack => args.into_iter().next().unwrap_or_default().into_iter().map(generics::unpacked).collect(),
             SpecialForm::Type => args.into_iter().next().unwrap_or_default().into_iter().map(|mut ptr| {
                 if ptr.has_weak() {
                     ptr.get_mut_weak().instance = Some(false);
@@ -746,7 +789,7 @@ impl Evaluation {
                 };
                 vec![generics::with_type_args(generics::weak(class, Some(for_annotation)), args)]
             },
-            SpecialForm::Generic | SpecialForm::Protocol | SpecialForm::Opaque | SpecialForm::Callable => vec![],
+            SpecialForm::Generic | SpecialForm::Protocol | SpecialForm::Opaque | SpecialForm::Callable | SpecialForm::Literal => vec![],
         };
         ptrs.iter().map(|ptr| {
             let mut eval = match ptr {
@@ -1035,15 +1078,19 @@ impl Evaluation {
                     SymbolTable::follow_ref(&base_sym_weak_eval_base, session, Some(context), true, false, None, None)
                 }).collect();
 
+                let unfit_candidates = Evaluation::unfit_function_candidates(session, &base_eval_ptrs, expr);
                 let mut call_argument_diagnostics = Vec::new();
-                for base_eval_ptr in base_eval_ptrs.iter() {
+                for (candidate_index, base_eval_ptr) in base_eval_ptrs.iter().enumerate() {
                     call_argument_diagnostics.push(Vec::new()); //one list per evaluation
                     let EvaluationSymbolPtr::WEAK(base_sym_weak_eval) = base_eval_ptr else {continue};
                     let Some(base_sym) = base_sym_weak_eval.weak.upgrade(session.st()) else {continue};
                     if let SymbolKey::Class(_) = base_sym {
                         if base_sym_weak_eval.instance.unwrap_or(false) && generics::signature(base_eval_ptr).is_some() {
-                            // A value of callable type (`cb: Callable[[int], str]`): its result. The arguments
-                            // are not checked.
+                            // A value of callable type (`cb: Callable[[int], str]`): its result, and its
+                            // parameters (positional only) checked against the arguments.
+                            if is_in_validation {
+                                call_argument_diagnostics.last_mut().unwrap().extend(Evaluation::validate_callable_arguments(session, base_eval_ptr, expr));
+                            }
                             let mut positional = vec![];
                             for arg in expr.arguments.args.iter() {
                                 let (arg_evals, _) = Evaluation::eval_from_ast(session, arg, parent, max_infer, false, required_dependencies);
@@ -1282,7 +1329,12 @@ impl Evaluation {
                                 call_parent,
                                 module,
                                 on_instance,
+                                true,
                             ));
+                        }
+                        // the arguments do not fit it, but fit another candidate: its result is not one
+                        if unfit_candidates.contains(&candidate_index) {
+                            continue;
                         }
                         context.insert(ContextKey::BaseCall, ContextValue::SYMBOL(call_parent));
                         context.insert(ContextKey::BaseIsSelf, ContextValue::BOOLEAN(base_is_self));
@@ -1415,6 +1467,14 @@ impl Evaluation {
                         context.remove(ContextKey::BaseCall);
                     }
                 }
+                // A method of the types of a union: at run time the value is of one of them, so the
+                // call is wrong only if the arguments fit none
+                let arity_codes = [DiagnosticCode::OLS01007, DiagnosticCode::OLS01008, DiagnosticCode::OLS01010, DiagnosticCode::OLS01011].map(|code| code.to_string());
+                if base_eval_ptrs.iter().any(generics::is_union_alternative)
+                    && (base_eval_ptrs.iter().any(generics::is_open_union_alternative)
+                        || call_argument_diagnostics.iter().any(|diags| diags.iter().all(|d| !arity_codes.contains(&d.code().to_string())))) {
+                    call_argument_diagnostics.clear();
+                }
                 diagnostics.extend(Evaluation::process_argument_diagnostics(session, expr, call_argument_diagnostics, base_eval_ptrs.len()));
             },
             ExprOrIdent::Expr(Expr::Attribute(expr)) => {
@@ -1487,6 +1547,14 @@ impl Evaluation {
                                         weak.context.insert(ContextKey::BaseAttr, ContextValue::SYMBOL(base_loc.into()));
                                         weak.context.insert(ContextKey::BaseIsSelf, ContextValue::BOOLEAN(base_is_self));
                                         weak.context.insert(ContextKey::IsAttrOfInstance, ContextValue::BOOLEAN(is_instance));
+                                        // a member of one type of a union is one alternative too
+                                        if let Some(alternative) = ibase.get_weak().context.get(ContextKey::UnionAlternative).cloned() {
+                                            weak.context.insert(ContextKey::UnionAlternative, alternative);
+                                        }
+                                        // reached through the class itself (`Model.field`): a descriptor is not resolved
+                                        if ibase.get_weak().instance == Some(false) {
+                                            weak.context.insert(ContextKey::ParentInstance, ContextValue::BOOLEAN(false));
+                                        }
                                         // The values of the type variables of the class the member is defined in.
                                         if let Some(owner) = generics::owner_class(session, attribute)
                                             && generics::may_bind(session, base_loc, owner, receiver_args.is_some()) {
@@ -1520,7 +1588,12 @@ impl Evaluation {
                                         .filter_map(|&sym| session.st().find_module(sym))
                                         .map(|module| session.st()[module].dir_name.clone())
                                         .min();
-                                    if !deferred && let Some(dir_name) = indirect_module {
+                                    // in the tests of the module, behind a check that the module is installed
+                                    let guarded = match (&indirect_module, session.st().get_file(parent), module) {
+                                        (Some(dir_name), Some(file), Some(from_module)) => crate::core::test_guards::is_guarded_in_tests(session, file, from_module, expr.range().start(), dir_name),
+                                        _ => false,
+                                    };
+                                    if !deferred && !guarded && let Some(dir_name) = indirect_module {
                                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS03028, &[&expr.attr, &dir_name], expr.range()));
                                     }
                                 }
@@ -1596,9 +1669,24 @@ impl Evaluation {
                 }
                 // `Optional[X]`, `List[X]`, `type[X]`...
                 if let Some(left) = base.upgrade_weak(session.st())
-                    && let Some(form) = generics::special_form(session, generics::resolve_imports(session, left)) {
+                    && let Some(form) = {
+                        let resolved = generics::resolve_imports_building(session, left);
+                        generics::special_form(session, resolved)
+                    } {
                         if form == generics::SpecialForm::Callable {
                             evals.extend(Evaluation::eval_callable_type(session, &sub.slice, parent, max_infer, context, required_dependencies, &mut diagnostics, for_annotation, sub.range()));
+                            break 'subscript;
+                        }
+                        if form == generics::SpecialForm::Literal {
+                            let ptrs = Evaluation::eval_literal_type(session, &sub.slice, parent, max_infer, required_dependencies, for_annotation);
+                            evals.extend(ptrs.iter().map(|ptr| {
+                                let mut eval = match ptr {
+                                    EvaluationSymbolPtr::NONE => Evaluation::new_none(),
+                                    _ => Evaluation::eval_from_ptr(ptr),
+                                };
+                                eval.range = Some(sub.range());
+                                eval
+                            }));
                             break 'subscript;
                         }
                         let args = Evaluation::eval_type_args(session, &sub.slice, parent, max_infer, context, required_dependencies, &mut diagnostics);
@@ -1750,8 +1838,11 @@ impl Evaluation {
                     });
                     if all_types {
                         let alternatives: Vec<EvaluationSymbolPtr> = left.iter().chain(right.iter()).map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
-                        let kept = generics::optional_union(session, alternatives);
-                        evals.extend(left.into_iter().chain(right).filter(|eval| kept.contains(eval.symbol.get_symbol_ptr())).map(|mut eval| { eval.range = Some(operator.range()); eval }));
+                        for ptr in generics::optional_union(session, alternatives) {
+                            let mut eval = Evaluation::eval_from_ptr(&ptr);
+                            eval.range = Some(operator.range());
+                            evals.push(eval);
+                        }
                     }
                 } else if is_in_validation || odoo.evaluation_search.is_some() {
                     let (_, diags) = Evaluation::eval_from_ast(session, &operator.left, parent, max_infer, false, required_dependencies);
@@ -2001,8 +2092,25 @@ impl Evaluation {
                     Evaluation::eval_comprehension_clauses(session, &dict_comp_expr.generators, parent, max_infer, required_dependencies, &mut diagnostics, is_in_validation);
                 }
             },
-            // Nothing to do here
-            ExprOrIdent::Expr(Expr::Starred(_starred_expr)) => {},
+            // `*x` is no value of its own: what is checked and searched is `x`
+            // `*Ts` in a type (`tuple[*Ts]`, `*args: *Ts`): the TypeVarTuple, unpacked
+            ExprOrIdent::Expr(Expr::Starred(starred_expr)) if for_annotation => {
+                let (unpacked, diags) = Evaluation::eval_from_ast(session, &starred_expr.value, parent, max_infer, true, required_dependencies);
+                diagnostics.extend(diags);
+                evals.extend(unpacked.iter().map(|eval| {
+                    let mut eval = Evaluation::eval_from_ptr(&generics::unpacked(eval.symbol.get_symbol_ptr().clone()));
+                    eval.range = Some(starred_expr.range());
+                    eval
+                }));
+            },
+            ExprOrIdent::Expr(Expr::Starred(starred_expr)) => {
+                if is_in_validation || session.sync_odoo.evaluation_search.is_some() {
+                    let (_, diags) = Evaluation::eval_from_ast(session, &starred_expr.value, parent, max_infer, false, required_dependencies);
+                    if is_in_validation {
+                        diagnostics.extend(diags);
+                    }
+                }
+            },
             ExprOrIdent::Expr(Expr::IpyEscapeCommand(_ipy_escape_command_expr)) =>{},
         }
         let evaluation_search = session.sync_odoo.evaluation_search.clone();
@@ -2012,8 +2120,10 @@ impl Evaluation {
                     //if we have multiple matches, it means that that ast can reference it multiple times, but we only want to know if that ast matches or not
                     break;
                 }
-                // Names and attributes spell the alias, while a call can return one without naming it
+                // Names and attributes spell the alias, while a call can return one without naming it:
+                // `f()` is no reference to the variable `f` returns (a record it returns stands for its model)
                 if eval.symbol.sym.has_weak() && let Some(weak) = eval.symbol.sym.get_weak().weak.upgrade(session.st())
+                    && !(matches!(ast, ExprOrIdent::Expr(Expr::Call(_))) && matches!(weak, SymbolKey::Variable(_)))
                     && let ReferenceTarget::Symbols(evaluation_search_syms) = evaluation_search
                     && (evaluation_search_syms.contains(&weak)
                         || (matches!(ast, ExprOrIdent::Expr(Expr::Name(_) | Expr::Attribute(_)))
@@ -2048,8 +2158,10 @@ impl Evaluation {
      * object_instance: None if called on nothing, true on an instance, false on a class
      */
     /// `flags_from`: the function whose `staticmethod`/`classmethod` flags apply, the decorated one for a wrapper.
+    /// `special_args`: also check the arguments Odoo gives a meaning (domains, values of records);
+    /// without it, only how the arguments match the parameters.
     #[allow(clippy::too_many_arguments)]
-    fn validate_call_arguments(session: &mut SessionInfo, function_key: FunctionKey, flags_from: FunctionKey, expr_call: &ExprCall, on_object: Wk<SymbolKey>, from_module: Option<ModuleKey>, object_instance: Option<bool>) -> Vec<Diag> {
+    fn validate_call_arguments(session: &mut SessionInfo, function_key: FunctionKey, flags_from: FunctionKey, expr_call: &ExprCall, on_object: Wk<SymbolKey>, from_module: Option<ModuleKey>, object_instance: Option<bool>, special_args: bool) -> Vec<Diag> {
         let (is_static, is_class_method) = (session.st()[flags_from].is_static, session.st()[flags_from].is_class_method);
         let function = &session.st()[function_key];
         if FunctionSymbol::is_func_overloaded(session.st(), function_key) || function.is_property {
@@ -2115,10 +2227,28 @@ impl Evaluation {
                 }
                 arg_index += 1;
             }
+        // `*x` of a literal (`*(a, b)`, `*[a]`) gives its elements; of anything else, an unknown
+        // number of them. From there on, `arg_index` counts the positional arguments there are
+        // at least, and those after it are not matched with a parameter.
+        let mut positional_args: Vec<&Expr> = vec![];
+        let mut unknown_count = false;
+        let mut unknown_from = usize::MAX;
+        fn flatten<'e>(arg: &'e Expr, out: &mut Vec<&'e Expr>, unknown_from: &mut usize) {
+            match arg {
+                Expr::Starred(starred) => match &*starred.value {
+                    Expr::Tuple(tuple) => tuple.elts.iter().for_each(|elt| flatten(elt, out, unknown_from)),
+                    Expr::List(list) => list.elts.iter().for_each(|elt| flatten(elt, out, unknown_from)),
+                    _ => *unknown_from = (*unknown_from).min(out.len()),
+                },
+                _ => out.push(arg),
+            }
+        }
         for arg in expr_call.arguments.args.iter() {
-            if arg.is_starred_expr() {
-                //TODO try to unpack the starred
-                return diagnostics;
+            flatten(arg, &mut positional_args, &mut unknown_from);
+        }
+        for (position, arg) in positional_args.into_iter().enumerate() {
+            if position >= unknown_from {
+                unknown_count = true;
             }
             //match arg with argument from function
             let function = &session.st()[function_key];
@@ -2127,12 +2257,13 @@ impl Evaluation {
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS01007, &[&function_name, &number_pos_arg.to_string(), &(arg_index + 1).to_string()], expr_call.range()));
                 return diagnostics;
             }
-            if function_arg.unwrap().arg_type != ArgumentType::VARARG {
+            if function_arg.unwrap().arg_type != ArgumentType::VARARG && !unknown_count && special_args {
                 //positional or arg
                 diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &function_arg.unwrap().clone(), arg, model, from_module));
             }
             arg_index += 1;
         }
+        unknown_count |= unknown_from != usize::MAX;
         let min_arg_for_kword = arg_index;
         let mut found_pos_arg_with_kw = arg_index;
         let to_skip = min(min_arg_for_kword, vararg_index);
@@ -2149,7 +2280,9 @@ impl Evaluation {
                 for func_arg in function.args.iter().skip(to_skip as usize).cloned() {
                     let func_arg_name  = session.st().name(func_arg.symbol.upgrade(session.st()).unwrap()).to_string();
                     if func_arg_name == arg_identifier.id {
-                        diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &func_arg, &arg.value, model, from_module));
+                        if special_args {
+                            diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &func_arg, &arg.value, model, from_module));
+                        }
                         if func_arg.arg_type == ArgumentType::ARG {
                             found_pos_arg_with_kw += 1;
                         } else if func_arg.arg_type == ArgumentType::KWORD_ONLY {
@@ -2168,7 +2301,8 @@ impl Evaluation {
                 kword_only_args.clear();
             }
         }
-        if found_pos_arg_with_kw < number_pos_arg {
+        // `*x` of unknown length may give the missing ones
+        if found_pos_arg_with_kw < number_pos_arg && !unknown_count {
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS01007, &[&function_name, &number_pos_arg.to_string(), &arg_index.to_string()], expr_call.range()));
             return diagnostics;
         }
@@ -2183,6 +2317,77 @@ impl Evaluation {
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS01010, &[&kword_only_arg_missing.join(", ")], expr_call.range()));
         }
         diagnostics
+    }
+
+    /// The arguments of a call of a value of callable type `Callable[[A, B], R]`: its parameters
+    /// are positional only, so as many positional arguments and no keyword. `Callable[..., R]`
+    /// and `Callable[P, R]` take anything. Only for a name (a parameter, a variable): an attribute
+    /// declared `Callable[...]` in a class is often given a function with defaults by its
+    /// subclasses (`guess_mimetype = staticmethod(...)` in the tests of Odoo 20), which the
+    /// declaration does not show.
+    fn validate_callable_arguments(session: &mut SessionInfo, callee: &EvaluationSymbolPtr, expr_call: &ExprCall) -> Vec<Diag> {
+        if !matches!(&*expr_call.func, Expr::Name(_)) {
+            return vec![];
+        }
+        let Some(generics::CallableSignature { params: generics::CallableParams::Positional(params), .. }) = generics::signature(callee) else {
+            return vec![];
+        };
+        let expected = params.len();
+        let name = match &*expr_call.func {
+            Expr::Name(name) => name.id.to_string(),
+            _ => String::from("callable"),
+        };
+        let mut diagnostics = vec![];
+        // `*x` of unknown length may give any number of them
+        let unknown_count = expr_call.arguments.args.iter().any(|arg| matches!(arg, Expr::Starred(starred) if !matches!(&*starred.value, Expr::Tuple(_) | Expr::List(_))));
+        let given: usize = expr_call.arguments.args.iter().map(|arg| match arg {
+            Expr::Starred(starred) => match &*starred.value {
+                Expr::Tuple(tuple) => tuple.elts.len(),
+                Expr::List(list) => list.elts.len(),
+                _ => 0,
+            },
+            _ => 1,
+        }).sum();
+        if given > expected || (given < expected && !unknown_count && !expr_call.arguments.keywords.iter().any(|k| k.arg.is_none())) {
+            diagnostics.extend(create_diag(session, DiagnosticCode::OLS01007, &[&name, &expected.to_string(), &given.to_string()], expr_call.range()));
+        }
+        for keyword in expr_call.arguments.keywords.iter() {
+            if let Some(arg) = &keyword.arg {
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS01008, &[&name, arg.id.as_str()], expr_call.range()));
+            }
+        }
+        diagnostics
+    }
+
+    /// Several functions behind the called value (`a = f if c else g; a(x)`): those the arguments
+    /// do not fit, when they fit another one. Their results are not results of the call.
+    fn unfit_function_candidates(session: &mut SessionInfo, candidates: &[EvaluationSymbolPtr], expr_call: &ExprCall) -> HashSet<usize> {
+        let functions: Vec<(usize, FunctionKey, FunctionKey, Option<bool>)> = candidates.iter().enumerate().filter_map(|(index, ptr)| {
+            let EvaluationSymbolPtr::WEAK(weak) = ptr else { return None };
+            let Some(SymbolKey::Function(f)) = weak.weak.upgrade(session.st()) else { return None };
+            let checked = match session.st()[f].decorated.as_deref() {
+                // not checked at all (see `decorators`)
+                Some(Decorated::Loose(_)) => return None,
+                Some(Decorated::Wrapper(g)) => match g.upgrade(session.st()) {
+                    Some(SymbolKey::Function(g)) => g,
+                    _ => f,
+                },
+                _ => f,
+            };
+            Some((index, checked, f, weak.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool())))
+        }).collect();
+        if functions.len() < 2 {
+            return HashSet::default();
+        }
+        let arity_codes = [DiagnosticCode::OLS01007, DiagnosticCode::OLS01008, DiagnosticCode::OLS01010, DiagnosticCode::OLS01011].map(|code| code.to_string());
+        let fits: Vec<(usize, bool)> = functions.into_iter().map(|(index, checked, f, on_instance)| {
+            let diagnostics = Evaluation::validate_call_arguments(session, checked, f, expr_call, Wk::null(), None, on_instance, false);
+            (index, diagnostics.iter().all(|d| !arity_codes.contains(&d.code().to_string())))
+        }).collect();
+        if !fits.iter().any(|(_, fit)| *fit) {
+            return HashSet::default();
+        }
+        fits.into_iter().filter(|(_, fit)| !fit).map(|(index, _)| index).collect()
     }
 
     fn process_argument_diagnostics(session: &SessionInfo, expr_call: &ExprCall, diagnostics: Vec<Vec<Diag>>, _eval_count: usize) -> Vec<Diag> {
@@ -2289,6 +2494,29 @@ impl Evaluation {
         diagnostics
     }
 
+    /// The rest of a domain path from the `Properties` field at `index`: one property name, as
+    /// Odoo requires (`expression.py` up to 18.0, `parse_field_expr` and
+    /// `check_property_field_value_name` after), and before 18.1 an operator it supports.
+    fn validate_property_path(session: &mut SessionInfo, path: &[&str], index: usize, operator: &Expr, range: TextRange, diagnostics: &mut Vec<Diag>) {
+        let field = path[..=index].join(".");
+        let rest = &path[index + 1..];
+        let message = if rest.len() != 1 {
+            Some(format!("the Properties field '{field}' is followed by the name of one property, as in '{field}.my_property'"))
+        } else if rest[0].is_empty() || rest[0].len() > 512 || !rest[0].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            Some(format!("'{}' is not a property name: only lowercase letters, digits and '_'", rest[0]))
+        } else if session.sync_odoo.version < (18, 1)
+            && let Expr::StringLiteral(operator) = operator
+            && !["=", "!=", ">", ">=", "<", "<=", "in", "not in", "like", "ilike", "not like", "not ilike"].contains(&operator.value.to_str())
+        {
+            Some(format!("operator '{}' is not supported on a property", operator.value.to_str()))
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            diagnostics.extend(create_diag(session, DiagnosticCode::OLS03030, &[&message], range));
+        }
+    }
+
     fn validate_tuple_search_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, elt1: &Expr, elt2: &Expr, elt3: &Expr, diagnostics: &mut Vec<Diag>) {
         //parameter 2
         let mut access_op = false;
@@ -2344,8 +2572,8 @@ impl Evaluation {
                     match symbol {
                         SymbolKey::Variable(_) => {
                             if SymbolTable::is_specific_field(session, symbol, &["Properties"]) {
-                                //TODO handle properties field
-                                //property field, not handled for now. Skip the parsing to not generate diagnostics
+                                // the properties are defined at runtime: only the form of the path is checked
+                                Evaluation::validate_property_path(session, &split_expr, index, elt2, s.range(), diagnostics);
                                 break 'split_name
                             }
                             if SymbolTable::is_specific_field(session, symbol, &["Date", "Datetime"]) {
@@ -2364,6 +2592,10 @@ impl Evaluation {
                             else {
                                 continue;
                             };
+                            if ttype.as_str() == "properties" {
+                                Evaluation::validate_property_path(session, &split_expr, index, elt2, s.range(), diagnostics);
+                                break 'split_name
+                            }
                             if ["date", "datetime"].contains(&ttype.as_str()) {
                                 date_mode = true;
                             } else if !access_field_valid
@@ -2407,9 +2639,6 @@ impl Evaluation {
 
     fn search_reference_in_arg(session: &mut SessionInfo, expr_call: &ExprCall, parent: SymbolKey) {
         for arg in expr_call.arguments.args.iter() {
-            if arg.is_starred_expr() {
-                continue;
-            }
             Evaluation::eval_from_ast(session, arg, parent, &expr_call.range().start(), false, &mut vec![]);
         }
         for arg in expr_call.arguments.keywords.iter() {

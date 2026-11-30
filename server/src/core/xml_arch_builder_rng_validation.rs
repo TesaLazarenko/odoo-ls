@@ -269,12 +269,71 @@ impl XmlArchBuilder {
             text_range.map(|r| TextRange::new(TextSize::new(r.start as u32), TextSize::new(r.end as u32))),
             ref_key
         ) {
-            Ok(field) => Some(field),
+            Ok(field) => {
+                if let Some(eval) = node.attribute_node("eval") {
+                    session.st_mut()[field].eval_refs = Self::eval_refs(node, &eval);
+                }
+                Some(field)
+            },
             Err(_) => {
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS05076, &[node_name_node.value()], node_name_node.text_range()));
                 None
             },
         }
+    }
+
+    /// The `ref('xml_id')` calls of an `eval` attribute (the `ref` of the evaluation context of
+    /// `convert.py`), as (xml_id, range of the string). The range is that of the whole attribute
+    /// when its value holds XML entities (`&quot;`), which shift the positions.
+    fn eval_refs(node: &Node, eval: &roxmltree::Attribute) -> Vec<(String, TextRange)> {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct Refs<'r>(&'r mut Vec<(String, TextRange)>);
+        impl<'a> Visitor<'a> for Refs<'_> {
+            fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
+                if let ruff_python_ast::Expr::Call(call) = expr
+                    && matches!(&*call.func, ruff_python_ast::Expr::Name(n) if n.id == "ref")
+                    && let Some(ruff_python_ast::Expr::StringLiteral(id)) = call.arguments.args.first() {
+                        self.0.push((id.value.to_str().to_string(), id.range));
+                    }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let Ok(parsed) = ruff_python_parser::parse_expression(eval.value()) else { return vec![] };
+        let mut found = vec![];
+        Refs(&mut found).visit_expr(parsed.expr());
+        let raw = eval.range_value();
+        let exact = node.document().input_text().get(raw.clone()) == Some(eval.value());
+        found.into_iter().map(|(id, range)| {
+            let range = if exact {
+                TextRange::new(TextSize::new(raw.start as u32) + range.start(), TextSize::new(raw.start as u32) + range.end())
+            } else {
+                eval.text_range()
+            };
+            (id, range)
+        }).collect()
+    }
+
+    /// The `'xml_id': 'module.id'` entries of the data given to `ir.model.data._update_xmlids`.
+    fn update_xmlids_ids(eval: &str) -> Vec<String> {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct Ids(Vec<String>);
+        impl<'a> Visitor<'a> for Ids {
+            fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
+                if let ruff_python_ast::Expr::Dict(dict) = expr {
+                    for item in dict.items.iter() {
+                        if let (Some(ruff_python_ast::Expr::StringLiteral(key)), ruff_python_ast::Expr::StringLiteral(value)) = (&item.key, &item.value)
+                            && key.value.to_str() == "xml_id" && value.value.to_str().contains('.') {
+                                self.0.push(value.value.to_str().to_string());
+                            }
+                    }
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let Ok(parsed) = ruff_python_parser::parse_expression(eval) else { return vec![] };
+        let mut ids = Ids(vec![]);
+        ids.visit_expr(parsed.expr());
+        ids.0
     }
 
     fn load_value(&mut self, session: &mut SessionInfo, node: &Node, diagnostics: &mut Vec<Diag>) -> bool {
@@ -435,6 +494,16 @@ impl XmlArchBuilder {
         for attr in ["model", "name"] {
             if node.attribute(attr).is_none() {
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS05044, &[attr], node.text_range()));
+            }
+        }
+        // `<function model="ir.model.data" name="_update_xmlids">`: the XML ids it creates
+        if node.attribute("model") == Some("ir.model.data") && node.attribute("name") == Some("_update_xmlids") {
+            let evals = node.attribute("eval").into_iter()
+                .chain(node.children().filter(|c| c.is_element() && c.tag_name().name() == "value").filter_map(|c| c.attribute("eval")));
+            for eval in evals {
+                for xml_id in Self::update_xmlids_ids(eval) {
+                    session.st_mut().dynamic_xml_ids.insert(oyarn!("{}", xml_id));
+                }
             }
         }
         let mut has_eval = false;

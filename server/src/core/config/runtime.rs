@@ -220,8 +220,15 @@ impl ConfigEntry {
     pub fn odoo_path(&self) -> Option<String> {
         self.opt_str(ConfigKey::OdooPath).map(str::to_string)
     }
-    pub fn addons_paths(&self) -> HashSet<String> {
-        self.str_set(ConfigKey::AddonsPaths)
+    /// In the configured order, without repetition: where two paths have a module of the same
+    /// name, Odoo loads it from the first one.
+    pub fn addons_paths(&self) -> Vec<String> {
+        let mut seen = HashSet::default();
+        self.values
+            .get(&ConfigKey::AddonsPaths)
+            .and_then(ConfigValue::as_list)
+            .map(|l| l.iter().map(|s| s.value().clone()).filter(|path| seen.insert(path.clone())).collect())
+            .unwrap_or_default()
     }
     pub fn additional_stubs(&self) -> HashSet<String> {
         self.str_set(ConfigKey::AdditionalStubs)

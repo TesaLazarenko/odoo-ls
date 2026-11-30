@@ -70,6 +70,10 @@ pub enum ContextKey {
     ReceiverTypeArgs,
     /// Signature of a callable type (`Callable[[A], R]`), see `generics`.
     Signature,
+    /// One of the types of a union (`A | B`): the value may be of another one, see `generics::union_of`.
+    UnionAlternative,
+    /// `*Ts`, `Unpack[Ts]`: a TypeVarTuple unpacked in a type (`tuple[*Ts]`, `*args: *Ts`).
+    Unpacked,
     // placeholder after removal (tombstone) - should not be used as key
     EMPTY,
 }
@@ -109,7 +113,8 @@ impl ContextKey {
             | ContextKey::TypeArgs
             | ContextKey::TypeBindings
             | ContextKey::ReceiverTypeArgs
-            | ContextKey::Signature => true,
+            | ContextKey::Signature
+            | ContextKey::Unpacked => true,
             ContextKey::Range
             | ContextKey::ComodelNameArgRange
             | ContextKey::RelatedArgRange
@@ -122,6 +127,7 @@ impl ContextKey {
             | ContextKey::InverseNameArgRange
             | ContextKey::SearchArgRange
             | ContextKey::SelectionArgRange
+            | ContextKey::UnionAlternative
             | ContextKey::EMPTY => false,
         }
     }

@@ -13,3 +13,15 @@ class DelegatingModel(models.Model):
 
     parent_id = fields.Many2one('x_parent_model')
     own_field = fields.Char()
+
+
+class TwiceModel(models.Model):
+    _name = 'x_twice_model'
+
+    twice_name = fields.Char()
+
+
+class TwiceModelAgain(models.Model):
+    _name = 'x_twice_model'
+
+    twice_other = fields.Char()

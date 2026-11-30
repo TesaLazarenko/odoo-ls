@@ -26,3 +26,14 @@ class EnvRefProbe(models.Model):
         record.use_target_value
         self.env.ref("base.main_company").currency_id
         return record, view, model, company, menu, module, field, selection, group, positional, csv_row, asset, deleted, multi, unknown
+
+    def descriptor_probe(self):
+        on_class = EnvRefProbe.name
+        on_instance = self.name
+        return on_class, on_instance
+
+    def mapped_probe(self):
+        companies = self.env["res.partner"].mapped("company_id")
+        names = self.env["res.partner"].mapped("name")
+        currencies = self.env["res.partner"].mapped("company_id.currency_id")
+        return companies, names, currencies

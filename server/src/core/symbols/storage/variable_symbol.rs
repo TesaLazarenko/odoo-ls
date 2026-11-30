@@ -23,6 +23,9 @@ pub struct VariableSymbol {
     pub is_parameter: bool,
     /// A PEP 695 type parameter (`class C[T]`, `def f[T]`): a type variable.
     pub is_type_param: bool,
+    /// A type variable: its bound (`TypeVar("T", bound=B)`, `[T: B]`) or its constraints
+    /// (`TypeVar("T", A, B)`, `[T: (A, B)]`), as instances. What a value of type `T` is known to be.
+    pub type_var_bound: Vec<crate::core::evaluation::EvaluationSymbolPtr>,
     pub evaluations: Vec<Evaluation>, //Vec, because sometimes a single allocation can be ambiguous, like ''' a = "5" if X else 5 '''
     pub range: TextRange,
     /// What this name resolved to before a type-narrowing re-declaration shadowed it, so that
@@ -47,6 +50,7 @@ impl VariableSymbol {
             is_import_variable: false,
             is_parameter: false,
             is_type_param: false,
+            type_var_bound: vec![],
             evaluations: vec![],
             narrowed_from: vec![],
             narrowing_check_range: None,

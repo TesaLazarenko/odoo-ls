@@ -393,3 +393,23 @@ pub fn test_xml_fields_def_hover_completion(mut session: SessionInfo) {
         inherits_field_labels
     );
 }
+
+/// `create_uid` of a model defined in XML resolves to `res.users`, as on a model class, and the
+/// hover shows it.
+pub fn test_xml_model_magic_fields(mut session: SessionInfo) {
+    let file_paths = get_test_data_file_paths();
+    let py_file_path = Path::new(&file_paths[&TestDataFiles::PyTestModel]);
+    let content = std::fs::read_to_string(py_file_path).unwrap();
+    let file_info = session.file_mgr().get_file_info(&py_file_path.sanitize()).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, py_file_path).unwrap();
+    let (line, text) = content.lines().enumerate().find(|(_, l)| l.contains("return self.env[\"x_test_model_m2o\"].create_uid")).unwrap();
+    let character = text.find("create_uid").unwrap() as u32 + 1;
+    let symbols = common::get_resolved_symbols_at_position(&mut session, file_symbol, file_info, line as u32, character);
+    let models: Vec<String> = symbols.iter().filter_map(|s| match s {
+        odoo_ls_server::core::symbols::symbol_keys::SymbolKey::Class(class) => session.st()[*class]._model.as_ref().map(|m| m.name.to_string()),
+        _ => None,
+    }).collect();
+    assert!(models.iter().any(|m| m == "res.users"), "create_uid of an XML model is a res.users record, got {models:?}");
+    let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, character).unwrap_or_default();
+    assert!(hover.contains("res.users") || hover.contains("ResUsers") || hover.contains("Users"), "hover shows the comodel, got: {hover}");
+}

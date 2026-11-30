@@ -1025,7 +1025,16 @@ impl SymbolTable {
                 //take index and try to find an evaluation. if no evaluation is found, search in previous index, and mix evaluation if there is multiple precedences
                 if let Some(symbols) = map.get(index) {
                     for &sym_key in symbols.iter().rev() {
-                        if self.range(sym_key).start().to_u32() < position {
+                        // `@x.setter def x`: the name is still the property of the getter before it
+                        if matches!(sym_key, SymbolKey::Function(f) if self[f].is_property_accessor) {
+                            continue;
+                        }
+                        let start = self.range(sym_key).start().to_u32();
+                        // the narrowing of a body (`if isinstance(x, A):`) is declared at its first
+                        // statement, which it covers too
+                        let narrowing_here = start == position
+                            && matches!(sym_key, SymbolKey::Variable(v) if self[v].narrowing_check_range.is_some());
+                        if start < position || narrowing_here {
                             res.symbols.push(sym_key);
                             break;
                         }
@@ -1500,7 +1509,14 @@ impl SymbolTable {
         let Some(base_attr) = base_attr.as_symbol().upgrade(session.st()) else {
             return res;
         };
-        if !matches!(base_attr, SymbolKey::Class(_)) {
+        // the attribute of a model class, or of a model defined in XML (its magic fields)
+        if !matches!(base_attr, SymbolKey::Class(_) | SymbolKey::XmlRecord(_)) {
+            return res;
+        }
+        // `Model.field`: `Field.__get__(None, owner)` gives the descriptor itself, which is where
+        // the chain stops
+        let on_class = |ctx: &Context| matches!(ctx.get(ContextKey::ParentInstance), Some(ContextValue::BOOLEAN(false)));
+        if on_class(symbol_context) || context.is_some_and(on_class) {
             return res;
         }
 
@@ -1571,6 +1587,8 @@ impl SymbolTable {
         for eval in evaluations.iter() {
             let mut sym = eval.symbol.get_symbol(session, Some(ctx), &mut vec![], None);
             if let EvaluationSymbolPtr::WEAK(w) | EvaluationSymbolPtr::SELF(w) = &mut sym {
+                // the value of an attribute access of its own (`x = cls.y.z`) has its own base
+                let own_base = w.context.get(ContextKey::BaseAttr).is_some();
                 if let Some(base_attr) = symbol_context.get(ContextKey::BaseAttr)
                     && !w.context.get(ContextKey::IsAttrOfInstance).map(|x| x.as_bool()).unwrap_or(false) {
                         w.context.insert(ContextKey::BaseAttr, base_attr.clone());
@@ -1578,6 +1596,13 @@ impl SymbolTable {
                 if let Some(base_attr) = symbol_context.get(ContextKey::IsAttrOfInstance)
                     && !w.context.get(ContextKey::IsAttrOfInstance).map(|x| x.as_bool()).unwrap_or(false) {
                         w.context.insert(ContextKey::IsAttrOfInstance, base_attr.clone());
+                    }
+                // the class access (`Model.field`) is that of the descriptor the member is, not of
+                // what an attribute access in its value reaches
+                if let Some(parent_instance) = symbol_context.get(ContextKey::ParentInstance)
+                    && !own_base
+                    && w.context.get(ContextKey::ParentInstance).is_none() {
+                        w.context.insert(ContextKey::ParentInstance, parent_instance.clone());
                     }
             }
             if !sym.is_expired_if_weak(&session.sync_odoo.symbol_table) {
@@ -1724,6 +1749,15 @@ impl SymbolTable {
                             BuildScheduler::build_now(session, file_symbol, BuildSteps::ARCH_EVAL);
                         }
                     }
+                    // A value of type `T` (an annotation, so an instance): what the bound or the
+                    // constraints of the type variable say it is
+                    if next_ref_weak_instance == Some(true) && crate::core::generics::is_type_var(session, sym_key)
+                        && let SymbolKey::Variable(type_var) = crate::core::generics::resolve_imports(session, sym_key)
+                        && !session.st()[type_var].type_var_bound.is_empty() {
+                            let bound = session.st()[type_var].type_var_bound.clone();
+                            work_queue.extend(Self::propagate_instance(bound, Some(true)));
+                            continue;
+                        }
                     let next_sym_refs = Self::next_refs_variable(session, v, context, &next_ref_weak.context);
                     if next_sym_refs.is_empty() {
                         // keep current evaluation
@@ -2394,6 +2428,27 @@ impl SymbolTable {
                     } else {
                         return (s, diagnostics);
                     }
+                }
+            }
+            // The registry gives every model its magic fields, which a model without a class has
+            // nowhere to be declared (`BaseModel` declares `id` and `display_name` from 19.0 only).
+            // A model defined in XML is instantiated by `ir.model` (`_instanciate`) as a
+            // `models.Model` with `_log_access`: its magic fields are those of `ir.model`.
+            if result.is_empty() && !only_methods && crate::core::python_odoo_builder::MAGIC_FIELDS.contains(&name)
+                && let Some(ir_model) = session.model_mgr().get_model_key("ir.model")
+            {
+                let classes: Vec<ClassKey> = session.model_mgr()[ir_model].get_main_symbols(session, None)
+                    .filter_map(|symbol| match symbol {
+                        crate::core::symbols::symbol_keys::ModelSymbolKey::Class(class) => Some(class),
+                        _ => None,
+                    })
+                    .collect();
+                for class in classes {
+                    let magic = session.st().get_sub_symbol(class.into(), name, u32::MAX).symbols;
+                    if !all && !magic.is_empty() {
+                        return (magic, diagnostics);
+                    }
+                    extend_result(magic, &mut result, &mut visited_symbols);
                 }
             }
         }

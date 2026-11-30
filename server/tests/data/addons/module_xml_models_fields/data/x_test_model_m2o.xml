@@ -18,4 +18,10 @@
         <field name="ttype">many2one</field>
         <field name="relation">x_test_model</field> <!-- model **NAME**-->
     </record>
+    <record id="m2o_twice_field" model="ir.model.fields">
+        <field name="model_id" ref="xml_test_model_m2o"/>
+        <field name="name">x_twice_id</field>
+        <field name="ttype">many2one</field>
+        <field name="relation">x_twice_model</field>
+    </record>
 </odoo>

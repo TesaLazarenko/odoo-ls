@@ -178,12 +178,18 @@ pub fn test_generic_bases_have_no_diagnostics(mut session: SessionInfo) {
 }
 
 /// What the server cannot know is unknown, not a wrong type: a tuple of different types
-/// indexed or iterated, unions after substitution, forward references; keyword arguments
-/// select the right overload.
+/// indexed or iterated, forward references; several types (an annotation, the overloads of a
+/// substituted call) are a union; keyword arguments select the right overload.
 pub fn test_negative_probes(mut session: SessionInfo) {
     let fixture = load(&mut session);
     let mut failures = vec![];
-    for probe in ["het", "either_v", "other_default", "fw_item", "fw_got", "fw_opt", "fw_union"] {
+    for (probe, expected) in [("either_v", "Item | int"), ("other_default", "Item | bool")] {
+        let shown = hover(&mut session, &fixture, probe);
+        if !shown.contains(expected) {
+            failures.push(format!("`{probe}` should be `{expected}`: {shown}"));
+        }
+    }
+    for probe in ["het", "fw_item", "fw_got", "fw_opt", "fw_union"] {
         let shown = hover(&mut session, &fixture, probe);
         if !shown.contains(&format!("{probe}: Any")) {
             failures.push(format!("`{probe}`: {shown}"));
@@ -207,4 +213,66 @@ pub fn test_analysis_order_does_not_matter(mut session: SessionInfo) {
         assert!(shown.contains(&format!("{probe}: Any")), "`{probe}`: {shown}");
     }
     assert_eq!(resolved_names(&mut session, &fixture, "order_typed"), ["int"]);
+}
+
+/// A value of type `T` is what the bound or the constraints of `T` say (`TypeVar("T",
+/// bound=B)`, `TypeVar("T", A, B)`, `[T: B]`, a forward reference); `Literal[...]` is the type
+/// of its values; a union is each of its types.
+pub fn test_bounds_literals_and_unions(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let mut failures = vec![];
+    for (probe, expected) in [
+        ("bx", vec!["int"]), ("cy", vec!["int", "str"]), ("fz", vec!["Later"]),
+        ("pb", vec!["int"]), ("qc", vec!["bytes", "int"]),
+        ("lm", vec!["str"]), ("lf", vec!["bool"]),
+        ("uv", vec!["Base", "Item"]), ("up", vec!["int"]),
+    ] {
+        let names = resolved_names(&mut session, &fixture, probe);
+        if names != expected {
+            failures.push(format!("`{probe}`: {names:?}, expected {expected:?}"));
+        }
+    }
+    let shown = hover(&mut session, &fixture, "lx");
+    if !(shown.contains("int") && shown.contains("str") && shown.contains("None")) {
+        failures.push(format!("`lx` should be `int | str | None`: {shown}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Type variables bound through a parameter of callable type, for any call: `map(f, xs)`,
+/// `defaultdict(factory)`, also with a lambda.
+pub fn test_bindings_through_callables(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let mut failures = vec![];
+    for probe in ["map_object", "map_of_function"] {
+        let shown = hover(&mut session, &fixture, probe);
+        if !shown.contains("map[Item]") {
+            failures.push(format!("`{probe}`: {shown}"));
+        }
+    }
+    for probe in ["mapped", "mapped_v", "mapped_f", "by_default", "by_lambda"] {
+        let names = resolved_names(&mut session, &fixture, probe);
+        if names != ["Item"] {
+            failures.push(format!("`{probe}`: {names:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A TypeVarTuple (`*args: *Ts`, `Unpack[Ts]`, `def f[*Us]`) is the types of the arguments,
+/// in order, in `tuple[*Ts]`.
+pub fn test_type_var_tuples(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let mut failures = vec![];
+    for (probe, expected) in [("packed", "tuple[int, str]"), ("packed_old", "tuple[Item, int]"), ("packed_pep", "tuple[float]")] {
+        let shown = hover(&mut session, &fixture, probe);
+        if !shown.contains(expected) {
+            failures.push(format!("`{probe}` should be `{expected}`: {shown}"));
+        }
+    }
+    let first = resolved_names(&mut session, &fixture, "first_of_pack");
+    if first != ["Item"] {
+        failures.push(format!("`first_of_pack`: {first:?}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -183,3 +183,44 @@ pub fn test_env_ref_resolves_record_model(mut session: SessionInfo) {
     };
     assert!(labels.iter().any(|l| l == "currency_id"), "completion after env.ref() should list the res.company fields, got: {labels:?}");
 }
+
+/// A field reached through the model class (`Model.name`) is the descriptor itself, as
+/// `Field.__get__(None, owner)` returns it; through a record (`self.name`) it is the value.
+pub fn test_field_through_class_is_descriptor(mut session: SessionInfo) {
+    let test_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("env_ref_probe.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file))
+        .expect("Failed to get file symbol");
+    let (line, text) = content.lines().enumerate().find(|(_, l)| l.contains("return on_class, on_instance")).unwrap();
+    let on_class = resolved_names(&mut session, file_symbol, file_info, line as u32, text.find("on_class").unwrap() as u32 + 1);
+    assert_eq!(on_class, vec!["Char"], "EnvRefProbe.name is the fields.Char descriptor");
+    let on_instance = resolved_names(&mut session, file_symbol, file_info, line as u32, text.find("on_instance").unwrap() as u32 + 1);
+    assert_eq!(on_instance, vec!["str"], "self.name is the value of the field");
+    let (line, text) = content.lines().enumerate().find(|(_, l)| l.contains("on_class = EnvRefProbe.name")).unwrap();
+    let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, text.rfind("name").unwrap() as u32 + 1)
+        .unwrap_or_default();
+    assert!(hover.contains("Char"), "hover on EnvRefProbe.name shows the descriptor type, got: {hover}");
+}
+
+/// `records.mapped('field')`: the records of the comodel of a relational field (through a
+/// path too), a list for another field.
+pub fn test_mapped_gives_the_comodel(mut session: SessionInfo) {
+    let test_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("env_ref_probe.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)).unwrap();
+    let (line, text) = content.lines().enumerate().find(|(_, l)| l.contains("return companies, names, currencies")).unwrap();
+    let mut of = |variable: &str| {
+        let character = text.find(variable).unwrap() as u32 + 1;
+        get_resolved_symbols_at_position(&mut session, file_symbol, file_info, line as u32, character).iter().map(|s| match s {
+            SymbolKey::Class(class) => session.st()[*class]._model.as_ref().map(|m| m.name.to_string()).unwrap_or_else(|| session.st()[*class].name.to_string()),
+            other => session.st().name(*other).to_string(),
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(of("companies"), ["res.company"]);
+    assert_eq!(of("names"), ["list"]);
+    assert_eq!(of("currencies"), ["res.currency"]);
+}

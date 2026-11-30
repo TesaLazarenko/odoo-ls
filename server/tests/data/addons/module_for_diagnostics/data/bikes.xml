@@ -126,4 +126,16 @@
     </record>
     <record id="bike_demo" model="bikes.bike"><field name="wheel_id" ref="bike_wheel_demo"/></record>
     <record id="bike_other" model="bikes.bike"><field name="wheel_id" ref="bike_wheel_other"/></record>
+    <record id="bike_ref_missing" model="bikes.bike"><field name="wheel_id" ref="base.no_such_record"/></record> <!-- OLS05001 -->
+    <record id="bike_ref_out_of_deps" model="bikes.bike"><field name="wheel_id" ref="module_1.xml_test_model"/></record> <!-- OLS05078 -->
+    <record id="bike_eval_ref" model="bikes.bike"><field name="wheel_id" eval="ref('bike_wheel_2')"/></record>
+    <record id="bike_eval_missing" model="bikes.bike"><field name="wheel_id" eval="ref('no_such_wheel')"/></record> <!-- OLS05001 -->
+    <record id="bike_eval_out_of_deps" model="bikes.bike"><field name="wheel_id" eval="[(6, 0, [ref('base.group_user'), ref('module_1.xml_test_model')])]"/></record> <!-- OLS05078 -->
+    <function model="ir.model.data" name="_update_xmlids">
+        <value model="base" eval="[{'xml_id': 'module_for_diagnostics.created_wheel', 'record': obj().env.ref('base.main_company')}]"/>
+    </function>
+    <record id="bike_created_ref" model="bikes.bike"><field name="wheel_id" ref="module_for_diagnostics.created_wheel"/></record>
+    <record id="inherits_user" model="res.users"><field name="login">inherits_user</field><field name="name">Inherits</field></record>
+    <record id="bike_inherits_ref" model="bikes.bike"><field name="wheel_id" ref="inherits_user_res_partner"/></record>
+    <record id="bike_generated_ref" model="bikes.bike"><field name="wheel_id" ref="base.module_category_hidden"/></record>
 </odoo>

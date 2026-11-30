@@ -208,7 +208,7 @@ low.pop("score", None)
 low
 for by_key in sorted(items(), key=lambda i: i.ping()):
     by_key
-# Several types after substitution or merging: unknown.
+# Several types after substitution or merging: a union.
 def either() -> Item | int: ...
 either_v = either()
 either_v
@@ -277,3 +277,96 @@ for zi, zn in zip(items(), ints()):
 # Type variables bound from keyword arguments.
 kw_box = Box(value=Item()).get()
 kw_box
+# Bounds and constraints of type variables, literal types.
+from typing import Literal
+
+
+class Base:
+    def hello(self) -> int: ...
+
+
+BoundT = TypeVar("BoundT", bound=Base)
+ConstrT = TypeVar("ConstrT", int, str)
+FwdT = TypeVar("FwdT", bound="Later")
+
+
+def bounded(x: BoundT, y: ConstrT, z: FwdT):
+    bx = x.hello()
+    bx
+    cy = y
+    cy
+    fz = z
+    fz
+
+
+class Later: ...
+
+
+def pep695_bounded[P: Base, Q: (int, bytes)](p: P, q: Q):
+    pb = p.hello()
+    pb
+    qc = q
+    qc
+
+
+def literals(mode: Literal["a", "b"], mixed: Literal[1, "x", None], flag: Literal[True]):
+    lm = mode
+    lm
+    lx = mixed
+    lx
+    lf = flag
+    lf
+
+
+def unions(value: Item | Base):
+    uv = value
+    uv
+    up = value.ping()
+    up
+# Type variables bound through parameters of callable type.
+from collections import defaultdict
+
+
+def make_item() -> Item: ...
+
+
+def make_item_from(n: int) -> Item: ...
+
+
+map_object = map(lambda n: Item(), [1])
+map_object
+map_of_function = map(make_item_from, [1])
+map_of_function
+for mapped in map(lambda n: Item(), [1]):
+    mapped
+for mapped_v in map_object:
+    mapped_v
+for mapped_f in map(make_item_from, [1]):
+    mapped_f
+by_default = defaultdict(make_item)["x"]
+by_default
+by_lambda = defaultdict(lambda: Item())["x"]
+by_lambda
+# TypeVarTuple: the types of several arguments, in order.
+from typing import TypeVarTuple, Unpack
+
+Ts = TypeVarTuple("Ts")
+
+
+def pack(*args: *Ts) -> tuple[*Ts]: ...
+
+
+def pack_unpack(*args: Unpack[Ts]) -> tuple[Unpack[Ts]]: ...
+
+
+def pep_pack[*Us](*args: *Us) -> tuple[*Us]: ...
+
+
+packed = pack(1, "a")
+packed
+packed_old = pack_unpack(Item(), 1)
+packed_old
+packed_pep = pep_pack(1.5)
+packed_pep
+first_of_pack = pack(Item(), 1)[0]
+first_of_pack

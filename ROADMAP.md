@@ -36,12 +36,22 @@
   час виконання (`skipTest`, `try … except ValueError`, `ensure_installed`), і на Odoo 18/19/20
   усі 92 такі місця були захищені.
 
-**Лишилось:**
-- [ ] У XML `ref` може не мати префікса `module.` (`TODO in xml ONLY` у `eval_env_ref`).
-- [ ] Залежності модуля (`ModuleSymbol::is_in_deps`) не враховують `auto_install`-модулі, які
-  встановлюються разом із ними (`project_purchase_stock` завжди отримує `purchase_stock`), тож
-  OLS03001 і OLS05078 можуть спрацювати на такому модулі. У тестах OLS05078 вимкнено; посилання
-  на модуль поза залежностями у власних тестах не позначається.
+**Зроблено також:**
+- [x] У XML `ref` може не мати префікса `module.`: так і в `ref="..."`, і в `eval="ref('...')"` (`ref` контексту
+  `convert.py`), які тепер перевіряються однаково: id поточного модуля чи `module.id` встановленого разом із ним
+  модуля (OLS05001, OLS05003, OLS05078). Відомим вважається й id, якого немає в даних: побудований реєстром
+  (`model_*`, `field_*__*`, `selection__*`, `base.module_*`, `base.module_category_*`), створений
+  `ir.model.data._update_xmlids` у даних чи в Python-коді модуля, батьківський запис `_inherits`
+  (`<id>_<модель>`), — на Odoo 18/19/20 це прибрало 533 хибні OLS05001. Тести `test_ols05000s_xml_file`.
+- [x] Залежності модуля (`ModuleSymbol::is_in_deps`) враховують `auto_install`-модулі, які встановлюються разом із
+  ними (`True` — коли встановлені всі `depends`, список — коли встановлені названі; з 18.0 локалізація з
+  `countries` — ні), також ланцюжком: OLS03001, OLS03028 і OLS05078 на такі модулі не даються. Тест
+  `test_auto_install_is_in_dependencies` (обидва режими `modules_scope`).
+- [x] У тестах (`<модуль>/tests/`) OLS05078, OLS03001 і OLS03028 даються, лише коли посилання на необов'язковий
+  модуль не стоїть за перевіркою під час виконання (`core/test_guards.rs`): після `skipTest`/`ensure_installed`/
+  `raise SkipTest` (також у `setUp`/`setUpClass` — для всього класу), в `if` з перевіркою (`ir.module.module`,
+  `'model' in self.env`, `hasattr`, `ref(..., raise_if_not_found=False)`, рядок з назвою модуля чи його id), у
+  `try`, під декоратором `skip*`. Тест — `tests/test_env_ref.py` модуля `module_for_diagnostics`.
 
 ## P2 — середовище
 
@@ -136,12 +146,20 @@ definition, completion, references, document/workspace symbols і semantic token
   Лишилось:
   - [x] члени-дані й властивості generic-класу (`value: T`), `-> Self` з аргументами типу,
     `zip`, прив'язка з іменованих аргументів, точний елемент `tuple[A, B][1]`, `dict(pairs)`;
-  - [ ] об'єднання кількох типів (`A | B`) не моделюються: без звуження за `isinstance`/`match`
-    виклики перевірялися б на кожному з них (хибні OLS01009 на ключах `cryptography` в Odoo 20);
-  - [ ] TypeVarTuple, межі TypeVar, `Literal`; `Callable[...]` і `ParamSpec` обчислюються, але
-    аргументи виклику `Callable`-значень не перевіряються, а прив'язка через параметри `Callable`
-    (`map(f, ...)`, `defaultdict(lambda: ...)`) робиться лише для декораторів, викликів значень
-    типу `Callable` і того, що декоратор зробив із функцією;
+  - [x] об'єднання кількох типів (`A | B`, кілька перевантажень з різними результатами) — кожен з типів,
+    позначений як альтернатива: hover показує `A | B`, а виклик на такому значенні дає діагностику, лише коли
+    аргументи не підходять жодному типу (без звуження `isinstance`/`match` значення може бути будь-яким з
+    них); об'єднання з `Any` (`X | MaybeNone` у typeshed) відкрите — виклики на ньому не перевіряються;
+  - [x] `Literal[...]` — типи його значень; межі й обмеження TypeVar (`bound=`, `TypeVar("T", A, B)`,
+    `[T: B]`, також `bound="B"`) — значення типу `T` у тілі; TypeVarTuple (`*args: *Ts`, `Unpack[Ts]`,
+    `def f[*Ts]`) — типи аргументів по порядку в `tuple[*Ts]`; виклик значення типу `Callable[[A, B], R]`
+    перевіряється (OLS01007/OLS01008, параметри лише позиційні); прив'язка через параметри `Callable`
+    робиться для всіх викликів (`map(f, xs)` — `map[R]`, `defaultdict(lambda: Item())`). Опис у
+    [server/docs/generics.md](server/docs/generics.md), тести `test_bounds_literals_and_unions`,
+    `test_bindings_through_callables`, `test_type_var_tuples`, рядки об'єднань у `ols01009.py`, `Callable`
+    у `ols01007.py`. Знайдено й виправлено дорогою: звуження `isinstance` не діяло на першу інструкцію тіла;
+    сетер властивості затіняв гетер (`obj.__class__(...)`); лямбди в ітерованому виразі `for` не мали
+    символів; `records.mapped('field')` тепер дає записи comodel;
   - [x] декоратори, що змінюють сигнатуру: зроблено, опис у [server/docs/decorators.md](server/docs/decorators.md),
     код у `server/src/core/decorators.rs`. Ім'я декорованої функції означає результат декоратора для
     викликів і атрибутів; зник хибний OLS01007 у `rabbitmq/rabbit/controller.py` і `odoo/api.py` Odoo 18.
@@ -149,34 +167,41 @@ definition, completion, references, document/workspace symbols і semantic token
     перевіряється за внутрішньою обгорткою; декоратори класів лишають клас (усі в Odoo 18/20
     повертають аргумент). Виклик об'єкта дає результат його `__call__` (на всьому Odoo 18/19/20
     жодна діагностика не змінилась).
-- [ ] **Кілька можливих значень.** Коли за викликаним виразом стоїть кілька функцій, аргументи
-  перевіряються для кожної, а за розбіжності дається OLS01009. Результати кандидатів об'єднуються
-  без відбору за сигнатурою (`TODO actually we only evaluate if there is only one function behind
-  the evaluation` в `Evaluation::analyze_ast`, `evaluation.rs`). Коли за полем стоїть кілька
-  символів моделі, не береться жоден (`get_model_symbol` в `evaluation_utils.rs`).
-- [ ] **Аргумент `*args` у виклику** зупиняє перевірку решти аргументів (`validate_call_arguments`
-  в `evaluation.rs`, `TODO try to unpack the starred`); вираз `*x` (`Expr::Starred`) ніде не обчислюється.
-- [ ] **Поля `Properties`.** Шляхи через них у доменах пропускаються без перевірки
-  (`validate_tuple_search_domain` в `evaluation.rs`, `TODO handle properties field`).
-- [ ] **Умови `sys.platform`** не обчислюються, тому аналізуються обидві гілки (`visit_if` в
-  `python_arch_builder.rs`, `TODO check platform condition`). Умови з `sys.version_info` вже
-  враховуються (`_check_sys_version_condition`), і з Docker-інтерпретатором — за версією Python контейнера.
-- [ ] **Magic-поля моделі, оголошеної лише в XML** (відтворено запуском). У домені такої моделі
-  `create_uid`, `create_date`, `write_uid`, `write_date`, а на 18.0 ще `id` і `display_name`, дають
-  хибний OLS03011: у моделі немає класу, якому `_add_magic_fields` додає ці поля, а `BaseModel` їх не
-  оголошує. У значеннях `create`/`write` їх пропускає обхід у `validate_record_values_arg`
-  (`python_validator/record_values.rs`). Виправити на шарі пошуку членів (`get_member_symbol_helper`,
-  гілка `XmlRecord`), щоб домени, hover і перехід бачили ці поля так само, як у класу моделі; тоді обхід прибрати.
-- [ ] **Модулі з однаковою назвою** в різних шляхах addons не розрізняються (`load_manifest_content`
-  в `symbols/manifest_create.rs`, `TODO: handle multiple modules with the same name`).
-- [ ] **Структура файлу (document symbols)** не показує змінні з walrus-оператора (`:=`) в умовах
-  (`TODO search for walrus operator in condition` у `visit_while` і `visit_if`) і змінні з шаблонів
-  `match/case` (`TODO handle pattern` у `visit_match`); файл `features/document_symbols.rs`.
-- [ ] **`todo!()` у хуку `__get__`** (перевірено). `PythonArchEvalHooks::eval_get`
-  (`python_arch_eval_hooks.rs`) викликає `todo!()`, коли в контексті `ContextKey::ParentInstance`
-  дорівнює `false`, тобто до дескриптора звертаються через клас, а не через екземпляр. Цей ключ
-  зараз ніхто не записує, тож гілка не виконується (`Model.field` аналізується без паніки); вона
-  стане панікою, щойно ключ почнуть виставляти. Замінити `todo!()` поверненням самого дескриптора
-  (класу поля), як це робить Python; готово, коли hover на зверненні через клас показує тип дескриптора.
+- [x] **Кілька можливих значень.** Коли за викликаним виразом стоїть кілька функцій, результат виклику — результати
+  тих, яким підходять аргументи (як їх зіставляє OLS01007/08/10/11), якщо такі є (`Evaluation::unfit_function_candidates`);
+  OLS01009 лишається. Коли поле веде до моделі з кількома головними символами (два класи з тим самим `_name`, клас і
+  запис `ir.model`), береться її перший символ; для перевизначень поля з різними comodel — того модуля, що залежить від
+  решти (`DeepFieldEvalWalker::get_model_symbol`). Тести `test_call_results_follow_the_fitting_candidates` і рядки
+  `twice_declared_comodel` у `test_xml_fields_diagnostics`.
+- [x] **Аргумент `*args` у виклику** більше не зупиняє перевірку: `*` літерала (`*(a, b)`, `*[a]`) дає його
+  елементи, інакше — невідому кількість, і тоді перевіряються ключові аргументи (OLS01008), обов'язкові
+  ключові параметри (OLS01010) і щонайменша кількість позиційних (OLS01007); вираз `*x` обчислюється, тож
+  діагностики й посилання всередині нього знаходяться. Тест — рядки `r(...)`/`s(...)` в `ols01007.py`.
+- [x] **Поля `Properties` у доменах.** Властивості задаються даними під час виконання, тож перевіряється форма
+  шляху, як її вимагає Odoo: після поля — рівно одна назва властивості (`props.my_prop`), лише `[a-z0-9_]`;
+  до 18.1 (`osv/expression.py`) ще й оператор. Помилка — новий OLS03030; тест `test_ols03030_properties_domain`.
+- [x] **Умови `sys.platform`, `os.name`, `sys.version_info`** обчислюються (`core/static_condition.rs`), також
+  через `and`/`or`/`not`, `startswith`, `in`, `sys.version_info[:2]`, `.major`: гілка, яку виключає версія чи
+  платформа інтерпретатора, не будується, не обчислюється й не перевіряється — у стабах typeshed і в коді
+  (на Linux зникли 3 хибні OLS02001 на `import win32service` під `os.name == 'nt'`). Виправлено порівняння
+  версій: `sys.version_info >= (3, 12)` на 3.10 було істинним. Платформу дає зонд інтерпретатора; тести
+  `core::static_condition::tests`, `test_platform_and_version_branches`.
+- [x] **Magic-поля моделі, оголошеної лише в XML** (`id`, `display_name`, `create_uid`, `create_date`, `write_uid`,
+  `write_date`) знаходить пошук членів (`get_member_symbol_helper`, гілка `XmlRecord`): Odoo створює таку модель
+  через `ir.model._instanciate` як `models.Model` з `_log_access`, тож поля беруться з класу `ir.model`. Домени,
+  hover і тип (`create_uid` — `res.users`) працюють так само, як у класу моделі; обхід у
+  `validate_record_values_arg` прибрано. Тести `test_xml_fields_diagnostics` (рядки `magic_fields`) і
+  `test_xml_model_magic_fields`.
+- [x] **Модулі з однаковою назвою** в різних шляхах addons: завантажується перший у порядку
+  `odoo.addons.__path__`, як в Odoo (`odoo/addons`, шляхи конфігурації в заданому порядку, потім `addons` Odoo,
+  якщо його там немає; раніше порядок шляхів з конфігурації губився, а `addons` Odoo стояв перед ними).
+  Маніфест незавантаженого модуля отримує OLS04021, також для модуля, створеного під час роботи. Тест
+  `test_shadowed_modules` (обидва режими `modules_scope`).
+- [x] **Структура файлу (document symbols)** показує змінні з `:=` (в умовах, у генераторах, у будь-якому
+  виразі, крім лямбд), змінні шаблонів `match/case` і позиційні параметри (`/`) функції; тест
+  `test_document_symbols_walrus_and_patterns`.
+- [x] **Поле через клас.** `Model.field` — сам дескриптор (клас поля), як `Field.__get__(None, owner)`
+  у Python; через запис — значення поля. `todo!()` у хуку `eval_get` прибрано (тест
+  `test_field_through_class_is_descriptor`).
 
 **Готово, коли** для кожного пункту є тест, який падав до виправлення.

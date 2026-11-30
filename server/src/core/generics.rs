@@ -54,7 +54,11 @@ pub enum SpecialForm {
     /// `Callable[[A, B], R]`, `Callable[..., R]`: an instance of `builtins.function` with its
     /// signature (`ContextKey::Signature`).
     Callable,
-    /// `Literal[...]`, `Concatenate[...]`...: not modeled, evaluates to nothing as before.
+    /// `Literal["a", 1]`: the types of its values (`str | int`).
+    Literal,
+    /// `Unpack[Ts]`: `*Ts`, a TypeVarTuple unpacked.
+    Unpack,
+    /// `Concatenate[...]`, `TypeGuard[...]`...: not modeled, evaluates to nothing as before.
     Opaque,
 }
 
@@ -158,7 +162,9 @@ pub fn special_form(session: &SessionInfo, sym: SymbolKey) -> Option<SpecialForm
         "Generic" => SpecialForm::Generic,
         "Protocol" => SpecialForm::Protocol,
         "Callable" => SpecialForm::Callable,
-        "Literal" | "Concatenate" | "TypeGuard" | "TypeIs" | "Unpack" => SpecialForm::Opaque,
+        "Literal" => SpecialForm::Literal,
+        "Unpack" => SpecialForm::Unpack,
+        "Concatenate" | "TypeGuard" | "TypeIs" => SpecialForm::Opaque,
         _ => return None,
     };
     TYPING_MODULES
@@ -174,6 +180,33 @@ pub fn resolve_imports(session: &SessionInfo, sym: SymbolKey) -> SymbolKey {
         let SymbolKey::Variable(v) = current else { break };
         let var = &session.st()[v];
         if !var.is_import_variable || var.evaluations.len() != 1 {
+            break;
+        }
+        match var.evaluations[0].symbol.get_symbol_ptr().upgrade_weak(session.st()) {
+            Some(next) if next != current => current = next,
+            _ => break,
+        }
+    }
+    current
+}
+
+/// `resolve_imports`, evaluating on the way an import that is not yet: in a cycle of imports
+/// between stubs (`typing_extensions`, `collections.abc`, `_typeshed`...), a file may be
+/// evaluated before the files it imports from, and a special form (`Callable` re-exported by
+/// `collections.abc`) would not be recognized.
+pub fn resolve_imports_building(session: &mut SessionInfo, sym: SymbolKey) -> SymbolKey {
+    let mut current = sym;
+    for _ in 0..16 {
+        let SymbolKey::Variable(v) = current else { break };
+        if !session.st()[v].is_import_variable {
+            break;
+        }
+        if session.st()[v].evaluations.is_empty()
+            && let Some(file) = session.st().get_file(current) {
+                crate::core::build_scheduler::BuildScheduler::build_now(session, file, crate::constants::BuildSteps::ARCH_EVAL);
+            }
+        let var = &session.st()[v];
+        if var.evaluations.len() != 1 {
             break;
         }
         match var.evaluations[0].symbol.get_symbol_ptr().upgrade_weak(session.st()) {
@@ -200,12 +233,14 @@ pub fn is_type_var(session: &SessionInfo, sym: SymbolKey) -> bool {
             if !matches!(class, SymbolKey::Class(_)) {
                 return false;
             }
-            if session.st().name(class) != "TypeVar" {
+            // a TypeVarTuple is bound as a whole, to the types of several arguments (see `unpacked`)
+            let name = session.st().name(class).to_string();
+            if name != "TypeVar" && name != "TypeVarTuple" {
                 return false;
             }
             TYPING_MODULES
                 .iter()
-                .any(|module| session.sync_odoo.match_tree_from_any_entry(class, (&[module], &["TypeVar"])))
+                .any(|module| session.sync_odoo.match_tree_from_any_entry(class, (&[module], &[name.as_str()])))
         })
     })
 }
@@ -386,11 +421,37 @@ pub fn substitute(session: &SessionInfo, ptr: &EvaluationSymbolPtr, bindings: &B
     }
     match type_args(ptr) {
         Some(args) => {
-            let args = args.iter().map(|alts| substitute_all(session, alts, bindings)).collect();
-            vec![with_type_args(ptr.clone(), args)]
+            let mut substituted: TypeArgs = vec![];
+            for alts in args.iter() {
+                // `tuple[*Ts]` with `Ts` bound to the types of several arguments: those types
+                if let [only] = alts.as_slice()
+                    && is_unpacked(only)
+                    && let Some(var) = type_var_of(session, only)
+                    && let Some((_, packs)) = bindings.iter().find(|(v, _)| *v == var)
+                    && let [pack] = packs.as_slice()
+                    && let Some(items) = type_args(pack) {
+                        substituted.extend(items.iter().cloned());
+                        continue;
+                    }
+                substituted.push(substitute_all(session, alts, bindings));
+            }
+            vec![with_type_args(ptr.clone(), substituted)]
         }
         None => vec![ptr.clone()],
     }
+}
+
+/// `ptr` as `*ptr` in a type (`tuple[*Ts]`, `*args: *Ts`).
+pub fn unpacked(mut ptr: EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+    if ptr.has_weak() {
+        ptr.get_mut_weak().context.insert(ContextKey::Unpacked, ContextValue::BOOLEAN(true));
+    }
+    ptr
+}
+
+/// Whether `ptr` is unpacked in a type (see `unpacked`).
+pub fn is_unpacked(ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && ptr.get_weak().context.get(ContextKey::Unpacked).is_some()
 }
 
 /// The class `member` is defined in.
@@ -490,9 +551,43 @@ pub fn merge_alternatives(session: &SessionInfo, alternatives: Vec<EvaluationSym
         }
     }
     if unique.iter().filter(|u| !matches!(u, EvaluationSymbolPtr::NONE)).count() > 1 {
-        return vec![];
+        return union_of(session, unique);
     }
     unique
+}
+
+/// The types of a union (`A | B`, several overloads giving different types), each marked as one
+/// alternative (`ContextKey::UnionAlternative`): a call on such a value is reported only when its
+/// arguments fit none of them, as without the narrowing that `isinstance`/`match` give at run
+/// time the value may be of any.
+/// A union with `Any` (`X | Any`, typeshed's `X | MaybeNone`) is open: the value may be
+/// anything, and a call on it is not reported.
+pub fn union_of(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
+    let open = alternatives.iter().any(|ptr| is_any(session, ptr));
+    alternatives.into_iter().map(|mut ptr| {
+        if ptr.has_weak() {
+            ptr.get_mut_weak().context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(!open));
+        }
+        ptr
+    }).collect()
+}
+
+/// `typing.Any`
+fn is_any(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.upgrade_weak(session.st()).map(|sym| resolve_imports(session, sym)).is_some_and(|sym| {
+        matches!(sym, SymbolKey::Class(_)) && session.st().name(sym) == "Any"
+            && TYPING_MODULES.iter().any(|module| session.sync_odoo.match_tree_from_any_entry(sym, (&[module], &["Any"])))
+    })
+}
+
+/// Whether `ptr` is one type of a union (see `union_of`).
+pub fn is_union_alternative(ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && ptr.get_weak().context.get(ContextKey::UnionAlternative).is_some()
+}
+
+/// Whether `ptr` is one type of a union with `Any` (see `union_of`).
+pub fn is_open_union_alternative(ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && matches!(ptr.get_weak().context.get(ContextKey::UnionAlternative), Some(ContextValue::BOOLEAN(false)))
 }
 
 /// Whether the call binds the first parameter of `f`, from the `context` of its evaluation as
@@ -511,10 +606,9 @@ pub fn weak(sym: impl Into<Wk<SymbolKey>>, instance: Option<bool>) -> Evaluation
     EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(sym, instance, false))
 }
 
-/// The alternatives of a union that are modeled: `X | None` is X or None, as before a union
-/// of several types is left unknown (calls and attributes would be checked against each
-/// of them, without the narrowing `isinstance`/`match` give at run time).
-/// Type variables are kept: they are substituted later (`def get(...) -> _VT | _T`).
+/// The alternatives of a union: `X | None` is X or None; several types are each a marked
+/// alternative (see `union_of`). Type variables are kept: they are substituted later
+/// (`def get(...) -> _VT | _T`).
 pub fn optional_union(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
     let mut types: Vec<EvaluationSymbolPtr> = vec![];
     for alternative in alternatives.iter().filter(|a| !matches!(a, EvaluationSymbolPtr::NONE) && type_var_of(session, a).is_none()) {
@@ -523,7 +617,7 @@ pub fn optional_union(session: &SessionInfo, alternatives: Vec<EvaluationSymbolP
         }
     }
     if types.len() > 1 {
-        return vec![];
+        return union_of(session, alternatives);
     }
     alternatives
 }
@@ -723,7 +817,7 @@ fn bind_callable(session: &mut SessionInfo, callable: &CallableSignature, arg: &
 
 /// The values of the type variables of `f` bound from the types of the arguments of a call:
 /// `positional` by position (`skip_first`: the first parameter is bound, `self` or `cls`) and
-/// `keywords` by name.
+/// `keywords` by name, also through parameters of callable type (`map(f, xs)`: the result of `f`).
 pub fn infer_call_bindings(
     session: &mut SessionInfo,
     func: FunctionKey,
@@ -731,7 +825,7 @@ pub fn infer_call_bindings(
     keywords: &[(String, Vec<EvaluationSymbolPtr>)],
     skip_first: bool,
 ) -> Bindings {
-    infer_call_bindings_impl(session, func, positional, keywords, skip_first, false)
+    infer_call_bindings_impl(session, func, positional, keywords, skip_first, true)
 }
 
 /// `infer_call_bindings` for a decorator, also through its parameters of callable type.
@@ -748,6 +842,7 @@ fn infer_call_bindings_impl(
     callables: bool,
 ) -> Bindings {
     let mut out = vec![];
+    let func_key = func;
     let func = &session.st()[func];
     let skip = usize::from(skip_first);
     type Param = (Option<VariableKey>, Option<Box<ruff_python_ast::Expr>>);
@@ -762,8 +857,9 @@ fn infer_call_bindings_impl(
             && arg.symbol.upgrade(session.st()).is_some_and(|v| session.st().name(v) == name.as_str()))?;
         Some((as_param(arg), types.clone()))
     }).collect();
-    let scope: SymbolKey = func.parent().into();
-    let position = func.range.start();
+    // in the function, before its body: its PEP 695 type parameters (`def f[T](x: T)`) are declared there
+    let scope: SymbolKey = func_key.into();
+    let position = func.body_range.start();
     let param_types = |session: &mut SessionInfo, (variable, annotation): Param| -> Vec<EvaluationSymbolPtr> {
         let Some(variable) = variable else { return vec![] };
         // A stub evaluated before the modules it imports from (`builtins` and `collections.abc`)
@@ -774,10 +870,23 @@ fn infer_call_bindings_impl(
         }
         session.st()[variable].evaluations.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect()
     };
+    let positional_count = positional_params.len();
+    let vararg = func.args.iter().skip(skip).find(|arg| arg.arg_type == ArgumentType::VARARG).map(as_param);
     let mut pairs: Vec<(Vec<EvaluationSymbolPtr>, Vec<EvaluationSymbolPtr>)> = vec![];
     for (param, arg_types) in positional_params.into_iter().zip(positional) {
         pairs.push((param_types(session, param), arg_types.clone()));
     }
+    // `*args: *Ts`: Ts is the types of the other positional arguments, in order
+    if let Some(vararg) = vararg
+        && let [pack_var] = param_types(session, vararg).as_slice()
+        && is_unpacked(pack_var)
+        && let Some(var) = type_var_of(session, pack_var)
+        && let Some(&tuple) = session.sync_odoo.get_symbol("", (&["builtins"], &["tuple"]), u32::MAX).last() {
+            let items: TypeArgs = positional.iter().skip(positional_count).cloned().collect();
+            if items.iter().all(|types| !types.is_empty()) {
+                push_binding(&mut out, var, with_type_args(weak(tuple, Some(true)), items));
+            }
+        }
     for (param, arg_types) in keyword_params {
         pairs.push((param_types(session, param), arg_types));
     }
