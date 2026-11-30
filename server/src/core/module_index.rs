@@ -463,6 +463,12 @@ impl ModuleIndex {
     /// later), the `auto_install` of a localization (`countries` in its manifest) is not
     /// followed: Odoo installs it only for a company of one of these countries.
     pub fn install_closure<'a>(&self, roots: impl IntoIterator<Item = &'a str>, skip_country_specific: bool) -> HashSet<String> {
+        self.install_closure_with(roots, skip_country_specific, |_| None)
+    }
+
+    /// [`ModuleIndex::install_closure`], with the dependencies `depends_of` gives for a module
+    /// instead of those of the index (the manifest of a loaded module, as the editor has it).
+    pub fn install_closure_with<'a>(&self, roots: impl IntoIterator<Item = &'a str>, skip_country_specific: bool, depends_of: impl Fn(&str) -> Option<Vec<String>>) -> HashSet<String> {
         let mut closure: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = roots.into_iter().map(str::to_string).collect();
         queue.push_back("base".to_string());
@@ -472,8 +478,11 @@ impl ModuleIndex {
                     continue;
                 }
                 let Some(entry) = self.by_name.get(&name) else { continue };
+                match depends_of(&name) {
+                    Some(depends) => queue.extend(depends),
+                    None => queue.extend(entry.depends.iter().cloned()),
+                }
                 closure.insert(name);
-                queue.extend(entry.depends.iter().cloned());
             }
             // auto_install modules whose trigger is now satisfied
             let mut added = false;

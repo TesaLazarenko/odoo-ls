@@ -94,29 +94,49 @@ impl CliBackend {
         }
     }
 
+    /// A path that is not one of this machine, of the container `--python-command` enters
+    /// (`python_env::config_dir_from_container`).
+    fn path_of_container(&self, path: &str, tree: crate::core::python_env::ContainerTree, is_valid: fn(&str) -> bool) -> Option<String> {
+        if fs::canonicalize(path).is_ok_and(|p| is_valid(&p.sanitize())) {
+            return None;
+        }
+        match crate::core::python_env::config_dir_from_container(self.cli.python_command.as_deref()?, path, tree)? {
+            Ok(host) if is_valid(&host) => Some(host),
+            Ok(host) => {
+                error!("'{path}' copied from the container to '{host}' is not valid either");
+                None
+            },
+            Err(err) => {
+                error!("'{path}' is not taken from the container either: {err}");
+                None
+            },
+        }
+    }
+
     fn reconcile_args_and_config_file(&self, config: &mut ConfigEntry) {
+        use crate::core::python_env::ContainerTree;
         if self.cli.no_typeshed_stubs {
             config.set_bool(ConfigKey::NoTypeshedStubs, true);
         }
         config.extend_string_list(
             ConfigKey::AddonsPaths,
             self.cli.addons.iter().flatten().filter_map(|p| {
-                canonicalize_and_validate(
+                self.path_of_container(p, ContainerTree::Addons, is_addon_path).or_else(|| canonicalize_and_validate(
                     p,
                     Some(is_addon_path),
                     None,
                     "Provided addons path is not a valid addon path",
-                )
+                ))
             }),
         );
 
         if let Some(community_path) = self.cli.community_path.clone()
-            && let Some(pb) = canonicalize_and_validate(
+            && let Some(pb) = self.path_of_container(&community_path, ContainerTree::Odoo, is_odoo_path).or_else(|| canonicalize_and_validate(
                 &community_path,
                 Some(is_odoo_path),
                 None,
                 "Provided community path is not a valid Odoo path",
-            ) {
+            )) {
                 config.set_str(ConfigKey::OdooPath, pb);
             }
 
@@ -195,6 +215,9 @@ impl CliBackend {
     pub fn run(self) {
         crate::memprof::init();
         crate::memprof::phase("setup");
+        // one run: the copies of a container are checked before they are used, not afterwards
+        crate::core::python_env::check_copies_at_start(true);
+        crate::core::python_env::new_start();
         let ws_folders = match self.setup() {
             Some(folders) => folders,
             None => return,

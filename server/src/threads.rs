@@ -144,6 +144,10 @@ impl <'a> SessionInfo<'a> {
             let _ = session.delayed_process_sender.as_ref().unwrap().send(DelayedProcessingMessage::RESTART);
             return;
         }
+        // a dependency removed from a manifest, a module deleted: the closure may have shrunk
+        if path.file_name().is_some_and(|n| n == "__manifest__.py") || !path.exists() {
+            session.sync_odoo.closure_may_shrink = true;
+        }
         SyncOdoo::unload_path(session, path);
         Odoo::on_new_path(session, &path.sanitize_cow());
         // Without the delayed processing thread (tests, --parse), nothing would process a delayed rebuild

@@ -124,6 +124,8 @@ fn test_modules_scope_dependencies() {
     opening_a_file_loads_its_module(&mut session, &fx);
     new_dependency_loads_triggered_auto_install(&mut session, &fx);
     added_workspace_folder_loads_its_closure(&mut session, &fx);
+    removed_dependency_is_unloaded(&mut session, &fx);
+    removed_workspace_folder_unloads_its_modules(&mut session, &fx);
     // The tests never persist the index into the user cache (`setup_server`).
     assert!(session.sync_odoo.module_index.as_ref().is_some_and(|i| i.cache_file().is_none()));
 }
@@ -238,6 +240,42 @@ fn added_workspace_folder_loads_its_closure(session: &mut SessionInfo, fx: &Fixt
         },
     });
     assert!(loaded(session, "ws_other"), "the module of the added workspace folder should be loaded");
+}
+
+/// Dependencies removed from the manifest (as the editor has it): what they alone brought is
+/// unloaded (`lib_b`, the `auto_install` `lib_ab`); `lib_e`, which the workspace code references,
+/// is loaded again, reported as with "all"; modules with a file open stay.
+fn removed_dependency_is_unloaded(session: &mut SessionInfo, fx: &Fixture) {
+    let manifest = fx.ws.join("ws_mod").join("__manifest__.py");
+    Odoo::handle_did_change(session, DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier { uri: FileMgr::pathname2uri(&manifest.sanitize()), version: 3 },
+        content_changes: vec![TextDocumentContentChangeEvent {
+            range: None, range_length: None, text: "{'name': 'ws_mod', 'depends': ['lib_a']}\n".to_string(),
+        }],
+    });
+    BuildScheduler::process_rebuilds(session, false);
+    for name in ["lib_b", "lib_ab"] {
+        assert!(!loaded(session, name), "{name} is no longer needed and should be unloaded");
+    }
+    for name in ["ws_mod", "lib_a", "base", "lib_c", "lib_d", "lib_e"] {
+        assert!(loaded(session, name), "{name} should stay loaded");
+    }
+    assert!(session.model_mgr().get_model_key("lib.b").is_none_or(|model| !session.model_mgr()[model].has_symbols(session.st())), "the model of lib_b is gone");
+    assert_eq!(lib_e_codes(session, fx), vec!["OLS03001"], "lib.e is no dependency anymore");
+}
+
+/// A workspace folder removed: its modules are unloaded, but those with a file open.
+fn removed_workspace_folder_unloads_its_modules(session: &mut SessionInfo, fx: &Fixture) {
+    assert!(loaded(session, "ws_other"));
+    Odoo::handle_did_change_workspace_folders(session, DidChangeWorkspaceFoldersParams {
+        event: WorkspaceFoldersChangeEvent {
+            added: vec![],
+            removed: vec![WorkspaceFolder { uri: FileMgr::pathname2uri(&fx.ws2.sanitize()), name: S!("ws2") }],
+        },
+    });
+    assert!(!loaded(session, "ws_other"), "the module of the removed workspace folder should be unloaded");
+    assert!(loaded(session, "lib_c"), "lib_c has a file open");
+    assert!(loaded(session, "ws_mod") && loaded(session, "lib_a"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -698,6 +736,24 @@ fn references_in(fx: &IdentityFixture, scope: &str, path: &Path, line: u32, char
 /// Find References on a member of a workspace model finds its uses in a module that depends on
 /// the workspace module and is not loaded, as with "all"; only the modules spelling the name
 /// are loaded for it.
+/// Own modules next to Odoo in one workspace folder (here the root, which holds Odoo and the
+/// fixture): the own modules are the roots, the modules of Odoo only their dependencies. Before,
+/// every module was in the workspace and everything was loaded.
+#[test]
+fn test_modules_scope_own_modules_next_to_odoo() {
+    let fx = fixture();
+    let (mut odoo, config) = server(&fx);
+    odoo.file_mgr.remove_workspace_folder(S!("ws"), FileMgr::pathname2uri(&fx.ws.sanitize()));
+    odoo.file_mgr.add_workspace_folder(S!("all"), FileMgr::pathname2uri("/"));
+    let session = crate::common::create_init_session(&mut odoo, config);
+    for name in ["ws_mod", "ws_other", "lib_a", "lib_b", "lib_c", "lib_d", "lib_e", "lib_ab", "base"] {
+        assert!(loaded(&session, name), "{name} is an own module or one of their dependencies");
+    }
+    for name in ["test_inherit", "test_http"] {
+        assert!(!loaded(&session, name), "{name}, a module of Odoo nothing depends on, should not be loaded");
+    }
+}
+
 #[test]
 fn test_modules_scope_references() {
     let fx = IdentityFixture::new();

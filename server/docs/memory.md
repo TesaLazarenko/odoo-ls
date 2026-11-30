@@ -78,16 +78,25 @@ module needs it, or the workspace code references it already. Otherwise the file
 of its models look for it again, and load it if they really reference it. A file created,
 changed or deleted in a module that is not loaded updates the index at once.
 
-Modules are never unloaded at runtime: a removed dependency or workspace folder keeps its
-modules in memory until the next restart (diagnostics follow the new manifest at once).
+When the closure shrinks (a dependency removed from a manifest, as the editor has it; a workspace
+folder removed; a workspace module deleted), the loaded modules outside the new closure are
+unloaded, like deleted directories, except those with a file open; the files that use their models
+validate again, and load on demand the ones the workspace code still references. What stays loaded
+is then what a start with this workspace loads (`SyncOdoo::unload_unneeded_modules`; steps
+`removed_dependency_is_unloaded`, `removed_workspace_folder_unloads_its_modules` of
+`test_modules_scope_dependencies`).
 
 Rules of the closure, as Odoo installs modules: `depends`, recursively, plus `base`; then the
 modules whose `auto_install` trigger (all their `depends`, or the listed modules) is in the
 set, repeated until stable. From Odoo 18.0, localizations (a non-empty `countries` key) are not
 followed: Odoo auto-installs them only for a company of one of these countries (17.0 does not look
 at `countries`). Without that rule the three custom modules below pulled 247 modules instead of 80.
-When every module of the addons paths is in the workspace (e.g. the workspace is Odoo itself) or
-none is, everything is loaded, and the log says so ("N of M modules" otherwise).
+The roots are the modules of the addons paths that lie in a workspace folder. Own modules next to
+Odoo in one folder (`project/odoo` and `project/custom`, with `project` as the workspace): the
+modules of Odoo itself (under `odoo_path`) are not roots, only dependencies of the others
+(`test_modules_scope_own_modules_next_to_odoo`). When the roots need every module of the addons
+paths, or there is none (the workspace is Odoo itself, or a single file), everything is loaded,
+and the log says so ("N of M modules" otherwise).
 
 What changes for diagnostics: nothing for the files of the workspace. They get the diagnostics
 they get with `"all"` (same codes, ranges and messages), by construction: what a check needs from

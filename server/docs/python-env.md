@@ -11,7 +11,7 @@ the next start only if a copy failed), never per request.
 ```toml
 [[config]]
 name = "default"
-odoo_path = "/home/me/src/odoo"            # Odoo itself must be on this machine
+odoo_path = "/home/me/src/odoo"            # or a directory of the container, see below
 addons_paths = ["${workspaceFolder}/addons"]
 python_command = "docker exec -i odoo python3"
 # Optional: sys.path directories that are volumes, as container_path=host_path
@@ -32,6 +32,21 @@ path_mappings = ["/mnt/extra-addons=${workspaceFolder}/addons"]
 In CLI mode: `--python-command "docker exec -i odoo python3"` and
 `--path-mapping /mnt/extra-addons=/home/me/addons` (repeatable).
 
+**Odoo and addons in the container.** When `odoo_path` or an entry of `addons_paths` is not
+a valid directory of this machine but an absolute path, and `python_command` enters a
+container, it is taken as a directory of the container (also `-c`/`-a` in CLI mode):
+- bind-mounted from a directory of this machine (`docker inspect`, `Mounts`): that directory is
+  read, live, nothing is copied (`/mnt/extra-addons` of a compose file is usually this);
+- in another mount (a named volume, a bind of another machine): copied at each start, since it
+  can change any time;
+- in the image: copied once per image to `<cache>/trees/<image id>/fs/<container path>`, and
+  again when the container changed it (see below).
+
+Of `odoo_path` only `odoo` and `addons` are copied, never the whole `dist-packages` an image may
+keep Odoo in. Bytecode is left out; images, fonts, translations (`.po`, 748 of the 1.1 GB of
+Odoo 18) and other files the server does not read become empty files, so that a file named in
+a manifest or a data file still exists: Odoo 18 of `odoo-bot18:18.0` takes 227 MB.
+
 ## What happens at start
 
 1. **One probe.** The interpreter runs one script that prints, as one JSON line, its
@@ -43,7 +58,8 @@ In CLI mode: `--python-command "docker exec -i odoo python3"` and
    named, or for `docker compose exec <service>` the container of the service
    (`docker compose [options] ps -a -q <service>`, the n-th with `--index n`), for
    `podman exec -l` the latest one (`podman ps -l -q`). Then each `sys.path` directory is
-   - read at its host path when `path_mappings` covers it;
+   - read at its host path when `path_mappings` covers it, or when the container bind-mounts it
+     from a directory of this machine (`path_mappings` wins over the mount);
    - otherwise copied once per image to `<user cache dir>/odoo-ls/python-env/images/<image id>/fs/<container path>`.
      The copy runs `tar` in the container, without `__pycache__`, `*.pyc` and the `odoo`
      package (Odoo is read from `odoo_path`; in an official image it is 1.3 of the 1.4 GB
@@ -57,9 +73,23 @@ In CLI mode: `--python-command "docker exec -i odoo python3"` and
      a copy fails, the start goes on without that directory and the copy is retried at
      the next start.
 3. **Cache.** The result is cached in `<user cache dir>/odoo-ls/python-env/envs/<hash of the
-   command and mappings>.json` with the container's image ID. On the next start the server
-   runs `docker inspect` (it does not enter the container) and, while the image ID is
-   unchanged, uses the cache. When the image changes, the probe and the copy run again,
+   command and mappings>.json` with the container's image ID, its bind mounts and what the
+   container had changed in the copied directories (`docker diff`, listed before copying). On
+   the next start the server runs `docker inspect` (it does not enter the container) and,
+   while the image ID and the mounts are unchanged, uses the cache.
+   **Changes of the running container** (`docker exec ... pip install`, an entrypoint that
+   installs packages): `docker diff` does not enter the container either, but takes seconds
+   (2.7 s for `odoo-bot18-odoo`), so the server does not wait for it: after the start it lists
+   the changes in the background, once per container, and when the copied directories (or the
+   copy of Odoo or addons) changed since they were copied, marks the copies out of date and asks
+   the client to restart it (`$Odoo/restartNeeded`); the next start copies them again (to a new
+   directory: `images/<image id>-<changes>`). Bytecode written at run time does not count. A run
+   of `--parse`, which ends after its analysis, checks before using the copies instead.
+   `docker diff` does not see into volumes: a copied `sys.path` directory in a named volume (a
+   user site `~/.local` kept across containers, where `pip install --user` goes) has its names
+   listed instead (`find` in the container, POSIX options only), when it is copied and in the
+   same background check; installing, upgrading or removing a package changes them (its
+   `*.dist-info`). When the image changes, the probe and the copy run again,
    and copies no cached environment refers to are removed. When Docker or the container
    is unavailable (`docker inspect` fails), or the image changed but the container cannot
    be entered (stopped, crashed), the last cached environment is used, with a note naming
@@ -85,15 +115,22 @@ the image without a typeshed stub (`openupgradelib`, `cssselect`, `werkzeug`, th
 | `docker exec`, container stopped (cache) | 1.37 s | 1 |
 | `docker exec`, new image and container stopped (previous cache) | 1.35 s | 1 |
 
-On a next start the only Docker call is `docker inspect --type container --format
-{{.Image}} <container>` (checked with strace). With `docker cp` instead of `tar` in the
+On a next start the only Docker call before the analysis is `docker inspect --type container
+--format {{.Image}}\n{{json .Mounts}} <container>` (checked with strace); `docker diff` follows in
+the background.
+
+Odoo 18 of the image and the addons of the `odoo-bot18` project (`/mnt/extra-addons`, a bind
+mount) given as container paths, `--parse` (which checks the copies before using them):
+
+| Start | Time |
+|---|---|
+| first (probe, copies of `sys.path` and of Odoo, 227 MB) | 20.4 s |
+| next (`docker inspect`, `docker diff` 2.7 s) | 6.5 s | With `docker cp` instead of `tar` in the
 container (`tar` made to fail), the first start took 28 s for the same 87 MB copy: the
 whole 1.5 GB is streamed and filtered on this side.
 
 ## Limits
 
-- Odoo and the addons must be on this machine (`odoo_path`, `addons_paths`): only the
-  `sys.path` directories are taken from the container.
 - Recognized: `[sudo [options]] docker|podman [global options] exec|container exec|compose
   [compose options] exec [options] <container or service> <python>` and `podman exec -l`.
   Another form (a wrapper script, `docker run`) runs as a plain command, with a note in the
@@ -101,14 +138,13 @@ whole 1.5 GB is streamed and filtered on this side.
   each start, and only `sys.path` entries that exist here or are mapped are used. A compose
   service is looked up at each start (`ps`, it does not enter the container); when it has no
   container, the cached environment is used.
-- The cache follows the image ID: a package installed by hand in a running container
-  (`docker exec ... pip install`) is not seen until the image changes. Remove
-  `<user cache dir>/odoo-ls/python-env` to force a new probe and copy.
-- The copy is keyed by the image, not by the container: all containers of one image
-  share it, and what a container adds at run time (`pip install` in the entrypoint or by
-  hand) is not seen until the image changes.
-- A volume on `sys.path` that is not listed in `path_mappings` is copied like the image's
-  directories: it becomes a snapshot taken at the first start with this image.
+- A package installed in the running container is seen after one restart (see Cache): the
+  start that notices it still uses the copies of before.
+- The copies are keyed by the image and by what the container changed in them: containers
+  of one image that changed nothing share them.
+- A named volume on `sys.path` that is not listed in `path_mappings` is copied like the image's
+  directories and checked by the names it holds (see Cache): a file changed in place without a
+  new name is not noticed. Named volumes in `odoo_path`/`addons_paths` are copied at each start.
 - A server still running on image X loses X's copies when another server with the same
   command and mappings starts on a new image Y (the copies of X are then unused). It
   keeps working with the files it has already read.
@@ -117,4 +153,7 @@ whole 1.5 GB is streamed and filtered on this side.
 - Files that are not UTF-8 (a few old libraries, e.g. `xlwt`) are skipped, as they are
   for a local interpreter; so are file names that are not UTF-8 in the container
   directories.
-- There is no timeout on `docker inspect`, the probe or the copy.
+- Timeouts: a call of the Docker CLI (`ps`, `inspect`, `ls`) is stopped after 60 s, the probe,
+  `docker diff` and the listing of a volume after 180 s, a copy when its archive streams nothing
+  for 300 s (a stalled `tar` is replaced by `docker cp`); the start then goes on as when the
+  container is unavailable (the cache, or no interpreter).

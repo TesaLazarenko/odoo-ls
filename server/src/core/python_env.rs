@@ -23,6 +23,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
@@ -286,7 +287,7 @@ impl ContainerCommand {
     /// enters a container; a stopped container is found too.
     pub fn resolve(&self) -> Result<DockerExec, String> {
         let lookup = |args: Vec<String>, what: &str, nth: usize| -> Result<String, String> {
-            let output = cli_command(&self.cli).args(&args).stdin(Stdio::null()).output()
+            let output = cli_command(&self.cli).args(&args).stdin(Stdio::null()).output_within(DOCKER_TIMEOUT)
                 .map_err(|e| format!("cannot run {}: {e}", self.cli.join(" ")))?;
             let found = String::from_utf8_lossy(&output.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).nth(nth).map(str::to_string);
             match found {
@@ -321,15 +322,104 @@ fn cli_command(cli: &[String]) -> Command {
     command
 }
 
+/// How long a call of the Docker CLI (`ps`, `inspect`, `ls`) may take: a daemon that does not
+/// answer must not keep the server from starting.
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(60);
+/// `docker diff`, the probe (which lists the `sys.path` directories), the listing of a volume.
+const LONG_TIMEOUT: Duration = Duration::from_secs(180);
+/// A copy is stopped when the archive streams nothing for this long.
+const COPY_INACTIVITY: Duration = Duration::from_secs(300);
+
+thread_local! {
+    /// Shorter timeouts for the tests of this thread.
+    static TIMEOUT_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn limit(timeout: Duration) -> Duration {
+    TIMEOUT_OVERRIDE.with(|t| t.get()).unwrap_or(timeout)
+}
+
+trait OutputWithin {
+    /// `Command::output`, the process killed after `timeout` (an error `TimedOut` then).
+    fn output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output>;
+}
+
+impl OutputWithin for Command {
+    fn output_within(&mut self, timeout: Duration) -> std::io::Result<std::process::Output> {
+        let timeout = limit(timeout);
+        let mut child = self.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let out = std::thread::spawn(move || { let mut v = vec![]; let _ = stdout.read_to_end(&mut v); v });
+        let err = std::thread::spawn(move || { let mut v = vec![]; let _ = stderr.read_to_end(&mut v); v });
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if start.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                // the readers end when the pipes close: not waited for
+                drop((out, err));
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer in {} s", timeout.as_secs())));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+    }
+}
+
+/// What `inspect` tells about a container: its image and its mounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerInfo {
+    pub image_id: String,
+    pub mounts: Vec<Mount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Mount {
+    /// `bind`, `volume`, `tmpfs`...
+    #[serde(rename = "Type", default)]
+    pub kind: String,
+    #[serde(rename = "Source", default)]
+    pub source: String,
+    #[serde(rename = "Destination", default)]
+    pub destination: String,
+}
+
+impl ContainerInfo {
+    /// The bind mounts whose source is a directory of this machine, as path mappings: the
+    /// container reads these files from here, so does the server, without copying them.
+    pub fn binds(&self) -> Vec<PathMapping> {
+        let mut binds: Vec<PathMapping> = self.mounts.iter()
+            .filter(|m| m.kind == "bind" && m.destination.starts_with('/') && Path::new(&m.source).is_dir())
+            .map(|m| PathMapping { container: m.destination.trim_end_matches('/').to_string(), host: m.source.clone() })
+            .filter(|m| !m.container.is_empty())
+            .collect();
+        binds.sort_by(|a, b| a.container.cmp(&b.container));
+        binds
+    }
+
+    /// The named volume (or other mount that is not a bind of this machine) `path` is in.
+    fn volume_of(&self, path: &str) -> Option<&Mount> {
+        self.mounts.iter()
+            .filter(|m| path.strip_prefix(m.destination.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+            .max_by_key(|m| m.destination.len())
+    }
+}
+
 impl DockerExec {
-    /// ID of the image the container runs. Works on a stopped container; never enters it.
-    pub fn image_id(&self) -> Result<String, String> {
+    /// The image the container runs and its mounts. Works on a stopped container; never enters it.
+    pub fn inspect(&self) -> Result<ContainerInfo, String> {
         let output = cli_command(&self.cli)
-            .args(["inspect", "--type", "container", "--format", "{{.Image}}", &self.container])
+            .args(["inspect", "--type", "container", "--format", "{{.Image}}\n{{json .Mounts}}", &self.container])
             .stdin(Stdio::null())
-            .output()
+            .output_within(DOCKER_TIMEOUT)
             .map_err(|e| format!("cannot run {}: {e}", self.cli.join(" ")))?;
-        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout.lines();
+        let id = lines.next().unwrap_or("").trim().to_string();
         if !output.status.success() || id.is_empty() {
             return Err(format!(
                 "cannot inspect container '{}': {}",
@@ -337,9 +427,257 @@ impl DockerExec {
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        Ok(id)
+        let mounts = lines.next().and_then(|line| serde_json::from_str::<Vec<Mount>>(line.trim()).ok()).unwrap_or_default();
+        Ok(ContainerInfo { image_id: id, mounts })
+    }
+
+    pub fn image_id(&self) -> Result<String, String> {
+        self.inspect().map(|info| info.image_id)
+    }
+
+    /// What the container changed since it was created (`docker diff`), one path a line after
+    /// its kind. Never enters the container, but takes seconds (2.7 s for `odoo-bot18-odoo`):
+    /// only a cold start waits for it, warm starts check in the background (`CopyCheck`).
+    pub fn diff(&self) -> Result<String, String> {
+        let output = cli_command(&self.cli)
+            .args(["diff", &self.container])
+            .stdin(Stdio::null())
+            .output_within(LONG_TIMEOUT)
+            .map_err(|e| format!("cannot run {}: {e}", self.cli.join(" ")))?;
+        if !output.status.success() {
+            return Err(format!("cannot list the changes of container '{}': {}", self.container, String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// `fingerprint` of the changes of the container in `paths`.
+    pub fn changes_in(&self, paths: &[String], excluded: &[&str]) -> Result<String, String> {
+        if paths.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(fingerprint(&diff_of_start(self)?, paths, excluded))
     }
 }
+
+/// The changes of `diff` (`DockerExec::diff`) in `paths` (a package installed in the running
+/// container...), as a fingerprint: empty when nothing changed there. Bytecode and the top-level
+/// entries of `excluded` (the packages read from `odoo_path`) do not count.
+fn fingerprint(diff: &str, paths: &[String], excluded: &[&str]) -> String {
+    let listed: HashSet<&str> = diff.lines().filter_map(|line| line.get(2..)).collect();
+    // a directory is listed as changed when anything in it is: only what changed in it counts
+    let has_child = |path: &str| listed.iter().any(|other| other.len() > path.len() && other.starts_with(path) && other.as_bytes()[path.len()] == b'/');
+    let mut changes: Vec<&str> = listed.iter().copied()
+        .filter(|changed| !has_child(changed))
+        .filter(|changed| !changed.contains("/__pycache__") && !changed.ends_with(".pyc"))
+        .filter(|changed| paths.iter().any(|path| {
+            changed.strip_prefix(path.as_str()).is_some_and(|rest| {
+                let top = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+                rest.starts_with('/') && !excluded.contains(&top)
+            })
+        }))
+        .collect();
+    if changes.is_empty() {
+        return String::new();
+    }
+    changes.sort_unstable();
+    let mut hasher = FxHasher::default();
+    changes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// A check, after a start that used copies of the container, that the container did not change
+/// the copied directories since (`docker diff`, too slow for the start itself). A copy out of
+/// date is marked so (`run_checks`): it is copied again at the next start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyCheck {
+    docker: DockerExec,
+    kind: CheckKind,
+    paths: Vec<String>,
+    excluded: Vec<String>,
+    layer: String,
+    stale: CopyOf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckKind {
+    /// What the container changed in its own layer (`docker diff`, `fingerprint`).
+    Diff,
+    /// The names in directories of volumes, which `docker diff` does not see (`volume_listing`).
+    Listing,
+}
+
+impl CopyCheck {
+    /// The state of the copied directories now: to compare with `layer`.
+    fn current(&self, diff: impl FnOnce(&DockerExec) -> Result<String, String>) -> Result<String, String> {
+        match self.kind {
+            CheckKind::Diff => {
+                let excluded: Vec<&str> = self.excluded.iter().map(String::as_str).collect();
+                Ok(fingerprint(&diff(&self.docker)?, &self.paths, &excluded))
+            },
+            CheckKind::Listing => volume_listing(&self.docker, &self.paths),
+        }
+    }
+}
+
+/// The names under `paths` (directories of volumes of the container), without bytecode, as a
+/// fingerprint: installing, upgrading or removing a package changes them (its `*.dist-info`).
+/// Runs `find` in the container (POSIX options only), so only after the start or for a cold one.
+fn volume_listing(docker: &DockerExec, paths: &[String]) -> Result<String, String> {
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let output = cli_command(&docker.cli)
+        .args(["exec", &docker.container, "find"])
+        .args(paths)
+        .args(["-name", "__pycache__", "-prune", "-o", "-print"])
+        .stdin(Stdio::null())
+        .output_within(LONG_TIMEOUT)
+        .map_err(|e| format!("cannot list {} in container '{}': {e}", paths.join(", "), docker.container))?;
+    if !output.status.success() {
+        return Err(format!("cannot list {} in container '{}': {}", paths.join(", "), docker.container, String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut names: Vec<&str> = stdout.lines().filter(|l| !l.ends_with(".pyc")).collect();
+    names.sort_unstable();
+    let mut hasher = FxHasher::default();
+    names.hash(&mut hasher);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CopyOf {
+    /// The environment of this cache file (`complete: false` when out of date).
+    Env(PathBuf),
+    /// This copy of Odoo or addons (its `COPY_MARKER` removed when out of date).
+    Tree(PathBuf),
+}
+
+thread_local! {
+    /// The checks asked for by the start running in this thread (the configuration and the
+    /// environment are resolved in the thread that then takes them: `SyncOdoo::init`).
+    static PENDING_CHECKS: std::cell::RefCell<Vec<CopyCheck>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The copies are checked before they are used, not in the background: for a run that ends
+    /// after its analysis (`--parse`, which starts in one thread), where a restart would come too late.
+    static CHECK_AT_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For the starts of this thread (see `CHECK_AT_START`).
+pub fn check_copies_at_start(at_start: bool) {
+    CHECK_AT_START.with(|c| c.set(at_start));
+}
+
+thread_local! {
+    /// The start this thread is in (`new_start`): 0 before any.
+    static START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `docker diff` of each container during the current start: listed once (seconds each).
+    static DIFFS: std::cell::RefCell<Vec<(DockerExec, Result<String, String>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A start (or restart) of the server begins in this thread: the changes of the containers are
+/// listed again, once.
+pub fn new_start() {
+    START.with(|s| s.set(s.get() + 1));
+    DIFFS.with(|d| d.borrow_mut().clear());
+}
+
+/// `DockerExec::diff`, once per start (each time outside a start).
+fn diff_of_start(docker: &DockerExec) -> Result<String, String> {
+    if START.with(|s| s.get()) == 0 {
+        return docker.diff();
+    }
+    if let Some(diff) = DIFFS.with(|d| d.borrow().iter().find(|(d, _)| d == docker).map(|(_, diff)| diff.clone())) {
+        return diff;
+    }
+    let diff = docker.diff();
+    DIFFS.with(|d| d.borrow_mut().push((docker.clone(), diff.clone())));
+    diff
+}
+
+/// Whether the copies `check` is about are up to date: checked now (`check_copies_at_start`),
+/// else assumed and checked after the start (`take_pending_checks`). The error of `docker diff`
+/// when it cannot tell: the copies are used as they are.
+fn copies_are_current(check: CopyCheck) -> Result<bool, String> {
+    if !CHECK_AT_START.with(|c| c.get()) {
+        defer_check(check);
+        return Ok(true);
+    }
+    Ok(check.current(diff_of_start)? == check.layer)
+}
+
+fn defer_check(check: CopyCheck) {
+    PENDING_CHECKS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if !pending.contains(&check) {
+            pending.push(check);
+        }
+    });
+}
+
+/// The checks the starts of this thread asked for since the last call, to run in the background
+/// (`run_checks`).
+pub fn take_pending_checks() -> Vec<CopyCheck> {
+    PENDING_CHECKS.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
+}
+
+/// Runs the checks, one `docker diff` per container: the messages of the copies out of date,
+/// which are marked so (copied again at the next start).
+pub fn run_checks(checks: Vec<CopyCheck>) -> Vec<String> {
+    let mut stale = vec![];
+    let mut diffs: Vec<(DockerExec, Result<String, String>)> = vec![];
+    for check in checks {
+        let current = check.current(|docker| match diffs.iter().find(|(d, _)| d == docker) {
+            Some((_, diff)) => diff.clone(),
+            None => {
+                let diff = docker.diff();
+                diffs.push((docker.clone(), diff.clone()));
+                diff
+            },
+        });
+        // cannot tell (container stopped...): the copies stay
+        match current {
+            Ok(current) if current != check.layer => {},
+            _ => continue,
+        }
+        let marked = match &check.stale {
+            CopyOf::Env(file) => file.parent().and_then(Path::parent).and_then(|root| {
+                let _lock = lock_cache(root).ok()?;
+                let mut cached = read_cache(file)?;
+                let recorded = match check.kind {
+                    CheckKind::Diff => &cached.layer,
+                    CheckKind::Listing => &cached.volumes_listing,
+                };
+                if *recorded != check.layer {
+                    return None;
+                }
+                cached.complete = false;
+                cached.notes.push(format!("{CHANGED_NOTE} container '{}' changed since they were copied", check.docker.container));
+                write_atomic(file, &serde_json::to_vec_pretty(&cached).ok()?).ok()
+            }).is_some(),
+            CopyOf::Tree(copy) => {
+                let root = copy.ancestors().find(|a| a.file_name().is_some_and(|n| n == "trees")).and_then(Path::parent);
+                let _lock = root.and_then(|root| lock_cache(root).ok());
+                fs::read_to_string(copy.join(LAYER_FILE)).unwrap_or_default() == check.layer && fs::remove_file(copy.join(COPY_MARKER)).is_ok()
+            },
+        };
+        if marked {
+            stale.push(format!(
+                "the files of container '{}' changed in {} since they were copied: they are copied again at the next start",
+                check.docker.container, check.paths.join(", ")
+            ));
+        }
+    }
+    stale
+}
+
+/// The note of an environment `run_checks` found out of date.
+const CHANGED_NOTE: &str = "the copied files of";
+
+/// In a copy of Odoo or addons: the fingerprint of the changes of the container there when it
+/// was copied.
+const LAYER_FILE: &str = ".ols-layer";
 
 /// A `docker`/`podman` command line `ContainerCommand::parse` does not understand: it runs as
 /// a plain command, without the container handling.
@@ -373,7 +711,7 @@ fn run_probe(command: &[String], with_entries: bool) -> Result<Probe, String> {
         .args(["-c", PROBE_SCRIPT])
         .args(with_entries.then_some("entries"))
         .stdin(Stdio::null())
-        .output()
+        .output_within(LONG_TIMEOUT)
         .map_err(|e| format!("cannot run '{}': {e}", command.join(" ")))?;
     if !output.status.success() {
         return Err(format!(
@@ -400,6 +738,41 @@ struct CachedEnv {
     complete: bool,
     env: PythonEnv,
     notes: Vec<String>,
+    /// The bind mounts of the container used as path mappings (`ContainerInfo::binds`).
+    #[serde(default)]
+    binds: Vec<PathMapping>,
+    /// `DockerExec::changes_in` the copied directories when they were copied.
+    #[serde(default)]
+    layer: String,
+    /// The copied directories in volumes of the container, and their `volume_listing`.
+    #[serde(default)]
+    volumes: Vec<String>,
+    #[serde(default)]
+    volumes_listing: String,
+}
+
+impl CachedEnv {
+    /// The directory of the copies: per image, and per change of the container in them.
+    fn copies_dir_name(&self) -> String {
+        copies_dir_name(&self.image_id, &self.layer, &self.volumes_listing)
+    }
+
+    /// The container directories this environment reads from its copies.
+    fn copied_paths(&self, cache_root: &Path) -> Vec<String> {
+        let fs_root = cache_root.join("images").join(self.copies_dir_name()).join("fs");
+        self.env.sys_path.iter()
+            .filter_map(|p| Path::new(p).strip_prefix(&fs_root).ok())
+            .map(|rest| format!("/{}", rest.to_string_lossy()))
+            .collect()
+    }
+}
+
+fn copies_dir_name(image_id: &str, layer: &str, volumes_listing: &str) -> String {
+    match (layer.is_empty(), volumes_listing.is_empty()) {
+        (true, true) => image_dir_name(image_id),
+        (false, true) => format!("{}-{layer}", image_dir_name(image_id)),
+        _ => format!("{}-{layer}{volumes_listing}", image_dir_name(image_id)),
+    }
 }
 
 fn cache_key(command: &[String], mappings: &[PathMapping]) -> String {
@@ -478,17 +851,63 @@ fn resolve_docker(container: &ContainerCommand, command: &[String], mappings: &[
         .and_then(read_cache)
         .filter(|c| c.command == command && c.mappings == mappings);
     let usable = |c: &CachedEnv| c.env.sys_path.iter().all(|p| Path::new(p).is_dir());
-    let (docker, image_id) = match container.resolve().and_then(|docker| docker.image_id().map(|id| (docker, id))) {
+    let (docker, info) = match container.resolve().and_then(|docker| docker.inspect().map(|info| (docker, info))) {
         Ok(found) => found,
         Err(err) => return cached.map(|c| cache_fallback(c, &err)).ok_or(err),
     };
+    let image_id = info.image_id.clone();
+    let binds = info.binds();
+    // bind mounts first: an explicit mapping of the same directory wins (`map_path`)
+    let explicit_mappings = mappings;
+    let all_mappings: Vec<PathMapping> = binds.iter().chain(mappings).cloned().collect();
+    let mappings = all_mappings.as_slice();
     let docker = &docker;
+    let mut layer_notes = vec![];
     if let Some(c) = &cached
         && c.complete
         && c.image_id == image_id
+        && c.binds == binds
         && usable(c)
     {
-        return Ok(ResolvedPythonEnv { env: c.env.clone(), from_cache: true, notes: c.notes.clone() });
+        // a package installed in the running container since
+        let copied = cache_root.map(|root| c.copied_paths(root)).unwrap_or_default();
+        let current = match &cache_file {
+            Some(file) if !copied.is_empty() => copies_are_current(CopyCheck {
+                docker: docker.clone(),
+                kind: CheckKind::Diff,
+                paths: copied.clone(),
+                excluded: NOT_COPIED_PACKAGES.iter().map(|s| s.to_string()).collect(),
+                layer: c.layer.clone(),
+                stale: CopyOf::Env(file.clone()),
+            }).and_then(|current| if !current || c.volumes.is_empty() { Ok(current) } else {
+                // the volumes, which `docker diff` does not see
+                copies_are_current(CopyCheck {
+                    docker: docker.clone(),
+                    kind: CheckKind::Listing,
+                    paths: c.volumes.clone(),
+                    excluded: vec![],
+                    layer: c.volumes_listing.clone(),
+                    stale: CopyOf::Env(file.clone()),
+                })
+            }),
+            _ => Ok(true),
+        };
+        match current {
+            Ok(true) => return Ok(ResolvedPythonEnv { env: c.env.clone(), from_cache: true, notes: c.notes.clone() }),
+            Ok(false) => layer_notes.push(format!("{CHANGED_NOTE} container '{}' changed in {}: copied again", docker.container, copied.join(", "))),
+            Err(err) => {
+                let mut notes = c.notes.clone();
+                notes.push(format!("{err}: the copies are used as they are"));
+                return Ok(ResolvedPythonEnv { env: c.env.clone(), from_cache: true, notes });
+            }
+        }
+    }
+    if let Some(c) = &cached
+        && c.image_id == image_id
+        && !c.complete
+        && c.notes.iter().any(|n| n.starts_with(CHANGED_NOTE))
+    {
+        layer_notes.push(format!("{CHANGED_NOTE} container '{}' changed: copied again", docker.container));
     }
     let probe = match run_probe(command, true) {
         Ok(probe) => probe,
@@ -512,10 +931,26 @@ fn resolve_docker(container: &ContainerCommand, command: &[String], mappings: &[
             None
         }
     };
-    let image_dir = cache_root.map(|root| root.join("images").join(image_dir_name(&image_id)));
     // Parents first: a nested entry (`.../python3.12/lib-dynload`) is then already copied.
     let mut to_copy: Vec<&String> = probe.sys_path.iter().filter(|p| map_path(p, mappings).is_none()).collect();
     to_copy.sort_by_key(|p| p.len());
+    let layer = match docker.changes_in(&to_copy.iter().map(|p| p.to_string()).collect::<Vec<_>>(), NOT_COPIED_PACKAGES) {
+        Ok(layer) => layer,
+        Err(err) => {
+            notes.push(err);
+            String::new()
+        }
+    };
+    // in volumes: `docker diff` does not see their changes, their names are listed instead
+    let volumes: Vec<String> = to_copy.iter().filter(|p| info.volume_of(p).is_some()).map(|p| p.to_string()).collect();
+    let volumes_listing = match volume_listing(docker, &volumes) {
+        Ok(listing) => listing,
+        Err(err) => {
+            notes.push(err);
+            String::new()
+        }
+    };
+    let image_dir = cache_root.map(|root| root.join("images").join(copies_dir_name(&image_id, &layer, &volumes_listing)));
     let mut copied: HashSet<&str> = HashSet::new();
     let mut copy_failed = false;
     if let Some(image_dir) = &image_dir {
@@ -529,7 +964,7 @@ fn resolve_docker(container: &ContainerCommand, command: &[String], mappings: &[
                 continue;
             }
             let dest = copy_destination(image_dir, path);
-            match copy_from_container(docker, path, &dest, &probe.ext_suffixes, probe.entries.get(path.as_str())) {
+            match copy_from_container(docker, path, &dest, &probe.ext_suffixes, probe.entries.get(path.as_str()), NOT_COPIED_PACKAGES) {
                 Ok(stats) => {
                     copy_notes.extend(stats.fallback);
                     copy_notes.push(format!(
@@ -572,11 +1007,15 @@ fn resolve_docker(container: &ContainerCommand, command: &[String], mappings: &[
         let cached = CachedEnv {
             format: CACHE_FORMAT,
             command: command.to_vec(),
-            mappings: mappings.to_vec(),
+            mappings: explicit_mappings.to_vec(),
             image_id: image_id.clone(),
             complete: !copy_failed,
             env: env.clone(),
             notes: notes.clone(),
+            binds: binds.clone(),
+            layer: layer.clone(),
+            volumes: volumes.clone(),
+            volumes_listing: volumes_listing.clone(),
         };
         let written = fs::create_dir_all(root.join("envs"))
             .and_then(|_| write_atomic(file, &serde_json::to_vec_pretty(&cached).unwrap_or_default()));
@@ -585,6 +1024,7 @@ fn resolve_docker(container: &ContainerCommand, command: &[String], mappings: &[
         }
         remove_unused_images(root);
     }
+    notes.splice(0..0, layer_notes);
     notes.extend(copy_notes);
     Ok(ResolvedPythonEnv { env, from_cache: false, notes })
 }
@@ -628,15 +1068,23 @@ fn write_atomic(file: &Path, content: &[u8]) -> std::io::Result<()> {
 /// Removes the copies of images no cached environment refers to anymore, complete or not.
 fn remove_unused_images(root: &Path) {
     let Ok(entries) = fs::read_dir(root.join("envs")) else { return };
-    let used: HashSet<String> = entries
-        .flatten()
-        .filter_map(|e| read_cache(&e.path()))
-        .map(|c| image_dir_name(&c.image_id))
-        .collect();
-    let Ok(images) = fs::read_dir(root.join("images")) else { return };
-    for image in images.flatten() {
-        if !used.contains(image.file_name().to_string_lossy().as_ref()) {
-            let _ = fs::remove_dir_all(image.path());
+    let cached: Vec<CachedEnv> = entries.flatten().filter_map(|e| read_cache(&e.path())).collect();
+    let used_copies: HashSet<String> = cached.iter().map(CachedEnv::copies_dir_name).collect();
+    let used_images: HashSet<String> = cached.iter().map(|c| image_dir_name(&c.image_id)).collect();
+    if let Ok(images) = fs::read_dir(root.join("images")) {
+        for image in images.flatten() {
+            if !used_copies.contains(image.file_name().to_string_lossy().as_ref()) {
+                let _ = fs::remove_dir_all(image.path());
+            }
+        }
+    }
+    // the copies of Odoo and addons of images no environment uses anymore
+    if let Ok(trees) = fs::read_dir(root.join("trees")) {
+        for tree in trees.flatten() {
+            let name = tree.file_name().to_string_lossy().into_owned();
+            if !used_images.contains(name.split('-').next().unwrap_or("")) {
+                let _ = fs::remove_dir_all(tree.path());
+            }
         }
     }
 }
@@ -657,11 +1105,11 @@ static COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// lands in a temporary directory, gets `COPY_MARKER` and is renamed at the end: a
 /// directory without the marker of this `CACHE_FORMAT` is copied again. Called under the
 /// cache lock.
-fn copy_from_container(docker: &DockerExec, path: &str, dest: &Path, ext_suffixes: &[String], entries: Option<&Vec<String>>) -> Result<CopyStats, String> {
+fn copy_from_container(docker: &DockerExec, path: &str, dest: &Path, ext_suffixes: &[String], entries: Option<&Vec<String>>, excluded: &[&str]) -> Result<CopyStats, String> {
     let parent = dest.parent().ok_or("invalid destination")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = parent.join(format!(".ols-tmp-{}-{}", std::process::id(), COPY_COUNTER.fetch_add(1, Ordering::Relaxed)));
-    let result = extract_container_dir(docker, path, &tmp, ext_suffixes, entries).and_then(|stats| {
+    let result = extract_container_dir(docker, path, &tmp, ext_suffixes, entries, excluded).and_then(|stats| {
         fs::write(tmp.join(COPY_MARKER), CACHE_FORMAT.to_string()).map_err(|e| e.to_string())?;
         // An incomplete copy, or the parent directory created for a nested entry.
         if dest.exists() {
@@ -682,14 +1130,14 @@ fn copy_from_container(docker: &DockerExec, path: &str, dest: &Path, ext_suffixe
 /// `NOT_COPIED_PACKAGES` before they are streamed (87 MB instead of 1.5 GB for an Odoo 18
 /// image); `docker cp`, which streams everything, when `tar` fails or the directory could
 /// not be listed in the container.
-fn extract_container_dir(docker: &DockerExec, path: &str, tmp: &Path, ext_suffixes: &[String], entries: Option<&Vec<String>>) -> Result<CopyStats, String> {
+fn extract_container_dir(docker: &DockerExec, path: &str, tmp: &Path, ext_suffixes: &[String], entries: Option<&Vec<String>>, excluded: &[&str]) -> Result<CopyStats, String> {
     fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let fallback = match entries {
         Some(entries) => {
             let (skipped, kept): (Vec<&String>, Vec<&String>) = entries
                 .iter()
                 .filter(|e| e.as_str() != "__pycache__")
-                .partition(|e| NOT_COPIED_PACKAGES.contains(&e.as_str()));
+                .partition(|e| excluded.contains(&e.as_str()));
             let skipped_packages: Vec<String> = skipped.into_iter().cloned().collect();
             if kept.is_empty() {
                 return Ok(CopyStats { skipped_packages, ..Default::default() });
@@ -700,7 +1148,7 @@ fn extract_container_dir(docker: &DockerExec, path: &str, tmp: &Path, ext_suffix
             ];
             // `./` keeps a name starting with `-` from being read as an option.
             args.extend(kept.iter().map(|e| format!("./{e}")));
-            match stream_archive(&docker.cli, &args, tmp, ext_suffixes, false) {
+            match stream_archive(&docker.cli, &args, tmp, ext_suffixes, false, excluded) {
                 Ok(mut stats) => {
                     stats.skipped_packages = skipped_packages;
                     return Ok(stats);
@@ -715,13 +1163,13 @@ fn extract_container_dir(docker: &DockerExec, path: &str, tmp: &Path, ext_suffix
         None => format!("no entry list for '{path}' (not listable in the container): copied with '{} cp'", docker.cli.join(" ")),
     };
     let args = [S!("cp"), S!("-L"), format!("{}:{path}", docker.container), S!("-")];
-    let mut stats = stream_archive(&docker.cli, &args, tmp, ext_suffixes, true).map_err(|err| format!("{fallback}; {err}"))?;
+    let mut stats = stream_archive(&docker.cli, &args, tmp, ext_suffixes, true, excluded).map_err(|err| format!("{fallback}; {err}"))?;
     stats.fallback = Some(fallback);
     Ok(stats)
 }
 
 /// Runs `cli args`, which writes a tar archive to its stdout, and extracts it into `dest`.
-fn stream_archive(cli: &[String], args: &[String], dest: &Path, ext_suffixes: &[String], under_dir_name: bool) -> Result<CopyStats, String> {
+fn stream_archive(cli: &[String], args: &[String], dest: &Path, ext_suffixes: &[String], under_dir_name: bool, excluded: &[&str]) -> Result<CopyStats, String> {
     let cli_name = cli.join(" ");
     let mut child = cli_command(cli)
         .args(args)
@@ -736,9 +1184,43 @@ fn stream_archive(cli: &[String], args: &[String], dest: &Path, ext_suffixes: &[
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let stats = extract_archive(child.stdout.take().unwrap(), dest, ext_suffixes, under_dir_name);
-    let status = child.wait().map_err(|e| e.to_string())?;
+    // stopped when nothing comes for `COPY_INACTIVITY`
+    let stdout = child.stdout.take().unwrap();
+    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let start = Instant::now();
+    let last_read = std::sync::Arc::new(AtomicU64::new(0));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inactivity = limit(COPY_INACTIVITY);
+    let watchdog = {
+        let (child, last_read, done) = (child.clone(), last_read.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+                let idle = start.elapsed().saturating_sub(Duration::from_millis(last_read.load(Ordering::Relaxed)));
+                if idle >= inactivity {
+                    let _ = child.lock().unwrap().kill();
+                    return true;
+                }
+            }
+            false
+        })
+    };
+    struct Active<R> { inner: R, start: Instant, last_read: std::sync::Arc<AtomicU64> }
+    impl<R: Read> Read for Active<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.last_read.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    let stats = extract_archive(Active { inner: stdout, start, last_read }, dest, ext_suffixes, under_dir_name, excluded);
+    done.store(true, Ordering::Relaxed);
+    let stalled = watchdog.join().unwrap_or(false);
+    let status = child.lock().unwrap().wait().map_err(|e| e.to_string())?;
     let stderr = stderr_reader.join().unwrap_or_default();
+    if stalled {
+        return Err(format!("'{cli_name} {}' sent nothing for {} s: stopped", args.first().map(String::as_str).unwrap_or(""), inactivity.as_secs()));
+    }
     if !status.success() {
         return Err(format!("'{cli_name} {}' failed: {}", args.first().map(String::as_str).unwrap_or(""), stderr.trim()));
     }
@@ -749,7 +1231,7 @@ fn stream_archive(cli: &[String], args: &[String], dest: &Path, ext_suffixes: &[
 /// directory's name (`docker cp`), which is dropped. Any entry that would leave `dest`
 /// is ignored, and symbolic links are not created: a link to a directory outside `dest`
 /// would let a later entry of the image write through it.
-fn extract_archive(reader: impl Read, dest: &Path, ext_suffixes: &[String], under_dir_name: bool) -> Result<CopyStats, String> {
+fn extract_archive(reader: impl Read, dest: &Path, ext_suffixes: &[String], under_dir_name: bool, excluded: &[&str]) -> Result<CopyStats, String> {
     let mut stats = CopyStats::default();
     let mut archive = tar::Archive::new(reader);
     let strip = |path: &Path| -> Option<PathBuf> {
@@ -767,7 +1249,7 @@ fn extract_archive(reader: impl Read, dest: &Path, ext_suffixes: &[String], unde
             continue;
         }
         if let Some(top) = rel.components().next().and_then(|c| c.as_os_str().to_str())
-            && NOT_COPIED_PACKAGES.contains(&top)
+            && excluded.contains(&top)
         {
             if !stats.skipped_packages.iter().any(|p| p == top) {
                 stats.skipped_packages.push(top.to_string());
@@ -805,6 +1287,133 @@ fn extract_archive(reader: impl Read, dest: &Path, ext_suffixes: &[String], unde
         }
     }
     Ok(stats)
+}
+
+/// What a directory of the container holds: Odoo (`odoo_path`, of which `odoo` and `addons` are
+/// read) or addons (`addons_paths`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerTree {
+    Odoo,
+    Addons,
+}
+
+/// Files the server does not read, copied as empty files: it only checks that they exist
+/// (an icon in a manifest, a file in a data file).
+const TREE_PLACEHOLDERS: &[&str] = &[
+    ".so", ".pyd", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp", ".svg", ".woff", ".woff2", ".ttf",
+    ".eot", ".otf", ".mp3", ".mp4", ".ogg", ".wav", ".pdf", ".zip", ".gz", ".xlsx", ".docx", ".odt", ".ods",
+    // translations (748 of the 1.1 GB of Odoo 18's `odoo` and `addons`), maps of pdf.js
+    ".po", ".pot", ".bcmap", ".ftl", ".map",
+];
+
+/// The directory of this machine to read for the directory `container_path` of the container
+/// the Python command enters, when it is not on this machine (`odoo_path`, `addons_paths`), and
+/// what the user should know about it:
+/// - a bind mount of a directory of this machine: that directory, read live;
+/// - in another mount (a named volume): copied at each start, it can change any time;
+/// - in the image: copied once per image and per change of the container there (`docker diff`).
+///
+/// Copies go to `<cache>/trees/<image>[-<change>]/fs/<container path>`, without bytecode, and
+/// with empty files for images, fonts and other files the server does not read.
+pub fn container_dir_on_host(command: &[String], container_path: &str, tree: ContainerTree, cache_root: Option<&Path>) -> Result<(String, Vec<String>), String> {
+    let container = ContainerCommand::parse(command).ok_or("the Python command does not enter a container")?;
+    if !container_path.starts_with('/') || Path::new(container_path).parent().is_none() {
+        return Err(format!("'{container_path}' is not a directory of the container"));
+    }
+    let docker = container.resolve()?;
+    let info = docker.inspect()?;
+    if let Some(host) = map_path(container_path, &info.binds())
+        && Path::new(&host).is_dir()
+    {
+        return Ok((host.clone(), vec![format!("'{container_path}' of container '{}' is read from '{host}', which it mounts", docker.container)]));
+    }
+    let root = cache_root.ok_or("no cache directory to copy it to")?;
+    let volume = info.volume_of(container_path);
+    let dir_name = match volume {
+        Some(mount) => {
+            let mut hasher = FxHasher::default();
+            (docker.container.as_str(), mount.destination.as_str(), mount.source.as_str()).hash(&mut hasher);
+            format!("{}-volume{:016x}", image_dir_name(&info.image_id), hasher.finish())
+        },
+        None => image_dir_name(&info.image_id),
+    };
+    let _lock = lock_cache(root).map_err(|e| format!("cannot lock the cache: {e}"))?;
+    let dest = {
+        let mut dest = root.join("trees").join(&dir_name).join("fs");
+        dest.extend(Path::new(container_path).components().filter(|c| matches!(c, Component::Normal(_))));
+        dest
+    };
+    let host = dest.to_string_lossy().into_owned();
+    // what is copied, where the changes of the container count
+    let copied = match tree {
+        ContainerTree::Odoo => vec![format!("{container_path}/odoo"), format!("{container_path}/addons")],
+        ContainerTree::Addons => vec![container_path.to_string()],
+    };
+    let mut notes = vec![];
+    if volume.is_none() && copy_is_complete(&dest) {
+        // what the container changed there since
+        let current = copies_are_current(CopyCheck {
+            docker: docker.clone(),
+            kind: CheckKind::Diff,
+            paths: copied.clone(),
+            excluded: vec![],
+            layer: fs::read_to_string(dest.join(LAYER_FILE)).unwrap_or_default(),
+            stale: CopyOf::Tree(dest.clone()),
+        });
+        match current {
+            Ok(true) => return Ok((host, vec![])),
+            Ok(false) => notes.push(format!("the files of container '{}' changed in {}: copied again", docker.container, copied.join(", "))),
+            Err(err) => return Ok((host, vec![format!("{err}: the copy is used as it is")])),
+        }
+    }
+    // before copying: a change during the copy is then seen by the next check
+    let layer = if volume.is_none() {
+        docker.changes_in(&copied, &[]).unwrap_or_else(|err| {
+            notes.push(err);
+            String::new()
+        })
+    } else {
+        String::new()
+    };
+    let listed = cli_command(&docker.cli)
+        .args(["exec", &docker.container, "ls", "-1A", container_path])
+        .stdin(Stdio::null())
+        .output_within(DOCKER_TIMEOUT)
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).lines().map(str::to_string).filter(|l| !l.is_empty()).collect::<Vec<_>>());
+    let entries = match tree {
+        // only what the server reads of Odoo: never the whole `dist-packages` it may be in
+        ContainerTree::Odoo => Some(listed.unwrap_or_else(|| vec![S!("odoo")]).into_iter().filter(|e| e == "odoo" || e == "addons").collect()),
+        ContainerTree::Addons => listed,
+    };
+    let placeholders: Vec<String> = TREE_PLACEHOLDERS.iter().map(|s| s.to_string()).collect();
+    let stats = copy_from_container(&docker, container_path, &dest, &placeholders, entries.as_ref(), &[])?;
+    let _ = fs::write(dest.join(LAYER_FILE), &layer);
+    notes.extend(stats.fallback);
+    notes.push(format!(
+        "copied '{container_path}' from container '{}' to '{host}' ({} files, {} placeholders){}",
+        docker.container, stats.files, stats.placeholders,
+        if volume.is_some() { ", again at each start: it is a volume" } else { "" }
+    ));
+    Ok((host, notes))
+}
+
+/// For the configuration: the directory of this machine for `value`, a directory of the
+/// container `python_command` enters (`container_dir_on_host`, its notes logged). `None` when the
+/// command enters no container or `value` is not an absolute path.
+pub fn config_dir_from_container(python_command: &str, value: &str, tree: ContainerTree) -> Option<Result<String, String>> {
+    let command = split_command(python_command);
+    ContainerCommand::parse(&command)?;
+    if !value.starts_with('/') {
+        return None;
+    }
+    Some(container_dir_on_host(&command, value, tree, default_cache_root().as_deref()).map(|(host, notes)| {
+        for note in notes {
+            tracing::info!("{note}");
+        }
+        host
+    }))
 }
 
 /// Where the cached environments and container copies live.
@@ -949,15 +1558,20 @@ if [ "$1" = compose ]; then
 fi
 if [ "$1" = ps ]; then echo x >> "$D/ps_calls"; echo odoo; exit 0; fi
 case "$1" in
-  inspect) [ -f "$D/stopped" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; cat "$D/image";;
+  inspect) [ -f "$D/stopped" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; [ -f "$D/slow" ] && exec sleep 5; cat "$D/image"; [ ! -f "$D/mounts" ] || cat "$D/mounts";;
+  diff) echo x >> "$D/diff_calls"; [ -f "$D/diff" ] && cat "$D/diff"; exit 0;;
   exec)
     [ -f "$D/exec_down" ] && { echo "container is not running" >&2; exit 1; }
+    if [ "$3" = ls ]; then ls -1A "$D/ctr$5"; exit $?; fi
+    if [ "$3" = find ]; then echo x >> "$D/find_calls"; [ ! -f "$D/listing" ] || cat "$D/listing"; exit 0; fi
     if [ "$3" = tar ]; then
       echo x >> "$D/tar_calls"; [ -f "$D/no_tar" ] && { echo "tar: not found" >&2; exit 127; }
+      [ -f "$D/stall" ] && exec sleep 5
       p="$5"; shift 5; cd "$D/ctr$p" && exec tar "$@"
     fi
     echo x >> "$D/exec_calls"; echo "a wrapper banner"
-    echo '{"version_info": [3, 12, 1], "ext_suffixes": [".cpython-312-x86_64-linux-gnu.so", ".abi3.so", ".so"], "sys_path": ["/usr/lib/py/site-packages", "/usr/lib/py/site-packages/nested", "/mnt/extra"], "entries": {"/usr/lib/py/site-packages": ["escape", "nested", "odoo", "pkg"]}}';;
+    E=$(ls -1A "$D/ctr/usr/lib/py/site-packages" | sed 's/.*/"&"/' | paste -sd, -)
+    echo '{"version_info": [3, 12, 1], "ext_suffixes": [".cpython-312-x86_64-linux-gnu.so", ".abi3.so", ".so"], "sys_path": ["/usr/lib/py/site-packages", "/usr/lib/py/site-packages/nested", "/mnt/extra"], "entries": {"/usr/lib/py/site-packages": ['"$E"']}}';;
   cp) echo x >> "$D/cp_calls"; [ -f "$D/no_cp" ] && { echo "cp failed" >&2; exit 1; }
     src="${3#*:}"; tar -C "$D/ctr$(dirname "$src")" -cf - "$(basename "$src")";;
 esac
@@ -1018,6 +1632,17 @@ esac
 
         fn flag(&self, name: &str) {
             fs::write(self.root.join(name), "").unwrap();
+        }
+
+        fn write(&self, name: &str, content: &str) {
+            fs::write(self.root.join(name), content).unwrap();
+        }
+
+        /// Runs the pending checks (those of this test: each test runs in its own thread).
+        fn run_checks(&self) -> Vec<String> {
+            let checks = take_pending_checks();
+            assert!(checks.iter().all(|c| c.docker.cli[0] == self.command[0]), "checks of another test in this thread");
+            run_checks(checks)
         }
 
         fn unflag(&self, name: &str) {
@@ -1231,6 +1856,10 @@ esac
             complete: false,
             env: PythonEnv { version: vec![3, 12, 0], platform: linux(), ext_suffixes: vec![], sys_path: vec![] },
             notes: vec![],
+            binds: vec![],
+            layer: S(""),
+            volumes: vec![],
+            volumes_listing: S(""),
         };
         fs::write(root.join("envs/a.json"), serde_json::to_vec(&cached).unwrap()).unwrap();
         for image in ["xxx", "yyy"] {
@@ -1282,7 +1911,7 @@ esac
             if under_dir_name {
                 raw_entry(&mut b, b"site-packages/../../z.py", EntryType::Regular, None, b"1");
             }
-            let stats = extract_archive(&b.into_inner().unwrap()[..], &dest, &[], under_dir_name).unwrap();
+            let stats = extract_archive(&b.into_inner().unwrap()[..], &dest, &[], under_dir_name, NOT_COPIED_PACKAGES).unwrap();
             let mut escaped: Vec<PathBuf> = ["x.py", "y.py", "abs.py", "outside", "secret"].iter().map(|n| root.join(n)).collect();
             escaped.push(std::env::temp_dir().join("z.py"));
             escaped.retain(|p| p.exists());
@@ -1298,5 +1927,198 @@ esac
             // with the dropped first component and lands inside dest.
             assert_eq!(stats.files, if under_dir_name { 3 } else { 2 });
         }
+    }
+
+    /// `pip install` in the running container (`docker diff`): copied again, once; bytecode
+    /// written at run time does not count.
+    #[cfg(unix)]
+    #[test]
+    fn packages_installed_in_the_container_are_copied_again() {
+        let f = Fixture::new("installed");
+        let first = f.resolve().unwrap();
+        assert_eq!(f.counts(), (1, 1, 0));
+        assert_eq!(f.calls("diff_calls"), 1, "a cold start lists the changes before copying");
+        // a warm start does not wait for `docker diff`: checked afterwards
+        assert!(f.resolve().unwrap().from_cache);
+        assert_eq!(f.calls("diff_calls"), 1);
+        // bytecode only: the copies are kept
+        f.write("diff", "C /usr/lib/py/site-packages/pkg\nA /usr/lib/py/site-packages/pkg/__pycache__/x.cpython-312.pyc\nA /var/log/odoo.log\n");
+        assert!(f.run_checks().is_empty());
+        assert_eq!(f.calls("diff_calls"), 2);
+        assert!(f.resolve().unwrap().from_cache);
+        // a package installed: the check marks the copies out of date, copied again at the next start
+        let site = f.root.join("ctr/usr/lib/py/site-packages");
+        fs::create_dir_all(site.join("newpkg")).unwrap();
+        fs::write(site.join("newpkg/__init__.py"), "").unwrap();
+        f.write("diff", "C /usr/lib/py/site-packages\nA /usr/lib/py/site-packages/newpkg\nA /usr/lib/py/site-packages/newpkg/__init__.py\n");
+        let stale = f.run_checks();
+        assert!(stale.len() == 1 && stale[0].contains("changed in /usr/lib/py/site-packages"), "{stale:?}");
+        assert!(f.run_checks().is_empty(), "no check pending");
+        let second = f.resolve().unwrap();
+        assert!(!second.from_cache);
+        assert_eq!(f.counts(), (2, 2, 0));
+        assert!(second.notes.iter().any(|n| n.starts_with(CHANGED_NOTE)), "{:?}", second.notes);
+        assert_ne!(second.env.sys_path[0], first.env.sys_path[0]);
+        assert!(Path::new(&second.env.sys_path[0]).join("newpkg/__init__.py").is_file());
+        assert!(!Path::new(&first.env.sys_path[0]).exists(), "the copies before the change are removed");
+        // and then from the cache again, the check finding nothing new
+        assert!(f.resolve().unwrap().from_cache);
+        assert!(f.run_checks().is_empty());
+        assert_eq!(f.counts(), (2, 2, 0));
+    }
+
+    /// A `sys.path` directory the container bind-mounts from this machine is read there, not copied.
+    #[cfg(unix)]
+    #[test]
+    fn bind_mounts_are_read_in_place() {
+        let f = Fixture::new("binds");
+        let host_nested = f.root.join("host/nested");
+        fs::create_dir_all(&host_nested).unwrap();
+        f.write("mounts", &format!("[{{\"Type\":\"bind\",\"Source\":\"{}\",\"Destination\":\"/usr/lib/py/site-packages/nested\"}},{{\"Type\":\"volume\",\"Source\":\"/var/lib/docker/volumes/x\",\"Destination\":\"/var/lib/odoo\"}}]\n", host_nested.display()));
+        let resolved = f.resolve().unwrap();
+        assert_eq!(resolved.env.sys_path[1], host_nested.to_string_lossy());
+        let second = f.resolve().unwrap();
+        assert!(second.from_cache, "{:?} {:?}", second.notes, fs::read_to_string(f.cache_file()));
+        // another container of the image, without the mount: not the cached environment
+        fs::remove_file(f.root.join("mounts")).unwrap();
+        let again = f.resolve().unwrap();
+        assert!(!again.from_cache);
+        assert!(again.env.sys_path[1].ends_with("site-packages/nested") && again.env.sys_path[1] != host_nested.to_string_lossy());
+    }
+
+    /// `odoo_path` and `addons_paths` of the container: Odoo's `odoo` and `addons` copied once per
+    /// image, a volume at each start, a bind mount read in place.
+    #[cfg(unix)]
+    #[test]
+    fn odoo_and_addons_are_taken_from_the_container() {
+        let f = Fixture::new("trees");
+        let ctr = f.root.join("ctr");
+        for (file, content) in [
+            ("opt/dist/odoo/release.py", "version_info = (18, 0)\n"),
+            ("opt/dist/odoo/addons/base/__manifest__.py", "{}\n"),
+            ("opt/dist/requests/__init__.py", "\n"),
+            ("mnt/addons/mine/__manifest__.py", "{'name': 'Mine'}\n"),
+            ("mnt/addons/mine/static/img/logo.png", "PNGDATA"),
+        ] {
+            fs::create_dir_all(ctr.join(file).parent().unwrap()).unwrap();
+            fs::write(ctr.join(file), content).unwrap();
+        }
+        let (odoo, notes) = container_dir_on_host(&f.command, "/opt/dist", ContainerTree::Odoo, Some(&f.cache)).unwrap();
+        assert!(Path::new(&odoo).join("odoo/release.py").is_file() && Path::new(&odoo).join("odoo/addons/base/__manifest__.py").is_file());
+        assert!(!Path::new(&odoo).join("requests").exists(), "only what the server reads of Odoo");
+        assert!(notes.iter().any(|n| n.starts_with("copied '/opt/dist'")), "{notes:?}");
+        assert_eq!(f.calls("tar_calls"), 1);
+        assert_eq!(container_dir_on_host(&f.command, "/opt/dist", ContainerTree::Odoo, Some(&f.cache)).unwrap().0, odoo);
+        assert_eq!(f.calls("tar_calls"), 1, "copied once per image");
+        // changed in the container: copied again at the next start
+        assert!(f.run_checks().is_empty());
+        f.write("diff", "C /opt/dist/odoo\nC /opt/dist/odoo/release.py\nA /opt/dist/requests/x.py\n");
+        container_dir_on_host(&f.command, "/opt/dist", ContainerTree::Odoo, Some(&f.cache)).unwrap();
+        assert_eq!(f.run_checks().len(), 1);
+        fs::write(ctr.join("opt/dist/odoo/release.py"), "version_info = (18, 1)\n").unwrap();
+        container_dir_on_host(&f.command, "/opt/dist", ContainerTree::Odoo, Some(&f.cache)).unwrap();
+        assert_eq!(f.calls("tar_calls"), 2);
+        assert_eq!(fs::read_to_string(Path::new(&odoo).join("odoo/release.py")).unwrap(), "version_info = (18, 1)\n");
+        container_dir_on_host(&f.command, "/opt/dist", ContainerTree::Odoo, Some(&f.cache)).unwrap();
+        assert!(f.run_checks().is_empty(), "the new copy has the change");
+        // what is not copied does not count
+        f.write("diff", "C /opt/dist/odoo\nC /opt/dist/odoo/release.py\nA /opt/dist/requests/y.py\n");
+        container_dir_on_host(&f.command, "/opt/dist", ContainerTree::Odoo, Some(&f.cache)).unwrap();
+        assert!(f.run_checks().is_empty());
+        assert_eq!(f.calls("tar_calls"), 2);
+        fs::remove_file(f.root.join("diff")).unwrap();
+        let (addons, _) = container_dir_on_host(&f.command, "/mnt/addons", ContainerTree::Addons, Some(&f.cache)).unwrap();
+        assert_eq!(fs::read_to_string(Path::new(&addons).join("mine/__manifest__.py")).unwrap(), "{'name': 'Mine'}\n");
+        assert_eq!(fs::metadata(Path::new(&addons).join("mine/static/img/logo.png")).unwrap().len(), 0, "images become placeholders");
+        // a volume: copied again each time
+        f.write("mounts", "[{\"Type\":\"volume\",\"Source\":\"/var/lib/docker/volumes/addons\",\"Destination\":\"/mnt/addons\"}]\n");
+        let tars = f.calls("tar_calls");
+        let (volume, _) = container_dir_on_host(&f.command, "/mnt/addons", ContainerTree::Addons, Some(&f.cache)).unwrap();
+        container_dir_on_host(&f.command, "/mnt/addons", ContainerTree::Addons, Some(&f.cache)).unwrap();
+        assert_eq!(f.calls("tar_calls"), tars + 2);
+        assert!(Path::new(&volume).join("mine/__manifest__.py").is_file());
+        // a bind mount of this machine: read there
+        let host_addons = f.root.join("host/addons");
+        fs::create_dir_all(&host_addons).unwrap();
+        f.write("mounts", &format!("[{{\"Type\":\"bind\",\"Source\":\"{}\",\"Destination\":\"/mnt/addons\"}}]\n", host_addons.display()));
+        assert_eq!(container_dir_on_host(&f.command, "/mnt/addons", ContainerTree::Addons, Some(&f.cache)).unwrap().0, host_addons.to_string_lossy());
+        assert_eq!(f.calls("tar_calls"), tars + 2);
+        // not a container command
+        assert!(container_dir_on_host(&[S("python3")], "/opt/dist", ContainerTree::Odoo, Some(&f.cache)).is_err());
+    }
+
+    /// A run that ends after its analysis checks the copies before using them.
+    #[cfg(unix)]
+    #[test]
+    fn copies_are_checked_at_start_for_one_run() {
+        let f = Fixture::new("at-start");
+        check_copies_at_start(true);
+        new_start();
+        f.resolve().unwrap();
+        assert_eq!(f.calls("diff_calls"), 1);
+        assert!(f.resolve().unwrap().from_cache);
+        assert_eq!(f.calls("diff_calls"), 1, "listed once per start");
+        new_start();
+        assert!(f.resolve().unwrap().from_cache);
+        assert_eq!(f.calls("diff_calls"), 2, "checked before the copies are used");
+        let site = f.root.join("ctr/usr/lib/py/site-packages");
+        fs::create_dir_all(site.join("newpkg")).unwrap();
+        fs::write(site.join("newpkg/__init__.py"), "").unwrap();
+        f.write("diff", "A /usr/lib/py/site-packages/newpkg/__init__.py\n");
+        new_start();
+        let changed = f.resolve().unwrap();
+        check_copies_at_start(false);
+        START.with(|s| s.set(0));
+        assert!(!changed.from_cache);
+        assert!(Path::new(&changed.env.sys_path[0]).join("newpkg/__init__.py").is_file());
+        assert!(f.run_checks().is_empty(), "nothing left for the background");
+    }
+
+    /// A `sys.path` directory in a volume: `docker diff` does not see it, its names are listed
+    /// (`find` in the container) when copied and checked after the start.
+    #[cfg(unix)]
+    #[test]
+    fn volumes_on_sys_path_are_listed() {
+        let f = Fixture::new("volumes");
+        f.write("mounts", "[{\"Type\":\"volume\",\"Source\":\"/var/lib/docker/volumes/v/_data\",\"Destination\":\"/usr/lib/py/site-packages/nested\"}]\n");
+        f.write("listing", "/usr/lib/py/site-packages/nested\n/usr/lib/py/site-packages/nested/inner.py\n");
+        let first = f.resolve().unwrap();
+        assert_eq!(f.calls("find_calls"), 1, "listed before copying");
+        assert!(f.resolve().unwrap().from_cache);
+        assert_eq!(f.calls("find_calls"), 1, "not at a warm start");
+        assert!(f.run_checks().is_empty());
+        assert_eq!(f.calls("find_calls"), 2, "after it");
+        // a package installed in the volume
+        fs::write(f.root.join("ctr/usr/lib/py/site-packages/nested/added.py"), "").unwrap();
+        f.write("listing", "/usr/lib/py/site-packages/nested\n/usr/lib/py/site-packages/nested/added.py\n/usr/lib/py/site-packages/nested/inner.py\n");
+        assert!(f.resolve().unwrap().from_cache);
+        assert_eq!(f.run_checks().len(), 1);
+        let second = f.resolve().unwrap();
+        assert!(!second.from_cache);
+        assert_ne!(second.env.sys_path[0], first.env.sys_path[0]);
+        assert!(Path::new(&second.env.sys_path[1]).join("added.py").is_file());
+        assert!(f.resolve().unwrap().from_cache);
+        assert!(f.run_checks().is_empty());
+    }
+
+    /// A daemon that does not answer, a copy that streams nothing: stopped, not waited for.
+    #[cfg(unix)]
+    #[test]
+    fn docker_calls_are_stopped_after_a_time() {
+        let f = Fixture::new("timeouts");
+        TIMEOUT_OVERRIDE.with(|t| t.set(Some(Duration::from_millis(300))));
+        f.flag("stall");
+        let started = Instant::now();
+        let stalled = f.resolve().unwrap();
+        assert!(stalled.notes.iter().any(|n| n.contains("sent nothing")), "{:?}", stalled.notes);
+        assert_eq!(f.calls("cp_calls"), 1, "the stalled tar is replaced by `docker cp`");
+        assert!(read_cache(&f.cache_file()).unwrap().complete);
+        f.unflag("stall");
+        f.resolve().unwrap();
+        f.flag("slow");
+        let slow = f.resolve().unwrap();
+        assert!(slow.from_cache && slow.notes.iter().any(|n| n.contains("no answer")), "{:?}", slow.notes);
+        TIMEOUT_OVERRIDE.with(|t| t.set(None));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     }
 }

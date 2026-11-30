@@ -46,6 +46,9 @@ fn test_shadowed_modules() {
             let test_addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
             file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
             file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
+            // the shadowed modules are reported in the workspace (outside it, only when open)
+            file_mgr.add_workspace_folder(S!("first"), FileMgr::pathname2uri(&first.sanitize()));
+            file_mgr.add_workspace_folder(S!("second"), FileMgr::pathname2uri(&second.sanitize()));
         }
         let mut session = crate::common::create_init_session(&mut odoo, config);
         let module_path = |session: &odoo_ls_server::threads::SessionInfo, name: &str| {
@@ -63,16 +66,21 @@ fn test_shadowed_modules() {
         let fake_base = first.join("base").join("__manifest__.py").sanitize();
         let community = odoo_path.join("addons").join("base_setup").join("__manifest__.py").sanitize();
         let published = crate::common::get_diagnostics_for_paths(&mut session, &[shadowed.clone(), community.clone(), fake_base.clone()]);
-        let mut manifests = vec![&shadowed, &fake_base];
-        if scope == "dependencies" {
-            manifests.push(&community);
-        }
-        for manifest in manifests {
-            let codes: Vec<_> = published.get(manifest).into_iter().flatten().filter_map(|d| match &d.code {
+        let codes = |diagnostics: &[lsp_types::Diagnostic]| -> Vec<String> {
+            diagnostics.iter().filter_map(|d| match &d.code {
                 Some(NumberOrString::String(code)) => Some(code.clone()),
                 _ => None,
-            }).collect();
-            assert_eq!(codes, ["OLS04021"], "{manifest} is shadowed ({scope})");
+            }).collect()
+        };
+        for manifest in [&shadowed, &fake_base] {
+            assert_eq!(codes(published.get(manifest).map(Vec::as_slice).unwrap_or_default()), ["OLS04021"], "{manifest} is shadowed ({scope})");
+        }
+        if scope == "dependencies" {
+            // Odoo's own module, outside the workspace: reported, but not published
+            assert!(published.get(&community).is_none_or(Vec::is_empty), "outside the workspace ({scope})");
+            let info = session.file_mgr().get_file_info(&community).expect("the manifest was read");
+            let (_, diagnostics, _) = odoo_ls_server::core::file_mgr::FileInfo::lsp_diagnostics(&session, info).unwrap();
+            assert_eq!(codes(&diagnostics), ["OLS04021"], "{community} is shadowed ({scope})");
         }
     }
 }

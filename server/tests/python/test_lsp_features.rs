@@ -111,7 +111,8 @@ pub fn test_rename(mut session: SessionInfo) {
 
 /// A client that pulls the diagnostics: those of an open file are not pushed (an empty push
 /// clears the ones pushed before it was opened), the request gives them with an id, the same id
-/// gives an unchanged report, and closing the file pushes them again.
+/// gives an unchanged report, and closing a file of the workspace pushes them again (outside the
+/// workspace, a closed file reports nothing).
 pub fn test_pull_diagnostics(mut session: SessionInfo) {
     use lsp_server::Message;
     use lsp_types::notification::{Notification, PublishDiagnostics};
@@ -137,9 +138,12 @@ pub fn test_pull_diagnostics(mut session: SessionInfo) {
         pushed
     };
     session.sync_odoo.pull_diagnostics = true;
-    Odoo::handle_did_open(&mut session, DidOpenTextDocumentParams {
-        text_document: TextDocumentItem { uri: uri.clone(), language_id: "python".to_string(), version: 1, text: std::fs::read_to_string(&path).unwrap() },
+    let folder = Path::new(&path).parent().unwrap().sanitize();
+    session.file_mgr_mut().add_workspace_folder("diagnostics".to_string(), FileMgr::pathname2uri(&folder));
+    let open = |session: &mut SessionInfo, version| Odoo::handle_did_open(session, DidOpenTextDocumentParams {
+        text_document: TextDocumentItem { uri: uri.clone(), language_id: "python".to_string(), version, text: std::fs::read_to_string(&path).unwrap() },
     });
+    open(&mut session, 1);
     odoo_ls_server::core::build_scheduler::BuildScheduler::process_rebuilds(&mut session, false);
     assert!(pushed(&mut session).iter().all(|d| d.is_empty()), "the diagnostics of an open file are pulled, not pushed");
     let pull = |session: &mut SessionInfo, previous_result_id: Option<String>| {
@@ -161,6 +165,12 @@ pub fn test_pull_diagnostics(mut session: SessionInfo) {
     Odoo::handle_did_close(&mut session, DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri: uri.clone() } });
     let after_close = pushed(&mut session);
     assert_eq!(after_close.last().map(Vec::len), Some(codes.len()), "closed, the file has its diagnostics pushed again");
+    // outside the workspace
+    session.file_mgr_mut().remove_workspace_folder("diagnostics".to_string(), FileMgr::pathname2uri(&folder));
+    open(&mut session, 2);
+    odoo_ls_server::core::build_scheduler::BuildScheduler::process_rebuilds(&mut session, false);
+    Odoo::handle_did_close(&mut session, DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri: uri.clone() } });
+    assert!(pushed(&mut session).iter().all(|d| d.is_empty()), "a closed file outside the workspace reports nothing");
     session.sync_odoo.pull_diagnostics = false;
 }
 

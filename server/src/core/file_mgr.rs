@@ -879,6 +879,14 @@ impl FileInfo {
             session.sync_odoo.diagnostics_refresh_pending = true;
             return;
         }
+        // Only the files of the workspace, those analyzed as an entry of their own and those the
+        // client opened report diagnostics; the others (Odoo, libraries: the JS and XML of their
+        // modules are validated too) are only ever cleared.
+        let has_diagnostics = !session.file_mgr()[key].diagnostics.values().all(|d| d.is_empty());
+        if has_diagnostics && !session.file_mgr()[key].opened && !SyncOdoo::is_in_workspace_or_entry(session, &session.file_mgr()[key].uri) {
+            session.file_mgr_mut()[key].need_push = false;
+            return;
+        }
         let Some((uri, diagnostics, version)) = Self::lsp_diagnostics(session, key) else { return };
         session.send_notification(PublishDiagnostics::METHOD, PublishDiagnosticsParams { uri, diagnostics, version });
         session.file_mgr_mut()[key].need_push = false;
@@ -1492,7 +1500,8 @@ impl FileMgr {
     }
 
     pub fn is_in_workspace(&self, path: &str) -> bool {
-        self.workspace_folders.iter().any(|(_, uri)| path.starts_with(&FileMgr::uri2pathname(uri.as_str())))
+        // by components: `/a/b` does not contain `/a/bc`
+        self.workspace_folders.iter().any(|(_, uri)| Path::new(path).starts_with(FileMgr::uri2pathname(uri.as_str())))
     }
 
     pub fn pathname2uri(s: &str) -> lsp_types::Uri {

@@ -236,6 +236,12 @@ pub struct SyncOdoo {
     /// Modules of the index that the workspace code references and that are not loaded yet:
     /// loaded once the build queues are empty (see [`SyncOdoo::defer_to_unloaded`]).
     pub requested_modules: std::collections::BTreeSet<OYarn>,
+    /// `modules_scope = "dependencies"`: what Odoo would install for the workspace modules, as
+    /// last computed (`unload_unneeded_modules`); empty when everything is loaded.
+    pub workspace_closure: std::collections::HashSet<String>,
+    /// A manifest changed, a file or directory was deleted, a workspace folder removed: the
+    /// closure may have shrunk (checked once the rebuild has nothing else to do).
+    pub closure_may_shrink: bool,
     /// The files to rebuild, and from which step, once a module of the index is loaded.
     pub module_waiters: HashMap<OYarn, WeakMap<SourceFileKey, BuildSteps>>,
     /// Modules of the index that could not be created (no longer on disk, name taken).
@@ -300,6 +306,8 @@ impl Clone for SyncOdoo {
             modules_added_at_runtime: self.modules_added_at_runtime,
             module_index_cache_dir: self.module_index_cache_dir.clone(),
             requested_modules: self.requested_modules.clone(),
+            workspace_closure: self.workspace_closure.clone(),
+            closure_may_shrink: self.closure_may_shrink,
             module_waiters: self.module_waiters.clone(),
             unloadable_modules: self.unloadable_modules.clone(),
         }
@@ -369,6 +377,8 @@ impl SyncOdoo {
             modules_added_at_runtime: false,
             module_index_cache_dir: crate::core::module_index::default_cache_dir(),
             requested_modules: Default::default(),
+            workspace_closure: Default::default(),
+            closure_may_shrink: false,
             module_waiters: HashMap::default(),
             unloadable_modules: HashSet::default(),
         }
@@ -398,6 +408,8 @@ impl SyncOdoo {
         session.sync_odoo.module_index = None;
         session.sync_odoo.modules_added_at_runtime = false;
         session.sync_odoo.requested_modules.clear();
+        session.sync_odoo.workspace_closure.clear();
+        session.sync_odoo.closure_may_shrink = false;
         session.sync_odoo.module_waiters = HashMap::default();
         session.sync_odoo.unloadable_modules.clear();
         SyncOdoo::init(session, config);
@@ -501,6 +513,22 @@ impl SyncOdoo {
                 }
             }
             session.sync_odoo.has_valid_python = true;
+            // copies of the container used as they were: checked in the background, a restart
+            // asked if the container changed them since (copied again then)
+            let checks = crate::core::python_env::take_pending_checks();
+            if !checks.is_empty() && !session.sync_odoo.test_mode {
+                let sender = session.clone_sender();
+                std::thread::spawn(move || {
+                    let stale = crate::core::python_env::run_checks(checks);
+                    for message in stale.iter() {
+                        info!("{}", message);
+                        let _ = send_notification_via(&sender, <lsp_types::notification::LogMessage as lsp_types::notification::Notification>::METHOD, lsp_types::LogMessageParams { typ: MessageType::INFO, message: message.clone() });
+                    }
+                    if !stale.is_empty() {
+                        let _ = send_notification_via(&sender, OdooNotification::RestartNeeded.as_str(), ());
+                    }
+                });
+            }
             if env.version.len() >= 3 {
                 session.sync_odoo.python_version = env.version.iter().take(3).copied().collect();
             }
@@ -974,6 +1002,7 @@ impl SyncOdoo {
                 let message = format!("modules_scope = \"dependencies\": loading {} of {} modules ({} in the workspace)", closure.len(), index.len(), workspace_modules.len());
                 info!("{message}");
                 session.log_message(MessageType::INFO, message);
+                session.sync_odoo.workspace_closure = closure.clone();
                 Some(closure)
             }
         };
@@ -984,15 +1013,28 @@ impl SyncOdoo {
     /// The modules of the index that lie in a workspace folder. Paths are compared canonically:
     /// addons paths are canonicalized by the configuration, workspace folders are not (a
     /// workspace opened through a symlink would match nothing).
+    ///
+    /// Own modules next to Odoo in one folder (`project/odoo`, `project/custom` with `project` as
+    /// the workspace): the modules of Odoo itself (under `odoo_path`) are not roots, they are
+    /// loaded as dependencies of the others. Only when the workspace has no other module (it is
+    /// Odoo itself) are they the roots.
     fn workspace_modules(session: &SessionInfo, index: &crate::core::module_index::ModuleIndex) -> Vec<String> {
         let workspace_dirs = SyncOdoo::canonical_workspace_dirs(session);
-        index.iter()
-            .filter(|e| {
-                let path = std::fs::canonicalize(&e.path).unwrap_or_else(|_| PathBuf::from(&e.path));
-                workspace_dirs.iter().any(|w| path.starts_with(w))
-            })
-            .map(|e| e.name.clone())
-            .collect()
+        let odoo = session.sync_odoo.config.odoo_path().map(|p| std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)));
+        let mut of_odoo = vec![];
+        let mut own = vec![];
+        for entry in index.iter() {
+            let path = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| PathBuf::from(&entry.path));
+            if !workspace_dirs.iter().any(|w| path.starts_with(w)) {
+                continue;
+            }
+            if odoo.as_ref().is_some_and(|o| path.starts_with(o)) {
+                of_odoo.push(entry.name.clone());
+            } else {
+                own.push(entry.name.clone());
+            }
+        }
+        if own.is_empty() { of_odoo } else { own }
     }
 
     fn canonical_workspace_dirs(session: &SessionInfo) -> Vec<PathBuf> {
@@ -1086,6 +1128,9 @@ impl SyncOdoo {
     pub fn load_on_demand(session: &mut SessionInfo) -> bool {
         if session.sync_odoo.module_index.is_none() || session.sync_odoo.state_init != InitState::ODOO_READY {
             return false;
+        }
+        if SyncOdoo::unload_unneeded_modules(session) {
+            return true;
         }
         let Some(addons) = session.sync_odoo.addons_namespace() else { return false };
         let ready: Vec<OYarn> = session.sync_odoo.module_waiters.keys()
@@ -1222,6 +1267,75 @@ impl SyncOdoo {
     /// `modules_scope = "dependencies"`, after the workspace folders changed: load what Odoo
     /// would install for the modules now in the workspace. Modules of removed folders stay
     /// loaded until the next restart. Returns true if modules were queued.
+    /// `modules_scope = "dependencies"`, when the closure may have shrunk (`closure_may_shrink`: a
+    /// dependency removed from a manifest, a workspace folder removed, a workspace module
+    /// deleted): if a module of the last closure is no longer in it, the loaded modules outside
+    /// it are unloaded, but those with a file open. The workspace files that reference one of
+    /// them load it again when they are validated ([`SyncOdoo::defer_to_unloaded`]), so what stays
+    /// loaded is what a start with this workspace would load. The dependencies of a loaded
+    /// workspace module are those of its manifest as the editor has it. Returns true if modules
+    /// were unloaded (their dependents are queued).
+    pub fn unload_unneeded_modules(session: &mut SessionInfo) -> bool {
+        if !std::mem::take(&mut session.sync_odoo.closure_may_shrink) || session.sync_odoo.state_init != InitState::ODOO_READY {
+            return false;
+        }
+        let (Some(index), Some(addons)) = (session.sync_odoo.module_index.as_ref(), session.sync_odoo.addons_namespace()) else { return false };
+        // everything is loaded, as with "all"
+        if session.sync_odoo.workspace_closure.is_empty() {
+            return false;
+        }
+        let workspace_modules = SyncOdoo::workspace_modules(session, index);
+        let depends: HashMap<String, Vec<String>> = workspace_modules.iter()
+            .filter_map(|name| match session.st()[addons].get_child(name) {
+                Some(SymbolKey::Module(m)) => Some((name.clone(), session.st()[m].depends.iter().map(|(d, _)| d.to_string()).collect())),
+                _ => None,
+            })
+            .collect();
+        let closure = index.install_closure_with(workspace_modules.iter().map(String::as_str), session.sync_odoo.version >= (18, 0), |name| depends.get(name).cloned());
+        let shrunk = session.sync_odoo.workspace_closure.iter().any(|m| !closure.contains(m));
+        if !shrunk || closure.len() >= index.len() {
+            session.sync_odoo.workspace_closure = closure;
+            return false;
+        }
+        let opened: Vec<PathBuf> = session.sync_odoo.opened_files.iter().map(PathBuf::from).collect();
+        let unneeded: Vec<(String, String)> = session.st()[addons].children()
+            .filter_map(|symbol| match symbol {
+                SymbolKey::Module(m) if !closure.contains(session.st()[m].dir_name.as_str()) => Some((session.st()[m].dir_name.to_string(), session.st()[m].path.clone())),
+                _ => None,
+            })
+            .filter(|(_, path)| !opened.iter().any(|file| file.starts_with(path)))
+            .collect();
+        session.sync_odoo.workspace_closure = closure;
+        if unneeded.is_empty() {
+            return false;
+        }
+        let names: Vec<&str> = unneeded.iter().map(|(name, _)| name.as_str()).collect();
+        info!("modules_scope = dependencies: unloading {} module(s) the workspace no longer needs: {}", names.len(), names.join(", "));
+        session.log_message(MessageType::INFO, format!("Unloading {} module(s) the workspace no longer needs: {}", names.len(), names.join(", ")));
+        // the files using their models validate again, whatever their dependencies (a model of a
+        // module outside them is reported, and its module loaded on demand, as at a start)
+        let mut users: crate::weak_collections::WeakSet<SourceFileKey> = crate::weak_collections::WeakSet::new();
+        if let Some(index) = session.sync_odoo.module_index.as_ref() {
+            for (name, _) in unneeded.iter() {
+                for model in index.models_of_module(name) {
+                    if let Some(model_key) = session.model_mgr().get_model_key(&model) {
+                        for user in session.model_mgr()[model_key].dependents.iter_valid(session.st()) {
+                            users.insert(user);
+                        }
+                    }
+                }
+            }
+        }
+        for (_, path) in unneeded.iter() {
+            SyncOdoo::unload_path(session, Path::new(path));
+        }
+        // those of the unloaded modules are gone
+        for user in users.iter_valid(session.st()) {
+            SymbolTable::invalidate(session, user, BuildSteps::VALIDATION);
+        }
+        true
+    }
+
     pub fn load_workspace_closure(session: &mut SessionInfo) -> bool {
         if session.sync_odoo.state_init != InitState::ODOO_READY {
             return false;
@@ -1232,6 +1346,9 @@ impl SyncOdoo {
             return false;
         }
         let closure = index.install_closure(workspace_modules.iter().map(String::as_str), session.sync_odoo.version >= (18, 0));
+        if !session.sync_odoo.workspace_closure.is_empty() {
+            session.sync_odoo.workspace_closure.extend(closure.iter().cloned());
+        }
         SyncOdoo::load_index_modules(session, closure, "workspace folders changed") > 0
     }
 
@@ -2082,6 +2199,8 @@ impl Odoo {
 
     pub fn init(session: &mut SessionInfo) {
         let start = std::time::Instant::now();
+        // the configuration and the Python environment may list the changes of a container
+        crate::core::python_env::new_start();
         session.log_message(MessageType::LOG, String::from("Building new Odoo knowledge database"));
         let config = get_configuration(session);
         if let Ok((_, config_file)) = &config {
@@ -2591,6 +2710,9 @@ impl Odoo {
     }
 
     pub fn handle_did_change_workspace_folders(session: &mut SessionInfo, params: DidChangeWorkspaceFoldersParams) {
+        if !params.event.removed.is_empty() {
+            session.sync_odoo.closure_may_shrink = true;
+        }
         {
             let file_mgr = session.file_mgr_mut();
             for added in params.event.added {
@@ -2600,7 +2722,7 @@ impl Odoo {
                 file_mgr.remove_workspace_folder(removed.name.clone(), removed.uri);
             }
         }
-        if SyncOdoo::load_workspace_closure(session) {
+        if SyncOdoo::unload_unneeded_modules(session) | SyncOdoo::load_workspace_closure(session) {
             BuildScheduler::process_rebuilds(session, false);
         }
     }

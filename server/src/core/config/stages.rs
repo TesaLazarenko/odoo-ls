@@ -176,12 +176,43 @@ fn canonicalize_list<F: Fn(&str) -> bool + Copy>(
     Ok(())
 }
 
+/// A directory of the container the Python command enters (`python_command`) that is not
+/// one of this machine: the directory of this machine to read for it, bind-mounted or copied
+/// (`python_env::container_dir_on_host`). `None` when the command enters no container.
+fn from_container(profile: &Profile, value: &str, tree: crate::core::python_env::ContainerTree) -> Option<Result<String, String>> {
+    crate::core::python_env::config_dir_from_container(profile.scalar_str(ConfigKey::PythonCommand)?.value(), value, tree)
+}
+
+/// Why a path of the container could not be used either, appended to the error of the path.
+fn container_failure(found: Option<Result<String, String>>) -> String {
+    match found {
+        Some(Ok(host)) => format!("; its copy from the container, '{host}', does not satisfy them either"),
+        Some(Err(err)) => format!("; not taken from the container either: {err}"),
+        None => String::new(),
+    }
+}
+
 pub(super) fn canon_odoo_path(
     profile: &mut Profile,
     key: ConfigKey,
     ctx: &PipelineCtx,
 ) -> Result<(), String> {
-    canonicalize_scalar(profile, key, ctx, is_odoo_path)
+    let Some(sourced) = profile.scalar_str(key) else {
+        return Ok(());
+    };
+    let vars = var_map(profile);
+    match canonicalize_value(&sourced, ctx, is_odoo_path, key.symlink_policy(), vars) {
+        Ok(c) => profile.set_scalar_str(key, c.value, c.sources),
+        Err(err) => match from_container(profile, sourced.value(), crate::core::python_env::ContainerTree::Odoo) {
+            Some(Ok(host)) if is_odoo_path(&host) => profile.set_scalar_str(key, host, sourced.sources),
+            found => {
+                profile.values.remove(&key);
+                let reason = format!("could not be resolved: {err}{}", container_failure(found));
+                profile.add_rejected(key, sourced.value, sourced.sources, reason);
+            }
+        },
+    }
+    Ok(())
 }
 
 pub(super) fn canon_stdlib(
@@ -256,7 +287,30 @@ pub(super) fn canon_addons_paths(
     key: ConfigKey,
     ctx: &PipelineCtx,
 ) -> Result<(), String> {
-    canonicalize_list(profile, key, ctx, is_addon_path)
+    let before = profile.rejected.get(&key).map_or(0, Vec::len);
+    canonicalize_list(profile, key, ctx, is_addon_path)?;
+    // the paths it rejected may be directories of the container
+    let rejected = profile.rejected.get_mut(&key).map(|r| r.split_off(before)).unwrap_or_default();
+    let mut taken = vec![];
+    for item in rejected {
+        match from_container(profile, &item.value, crate::core::python_env::ContainerTree::Addons) {
+            Some(Ok(host)) if is_addon_path(&host) => taken.push(Sourced::with_sources(host, item.sources)),
+            found => {
+                let reason = format!("{}{}", item.info, container_failure(found));
+                profile.add_rejected(key, item.value, item.sources, reason);
+            }
+        }
+    }
+    if !taken.is_empty() {
+        let mut items = match profile.get(key) {
+            Some(ConfigValue::List(items)) => items.clone(),
+            _ => vec![],
+        };
+        items.extend(taken);
+        let grouped: Vec<Sourced<String>> = group_sourced_iters(items).collect();
+        profile.values.insert(key, ConfigValue::List(grouped));
+    }
+    Ok(())
 }
 
 pub(super) fn canon_stubs(
