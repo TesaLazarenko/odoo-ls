@@ -290,12 +290,16 @@ impl PythonArchBuilder {
                             }
                         }
                         for (name, evaluations) in import_variables_to_create {
-                            let evaluated_type = &evaluations[0].symbol;
-                            let evaluated_type = evaluated_type.get_symbol_as_weak(session, None, &mut self.diagnostics, None).weak;
-                            if let Some(evaluated_type) = evaluated_type.upgrade(session.st()) {
-                                let evaluated_type_file = session.st().get_file(evaluated_type).unwrap();
-                                if !(self.file == evaluated_type_file) {
-                                    session.st_mut().add_dependency(self.file, evaluated_type_file, self.current_step, BuildSteps::ARCH);
+                            // the first value gives the file the current one depends on; a name with no value at the
+                            // end of the module (only assigned in branches that raise, as `msg` in numpy's
+                            // `__init__`) has none, and is still a name of the module: its variable is made empty
+                            if let Some(first) = evaluations.first() {
+                                let evaluated_type = first.symbol.get_symbol_as_weak(session, None, &mut self.diagnostics, None).weak;
+                                if let Some(evaluated_type) = evaluated_type.upgrade(session.st()) {
+                                    let evaluated_type_file = session.st().get_file(evaluated_type).unwrap();
+                                    if !(self.file == evaluated_type_file) {
+                                        session.st_mut().add_dependency(self.file, evaluated_type_file, self.current_step, BuildSteps::ARCH);
+                                    }
                                 }
                             }
                             let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name, import_result.range);

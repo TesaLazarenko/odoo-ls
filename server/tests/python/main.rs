@@ -16,6 +16,7 @@ mod test_document_symbols;
 mod test_follow_ref;
 mod test_generics;
 mod test_standalone_file_lifecycle;
+mod test_star_import;
 mod test_static_conditions;
 mod test_type_hints;
 mod test_unicode;
@@ -80,6 +81,7 @@ fn test_features() {
     build_once_run_isolated(odoo, config, &[
         &test_document_symbols::test_document_symbols_walrus_and_patterns,
         &test_static_conditions::test_platform_and_version_branches,
+        &test_star_import::test_star_import_of_a_name_without_value,
         &test_call_candidates::test_call_results_follow_the_fitting_candidates,
         &test_lsp_features::test_signature_help,
         &test_lsp_features::test_document_highlight,

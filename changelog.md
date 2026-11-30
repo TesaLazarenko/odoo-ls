@@ -40,6 +40,7 @@
 - The model of a CSV data file is its name up to the first `-`, as Odoo's `convert_csv_import` reads it (`model1-translated.csv`): no OLS05056 on it.
 - No OLS06000 on `static template = ""` (an abstract component, its subclasses set the template) nor on a template the file registers at run time (`templates: {...}` given to Odoo's test helpers).
 - Two lint rules of oxc wrong on Odoo's code are not given there: `unicorn/no-useless-spread` on the copy of a live DOM collection (`[...el.childNodes]`, `children`, `classList`, `getElementsBy*()`) or of an array the `for…of` loop changes, a copy that is needed; `constructor-super` on a derived constructor returning an object (no `super()` needed).
+- `from X import *` of a module with a name that has no value at its end (only assigned in branches that raise, as `msg` in numpy's `__init__`) no longer stops the server (`index out of bounds` in `python_arch_builder.rs`): the name is imported without a value.
 
 ## [1.6.2] - 2026/11/04 - Fixes
 
