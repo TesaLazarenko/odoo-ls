@@ -1,0 +1,5 @@
+# acorn 8.16.0, the statement of the rule made false at each place: still OK 0 (0 expected)
+# no-unused-expressions: 227 changed, still OK 0
+# no-unused-vars: 793 changed, still OK 0
+# no-new-array: 50 changed, still OK 0
+# no-useless-escape: 112 changed, still OK 0

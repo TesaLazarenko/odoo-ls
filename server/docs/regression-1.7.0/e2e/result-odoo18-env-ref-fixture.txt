@@ -1,0 +1,7 @@
+RESULT known: {'module_for_diagnostics': True, 'module_1': True, 'module_2': True, 'enterprise_only': False}
+RESULT test_env_ref.py:10 installing ['module_for_diagnostics']: module_1 installed False
+RESULT test_env_ref.py:46 installing ['module_for_diagnostics', 'module_2']: module_1 installed True
+RESULT test_env_ref.py:49 installing ['module_for_diagnostics', 'base']: module_1 installed False
+RESULT test_env_ref.py:52 installing ['module_for_diagnostics']: module_1 installed False
+RESULT test_env_ref.py:20 installing ['module_for_diagnostics', 'module_1']: module_1 installed True
+RESULT test_env_ref.py:41 modules declaring a field x_field: 0

@@ -1,0 +1,7 @@
+aa_over,zz_base -> RESULT ['base_def']
+zz_over,aa_base -> RESULT ['override', 'base_def']
+dd_over_dep,zz_base -> RESULT ['override', 'base_def']
+server aa_over -> ['OLS03028']
+server zz_over -> ['OLS03028']
+server dd_over_dep -> []
+exit 0

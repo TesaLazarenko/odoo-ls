@@ -1,0 +1,6009 @@
+[
+{
+"subject": "payment.provider",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account/models/account_journal.py",
+"line": 350,
+"col": 33,
+"own": "account",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "providers = self.env['payment.provider'].sudo().search(["
+},
+{
+"subject": "get_client_action",
+"targets": [
+"website"
+],
+"proof": {
+"string": "website_id",
+"module": "test_website"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/account/models/res_config_settings.py",
+"line": 321,
+"col": 19,
+"own": "account",
+"reason": "runtime check of the module before it",
+"message": "\"'get_client_action' is only defined through indirect inheritance from module 'website', which are not declared as a dependency\"",
+"snippet": "return self.env[\"website\"].get_client_action('/terms', True)"
+},
+{
+"subject": "_map_eu_taxes",
+"targets": [
+"l10n_eu_oss"
+],
+"proof": {
+"string": "l10n_eu_oss"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/account/models/res_config_settings.py",
+"line": 337,
+"col": 12,
+"own": "account",
+"reason": "runtime check of the module before it",
+"message": "\"'_map_eu_taxes' is only defined through indirect inheritance from module 'l10n_eu_oss', which are not declared as a dependency\"",
+"snippet": "self.env.companies._map_eu_taxes()"
+},
+{
+"model": "account.tax",
+"subject": "formula",
+"targets": [
+"account_tax_python"
+],
+"proof": {
+"string": "account_tax_python",
+"module": "account_tax_python"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/account/tests/common.py",
+"line": 488,
+"col": 12,
+"own": "account",
+"reason": "test: ensure_installed",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'formula': formula,"
+},
+{
+"subject": "account.debit.note",
+"targets": [
+"account_debit_note"
+],
+"proof": {
+"string": "account_debit_note",
+"module": "account_debit_note"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account/tests/common.py",
+"line": 823,
+"col": 20,
+"own": "account",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "cls.env['account.debit.note']"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account/tests/common.py",
+"line": 890,
+"col": 29,
+"own": "account",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = cls.env['sale.order'].create([{"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account/tests/common.py",
+"line": 949,
+"col": 20,
+"own": "account",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "cls.env['sale.advance.payment.inv']"
+},
+{
+"subject": "sale.order.discount",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account/tests/common.py",
+"line": 986,
+"col": 20,
+"own": "account",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "cls.env['sale.order.discount']"
+},
+{
+"subject": "payment",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/account/tests/test_account_payment_register.py",
+"line": 15,
+"col": 45,
+"own": "account",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'payment is not in the dependencies of the module'",
+"snippet": "from odoo.addons.payment.tests.common import PaymentCommon"
+},
+{
+"subject": "payment_token_id",
+"targets": [
+"account_payment"
+],
+"installed": "account_payment",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/account/tests/test_account_payment_register.py",
+"line": 926,
+"col": 40,
+"own": "account",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": ".create({'payment_token_id': payment_token.id})"
+},
+{
+"subject": "l10n_latam_use_documents",
+"targets": [
+"l10n_latam_invoice_document"
+],
+"proof": {
+"string": "l10n_latam_use_documents"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/account/tests/test_tour.py",
+"line": 30,
+"col": 24,
+"own": "account",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": ".write({'l10n_latam_use_documents': False})"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account_payment_interco/tests/test_interco_clearing.py",
+"line": 186,
+"col": 38,
+"own": "account_payment_interco",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.sale_order_ke = self.env['sale.order'].with_company(self.company_ke).sudo().create({"
+},
+{
+"subject": "purchase.order",
+"targets": [
+"purchase"
+],
+"proof": {
+"string": "purchase",
+"module": "purchase"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account_payment_interco/tests/test_interco_clearing.py",
+"line": 290,
+"col": 42,
+"own": "account_payment_interco",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.purchase_order_ke = self.env['purchase.order'].with_company(self.company_ke).sudo().create({"
+},
+{
+"subject": "payment.provider",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account_peppol/tests/test_peppol_messages.py",
+"line": 897,
+"col": 34,
+"own": "account_peppol",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "dummy_provider = self.env['payment.provider'].create({"
+},
+{
+"subject": "payment.method",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account_peppol/tests/test_peppol_messages.py",
+"line": 903,
+"col": 34,
+"own": "account_peppol",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "payment_method = self.env[\"payment.method\"].create({"
+},
+{
+"subject": "payment.transaction",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/account_peppol/tests/test_peppol_messages.py",
+"line": 912,
+"col": 31,
+"own": "account_peppol",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "transaction = self.env['payment.transaction'].create({"
+},
+{
+"subject": "bus",
+"targets": [
+"bus"
+],
+"installed": "bus",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/auth_totp/static/tests/totp_flow.js",
+"line": 1,
+"col": 29,
+"own": "auth_totp",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'bus' is not in the dependencies of module 'auth_totp'\"",
+"snippet": "import { WORKER_STATE } from \"@bus/workers/websocket_worker\";"
+},
+{
+"subject": "web_tour",
+"targets": [
+"web_tour"
+],
+"installed": "web_tour",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/auth_totp/static/tests/totp_flow.js",
+"line": 4,
+"col": 26,
+"own": "auth_totp",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web_tour' is not in the dependencies of module 'auth_totp'\"",
+"snippet": "import { stepUtils } from \"@web_tour/tour_utils\";"
+},
+{
+"model": "res.config.settings",
+"subject": "auth_signup_uninvited",
+"targets": [
+"auth_signup",
+"website"
+],
+"installed": "auth_signup",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/auth_totp_mail/tests/test_auth_signup.py",
+"line": 17,
+"col": 16,
+"own": "auth_totp_mail",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'auth_signup_uninvited': 'b2c',"
+},
+{
+"subject": "get_totp_invite_url",
+"targets": [
+"auth_totp_mail"
+],
+"installed": "auth_totp_mail",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/auth_totp_portal/models/res_users.py",
+"line": 14,
+"col": 19,
+"own": "auth_totp_portal",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'get_totp_invite_url' is only defined through indirect inheritance from module 'auth_totp_mail', which are not declared as a dependency\"",
+"snippet": "return super().get_totp_invite_url()"
+},
+{
+"subject": "_bus_send",
+"targets": [
+"bus"
+],
+"installed": "bus",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/base_geolocalize/models/res_partner.py",
+"line": 61,
+"col": 12,
+"own": "base_geolocalize",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_bus_send' is only defined through indirect inheritance from module 'bus', which are not declared as a dependency\"",
+"snippet": "self.env.user._bus_send(\"simple_notification\", {"
+},
+{
+"subject": "bus.bus",
+"targets": [
+"bus"
+],
+"installed": "bus",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/base_geolocalize/tests/test_geolocalize.py",
+"line": 47,
+"col": 44,
+"own": "base_geolocalize",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "with patch.object(self.env.registry['bus.bus'], '_sendone') as mock_send:"
+},
+{
+"subject": "iap",
+"targets": [
+"iap"
+],
+"installed": "iap",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/crm/models/crm_lead.py",
+"line": 13,
+"col": 34,
+"own": "crm",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'iap is not in the dependencies of the module'",
+"snippet": "from odoo.addons.iap.tools import iap_tools"
+},
+{
+"subject": "iap",
+"targets": [
+"iap"
+],
+"installed": "iap",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/crm/tests/test_crm_lead_duplicates.py",
+"line": 5,
+"col": 34,
+"own": "crm",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'iap is not in the dependencies of the module'",
+"snippet": "from odoo.addons.iap.tools import iap_tools"
+},
+{
+"subject": "order_ids",
+"targets": [
+"mrp",
+"point_of_sale",
+"purchase_alternative",
+"sale_crm",
+"stock_delivery"
+],
+"installed": "sale_crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/crm_sale_project/models/crm_lead.py",
+"line": 43,
+"col": 39,
+"own": "crm_sale_project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'order_ids' is only defined through indirect inheritance from module 'sale_crm', which are not declared as a dependency\"",
+"snippet": "('order_id', 'in', self.order_ids.ids),"
+},
+{
+"subject": "order_ids",
+"targets": [
+"mrp",
+"point_of_sale",
+"purchase_alternative",
+"sale_crm",
+"stock_delivery"
+],
+"installed": "sale_crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/crm_sale_project/models/crm_lead.py",
+"line": 59,
+"col": 13,
+"own": "crm_sale_project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'order_ids' is only defined through indirect inheritance from module 'sale_crm', which are not declared as a dependency\"",
+"snippet": "elif self.order_ids:"
+},
+{
+"subject": "order_ids",
+"targets": [
+"mrp",
+"point_of_sale",
+"purchase_alternative",
+"sale_crm",
+"stock_delivery"
+],
+"installed": "sale_crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/crm_sale_project/models/crm_lead.py",
+"line": 60,
+"col": 31,
+"own": "crm_sale_project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'order_ids' is only defined through indirect inheritance from module 'sale_crm', which are not declared as a dependency\"",
+"snippet": "default_order_id = self.order_ids[0].id"
+},
+{
+"subject": "_prepare_opportunity_quotation_context",
+"targets": [
+"sale_crm"
+],
+"installed": "sale_crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/crm_sale_project/models/crm_lead.py",
+"line": 104,
+"col": 18,
+"own": "crm_sale_project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_prepare_opportunity_quotation_context' is only defined through indirect inheritance from module 'sale_crm', which are not declared as a dependency\"",
+"snippet": "context = super()._prepare_opportunity_quotation_context()"
+},
+{
+"subject": "opportunity_id",
+"targets": [
+"crm",
+"sale_crm"
+],
+"installed": "crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/crm_sale_project/models/sale_order.py",
+"line": 12,
+"col": 23,
+"own": "crm_sale_project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'opportunity_id' is only defined through indirect inheritance from module 'sale_crm', which are not declared as a dependency\"",
+"snippet": "projects = first_so.opportunity_id.project_ids.filtered(lambda p: not p.reinvoiced_sale_order_id)"
+},
+{
+"subject": "action_sale_quotations_new",
+"targets": [
+"sale_crm"
+],
+"installed": "sale_crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/crm_sale_project/tests/test_crm_sale_project.py",
+"line": 23,
+"col": 28,
+"own": "crm_sale_project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'action_sale_quotations_new' is only defined through indirect inheritance from module 'sale_crm', which are not declared as a dependency\"",
+"snippet": "sale_order_action = self.lead_1.with_user(self.user_sales_leads).action_sale_quotations_new()"
+},
+{
+"subject": "action_sale_quotations_new",
+"targets": [
+"sale_crm"
+],
+"installed": "sale_crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/crm_sale_project/tests/test_crm_sale_project.py",
+"line": 39,
+"col": 28,
+"own": "crm_sale_project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'action_sale_quotations_new' is only defined through indirect inheritance from module 'sale_crm', which are not declared as a dependency\"",
+"snippet": "sale_order_action = self.lead_1.action_sale_quotations_new()"
+},
+{
+"subject": "web_tour",
+"targets": [
+"web_tour"
+],
+"installed": "web_tour",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/google_address_autocomplete/static/tests/tours/autocomplete_address_tour.js",
+"line": 2,
+"col": 26,
+"own": "google_address_autocomplete",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web_tour' is not in the dependencies of module 'google_address_autocomplete'\"",
+"snippet": "import { stepUtils } from \"@web_tour/tour_utils\";"
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/html_builder/static/src/core/base_option_component.js",
+"line": 48,
+"col": 23,
+"own": "html_builder",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_builder/static/src/plugins/background_option/background_shape_option_plugin.js",
+"line": 115,
+"col": 32,
+"own": "html_builder",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const rule of [...styleSheet.cssRules]) {"
+},
+{
+"subject": "iap",
+"targets": [
+"iap"
+],
+"installed": "iap",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/html_editor/controllers/main.py",
+"line": 24,
+"col": 34,
+"own": "html_editor",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'iap is not in the dependencies of the module'",
+"snippet": "from odoo.addons.iap.tools import iap_tools"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/core/clipboard_plugin.js",
+"line": 577,
+"col": 37,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const attribute of [...node.attributes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/core/clipboard_plugin.js",
+"line": 612,
+"col": 33,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const klass of [...node.classList]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/core/delete_plugin.js",
+"line": 696,
+"col": 33,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...node.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/main/column_plugin.js",
+"line": 221,
+"col": 27,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const row of [...container.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/main/column_plugin.js",
+"line": 222,
+"col": 34,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const column of [...row.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/main/font/color_plugin.js",
+"line": 448,
+"col": 49,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...font.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/main/media/icon_plugin.js",
+"line": 150,
+"col": 35,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const classString of [...targetedIcon.classList]) {"
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/html_editor/static/src/main/media/media_dialog/file_selector.js",
+"line": 78,
+"col": 23,
+"own": "html_editor",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/main/table/table_plugin.js",
+"line": 2238,
+"col": 32,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const cell of [...row.cells]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/html_editor/static/src/public/embedded_components/embedded_component_interaction.js",
+"line": 47,
+"col": 40,
+"own": "html_editor",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const node of [...host.childNodes]) {"
+},
+{
+"model": "res.users",
+"subject": "odoobot_state",
+"targets": [
+"mail_bot"
+],
+"installed": "mail_bot",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/im_livechat/tests/test_message.py",
+"line": 32,
+"col": 16,
+"own": "im_livechat",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'odoobot_state': 'disabled',"
+},
+{
+"subject": "payment.provider",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_ch/tests/test_swissqr.py",
+"line": 174,
+"col": 28,
+"own": "l10n_ch",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "provider = self.env['payment.provider'].create({"
+},
+{
+"subject": "payment.method",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_ch/tests/test_swissqr.py",
+"line": 178,
+"col": 34,
+"own": "l10n_ch",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "payment_method = self.env[\"payment.method\"].create({"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_ch/tests/test_swissqr.py",
+"line": 186,
+"col": 25,
+"own": "l10n_ch",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "order = self.env['sale.order'].create({"
+},
+{
+"subject": "payment.transaction",
+"targets": [
+"payment"
+],
+"installed": "payment",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_ch/tests/test_swissqr.py",
+"line": 193,
+"col": 39,
+"own": "l10n_ch",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "payment_transaction = self.env['payment.transaction'].create({"
+},
+{
+"subject": "l10n_es_type",
+"targets": [
+"l10n_es"
+],
+"proof": {
+"string": "l10n_es",
+"module": "l10n_es"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/l10n_eu_oss/tests/test_oss.py",
+"line": 127,
+"col": 25,
+"own": "l10n_eu_oss",
+"reason": "test: ensure_installed",
+"message": "\"'l10n_es_type' is only defined through indirect inheritance from module 'l10n_es', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(tax_oss.l10n_es_type, 'no_sujeto_loc')"
+},
+{
+"subject": "debit_origin_id",
+"targets": [
+"account_debit_note"
+],
+"proof": {
+"string": "debit_origin_id"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/l10n_fr_pdp/models/account_move.py",
+"line": 687,
+"col": 26,
+"own": "l10n_fr_pdp",
+"reason": "runtime check of the module before it",
+"message": "\"'debit_origin_id' is only defined through indirect inheritance from module 'account_debit_note', which are not declared as a dependency\"",
+"snippet": "referenced += self.debit_origin_id"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_fr_pdp/tests/test_xml_ubl_21_fr.py",
+"line": 134,
+"col": 21,
+"own": "l10n_fr_pdp",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env[\"sale.advance.payment.inv\"]"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_fr_pdp/tests/test_xml_ubl_21_fr.py",
+"line": 162,
+"col": 21,
+"own": "l10n_fr_pdp",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env[\"sale.advance.payment.inv\"]"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_hu_edi/tests/test_flows_mocked.py",
+"line": 216,
+"col": 34,
+"own": "l10n_hu_edi",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = self.env['sale.order'].create({"
+},
+{
+"subject": "enrich_by_gst",
+"targets": [
+"partner_autocomplete"
+],
+"installed": "partner_autocomplete",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/l10n_in/models/res_partner.py",
+"line": 252,
+"col": 23,
+"own": "l10n_in",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'enrich_by_gst' is only defined through indirect inheritance from module 'partner_autocomplete', which are not declared as a dependency\"",
+"snippet": "partner_data = self.enrich_by_gst(vat)"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_it_edi/tests/test_edi_export.py",
+"line": 507,
+"col": 30,
+"own": "l10n_it_edi",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = self.env['sale.order'].with_company(self.company).sudo().create({"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_it_edi/tests/test_edi_export.py",
+"line": 518,
+"col": 25,
+"own": "l10n_it_edi",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env['sale.advance.payment.inv'].sudo().create([{"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_it_edi/tests/test_edi_export.py",
+"line": 526,
+"col": 21,
+"own": "l10n_it_edi",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env['sale.advance.payment.inv'].sudo().create([{"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_it_edi/tests/test_edi_export.py",
+"line": 553,
+"col": 21,
+"own": "l10n_it_edi",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env['sale.advance.payment.inv'].sudo().create([{"
+},
+{
+"subject": "purchase.order",
+"targets": [
+"purchase"
+],
+"proof": {
+"string": "purchase"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_it_edi/tests/test_edi_import.py",
+"line": 224,
+"col": 28,
+"own": "l10n_it_edi",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "purchase = self.env['purchase.order'].with_company(self.company).create("
+},
+{
+"subject": "debit_origin_id",
+"targets": [
+"account_debit_note"
+],
+"proof": {
+"string": "debit_origin_id"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/l10n_lk/tests/test_lk_tax_invoice_sequence.py",
+"line": 631,
+"col": 23,
+"own": "l10n_lk",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "invoice.write({\"debit_origin_id\": invoice.id})"
+},
+{
+"subject": "action_debit_note",
+"targets": [
+"account_debit_note"
+],
+"proof": {
+"string": "base.module_account_debit_note",
+"module": "account_debit_note"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/l10n_my_edi/tests/test_consolidated_invoices.py",
+"line": 215,
+"col": 21,
+"own": "l10n_my_edi",
+"reason": "runtime check of the module before it",
+"message": "\"'action_debit_note' is only defined through indirect inheritance from module 'account_debit_note', which are not declared as a dependency\"",
+"snippet": "action = invoice.action_debit_note()"
+},
+{
+"subject": "account.debit.note",
+"targets": [
+"account_debit_note"
+],
+"proof": {
+"string": "base.module_account_debit_note",
+"module": "account_debit_note"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_my_edi/tests/test_consolidated_invoices.py",
+"line": 395,
+"col": 32,
+"own": "l10n_my_edi",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "debit_wizard = self.env['account.debit.note'].with_context("
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_my_edi/tests/test_file_generation.py",
+"line": 279,
+"col": 30,
+"own": "l10n_my_edi",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = self.env['sale.order'].sudo().create({"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_my_edi/tests/test_file_generation.py",
+"line": 292,
+"col": 27,
+"own": "l10n_my_edi",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "payment = self.env['sale.advance.payment.inv'].with_context({"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_my_edi/tests/test_file_generation.py",
+"line": 795,
+"col": 22,
+"own": "l10n_my_edi",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "so = self.env[\"sale.order\"].sudo().create("
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_my_edi/tests/test_file_generation.py",
+"line": 809,
+"col": 21,
+"own": "l10n_my_edi",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env[\"sale.advance.payment.inv\"]"
+},
+{
+"subject": "sale_line_ids",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale_line_ids"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/l10n_pl_edi/models/account_move.py",
+"line": 123,
+"col": 26,
+"own": "l10n_pl_edi",
+"reason": "runtime check of the module before it",
+"message": "\"'sale_line_ids' is only defined through indirect inheritance from module 'sale', which are not declared as a dependency\"",
+"snippet": "sale_orders = self.line_ids.sale_line_ids.order_id"
+},
+{
+"subject": "create_missing_dropship_picking_type",
+"targets": [
+"stock_dropshipping"
+],
+"proof": {
+"string": "stock_dropshipping"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/l10n_ro_edi_stock/tests/test_etransport_dropship_flows.py",
+"line": 29,
+"col": 8,
+"own": "l10n_ro_edi_stock",
+"reason": "runtime check of the module before it",
+"message": "\"'create_missing_dropship_picking_type' is only defined through indirect inheritance from module 'stock_dropshipping', which are not declared as a dependency\"",
+"snippet": "cls.env['res.company'].sudo().create_missing_dropship_picking_type()"
+},
+{
+"model": "purchase.order.line",
+"subject": "purchase_line_id",
+"targets": [
+"purchase",
+"purchase_stock"
+],
+"proof": {
+"string": "stock_dropshipping",
+"module": "stock_dropshipping"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/l10n_ro_edi_stock/tests/test_etransport_dropship_flows.py",
+"line": 125,
+"col": 12,
+"own": "l10n_ro_edi_stock",
+"reason": "test: skipped in setUp",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'purchase_line_id': po_line.id,"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_sa_edi/tests/test_edi_zatca.py",
+"line": 232,
+"col": 34,
+"own": "l10n_sa_edi",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = self.env['sale.order'].sudo().create({"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_sa_edi/tests/test_edi_zatca.py",
+"line": 255,
+"col": 42,
+"own": "l10n_sa_edi",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "downpayment_wizard = self.env['sale.advance.payment.inv'].with_context(context).sudo().create({"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_sa_edi/tests/test_edi_zatca.py",
+"line": 263,
+"col": 36,
+"own": "l10n_sa_edi",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "final_wizard = self.env['sale.advance.payment.inv'].with_context(context).sudo().create({})"
+},
+{
+"subject": "pos.config",
+"targets": [
+"point_of_sale",
+"pos_hr"
+],
+"proof": {
+"string": "pos_discount",
+"module": "pos_discount"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_vn_edi_viettel/tests/test_edi.py",
+"line": 525,
+"col": 30,
+"own": "l10n_vn_edi_viettel",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "pos_config = self.env['pos.config'].create({"
+},
+{
+"subject": "pos.session",
+"targets": [
+"point_of_sale"
+],
+"proof": {
+"string": "pos_discount",
+"module": "pos_discount"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_vn_edi_viettel/tests/test_edi.py",
+"line": 545,
+"col": 31,
+"own": "l10n_vn_edi_viettel",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "pos_session = self.env['pos.session'].create({'config_id': pos_config.id})"
+},
+{
+"subject": "pos.order",
+"targets": [
+"l10n_sa_pos",
+"point_of_sale"
+],
+"proof": {
+"string": "pos_discount",
+"module": "pos_discount"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_vn_edi_viettel/tests/test_edi.py",
+"line": 546,
+"col": 17,
+"own": "l10n_vn_edi_viettel",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env['pos.order'].create({"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_vn_edi_viettel/tests/test_edi.py",
+"line": 577,
+"col": 30,
+"own": "l10n_vn_edi_viettel",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = self.env['sale.order'].create({"
+},
+{
+"subject": "sale.advance.payment.inv",
+"targets": [
+"sale"
+],
+"proof": {
+"string": "sale",
+"module": "sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_vn_edi_viettel/tests/test_edi.py",
+"line": 587,
+"col": 38,
+"own": "l10n_vn_edi_viettel",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "downpayment_wizard = self.env['sale.advance.payment.inv'].with_context("
+},
+{
+"subject": "loyalty.program",
+"targets": [
+"loyalty",
+"pos_loyalty",
+"website_sale_loyalty"
+],
+"proof": {
+"string": "sale_loyalty",
+"module": "sale_loyalty"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_vn_edi_viettel/tests/test_edi.py",
+"line": 621,
+"col": 27,
+"own": "l10n_vn_edi_viettel",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "program = self.env['loyalty.program'].create({"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale_loyalty",
+"module": "sale_loyalty"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/l10n_vn_edi_viettel/tests/test_edi.py",
+"line": 635,
+"col": 30,
+"own": "l10n_vn_edi_viettel",
+"reason": "test: ensure_installed",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = self.env['sale.order'].create({"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/discuss/call/common/discuss_channel_model_patch.js",
+"line": 273,
+"col": 31,
+"own": "mail",
+"reason": "the copy is needed: the loop changes what it copies",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const session of [...this.activeSpeakers]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/utils/common/format.js",
+"line": 190,
+"col": 37,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const childNode of [...div.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 155,
+"col": 29,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...snippet.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 170,
+"col": 33,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...col.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 275,
+"col": 29,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...container.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 303,
+"col": 33,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...bootstrapRow.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 341,
+"col": 43,
+"own": "mail",
+"reason": "the copy is needed: the loop changes what it copies",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const bootstrapColumn of [...bootstrapColumns]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 418,
+"col": 41,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...bootstrapColumn.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 459,
+"col": 29,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...card.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 466,
+"col": 42,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const descendant of [...child.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/mail/static/src/views/web/fields/html_mail_field/convert_inline.js",
+"line": 1402,
+"col": 29,
+"own": "mail",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const child of [...listGroup.childNodes]) {"
+},
+{
+"subject": "hr.employee",
+"targets": [
+"hr",
+"pos_hr"
+],
+"proof": {
+"string": "hr.employee"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/mail/tests/test_res_users.py",
+"line": 256,
+"col": 21,
+"own": "mail",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env['hr.employee'].create({"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/addons/mail/tools/discuss.py",
+"line": 680,
+"col": 19,
+"own": "mail",
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__("
+},
+{
+"subject": "_mailing_get_default_domain",
+"targets": [
+"account",
+"mass_mailing",
+"mass_mailing_event",
+"mass_mailing_event_track",
+"mass_mailing_sale"
+],
+"installed": "mass_mailing",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/marketing_card_event/models/event_event.py",
+"line": 18,
+"col": 78,
+"own": "marketing_card_event",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_mailing_get_default_domain' is only defined through indirect inheritance from module 'mass_mailing_event', which are not declared as a dependency\"",
+"snippet": "'default_mailing_domain': repr([('event_id', '=', self.id)] + self.env['event.registration']._mailing_get_default_domain(self.env['mailing.mailing'])),"
+},
+{
+"subject": "base_import",
+"targets": [
+"base_import"
+],
+"installed": "base_import",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/mass_mailing/models/mailing.py",
+"line": 20,
+"col": 55,
+"own": "mass_mailing",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'base_import is not in the dependencies of the module'",
+"snippet": "from odoo.addons.base_import.models.base_import import ImportValidationError"
+},
+{
+"subject": "action_mass_mailing_track_speakers",
+"targets": [
+"mass_mailing_event_track"
+],
+"installed": "mass_mailing_event_track",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/mass_mailing_event_track_sms/models/event.py",
+"line": 12,
+"col": 17,
+"own": "mass_mailing_event_track_sms",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'action_mass_mailing_track_speakers' is only defined through indirect inheritance from module 'mass_mailing_event_track', which are not declared as a dependency\"",
+"snippet": "action = super().action_mass_mailing_track_speakers()"
+},
+{
+"subject": "hr.department",
+"targets": [
+"hr"
+],
+"proof": {
+"string": "hr_holidays",
+"module": "hr_holidays"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/microsoft_calendar/tests/test_create_events.py",
+"line": 583,
+"col": 32,
+"own": "microsoft_calendar",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.rd_dept = self.env['hr.department'].create({"
+},
+{
+"subject": "hr.employee",
+"targets": [
+"hr",
+"pos_hr"
+],
+"proof": {
+"string": "hr_holidays",
+"module": "hr_holidays"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/microsoft_calendar/tests/test_create_events.py",
+"line": 586,
+"col": 37,
+"own": "microsoft_calendar",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.employee_emp = self.env['hr.employee'].create({"
+},
+{
+"subject": "hr.leave",
+"targets": [
+"hr_holidays"
+],
+"proof": {
+"string": "hr_holidays"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/microsoft_calendar/tests/test_create_events.py",
+"line": 598,
+"col": 32,
+"own": "microsoft_calendar",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.holiday = self.env['hr.leave'].with_user(self.user_employee).create({"
+},
+{
+"subject": "google_gmail",
+"targets": [
+"google_gmail"
+],
+"installed": "google_gmail",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/microsoft_outlook/models/microsoft_outlook_mixin.py",
+"line": 15,
+"col": 43,
+"own": "microsoft_outlook",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'google_gmail is not in the dependencies of the module'",
+"snippet": "from odoo.addons.google_gmail.tools import get_iap_error_message"
+},
+{
+"xid": "mrp.product_product_computer_desk_leg_product_template",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/data/mrp_demo.xml",
+"line": 139,
+"col": 42,
+"own": "mrp",
+"reason": "xml id of an _inherits parent record",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"product_tmpl_id\" ref=\"product_product_computer_desk_leg_product_template\"/>"
+},
+{
+"xid": "mrp.product_product_computer_desk_leg_product_template",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/data/mrp_demo.xml",
+"line": 147,
+"col": 42,
+"own": "mrp",
+"reason": "xml id of an _inherits parent record",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"product_tmpl_id\" ref=\"product_product_computer_desk_leg_product_template\"/>"
+},
+{
+"xid": "mrp.product_product_computer_desk_product_template",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/data/mrp_demo.xml",
+"line": 240,
+"col": 42,
+"own": "mrp",
+"reason": "xml id of an _inherits parent record",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"product_tmpl_id\" ref=\"product_product_computer_desk_product_template\"/>"
+},
+{
+"xid": "mrp.product_product_computer_desk_head_product_template",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/data/mrp_demo.xml",
+"line": 298,
+"col": 42,
+"own": "mrp",
+"reason": "xml id of an _inherits parent record",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"product_tmpl_id\" ref=\"product_product_computer_desk_head_product_template\"/>"
+},
+{
+"xid": "mrp.product_product_plastic_laminate_product_template",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/data/mrp_demo.xml",
+"line": 326,
+"col": 42,
+"own": "mrp",
+"reason": "xml id of an _inherits parent record",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"product_tmpl_id\" ref=\"product_product_plastic_laminate_product_template\"/>"
+},
+{
+"xid": "mrp.product_product_wood_panel_product_template",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/data/mrp_demo.xml",
+"line": 362,
+"col": 42,
+"own": "mrp",
+"reason": "xml id of an _inherits parent record",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"product_tmpl_id\" ref=\"product_product_wood_panel_product_template\"/>"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/tests/test_bom.py",
+"line": 3089,
+"col": 32,
+"own": "mrp",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/tests/test_byproduct.py",
+"line": 306,
+"col": 43,
+"own": "mrp",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "self.stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/tests/test_consume_component.py",
+"line": 31,
+"col": 35,
+"own": "mrp",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_id = cls.env.ref('stock.stock_location_stock').id"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp/tests/test_order.py",
+"line": 5706,
+"col": 32,
+"own": "mrp",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_landed_costs/tests/test_stock_landed_costs_mrp.py",
+"line": 18,
+"col": 45,
+"own": "mrp_landed_costs",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.picking_type_in_id = cls.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 96,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 160,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 227,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 283,
+"col": 39,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_type_in = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 358,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 369,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 420,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 449,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 490,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 525,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 541,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 677,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 718,
+"col": 42,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 724,
+"col": 35,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "in_pck_type = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 759,
+"col": 56,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 780,
+"col": 56,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 811,
+"col": 56,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 990,
+"col": 56,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1012,
+"col": 44,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1053,
+"col": 44,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1380,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1423,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"subject": "use_expiration_date",
+"targets": [
+"product_expiry",
+"sale_stock_product_expiry"
+],
+"proof": {
+"string": "base.module_mrp_product_expiry",
+"module": "mrp_product_expiry"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1461,
+"col": 45,
+"own": "mrp_subcontracting",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "self.comp2.write({'tracking': 'lot', 'use_expiration_date': True})"
+},
+{
+"model": "stock.lot",
+"subject": "expiration_date",
+"targets": [
+"product_expiry"
+],
+"proof": {
+"string": "base.module_mrp_product_expiry",
+"module": "mrp_product_expiry"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1465,
+"col": 12,
+"own": "mrp_subcontracting",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'expiration_date': fields.Datetime.now() - relativedelta(days=1),"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1643,
+"col": 91,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "self.env['stock.quant']._update_available_quantity(self.raw_material, self.env.ref('stock.stock_location_stock'), sum(quantities))"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1646,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1672,
+"col": 105,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "self.assertEqual(self.env['stock.quant']._get_available_quantity(self.raw_material, self.env.ref('stock.stock_location_stock')), 0)"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1679,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1693,
+"col": 105,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "self.assertEqual(self.env['stock.quant']._get_available_quantity(self.raw_material, self.env.ref('stock.stock_location_stock')), 0)"
+},
+{
+"subject": "use_expiration_date",
+"targets": [
+"product_expiry",
+"sale_stock_product_expiry"
+],
+"proof": {
+"string": "product_expiry"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1927,
+"col": 12,
+"own": "mrp_subcontracting",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'use_expiration_date': True,"
+},
+{
+"subject": "expiration_time",
+"targets": [
+"mail",
+"product_expiry"
+],
+"installed": "mail",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1928,
+"col": 12,
+"own": "mrp_subcontracting",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'expiration_time': 10,"
+},
+{
+"subject": "removal_time",
+"targets": [
+"product_expiry"
+],
+"proof": {
+"string": "product_expiry"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting.py",
+"line": 1929,
+"col": 12,
+"own": "mrp_subcontracting",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'removal_time': 8,"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/mrp_subcontracting/tests/test_subcontracting_portal_ui.py",
+"line": 52,
+"col": 52,
+"own": "mrp_subcontracting",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_form.picking_type_id = self.env.ref('stock.picking_type_in')"
+},
+{
+"subject": "subcontracting_source_purchase_count",
+"targets": [
+"mrp_subcontracting_purchase"
+],
+"installed": "mrp_subcontracting_purchase",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/mrp_subcontracting_dropshipping/tests/test_purchase_subcontracting.py",
+"line": 651,
+"col": 25,
+"own": "mrp_subcontracting_dropshipping",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'subcontracting_source_purchase_count' is only defined through indirect inheritance from module 'mrp_subcontracting_purchase', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(dropship_picking.subcontracting_source_purchase_count, 1)"
+},
+{
+"subject": "action_view_subcontracting_source_purchase",
+"targets": [
+"mrp_subcontracting_purchase"
+],
+"installed": "mrp_subcontracting_purchase",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/mrp_subcontracting_dropshipping/tests/test_purchase_subcontracting.py",
+"line": 652,
+"col": 17,
+"own": "mrp_subcontracting_dropshipping",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'action_view_subcontracting_source_purchase' is only defined through indirect inheritance from module 'mrp_subcontracting_purchase', which are not declared as a dependency\"",
+"snippet": "action = dropship_picking.action_view_subcontracting_source_purchase()"
+},
+{
+"subject": "mrp_production_ids",
+"targets": [
+"mrp",
+"mrp_landed_costs",
+"sale_mrp"
+],
+"installed": "mrp",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/mrp_subcontracting_dropshipping/tests/test_sale_dropshipping.py",
+"line": 381,
+"col": 30,
+"own": "mrp_subcontracting_dropshipping",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'mrp_production_ids' is only defined through indirect inheritance from module 'sale_mrp', which are not declared as a dependency\"",
+"snippet": "manufacturing_order = sale_order.mrp_production_ids"
+},
+{
+"subject": "mrp_production_count",
+"targets": [
+"mrp",
+"purchase_mrp",
+"sale_mrp"
+],
+"installed": "mrp",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/mrp_subcontracting_dropshipping/tests/test_sale_dropshipping.py",
+"line": 387,
+"col": 25,
+"own": "mrp_subcontracting_dropshipping",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'mrp_production_count' is only defined through indirect inheritance from module 'purchase_mrp', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(purchase.mrp_production_count, 0)"
+},
+{
+"subject": "res.city",
+"targets": [
+"base_address_extended",
+"l10n_pe_pos"
+],
+"proof": {
+"string": "res.country",
+"module": "point_of_sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/partner_autocomplete/models/res_partner.py",
+"line": 50,
+"col": 32,
+"own": "partner_autocomplete",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "city = self.env['res.city']"
+},
+{
+"subject": "res.city",
+"targets": [
+"base_address_extended",
+"l10n_pe_pos"
+],
+"proof": {
+"string": "res.country",
+"module": "point_of_sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/partner_autocomplete/models/res_partner.py",
+"line": 52,
+"col": 36,
+"own": "partner_autocomplete",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "city = self.env['res.city'].search(domain & Domain('zipcode', '=', city_zip), limit=1)"
+},
+{
+"subject": "res.city",
+"targets": [
+"base_address_extended",
+"l10n_pe_pos"
+],
+"proof": {
+"string": "res.city"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/partner_autocomplete/models/res_partner.py",
+"line": 54,
+"col": 36,
+"own": "partner_autocomplete",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "city = self.env['res.city'].search(domain & Domain('name', '=ilike', city_name), limit=1)"
+},
+{
+"model": "res.country",
+"subject": "enforce_cities",
+"targets": [
+"base_address_extended"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/partner_autocomplete/tests/test_autocomplete_address_extended.py",
+"line": 19,
+"col": 12,
+"own": "partner_autocomplete",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'enforce_cities': True,"
+},
+{
+"subject": "res.city",
+"targets": [
+"base_address_extended",
+"l10n_pe_pos"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/partner_autocomplete/tests/test_autocomplete_address_extended.py",
+"line": 26,
+"col": 29,
+"own": "partner_autocomplete",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "cls.city_1 = cls.env['res.city'].create({"
+},
+{
+"subject": "res.city",
+"targets": [
+"base_address_extended",
+"l10n_pe_pos"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/partner_autocomplete/tests/test_autocomplete_address_extended.py",
+"line": 32,
+"col": 29,
+"own": "partner_autocomplete",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "cls.city_2 = cls.env['res.city'].create({"
+},
+{
+"model": "res.partner",
+"subject": "city_id",
+"targets": [
+"base_address_extended"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/partner_autocomplete/tests/test_autocomplete_address_extended.py",
+"line": 125,
+"col": 12,
+"own": "partner_autocomplete",
+"reason": "test: skipped in setUp",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'city_id': result['city_id']['id'],"
+},
+{
+"subject": "city_id",
+"targets": [
+"base_address_extended",
+"l10n_br",
+"l10n_pa",
+"l10n_pe"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/partner_autocomplete/tests/test_autocomplete_address_extended.py",
+"line": 127,
+"col": 25,
+"own": "partner_autocomplete",
+"reason": "test: skipped in setUp",
+"message": "\"'city_id' is only defined through indirect inheritance from module 'base_address_extended', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(partner.city_id, self.city_1)"
+},
+{
+"subject": "invoice_ids",
+"targets": [
+"account",
+"account_payment",
+"l10n_id_efaktur_coretax",
+"l10n_it_edi_doi",
+"l10n_my_edi",
+"purchase",
+"repair",
+"sale"
+],
+"proof": {
+"string": "invoice_ids"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/payment_custom/models/payment_transaction.py",
+"line": 109,
+"col": 28,
+"own": "payment_custom",
+"reason": "runtime check of the module before it",
+"message": "\"'invoice_ids' is only defined through indirect inheritance from module 'account_payment', which are not declared as a dependency\"",
+"snippet": "communication = self.invoice_ids[0].payment_reference"
+},
+{
+"subject": "sale_order_ids",
+"targets": [
+"l10n_it_edi_doi",
+"sale",
+"sale_stock"
+],
+"proof": {
+"string": "sale_order_ids"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/payment_custom/models/payment_transaction.py",
+"line": 111,
+"col": 28,
+"own": "payment_custom",
+"reason": "runtime check of the module before it",
+"message": "\"'sale_order_ids' is only defined through indirect inheritance from module 'sale', which are not declared as a dependency\"",
+"snippet": "communication = self.sale_order_ids[0].reference"
+},
+{
+"subject": "product.product",
+"targets": [
+"point_of_sale",
+"product",
+"website_sale"
+],
+"proof": {
+"string": "product.product"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/payment_custom/tests/test_payment_transaction.py",
+"line": 20,
+"col": 30,
+"own": "payment_custom",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "cls.product = cls.env[\"product.product\"].create({"
+},
+{
+"subject": "account.move",
+"targets": [
+"account",
+"l10n_sa",
+"point_of_sale",
+"repair",
+"sale"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/payment_custom/tests/test_payment_transaction.py",
+"line": 50,
+"col": 27,
+"own": "payment_custom",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "invoice = self.env[\"account.move\"].create({"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/payment_custom/tests/test_payment_transaction.py",
+"line": 69,
+"col": 30,
+"own": "payment_custom",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_order = self.env[\"sale.order\"].create({"
+},
+{
+"subject": "_phone_format",
+"targets": [
+"phone_validation"
+],
+"installed": "phone_validation",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/payment_nuvei/models/payment_transaction.py",
+"line": 50,
+"col": 46,
+"own": "payment_nuvei",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_phone_format' is only defined through indirect inheritance from module 'phone_validation', which are not declared as a dependency\"",
+"snippet": "phone_number = self.partner_phone and self._phone_format("
+},
+{
+"subject": "product.product",
+"targets": [
+"point_of_sale",
+"product",
+"website_sale"
+],
+"proof": {
+"string": "sale.order",
+"module": "pos_sale"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/payment_paypal/tests/test_paypal.py",
+"line": 294,
+"col": 27,
+"own": "payment_paypal",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "product = self.env[\"product.product\"].create({\"name\": \"$5\", \"list_price\": 5.0})"
+},
+{
+"subject": "sale.order",
+"targets": [
+"pos_sale",
+"sale",
+"website_sale"
+],
+"proof": {
+"string": "sale.order"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/payment_paypal/tests/test_paypal.py",
+"line": 295,
+"col": 25,
+"own": "payment_paypal",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "order = self.env[\"sale.order\"].create({"
+},
+{
+"subject": "_phone_format",
+"targets": [
+"phone_validation"
+],
+"installed": "phone_validation",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/payment_razorpay/models/payment_transaction.py",
+"line": 95,
+"col": 20,
+"own": "payment_razorpay",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_phone_format' is only defined through indirect inheritance from module 'phone_validation', which are not declared as a dependency\"",
+"snippet": "phone = self._phone_format("
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/point_of_sale/static/src/app/components/inputs/t_model_input.js",
+"line": 12,
+"col": 23,
+"own": "point_of_sale",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/point_of_sale/static/src/app/components/popups/product_configurator_popup/product_configurator_popup.js",
+"line": 21,
+"col": 23,
+"own": "point_of_sale",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"model": "pos.payment.method",
+"subject": "discount_product_id",
+"targets": [
+"pos_discount"
+],
+"proof": {
+"string": "pos_discount"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_loyalty/tests/test_frontend.py",
+"line": 807,
+"col": 12,
+"own": "pos_loyalty",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'discount_product_id': self.discount_product.id,"
+},
+{
+"model": "pos.payment.method",
+"subject": "discount_pc",
+"targets": [
+"pos_discount"
+],
+"proof": {
+"string": "pos_discount"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_loyalty/tests/test_frontend.py",
+"line": 808,
+"col": 12,
+"own": "pos_loyalty",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'discount_pc': 20,"
+},
+{
+"subject": "button_go_website",
+"targets": [
+"website"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "website"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_online_payment_self_order/tests/test_self_order_frontend.py",
+"line": 112,
+"col": 12,
+"own": "pos_online_payment_self_order",
+"reason": "runtime check of the module before it",
+"message": "\"'button_go_website' is only defined through indirect inheritance from module 'website', which are not declared as a dependency\"",
+"snippet": "website_b.button_go_website()  # Simulate visiting Website B (populating request session data)"
+},
+{
+"subject": "_load_pos_data_fields",
+"targets": [
+"l10n_account_withholding_tax_pos",
+"l10n_ar_pos",
+"l10n_bh_pos",
+"l10n_es_edi_tbai_pos",
+"l10n_es_edi_verifactu_pos",
+"l10n_es_pos",
+"l10n_id_pos_self_order_qris",
+"l10n_in_pos",
+"l10n_jo_edi_pos",
+"l10n_pe_pos",
+"l10n_sa_edi_pos",
+"l10n_tw_edi_ecpay_pos",
+"point_of_sale",
+"pos_account_tax_python",
+"pos_adyen",
+"pos_bancontact_pay",
+"pos_cashdro",
+"pos_cashmatic",
+"pos_event",
+"pos_event_sale",
+"pos_glory_cash",
+"pos_hr",
+"pos_loyalty",
+"pos_qfpay",
+"pos_restaurant",
+"pos_safaricom",
+"pos_sale",
+"pos_sale_stock",
+"pos_self_order",
+"pos_stock",
+"pos_stripe",
+"pos_viva_com"
+],
+"installed": "point_of_sale",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_repair/models/sale_order_line.py",
+"line": 18,
+"col": 17,
+"own": "pos_repair",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_load_pos_data_fields' is only defined through indirect inheritance from module 'point_of_sale', which are not declared as a dependency\"",
+"snippet": "result = super()._load_pos_data_fields(config)"
+},
+{
+"subject": "pos_sale",
+"targets": [
+"pos_sale"
+],
+"installed": "pos_sale",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/pos_repair/static/tests/tours/pos_repair_tour.js",
+"line": 3,
+"col": 25,
+"own": "pos_repair",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'pos_sale' is not in the dependencies of module 'pos_repair'\"",
+"snippet": "import * as PosSale from \"@pos_sale/../tests/tours/utils/pos_sale_utils\";"
+},
+{
+"xid": "pos_restaurant.pos_config_main_restaurant",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/pos_restaurant/data/scenarios/restaurant_demo_session.xml",
+"line": 18,
+"col": 36,
+"own": "pos_restaurant",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"config_id\" ref=\"pos_config_main_restaurant\" />"
+},
+{
+"xid": "pos_restaurant.pos_config_main_restaurant",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/pos_restaurant/data/scenarios/restaurant_demo_session.xml",
+"line": 106,
+"col": 36,
+"own": "pos_restaurant",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"config_id\" ref=\"pos_config_main_restaurant\" />"
+},
+{
+"xid": "pos_restaurant.pos_config_main_restaurant",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/pos_restaurant/data/scenarios/restaurant_demo_session.xml",
+"line": 247,
+"col": 36,
+"own": "pos_restaurant",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"config_id\" ref=\"pos_config_main_restaurant\" />"
+},
+{
+"subject": "crm.team",
+"targets": [
+"crm",
+"sales_team"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/pos_restaurant/tests/test_frontend.py",
+"line": 320,
+"col": 29,
+"own": "pos_restaurant",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "sale_team = self.env['crm.team'].search([], limit=1)"
+},
+{
+"subject": "crm_team_id",
+"targets": [
+"crm_livechat",
+"pos_sale",
+"sales_team"
+],
+"proof": {
+"string": "ir.module.module",
+"module": "delivery"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_restaurant/tests/test_frontend.py",
+"line": 325,
+"col": 25,
+"own": "pos_restaurant",
+"reason": "runtime check of the module before it",
+"message": "\"'crm_team_id' is only defined through indirect inheritance from module 'pos_sale', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(order.crm_team_id.id, sale_team.id)"
+},
+{
+"model": "product.product",
+"subject": "iface_discount",
+"targets": [
+"pos_discount"
+],
+"proof": {
+"string": "pos_discount"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_restaurant/tests/test_frontend.py",
+"line": 631,
+"col": 12,
+"own": "pos_restaurant",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'iface_discount': True,"
+},
+{
+"model": "product.product",
+"subject": "discount_product_id",
+"targets": [
+"pos_discount"
+],
+"proof": {
+"string": "pos_discount"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_restaurant/tests/test_frontend.py",
+"line": 633,
+"col": 12,
+"own": "pos_restaurant",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'discount_product_id': self.discount_product.id,"
+},
+{
+"subject": "action_open_reward_wizard",
+"targets": [
+"sale_loyalty"
+],
+"installed": "sale_loyalty",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_loyalty/tests/test_pos_sale_loyalty.py",
+"line": 93,
+"col": 8,
+"own": "pos_sale_loyalty",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'action_open_reward_wizard' is only defined through indirect inheritance from module 'sale_loyalty', which are not declared as a dependency\"",
+"snippet": "sale_order.action_open_reward_wizard()"
+},
+{
+"subject": "_get_qty_procurement",
+"targets": [
+"purchase_mrp",
+"purchase_stock",
+"sale_mrp",
+"sale_stock",
+"stock_dropshipping"
+],
+"installed": "sale_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/models/sale_order.py",
+"line": 54,
+"col": 14,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_get_qty_procurement' is only defined through indirect inheritance from module 'sale_mrp', which are not declared as a dependency\"",
+"snippet": "qty = super()._get_qty_procurement(previous_product_uom_qty)"
+},
+{
+"subject": "sale_line_id",
+"targets": [
+"repair",
+"sale_mrp",
+"sale_project",
+"sale_purchase",
+"sale_stock",
+"sale_timesheet"
+],
+"installed": "sale_stock",
+"side": "A",
+"code": "OLS03011",
+"file": "20.0/addons/pos_sale_stock/models/sale_order.py",
+"line": 67,
+"col": 17,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Invalid search domain field: sale_line_id is not a member of StockMove'",
+"snippet": "('move_id.sale_line_id', '=', sale_line.id),"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/models/stock_picking.py",
+"line": 17,
+"col": 8,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "lines_to_unreserve.sale_order_line_id.move_ids.filtered(lambda ml: ml.state not in ['cancel', 'done'])._do_unreserve()"
+},
+{
+"subject": "mrp.bom",
+"targets": [
+"mrp"
+],
+"proof": {
+"string": "name",
+"module": "mrp"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 40,
+"col": 41,
+"own": "pos_sale_stock",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "bom_product_form = Form(self.env['mrp.bom'].sudo())"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 61,
+"col": 18,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "picking = sale_order.picking_ids"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 89,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.picking_ids[0].move_ids.product_qty, 2100)  # 7 left to deliver => 300 * 7 = 2100"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 90,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.picking_ids[0].move_ids.quantity, 0)"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 91,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.picking_ids[1].move_ids.product_qty, 300)"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 92,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.picking_ids[1].move_ids.quantity, 300)  # 1 delivered => 300 * 2 = 600"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 110,
+"col": 18,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "picking = sale_order.picking_ids"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 203,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(orderline_product_a.move_ids.product_uom_qty, 0)"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 205,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(orderline_product_b.move_ids.product_uom_qty, 1)"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 259,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.order_line.move_ids.move_line_ids[0].quantity, 2)"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 260,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.order_line.move_ids.move_line_ids[0].location_id.id, self.shelf_1.id)"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 261,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.order_line.move_ids.move_line_ids[1].quantity, 2)"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 262,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.order_line.move_ids.move_line_ids[1].location_id.id, self.shelf_2.id)"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 273,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.order_line.move_ids.move_lines_count, 0)"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 379,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.picking_ids.mapped('state'), ['cancel'])"
+},
+{
+"subject": "_get_purchase_orders",
+"targets": [
+"purchase_mrp",
+"purchase_repair",
+"sale_purchase",
+"sale_purchase_stock"
+],
+"proof": {
+"string": "name",
+"module": "purchase"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 430,
+"col": 13,
+"own": "pos_sale_stock",
+"reason": "runtime check of the module before it",
+"message": "\"'_get_purchase_orders' is only defined through indirect inheritance from module 'sale_purchase', which are not declared as a dependency\"",
+"snippet": "po = sale_order._get_purchase_orders()"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 454,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(sale_order.picking_ids[0].state, 'cancel')"
+},
+{
+"subject": "purchase.order.line",
+"targets": [
+"purchase"
+],
+"proof": {
+"string": "name",
+"module": "purchase"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 456,
+"col": 34,
+"own": "pos_sale_stock",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.assertEqual(self.env['purchase.order.line'].search_count([('product_id', '=', product_a.id)]), 1)"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 539,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertFalse(sale_order_single.picking_ids)"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 556,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertFalse(sale_order_multi.picking_ids)"
+},
+{
+"subject": "move_ids",
+"targets": [
+"account",
+"account_debit_note",
+"account_peppol",
+"l10n_dk",
+"l10n_eg_edi_eta",
+"l10n_fr_pdp",
+"l10n_in_boe",
+"l10n_in_ewaybill_stock",
+"point_of_sale",
+"purchase_stock",
+"repair",
+"sale_stock",
+"stock"
+],
+"installed": "account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 945,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'move_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertFalse(downpayment_line.move_ids)"
+},
+{
+"model": "sale.order",
+"subject": "warehouse_id",
+"targets": [
+"sale_stock"
+],
+"installed": "sale_stock",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 993,
+"col": 12,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'warehouse_id': warehouse_2.id,"
+},
+{
+"subject": "manufacture_pull_id",
+"targets": [
+"mrp"
+],
+"proof": {
+"string": "name",
+"module": "mrp"
+},
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 1012,
+"col": 28,
+"own": "pos_sale_stock",
+"reason": "runtime check of the module before it",
+"message": "\"'manufacture_pull_id' is only defined through indirect inheritance from module 'mrp', which are not declared as a dependency\"",
+"snippet": "manufacture_route = warehouse.manufacture_pull_id.route_id"
+},
+{
+"model": "sale.order",
+"subject": "warehouse_id",
+"targets": [
+"sale_stock"
+],
+"installed": "sale_stock",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_flow.py",
+"line": 1032,
+"col": 12,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'warehouse_id': warehouse.id,"
+},
+{
+"model": "res.partner",
+"subject": "warehouse_id",
+"targets": [
+"mrp",
+"pos_stock",
+"purchase_requisition_stock",
+"sale_stock",
+"stock",
+"test_populate",
+"website_sale_stock"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_lot.py",
+"line": 103,
+"col": 12,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'warehouse_id': warehouse.id,"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_lot.py",
+"line": 113,
+"col": 23,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "pick_picking = sale_order.picking_ids.filtered("
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_lot.py",
+"line": 125,
+"col": 27,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "delivery_picking = sale_order.picking_ids.filtered("
+},
+{
+"subject": "warehouse_id",
+"targets": [
+"mrp",
+"pos_stock",
+"purchase_requisition_stock",
+"sale_stock",
+"stock",
+"test_populate",
+"website_sale_stock"
+],
+"installed": "pos_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/pos_sale_stock/tests/test_pos_sale_report.py",
+"line": 44,
+"col": 25,
+"own": "pos_sale_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'warehouse_id' is only defined through indirect inheritance from module 'sale_stock', which are not declared as a dependency\"",
+"snippet": "self.assertEqual(reports[0].warehouse_id.id, self.config.picking_type_id.warehouse_id.id)"
+},
+{
+"subject": "purchase.order",
+"targets": [
+"purchase"
+],
+"proof": {
+"string": "purchase"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/pos_stock/tests/test_pos_stock_flow.py",
+"line": 514,
+"col": 34,
+"own": "pos_stock",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "purchase_order = self.env['purchase.order'].search([], limit=1)"
+},
+{
+"model": "stock.warehouse.orderpoint",
+"subject": "supplier_id",
+"targets": [
+"purchase_stock"
+],
+"proof": {
+"string": "purchase",
+"module": "purchase"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/pos_stock/tests/test_pos_stock_flow.py",
+"line": 1679,
+"col": 12,
+"own": "pos_stock",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'supplier_id': vendor_a.id,"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/client_actions/reset_cached_printers.js",
+"line": 1,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/client_actions/reset_cached_printers.js",
+"line": 2,
+"col": 27,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { useService } from \"@web/core/utils/hooks\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/client_actions/reset_cached_printers.js",
+"line": 3,
+"col": 43,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { standardActionServiceProps } from \"@web/webclient/actions/action_plugin\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/print_action_handler.js",
+"line": 1,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/print_action_handler.js",
+"line": 2,
+"col": 19,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { _t } from \"@web/core/l10n/translation\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/services/report_printers_cache.js",
+"line": 1,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/services/report_printers_cache.js",
+"line": 2,
+"col": 24,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { browser } from \"@web/core/browser/browser\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/wizard/select_printers_wizard.js",
+"line": 2,
+"col": 19,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { _t } from \"@web/core/l10n/translation\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/wizard/select_printers_wizard.js",
+"line": 3,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/wizard/select_printers_wizard.js",
+"line": 4,
+"col": 27,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { useService } from \"@web/core/utils/hooks\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/wizard/select_printers_wizard.js",
+"line": 5,
+"col": 31,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { FormController } from \"@web/views/form/form_controller\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/wizard/select_printers_wizard.js",
+"line": 6,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { formView } from \"@web/views/form/form_view\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/src/wizard/select_printers_wizard.js",
+"line": 10,
+"col": 7,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "} from \"@web/views/view_button/view_button_hook\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/tests/tours/test_print_label_epos_tour.js",
+"line": 1,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/tests/tours/test_print_label_zebra_tour.js",
+"line": 1,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/tests/unit/print_action_handler.test.js",
+"line": 3,
+"col": 34,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { allowTranslations } from \"@web/../tests/web_test_helpers\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/printer/static/tests/unit/print_action_handler.test.js",
+"line": 4,
+"col": 25,
+"own": "printer",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'printer'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"xid": "product.product_product_24_product_template",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/product/data/product_supplierinfo_demo.xml",
+"line": 131,
+"col": 38,
+"own": "product",
+"reason": "xml id of an _inherits parent record",
+"message": "'Unknown XML ID'",
+"snippet": "<field name=\"product_tmpl_id\" ref=\"product_product_24_product_template\"/>"
+},
+{
+"subject": "base_import.import",
+"targets": [
+"base_import"
+],
+"installed": "base_import",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/product/tests/test_import_files.py",
+"line": 17,
+"col": 33,
+"own": "product",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "import_wizard = self.env[\"base_import.import\"].create("
+},
+{
+"subject": "base_import.import",
+"targets": [
+"base_import"
+],
+"installed": "base_import",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/project/tests/test_import_files.py",
+"line": 14,
+"col": 33,
+"own": "project",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "import_wizard = self.env[\"base_import.import\"].create("
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/project_mrp_account/tests/test_analytic_account.py",
+"line": 455,
+"col": 32,
+"own": "project_mrp_account",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"subject": "_create_stock_moves",
+"targets": [
+"purchase_stock"
+],
+"installed": "purchase_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/project_purchase_stock/models/purchase_order_line.py",
+"line": 15,
+"col": 22,
+"own": "project_purchase_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_create_stock_moves' is only defined through indirect inheritance from module 'purchase_stock', which are not declared as a dependency\"",
+"snippet": "stock_moves = super()._create_stock_moves(picking)"
+},
+{
+"subject": "_prepare_purchase_order",
+"targets": [
+"mrp_subcontracting_dropshipping",
+"purchase_requisition_stock",
+"purchase_stock"
+],
+"installed": "purchase_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/project_purchase_stock/models/stock_rule.py",
+"line": 10,
+"col": 14,
+"own": "project_purchase_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_prepare_purchase_order' is only defined through indirect inheritance from module 'mrp_subcontracting_dropshipping', which are not declared as a dependency\"",
+"snippet": "res = super()._prepare_purchase_order(company_id, origins, values)"
+},
+{
+"subject": "_make_po_get_domain",
+"targets": [
+"mrp_subcontracting_dropshipping",
+"purchase_requisition_stock",
+"purchase_stock"
+],
+"installed": "purchase_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/project_purchase_stock/models/stock_rule.py",
+"line": 18,
+"col": 17,
+"own": "project_purchase_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_make_po_get_domain' is only defined through indirect inheritance from module 'mrp_subcontracting_dropshipping', which are not declared as a dependency\"",
+"snippet": "domain = super()._make_po_get_domain(company_id, values, partner)"
+},
+{
+"subject": "picking_ids",
+"targets": [
+"l10n_es_stock",
+"l10n_in_boe",
+"mrp",
+"mrp_subcontracting",
+"pos_stock",
+"product_expiry",
+"purchase_stock",
+"sale_stock",
+"stock",
+"stock_landed_costs"
+],
+"installed": "purchase_stock",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/project_purchase_stock/tests/test_subcontracting_project.py",
+"line": 66,
+"col": 18,
+"own": "project_purchase_stock",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'picking_ids' is only defined through indirect inheritance from module 'purchase_stock', which are not declared as a dependency\"",
+"snippet": "receipt = po.picking_ids"
+},
+{
+"subject": "base_import.import",
+"targets": [
+"base_import"
+],
+"installed": "base_import",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/purchase/tests/test_import_files.py",
+"line": 15,
+"col": 33,
+"own": "purchase",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "import_wizard = self.env[\"base_import.import\"].create("
+},
+{
+"subject": "purchase.requisition",
+"targets": [
+"purchase_requisition"
+],
+"proof": {
+"string": "purchase.requisition"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/purchase_alternative/tests/test_purchase_alternative.py",
+"line": 213,
+"col": 39,
+"own": "purchase_alternative",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "requisition_blanket = self.env['purchase.requisition'].create({"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_requisition_stock/tests/test_purchase_requisition_stock.py",
+"line": 33,
+"col": 38,
+"own": "purchase_requisition_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_requisition_stock/tests/test_purchase_requisition_stock.py",
+"line": 190,
+"col": 38,
+"own": "purchase_requisition_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_stock/tests/test_create_picking.py",
+"line": 136,
+"col": 38,
+"own": "purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_stock/tests/test_create_picking.py",
+"line": 353,
+"col": 38,
+"own": "purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_stock/tests/test_create_picking.py",
+"line": 498,
+"col": 38,
+"own": "purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_stock/tests/test_create_picking.py",
+"line": 801,
+"col": 45,
+"own": "purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_dest_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_stock/tests/test_create_picking.py",
+"line": 808,
+"col": 49,
+"own": "purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_dest_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_stock/tests/test_create_picking.py",
+"line": 840,
+"col": 39,
+"own": "purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_type_in = self.env.ref('stock.picking_type_in')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/purchase_stock/tests/test_reordering_rule.py",
+"line": 226,
+"col": 52,
+"own": "purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/repair/tests/test_repair.py",
+"line": 631,
+"col": 40,
+"own": "repair",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location_1 = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/repair/tests/test_repair.py",
+"line": 810,
+"col": 48,
+"own": "repair",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"subject": "base_import.import",
+"targets": [
+"base_import"
+],
+"installed": "base_import",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/sale/tests/test_import_files.py",
+"line": 13,
+"col": 33,
+"own": "sale",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "import_wizard = self.env[\"base_import.import\"].create({"
+},
+{
+"subject": "button_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp/tests/test_sale_mrp_flow.py",
+"line": 2041,
+"col": 8,
+"own": "sale_mrp",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'button_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "kit.button_bom_cost()"
+},
+{
+"subject": "button_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp/tests/test_sale_mrp_flow.py",
+"line": 2063,
+"col": 8,
+"own": "sale_mrp",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'button_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "kit.button_bom_cost()"
+},
+{
+"subject": "button_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp/tests/test_sale_mrp_kit_bom.py",
+"line": 156,
+"col": 8,
+"own": "sale_mrp",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'button_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "self.kit_product.button_bom_cost()"
+},
+{
+"subject": "button_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp_margin/tests/test_sale_mrp_flow.py",
+"line": 48,
+"col": 8,
+"own": "sale_mrp_margin",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'button_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "self.component_a.button_bom_cost()"
+},
+{
+"subject": "button_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp_margin/tests/test_sale_mrp_flow.py",
+"line": 49,
+"col": 8,
+"own": "sale_mrp_margin",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'button_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "super_kit.button_bom_cost()"
+},
+{
+"subject": "action_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp_margin/tests/test_sale_mrp_flow.py",
+"line": 110,
+"col": 8,
+"own": "sale_mrp_margin",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'action_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "sub_kit.action_bom_cost()"
+},
+{
+"subject": "action_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp_margin/tests/test_sale_mrp_flow.py",
+"line": 111,
+"col": 8,
+"own": "sale_mrp_margin",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'action_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "kit.action_bom_cost()"
+},
+{
+"subject": "button_bom_cost",
+"targets": [
+"mrp_account"
+],
+"installed": "mrp_account",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/sale_mrp_margin/tests/test_sale_mrp_flow.py",
+"line": 214,
+"col": 8,
+"own": "sale_mrp_margin",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'button_bom_cost' is only defined through indirect inheritance from module 'mrp_account', which are not declared as a dependency\"",
+"snippet": "kit_x.button_bom_cost()"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/sale_purchase_stock/tests/test_sale_purchase_stock_flow.py",
+"line": 328,
+"col": 44,
+"own": "sale_purchase_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/sale_stock/tests/test_sale_stock_report.py",
+"line": 200,
+"col": 44,
+"own": "sale_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"subject": "purchase.order",
+"targets": [
+"purchase"
+],
+"proof": {
+"string": "stock_dropshipping.route_drop_shipping",
+"module": "stock_dropshipping"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/sale_stock_margin/tests/test_sale_stock_margin.py",
+"line": 689,
+"col": 22,
+"own": "sale_stock_margin",
+"reason": "test: skipTest when a try fails",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "po = self.env['purchase.order'].search(["
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/stock/static/src/widgets/json_widget.js",
+"line": 8,
+"col": 23,
+"own": "stock",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_auto_waving.py",
+"line": 14,
+"col": 41,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_batch_picking.py",
+"line": 20,
+"col": 41,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_batch_picking.py",
+"line": 868,
+"col": 43,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "self.stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.picking_type_internal",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_batch_picking.py",
+"line": 877,
+"col": 50,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "self.picking_type_internal = self.env.ref('stock.picking_type_internal')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_batch_picking.py",
+"line": 1381,
+"col": 32,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.picking_type_internal",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_batch_picking.py",
+"line": 1395,
+"col": 45,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "picking_type_internal = self.env.ref('stock.picking_type_internal')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_immediate.py",
+"line": 12,
+"col": 41,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_inventory.py",
+"line": 14,
+"col": 41,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.location_pack_zone",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_inventory.py",
+"line": 15,
+"col": 40,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.pack_location = cls.env.ref('stock.location_pack_zone')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_move.py",
+"line": 7068,
+"col": 44,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_picking_tours.py",
+"line": 15,
+"col": 44,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_picking_tours.py",
+"line": 17,
+"col": 45,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_dest_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_proc_rule.py",
+"line": 32,
+"col": 51,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "orderpoint_form.location_id = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_proc_rule.py",
+"line": 347,
+"col": 60,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_proc_rule.py",
+"line": 496,
+"col": 38,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_proc_rule.py",
+"line": 773,
+"col": 40,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_proc_rule.py",
+"line": 778,
+"col": 40,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_proc_rule.py",
+"line": 783,
+"col": 40,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_report.py",
+"line": 2119,
+"col": 38,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_report.py",
+"line": 2151,
+"col": 38,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_location = self.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_report.py",
+"line": 2248,
+"col": 40,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_robustness.py",
+"line": 15,
+"col": 41,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.picking_type_in",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_robustness.py",
+"line": 252,
+"col": 44,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'picking_type_id': self.env.ref('stock.picking_type_in').id,"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_stock_location_search.py",
+"line": 11,
+"col": 41,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_warehouse.py",
+"line": 62,
+"col": 86,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "self.assertEqual(self.env['stock.quant']._gather(self.product_1, self.env.ref('stock.stock_location_stock')).quantity, 0.0)"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock/tests/test_wave_picking.py",
+"line": 31,
+"col": 41,
+"own": "stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"xid": "stock.stock_location_output",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock_delivery/tests/test_carrier_propagation.py",
+"line": 43,
+"col": 42,
+"own": "stock_delivery",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.output_location = cls.env.ref(\"stock.stock_location_output\")"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock_delivery/tests/test_carrier_propagation.py",
+"line": 171,
+"col": 40,
+"own": "stock_delivery",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "'location_id': self.env.ref('stock.stock_location_stock').id,"
+},
+{
+"model": "res.partner",
+"subject": "group_rfq",
+"targets": [
+"purchase_stock"
+],
+"proof": {
+"string": "purchase_stock"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/stock_delivery/tests/test_carrier_propagation.py",
+"line": 345,
+"col": 76,
+"own": "stock_delivery",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "vendor = self.env['res.partner'].create({'name': 'Grouping Vendor', 'group_rfq': 'all'})"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/stock_delivery/tests/test_delivery_picking_batch.py",
+"line": 34,
+"col": 41,
+"own": "stock_delivery",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "cls.stock_location = cls.env.ref('stock.stock_location_stock')"
+},
+{
+"subject": "project.project",
+"targets": [
+"project"
+],
+"proof": {
+"string": "sale_project",
+"module": "sale_project"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/stock_dropshipping/tests/test_purchase_order.py",
+"line": 90,
+"col": 27,
+"own": "stock_dropshipping",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "project = self.env['project.project'].create({"
+},
+{
+"model": "sale.order",
+"subject": "project_id",
+"targets": [
+"sale_project"
+],
+"proof": {
+"string": "sale_project"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/stock_dropshipping/tests/test_purchase_order.py",
+"line": 101,
+"col": 12,
+"own": "stock_dropshipping",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'project_id': project.id,"
+},
+{
+"subject": "sms",
+"targets": [
+"sms"
+],
+"installed": "sms",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/test_mail/tests/test_mail_push.py",
+"line": 12,
+"col": 41,
+"own": "test_mail",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'sms is not in the dependencies of the module'",
+"snippet": "from odoo.addons.sms.tests.common import SMSCommon"
+},
+{
+"model": "rating.rating",
+"subject": "publisher_comment",
+"targets": [
+"portal_rating"
+],
+"installed": "portal_rating",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/test_mail_full/tests/test_mail_performance.py",
+"line": 217,
+"col": 16,
+"own": "test_mail_full",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'publisher_comment': 'Comment',"
+},
+{
+"model": "rating.rating",
+"subject": "publisher_id",
+"targets": [
+"portal_rating"
+],
+"installed": "portal_rating",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/test_mail_full/tests/test_mail_performance.py",
+"line": 218,
+"col": 16,
+"own": "test_mail_full",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'publisher_id': cls.user_admin.partner_id.id,"
+},
+{
+"model": "rating.rating",
+"subject": "publisher_datetime",
+"targets": [
+"portal_rating"
+],
+"installed": "portal_rating",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/test_mail_full/tests/test_mail_performance.py",
+"line": 219,
+"col": 16,
+"own": "test_mail_full",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'publisher_datetime': datetime(2023, 5, 15, 10, 30, 5) - timedelta(days=2),"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2one_uom/many2one_uom_field.js",
+"line": 2,
+"col": 19,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { _t } from \"@web/core/l10n/translation\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2one_uom/many2one_uom_field.js",
+"line": 3,
+"col": 25,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2one_uom/many2one_uom_field.js",
+"line": 4,
+"col": 57,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { computeM2OProps, Many2One, many2OneProps } from \"@web/views/fields/many2one/many2one\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2one_uom/many2one_uom_field.js",
+"line": 9,
+"col": 7,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "} from \"@web/views/fields/many2one/many2one_field\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2one_uom/many2one_uom_field.js",
+"line": 10,
+"col": 35,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { standardFieldProps } from \"@web/views/fields/standard_field_props\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2x_uom_tags/many2x_uom_tags.js",
+"line": 2,
+"col": 19,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { _t } from \"@web/core/l10n/translation\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2x_uom_tags/many2x_uom_tags.js",
+"line": 3,
+"col": 25,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2x_uom_tags/many2x_uom_tags.js",
+"line": 4,
+"col": 60,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { Many2XAutocomplete, many2XAutocompleteProps } from \"@web/views/fields/relational_utils\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2x_uom_tags/many2x_uom_tags.js",
+"line": 9,
+"col": 7,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "} from \"@web/views/fields/many2many_tags/many2many_tags_field\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/uom/static/src/components/many2x_uom_tags/many2x_uom_tags.js",
+"line": 10,
+"col": 30,
+"own": "uom",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'uom'\"",
+"snippet": "import { roundDecimals } from \"@web/core/utils/numbers\";"
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/web/static/src/core/file_upload/file_upload_progress_record.js",
+"line": 7,
+"col": 23,
+"own": "web",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/web/static/src/core/template_inheritance.js",
+"line": 56,
+"col": 33,
+"own": "web",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const childNode of [...node.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/web/static/src/core/template_inheritance.js",
+"line": 308,
+"col": 32,
+"own": "web",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const node of [...operation.childNodes]) {"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/web/static/src/core/utils/render.js",
+"line": 26,
+"col": 22,
+"own": "web",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const el of [...render(template, context).children]) {"
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/web/static/src/views/fields/additional_identifiers/additional_identifiers.js",
+"line": 27,
+"col": 23,
+"own": "web",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/web/static/src/views/form/form_group/form_group.js",
+"line": 13,
+"col": 23,
+"own": "web",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/web/static/tests/_framework/mock_server/mock_model.js",
+"line": 1977,
+"col": 41,
+"own": "web",
+"reason": "the copy is needed: the loop changes what it copies",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const group of [...recordGroupsValues]) {"
+},
+{
+"subject": "bus",
+"targets": [
+"bus"
+],
+"installed": "bus",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/web/static/tests/tours/user_switch_tour.js",
+"line": 2,
+"col": 29,
+"own": "web",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'bus' is not in the dependencies of module 'web'\"",
+"snippet": "import { WORKER_STATE } from \"@bus/workers/websocket_worker\";"
+},
+{
+"subject": "iap",
+"targets": [
+"iap"
+],
+"installed": "iap",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/website/models/website.py",
+"line": 32,
+"col": 34,
+"own": "website",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'iap is not in the dependencies of the module'",
+"snippet": "from odoo.addons.iap.tools import iap_tools"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/website/static/src/builder/plugins/translation/options/media_translation_plugin.js",
+"line": 189,
+"col": 28,
+"own": "website",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const attr of [...editingElement.attributes]) {"
+},
+{
+"side": "A",
+"code": "OLS06000",
+"file": "20.0/addons/website/static/src/client_actions/configurator/configurator.js",
+"line": 896,
+"col": 23,
+"own": "website",
+"reason": "abstract component: static template = \"\" (never rendered itself, its subclasses set the template)",
+"message": "'Template not found'",
+"snippet": "static template = \"\";"
+},
+{
+"side": "A",
+"code": "oxc_unicorn(no-useless-spread)",
+"file": "20.0/addons/website/static/src/components/resource_editor/utils.js",
+"line": 80,
+"col": 31,
+"own": "website",
+"reason": "the copy is needed: a live DOM collection iterated by the loop",
+"message": "'Using a spread operator here creates a new array unnecessarily.'",
+"snippet": "for (const cEl of [...el.childNodes]) {"
+},
+{
+"subject": "res.partner.grade",
+"targets": [
+"partnership",
+"website_crm_partner_assign",
+"website_partnership"
+],
+"proof": {
+"string": "grade_id",
+"module": "partnership"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/website/tests/test_crawl.py",
+"line": 42,
+"col": 29,
+"own": "website",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "grade = self.env['res.partner.grade'].create({"
+},
+{
+"model": "res.partner",
+"subject": "grade_id",
+"targets": [
+"partnership"
+],
+"proof": {
+"string": "grade_id"
+},
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/website/tests/test_crawl.py",
+"line": 48,
+"col": 16,
+"own": "website",
+"reason": "runtime check of the module before it",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'grade_id': grade.id,"
+},
+{
+"subject": "base_import.import",
+"targets": [
+"base_import"
+],
+"installed": "base_import",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/website/tests/test_import_files.py",
+"line": 14,
+"col": 33,
+"own": "website",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "import_wizard = self.env[\"base_import.import\"].create("
+},
+{
+"subject": "mail.group",
+"targets": [
+"mail_group"
+],
+"proof": {
+"string": "mail.group"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/website/tests/test_snippets.py",
+"line": 56,
+"col": 21,
+"own": "website",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env['mail.group'].create({"
+},
+{
+"subject": "lead_ids",
+"targets": [
+"crm",
+"crm_iap_mine",
+"crm_livechat",
+"event_crm",
+"website_crm",
+"website_crm_iap_reveal"
+],
+"installed": "crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/website_crm_sms/models/website_visitor.py",
+"line": 12,
+"col": 25,
+"own": "website_crm_sms",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'lead_ids' is only defined through indirect inheritance from module 'website_crm', which are not declared as a dependency\"",
+"snippet": "if not check and self.lead_ids:"
+},
+{
+"subject": "lead_ids",
+"targets": [
+"crm",
+"crm_iap_mine",
+"crm_livechat",
+"event_crm",
+"website_crm",
+"website_crm_iap_reveal"
+],
+"installed": "crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/website_crm_sms/models/website_visitor.py",
+"line": 13,
+"col": 27,
+"own": "website_crm_sms",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'lead_ids' is only defined through indirect inheritance from module 'website_crm', which are not declared as a dependency\"",
+"snippet": "sorted_leads = self.lead_ids.filtered(lambda l: l.phone == self.mobile)._sort_by_confidence_level(reverse=True)"
+},
+{
+"subject": "lead_ids",
+"targets": [
+"crm",
+"crm_iap_mine",
+"crm_livechat",
+"event_crm",
+"website_crm",
+"website_crm_iap_reveal"
+],
+"installed": "crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/website_crm_sms/models/website_visitor.py",
+"line": 19,
+"col": 35,
+"own": "website_crm_sms",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'lead_ids' is only defined through indirect inheritance from module 'website_crm', which are not declared as a dependency\"",
+"snippet": "if not self.partner_id and self.lead_ids:"
+},
+{
+"subject": "lead_ids",
+"targets": [
+"crm",
+"crm_iap_mine",
+"crm_livechat",
+"event_crm",
+"website_crm",
+"website_crm_iap_reveal"
+],
+"installed": "crm",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/addons/website_crm_sms/models/website_visitor.py",
+"line": 20,
+"col": 32,
+"own": "website_crm_sms",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'lead_ids' is only defined through indirect inheritance from module 'website_crm', which are not declared as a dependency\"",
+"snippet": "leads_with_number = self.lead_ids.filtered(lambda l: l.phone == self.mobile)._sort_by_confidence_level(reverse=True)"
+},
+{
+"model": "website.visitor",
+"subject": "lead_ids",
+"targets": [
+"website_crm"
+],
+"installed": "website_crm",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/website_crm_sms/tests/test_website_visitor.py",
+"line": 25,
+"col": 12,
+"own": "website_crm_sms",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'lead_ids': [(4, self.lead.id)],"
+},
+{
+"model": "website.visitor",
+"subject": "lead_ids",
+"targets": [
+"website_crm"
+],
+"installed": "website_crm",
+"side": "A",
+"code": "OLS03014",
+"file": "20.0/addons/website_crm_sms/tests/test_website_visitor.py",
+"line": 39,
+"col": 12,
+"own": "website_crm_sms",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'Field does not exist on model or not in dependencies'",
+"snippet": "'lead_ids': [(4, self.lead.id)],"
+},
+{
+"subject": "website_event_sale",
+"targets": [
+"website_event_sale"
+],
+"installed": "website_event_sale",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/website_event_booth_sale/static/tests/tours/helpers/WebsiteEventBoothSaleTourMethods.js",
+"line": 1,
+"col": 35,
+"own": "website_event_booth_sale",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'website_event_sale' is not in the dependencies of module 'website_event_booth_sale'\"",
+"snippet": "import { checkPriceCart } from \"@website_event_sale/../tests/tours/helpers/WebsiteEventSaleTourMethods\";"
+},
+{
+"subject": "website_event_sale",
+"targets": [
+"website_event_sale"
+],
+"installed": "website_event_sale",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/website_event_booth_sale/tests/test_event_booth_sale.py",
+"line": 7,
+"col": 56,
+"own": "website_event_booth_sale",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'website_event_sale is not in the dependencies of the module'",
+"snippet": "from odoo.addons.website_event_sale.tests.common import TestWebsiteEventSaleCommon"
+},
+{
+"subject": "website_event_sale",
+"targets": [
+"website_event_sale"
+],
+"installed": "website_event_sale",
+"side": "A",
+"code": "OLS03003",
+"file": "20.0/addons/website_event_booth_sale/tests/test_website_event_booth_sale_pricelist.py",
+"line": 7,
+"col": 56,
+"own": "website_event_booth_sale",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'website_event_sale is not in the dependencies of the module'",
+"snippet": "from odoo.addons.website_event_sale.tests.common import TestWebsiteEventSaleCommon"
+},
+{
+"subject": "website_event_booth_exhibitor",
+"targets": [
+"website_event_booth_exhibitor"
+],
+"installed": "website_event_booth_exhibitor",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/addons/website_event_booth_sale_exhibitor/static/tests/tours/website_event_booth_sale_exhibitor.js",
+"line": 2,
+"col": 23,
+"own": "website_event_booth_sale_exhibitor",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'website_event_booth_exhibitor' is not in the dependencies of module 'website_event_booth_sale_exhibitor'\"",
+"snippet": "import FinalSteps from \"@website_event_booth_exhibitor/../tests/tours/website_event_booth_exhibitor_steps\";"
+},
+{
+"subject": "loyalty.program",
+"targets": [
+"loyalty",
+"pos_loyalty",
+"website_sale_loyalty"
+],
+"proof": {
+"string": "loyalty.program"
+},
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/addons/website_sale/tests/test_website_sequence.py",
+"line": 38,
+"col": 31,
+"own": "website_sale",
+"reason": "runtime check of the module before it",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "programs = cls.env[\"loyalty.program\"].search([])"
+},
+{
+"xid": "stock.stock_location_stock",
+"side": "A",
+"code": "OLS05001",
+"file": "20.0/addons/website_sale_stock/tests/test_website_sale_stock_reorder_from_portal.py",
+"line": 42,
+"col": 35,
+"own": "website_sale_stock",
+"reason": "xml id created by _update_xmlids",
+"message": "'Unknown XML ID'",
+"snippet": "stock_loc_id = cls.env.ref(\"stock.stock_location_stock\").id"
+},
+{
+"subject": "bus.bus",
+"targets": [
+"bus"
+],
+"installed": "bus",
+"side": "A",
+"code": "OLS03001",
+"file": "20.0/odoo/addons/base/models/assetsbundle.py",
+"line": 346,
+"col": 21,
+"own": "base",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "'This model is not in the dependencies of your module.'",
+"snippet": "self.env['bus.bus']._sendone('broadcast', 'bundle_changed', {"
+},
+{
+"subject": "search_panel_select_range",
+"targets": [
+"base_import_module",
+"product",
+"web"
+],
+"installed": "base_import_module",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/odoo/addons/base/models/ir_module.py",
+"line": 996,
+"col": 15,
+"own": "base",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'search_panel_select_range' is only defined through indirect inheritance from module 'base_import_module', which are not declared as a dependency\"",
+"snippet": "return super().search_panel_select_range(field_name, **kwargs)"
+},
+{
+"subject": "web_search_read",
+"targets": [
+"base_import_module",
+"web"
+],
+"installed": "base_import_module",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/odoo/addons/base/models/ir_module.py",
+"line": 1097,
+"col": 27,
+"own": "base",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web_search_read' is only defined through indirect inheritance from module 'web', which are not declared as a dependency\"",
+"snippet": "dependencies = self.web_search_read(domain=[(\"module_id.name\", \"in\", to_search_list)], specification={\"module_id\":{\"fields\":{\"name\":{}}}, \"name\": {}, })[\"records\"]"
+},
+{
+"xid": "web.html_container",
+"side": "A",
+"code": "OLS05073",
+"file": "20.0/odoo/addons/base/report/ir_model_templates.xml",
+"line": 4,
+"col": 15,
+"own": "base",
+"reason": "template of a module installed with the module (auto_install), found once built",
+"message": "\"Template 'web.html_container' not found or not in module dependencies\"",
+"snippet": "<t t-call=\"web.html_container\">"
+},
+{
+"xid": "web.html_container",
+"side": "A",
+"code": "OLS05073",
+"file": "20.0/odoo/addons/base/report/ir_module_report_templates.xml",
+"line": 5,
+"col": 15,
+"own": "base",
+"reason": "template of a module installed with the module (auto_install), found once built",
+"message": "\"Template 'web.html_container' not found or not in module dependencies\"",
+"snippet": "<t t-call=\"web.html_container\">"
+},
+{
+"xid": "web.internal_layout",
+"side": "A",
+"code": "OLS05073",
+"file": "20.0/odoo/addons/base/report/ir_module_report_templates.xml",
+"line": 7,
+"col": 23,
+"own": "base",
+"reason": "template of a module installed with the module (auto_install), found once built",
+"message": "\"Template 'web.internal_layout' not found or not in module dependencies\"",
+"snippet": "<t t-call=\"web.internal_layout\">"
+},
+{
+"subject": "_build_wkhtmltopdf_args",
+"targets": [
+"base_report_wkhtmltox"
+],
+"installed": "base_report_wkhtmltox",
+"side": "A",
+"code": "OLS03028",
+"file": "20.0/odoo/addons/base/tests/test_ir_actions_report.py",
+"line": 610,
+"col": 23,
+"own": "base",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'_build_wkhtmltopdf_args' is only defined through indirect inheritance from module 'base_report_wkhtmltox', which are not declared as a dependency\"",
+"snippet": "command_args = self.env['ir.actions.report']._build_wkhtmltopdf_args("
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/odoo/addons/test_assetsbundle/static/tests/lazy_component.test.js",
+"line": 3,
+"col": 33,
+"own": "test_assetsbundle",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'test_assetsbundle'\"",
+"snippet": "import { mountWithCleanup } from \"@web/../tests/web_test_helpers\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/odoo/addons/test_assetsbundle/static/tests/lazy_component.test.js",
+"line": 4,
+"col": 30,
+"own": "test_assetsbundle",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'test_assetsbundle'\"",
+"snippet": "import { LazyComponent } from \"@web/core/lazy_component\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/odoo/addons/test_assetsbundle/static/tests/lazy_test_component/lazy_test_component.js",
+"line": 2,
+"col": 25,
+"own": "test_assetsbundle",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'test_assetsbundle'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"subject": "web",
+"targets": [
+"web"
+],
+"installed": "web",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/odoo/addons/test_assetsbundle/static/tests/test_css_error.js",
+"line": 1,
+"col": 25,
+"own": "test_assetsbundle",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web' is not in the dependencies of module 'test_assetsbundle'\"",
+"snippet": "import { registry } from \"@web/core/registry\";"
+},
+{
+"side": "B",
+"code": "OLS03030",
+"file": "20.0/odoo/addons/test_base/tests/test_orm/test_properties.py",
+"line": 2195,
+"col": 50,
+"own": "test_base",
+"reason": "NEW: invalid Properties path, in a test asserting that Odoo raises on it",
+"message": "\"Invalid search domain field: the Properties field 'attributes' is followed by the name of one property, as in 'attributes.my_property'\"",
+"snippet": "self.env['test_orm.message'].search([('attributes', '=', '\"Test\"')])"
+},
+{
+"xid": "test_translation.test_translation_model1_record4",
+"csv_model": "test.translation.model1",
+"side": "A",
+"code": "OLS05056",
+"file": "20.0/odoo/addons/test_translation/__manifest__.py",
+"line": 11,
+"col": 8,
+"own": "test_translation",
+"reason": "the model of a CSV file is its name up to the first '-' (Odoo's convert_csv_import)",
+"message": "\"Model 'test.translation.model1-translated' not found\"",
+"snippet": "'data/test.translation.model1-translated.csv',"
+},
+{
+"xid": "test_translation.test_translation_model1_record4",
+"csv_model": "test.translation.model1",
+"side": "A",
+"code": "OLS05056",
+"file": "20.0/odoo/addons/test_translation/data/test.translation.model1-translated.csv",
+"line": 1,
+"col": 0,
+"own": "test_translation",
+"reason": "the model of a CSV file is its name up to the first '-' (Odoo's convert_csv_import)",
+"message": "\"Model 'test.translation.model1-translated' not found\"",
+"snippet": "id,name,name@fr_FR"
+},
+{
+"subject": "web_tour",
+"targets": [
+"web_tour"
+],
+"installed": "web_tour",
+"side": "A",
+"code": "OLS06001",
+"file": "20.0/odoo/addons/test_web/static/tests/tours/x2many.js",
+"line": 1,
+"col": 30,
+"own": "test_web",
+"reason": "installed with the module (depends + auto_install + their depends)",
+"message": "\"'web_tour' is not in the dependencies of module 'test_web'\"",
+"snippet": "import { stepUtils } from \"@web_tour/tour_utils\";"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/fields.py",
+"line": 1760,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return records.__class__(records.env, ids_to_update, records._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/fields.py",
+"line": 2009,
+"col": 32,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "protected_records = records.__class__(records.env, tuple(protected_ids), records._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/fields.py",
+"line": 2014,
+"col": 26,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "new_records = records.__class__(records.env, tuple(new_ids), records._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/fields.py",
+"line": 2028,
+"col": 22,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "records = records.__class__(records.env, tuple(other_ids), records._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5384,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5437,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(env, self._ids, self._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5543,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, self._ids, prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5695,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, self._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5741,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, self._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5772,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, self._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5951,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5979,
+"col": 18,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "yield cls(env, (id_,), prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 5994,
+"col": 18,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "yield cls(env, (id_,), prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 6022,
+"col": 23,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, Prefetch.union(self._prefetch_ids, other._prefetch_ids))"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 6053,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 6064,
+"col": 19,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, self._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 6077,
+"col": 19,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, self._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 6090,
+"col": 23,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, Prefetch.union(self._prefetch_ids, other._prefetch_ids))"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 6121,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS01007",
+"file": "20.0/odoo/orm/models.py",
+"line": 6208,
+"col": 15,
+"own": null,
+"reason": "__class__(...) is the constructor (the property setter of typeshed hid the getter)",
+"message": "'__class__ takes 2 positional arguments but 3 was given'",
+"snippet": "return self.__class__(self.env, ids, self._prefetch_ids)"
+},
+{
+"side": "A",
+"code": "OLS02001",
+"file": "20.0/odoo/service/server.py",
+"line": 526,
+"col": 19,
+"own": null,
+"reason": "import under a platform condition (os.name == 'nt') false on Linux",
+"message": "'win32api not found'",
+"snippet": "import win32api  # noqa: PLC0415"
+},
+{
+"side": "A",
+"code": "OLS02001",
+"file": "20.0/odoo/tools/osutil.py",
+"line": 93,
+"col": 11,
+"own": null,
+"reason": "import under a platform condition (os.name == 'nt') false on Linux",
+"message": "'win32service not found'",
+"snippet": "import win32service as ws"
+},
+{
+"side": "A",
+"code": "OLS02001",
+"file": "20.0/odoo/tools/osutil.py",
+"line": 94,
+"col": 11,
+"own": null,
+"reason": "import under a platform condition (os.name == 'nt') false on Linux",
+"message": "'win32serviceutil not found'",
+"snippet": "import win32serviceutil as wsu"
+}
+]

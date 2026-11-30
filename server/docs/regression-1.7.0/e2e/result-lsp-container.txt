@@ -1,0 +1,33 @@
+== features
+OK   diagnosticProvider declared for a pulling client
+OK   semantic tokens range + delta declared
+OK   formatting declared
+OK   server initialized
+OK   no diagnostics pushed for the open file
+OK   pull: full report ['OLS02001']
+OK   pull: unchanged with the same resultId
+OK   workspace/diagnostic/refresh requested after the edit (0.1 s)
+OK   pull after the edit: new full report ['OLS02001', 'OLS02001']
+OK   still nothing pushed for the open file
+OK   semantic tokens full: 2 tokens, resultId 1
+OK   semantic tokens delta: no edit when nothing changed
+OK   semantic tokens delta after an edit: 1 edit(s) giving the 3 new tokens
+OK   semantic tokens range of line 5: 1 of 2 tokens (lines [5, 6])
+OK   formatting: [{'range': {'start': {'line': 6, 'character': 0}, 'end': {'line': 11, 'character': 0}}, 'newText': '    _name = "lsp.m"\n    _description = "m"\n\n    def f(self):\n        x = [1, 2]\n'}]
+OK   closed: the diagnostics are pushed again
+server exited 0
+copies: 832711dd2a4a..., added_pkg_ols in them: no
+== restart-none
+OK   server initialized from the cached environment
+OK   no restart asked when nothing changed
+server exited 0
+== restart-expected
+OK   server initialized from the cached environment
+OK   $Odoo/restartNeeded after the container changed the copied directories
+server exited 0
+== restart-none
+OK   server initialized from the cached environment
+OK   no restart asked when nothing changed
+server exited 0
+copies: 832711dd2a4a...-1bd57b0b8b87c0c3, added_pkg_ols in them: yes
+exit 0

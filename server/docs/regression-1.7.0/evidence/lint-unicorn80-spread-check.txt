@@ -1,0 +1,22 @@
+# 20 lint diagnostics of oxc, ESLint 10.16.0 with eslint-plugin-unicorn 80.0.0, each rule alone with the options of oxc: reported 13, not 7, rule absent 0
+# unicorn/no-useless-spread: 13 reported, 7 not
+NO 18.0/addons/web/static/src/webclient/actions/action_service.js:408:29 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: no
+OK 18.0/addons/web/static/src/legacy/js/public/public_widget.js:567:45 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 567: `Promise.all(…)` accepts an iterable as an argument, it's unnecessary to convert to an array.)
+OK 18.0/addons/web/static/src/views/pivot/pivot_model.js:845:44 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 845: `new Map(…)` accepts an iterable as an argument, it's unnecessary to convert to an array.)
+OK 18.0/addons/web/static/src/core/py_js/py_tokenizer.js:195:5 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 195: Spread an array literal in array literal is unnecessary.)
+OK 18.0/addons/web/static/src/core/py_js/py_tokenizer.js:196:5 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 196: Spread an array literal in array literal is unnecessary.)
+OK 18.0/addons/web/static/src/core/utils/ui.js:146:23 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 146: `for…of` can iterate over an iterable, it's unnecessary to convert to an array.)
+OK 18.0/addons/web/static/src/core/confirmation_dialog/confirmation_dialog.js:66:31 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 66: `for…of` can iterate over an iterable, it's unnecessary to convert to an array.)
+NO 18.0/addons/web/static/tests/legacy/helpers/utils.js:232:30 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: no
+OK 18.0/addons/html_editor/static/src/others/embedded_component_plugin.js:249:29 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 249: `for…of` can iterate over an iterable, it's unnecessary to convert to an array.)
+NO 18.0/addons/html_editor/static/src/main/media/media_plugin.js:58:13 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: no
+OK 18.0/addons/html_editor/static/src/core/delete_plugin.js:1194:24 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 1194: Unnecessarily cloning an array.)
+OK 18.0/addons/html_editor/static/src/fields/html_viewer.js:247:29 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 247: `for…of` can iterate over an iterable, it's unnecessary to convert to an array.)
+NO 18.0/addons/mail/static/src/core/common/failure_model.js:38:13 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: no
+NO 18.0/addons/mail/static/tests/mail_test_helpers_contains.js:58:30 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: no
+OK 18.0/addons/web_editor/static/src/js/wysiwyg/MoveNodePlugin.js:223:29 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 223: `new Set(…)` accepts an iterable as an argument, it's unnecessary to convert to an array.)
+OK 18.0/addons/web_editor/static/src/js/editor/odoo-editor/src/utils/sanitize.js:428:32 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 428: Spread an array literal in arguments is unnecessary.)
+OK 18.0/addons/web_editor/static/src/js/editor/odoo-editor/test/editor-test.js:25:44 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 25: `for…of` can iterate over an iterable, it's unnecessary to convert to an array.)
+OK 18.0/addons/website/static/src/components/resource_editor/utils.js:76:27 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: yes (line 76: `for…of` can iterate over an iterable, it's unnecessary to convert to an array.)
+NO 18.0/addons/website/static/src/snippets/s_table_of_content/options.js:183:32 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: no
+NO 18.0/addons/website/static/src/snippets/s_table_of_content/options.js:184:43 unicorn/no-useless-spread | ESLint 10.16.0, unicorn 80.0.0: no

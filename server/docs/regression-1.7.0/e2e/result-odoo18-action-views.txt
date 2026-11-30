@@ -1,0 +1,1 @@
+RESULT 72 window actions, views of type ['list'] , as JSON: ['list']

@@ -1,0 +1,528 @@
+A OLS03001 17.0/addons/account/models/account_journal.py:269 | installed with the module (depends + auto_install + their depends) | payment <-[depends]- account_payment <-[auto_install ['account']]- account
+A OLS03001 17.0/addons/account/models/res_config_settings.py:292 | runtime check of the module before it | 291: if hasattr(self, 'website_id') and self.env.user.has_group('website.group_website_designer'):
+A OLS03014 17.0/addons/account/tests/common.py:442 | test: ensure_installed | 435: self.ensure_installed('account_tax_python')
+A OLS03014 17.0/addons/account/tests/test_tour.py:28 | runtime check of the module before it | 19: if 'deferred_move_ids' in all_moves._fields: | 25: if 'l10n_latam_use_documents' in cls.env['account.journal']._fields:
+A OLS03001 17.0/addons/account_peppol/tests/test_peppol_messages.py:479 | test: ensure_installed | 455: self.ensure_installed('sale')
+A OLS03001 17.0/addons/account_peppol/tests/test_peppol_messages.py:487 | installed with the module (depends + auto_install + their depends) | payment <-[depends]- account_payment <-[auto_install ['account']]- account <-[depends]- account_edi_proxy_client <-[depends]- account_peppol
+A OLS03001 17.0/addons/account_peppol/tests/test_peppol_messages.py:499 | installed with the module (depends + auto_install + their depends) | payment <-[depends]- account_payment <-[auto_install ['account']]- account <-[depends]- account_edi_proxy_client <-[depends]- account_peppol
+A OLS06001 17.0/addons/auth_totp/static/tests/totp_flow.js:5 | installed with the module (depends + auto_install + their depends) | web_tour <-[auto_install True]- web <-[depends]- auth_totp
+A OLS03014 17.0/addons/auth_totp_mail_enforce/tests/test_auth_signup.py:17 | installed with the module (depends + auto_install + their depends) | auth_signup <-[auto_install True]- base_setup,mail,web <-[depends]- mail <-[depends]- auth_totp_mail_enforce
+A OLS03028 17.0/addons/auth_totp_portal/models/res_users.py:14 | installed with the module (depends + auto_install + their depends) | auth_totp_mail <-[auto_install True]- auth_totp,mail <-[depends]- auth_totp_portal
+A OLS03001 17.0/addons/base_geolocalize/models/res_partner.py:57 | installed with the module (depends + auto_install + their depends) | bus <-[auto_install True]- base,web
+A OLS03001 17.0/addons/base_geolocalize/tests/test_geolocalize.py:47 | installed with the module (depends + auto_install + their depends) | bus <-[auto_install True]- base,web
+A oxc_eslint(constructor-super) 17.0/addons/bus/static/src/workers/websocket_worker_utils.js:35 | a derived constructor returning an object needs no super() | return Object.assign(prom, { resolve, reject });
+A OLS03003 17.0/addons/crm/models/crm_lead.py:14 | installed with the module (depends + auto_install + their depends) | iap <-[auto_install True]- web,base_setup <-[depends]- base_setup <-[depends]- crm
+A OLS03028 17.0/addons/crm/tests/test_crm_lead.py:476 | installed with the module (depends + auto_install + their depends) | phone_validation <-[depends]- crm
+A OLS03003 17.0/addons/crm/tests/test_crm_lead_duplicates.py:5 | installed with the module (depends + auto_install + their depends) | iap <-[auto_install True]- web,base_setup <-[depends]- base_setup <-[depends]- crm
+A OLS05001 17.0/addons/delivery_stock_picking_batch/tests/test_delivery_picking_batch.py:13 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/delivery_stock_picking_batch/tests/test_delivery_picking_batch.py:32 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS03003 17.0/addons/hr/models/hr_job.py:5 | installed with the module (depends + auto_install + their depends) | web_editor <-[auto_install True]- bus,web <-[depends]- mail <-[depends]- hr
+A OLS03028 17.0/addons/hr/tests/test_hr_employee.py:201 | installed with the module (depends + auto_install + their depends) | auth_signup <-[auto_install True]- base_setup,mail,web <-[depends]- hr
+A OLS03014 17.0/addons/hr_contract/models/hr_contract.py:327 | installed with the module (depends + auto_install + their depends) | hr <-[depends]- hr_contract
+A OLS03001 17.0/addons/hr_holidays/models/hr_leave.py:377 | runtime check of the module before it | s('hr_holidays.group_hr_holidays_user') | 344: is_officer = self.user_has_groups('hr_holidays.group_hr_holidays_user') | 351: is_officer = self.user_has_groups('hr_holidays.group_hr_holidays_user') | 368: if leave.holiday_type == 'employee': | 376: if 'hr.contract' in self.env and leave.employee_id:
+A OLS03014 17.0/addons/hr_holidays/models/hr_leave.py:1440 | installed with the module (depends + auto_install + their depends) | base
+A OLS03003 17.0/addons/hw_posbox_homepage/controllers/homepage.py:16 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+A OLS03003 17.0/addons/hw_posbox_homepage/controllers/main.py:11 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+A OLS03014 17.0/addons/im_livechat/tests/test_message.py:25 | installed with the module (depends + auto_install + their depends) | im_livechat_mail_bot <-[auto_install True]- mail_bot,im_livechat <-[auto_install True]- mail <-[depends]- im_livechat
+A OLS03001 17.0/addons/l10n_ch/tests/test_swissqr.py:196 | installed with the module (depends + auto_install + their depends) | payment <-[depends]- account_payment <-[auto_install ['account']]- account <-[depends]- l10n_ch
+A OLS03001 17.0/addons/l10n_ch/tests/test_swissqr.py:203 | runtime check of the module before it | whole module for one test) | 189: if 'sale.order' not in self.env: | 190: self.skipTest('`sale` is not installed') | 192: payment_custom = self.env['ir.module.module']._get('payment_custom') | 193: if payment_custom.state != 'installed': | 194: self.skipTest("payment_custom module is not installed")
+A OLS03001 17.0/addons/l10n_ch/tests/test_swissqr.py:210 | installed with the module (depends + auto_install + their depends) | payment <-[depends]- account_payment <-[auto_install ['account']]- account <-[depends]- l10n_ch
+A OLS03028 17.0/addons/l10n_din5008_sale/models/sale.py:32 | runtime check of the module before it | 15: if record.state in ('draft', 'sent'): | 31: if 'incoterm' in record._fields and record.incoterm:
+A OLS03028 17.0/addons/l10n_eu_oss/tests/test_oss.py:141 | runtime check of the module before it | 135: if self.env['ir.module.module']._get('l10n_es').state != 'installed': | 136: self.skipTest(reason="L10n_es is required for this test.")
+A OLS03028 17.0/addons/l10n_fr/models/res_partner.py:18 | installed with the module (depends + auto_install + their depends) | account_edi_ubl_cii <-[auto_install True]- account <-[depends]- l10n_fr
+A OLS03028 17.0/addons/l10n_fr_pdp/models/account_move.py:649 | runtime check of the module before it | ove.move_type == 'entry': | 602: if tax.amount_type == 'fixed' and tax.amount >= 0 and not tax.price_include: | 613: if tax.amount_type == 'fixed' or (tax.amount not in VALID_PDP_TAX_RATES and not is_valid_foreign_rat | 619: if transaction_type == 'b2bi': | 648: if 'debit_origin_id' in self._fields:
+A OLS03028 17.0/addons/l10n_fr_pdp/wizard/pdp_registration.py:205 | installed with the module (depends + auto_install + their depends) | auth_totp <-[auto_install True]- web <-[depends]- iap <-[depends]- l10n_fr_pdp
+A OLS03028 17.0/addons/l10n_it_edi/models/res_partner.py:204 | installed with the module (depends + auto_install + their depends) | account_edi_ubl_cii <-[auto_install True]- account <-[depends]- l10n_it <-[depends]- l10n_it_edi
+A OLS03028 17.0/addons/l10n_my_edi/models/account_edi_xml_ubl_my.py:163 | installed with the module (depends + auto_install + their depends) | l10n_my_edi_extended <-[auto_install ['l10n_my_edi']]- l10n_my_edi
+A OLS03028 17.0/addons/l10n_no/models/res_partner.py:17 | installed with the module (depends + auto_install + their depends) | account_edi_ubl_cii <-[auto_install True]- account <-[depends]- l10n_no
+A OLS03028 17.0/addons/l10n_pe_website_sale/tests/test_l10n_pe_website_sale.py:40 | runtime check of the module before it | 32: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 33: self.skipTest("Transfer provider is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:252 | runtime check of the module before it | 241: if 'sale' not in self.env["ir.module.module"]._installed(): | 242: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:275 | runtime check of the module before it | 241: if 'sale' not in self.env["ir.module.module"]._installed(): | 242: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:284 | runtime check of the module before it | 241: if 'sale' not in self.env["ir.module.module"]._installed(): | 242: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:355 | runtime check of the module before it | 333: if 'sale' not in self.env["ir.module.module"]._installed(): | 334: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:376 | runtime check of the module before it | 333: if 'sale' not in self.env["ir.module.module"]._installed(): | 334: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:384 | runtime check of the module before it | 333: if 'sale' not in self.env["ir.module.module"]._installed(): | 334: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:412 | runtime check of the module before it | 405: if 'sale' not in self.env["ir.module.module"]._installed(): | 406: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:435 | runtime check of the module before it | 405: if 'sale' not in self.env["ir.module.module"]._installed(): | 406: self.skipTest("Sale module is not installed")
+A OLS03001 17.0/addons/l10n_sa_edi/tests/test_edi_zatca.py:460 | runtime check of the module before it | 405: if 'sale' not in self.env["ir.module.module"]._installed(): | 406: self.skipTest("Sale module is not installed")
+A OLS03028 17.0/addons/l10n_sg/models/res_partner.py:18 | installed with the module (depends + auto_install + their depends) | account_edi_ubl_cii <-[auto_install True]- account <-[depends]- account_qr_code_emv <-[depends]- l10n_sg
+A OLS03001 17.0/addons/l10n_tr_nilvera/models/res_partner.py:113 | installed with the module (depends + auto_install + their depends) | l10n_tr_nilvera_einvoice <-[auto_install ['l10n_tr_nilvera']]- l10n_tr_nilvera
+A OLS03028 17.0/addons/l10n_tr_nilvera_edispatch/models/stock_picking.py:130 | installed with the module (depends + auto_install + their depends) | l10n_tr_nilvera_einvoice <-[auto_install ['l10n_tr_nilvera']]- l10n_tr_nilvera <-[depends]- l10n_tr_nilvera_edispatch
+A OLS03028 17.0/addons/l10n_tr_nilvera_edispatch/models/stock_picking.py:228 | installed with the module (depends + auto_install + their depends) | l10n_tr_nilvera_einvoice <-[auto_install ['l10n_tr_nilvera']]- l10n_tr_nilvera <-[depends]- l10n_tr_nilvera_edispatch
+A OLS06001 17.0/addons/mail/static/src/core/web/wysiwyg.js:5 | installed with the module (depends + auto_install + their depends) | web_editor <-[auto_install True]- bus,web <-[depends]- mail
+A OLS06001 17.0/addons/mail/static/src/core/web/wysiwyg.js:6 | installed with the module (depends + auto_install + their depends) | web_editor <-[auto_install True]- bus,web <-[depends]- mail
+A oxc_unicorn(no-useless-spread) 17.0/addons/mail/static/src/js/utils.js:113 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...div.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/mail/static/src/utils/common/format.js:130 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...div.childNodes])
+A OLS03001 17.0/addons/mail/tests/test_res_users.py:146 | runtime check of the module before it | 145: if 'hr.employee' in self.env and not self.user_demo.employee_id:
+A OLS03003 17.0/addons/mass_mailing/models/mailing.py:22 | installed with the module (depends + auto_install + their depends) | base_import <-[auto_install True]- web <-[depends]- utm <-[depends]- mass_mailing
+A OLS03028 17.0/addons/mass_mailing_event_track_sms/models/event.py:12 | installed with the module (depends + auto_install + their depends) | mass_mailing_event_track <-[auto_install True]- website_event_track,mass_mailing <-[depends]- mass_mailing_event_track_sms
+A OLS05001 17.0/addons/mrp/data/mrp_demo.xml:143 | xml id of an _inherits parent record | <field name="product_tmpl_id" ref="product_product_computer_desk_leg_product_template"/>
+A OLS05001 17.0/addons/mrp/data/mrp_demo.xml:151 | xml id of an _inherits parent record | <field name="product_tmpl_id" ref="product_product_computer_desk_leg_product_template"/>
+A OLS05001 17.0/addons/mrp/data/mrp_demo.xml:315 | xml id of an _inherits parent record | <field name="product_tmpl_id" ref="product_product_computer_desk_head_product_template"/>
+A OLS05001 17.0/addons/mrp/data/mrp_demo.xml:346 | xml id of an _inherits parent record | <field name="product_tmpl_id" ref="product_product_plastic_laminate_product_template"/>
+A OLS05001 17.0/addons/mrp/data/mrp_demo.xml:388 | xml id of an _inherits parent record | <field name="product_tmpl_id" ref="product_product_wood_panel_product_template"/>
+A OLS03014 17.0/addons/mrp/models/mrp_unbuild.py:212 | installed with the module (depends + auto_install + their depends) | stock <-[depends]- mrp
+A OLS03014 17.0/addons/mrp/models/stock_warehouse.py:298 | installed with the module (depends + auto_install + their depends) | base
+A OLS03014 17.0/addons/mrp/models/stock_warehouse.py:299 | installed with the module (depends + auto_install + their depends) | base
+A OLS05001 17.0/addons/mrp/tests/test_backorder.py:17 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:386 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:427 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:456 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:493 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:1123 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:1168 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:1192 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:1331 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:1545 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:2259 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_bom.py:2486 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_byproduct.py:296 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_consume_component.py:28 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_manual_consumption.py:139 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:254 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:301 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:580 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:610 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:666 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:741 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:776 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:812 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:842 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:880 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:920 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:947 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:983 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:1172 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:1503 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:1538 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:1915 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:2025 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:2068 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:3449 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:3520 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:3549 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:3922 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:4202 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:4354 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_order.py:4745 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_procurement.py:540 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_replenish.py:138 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_stock.py:16 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_stock.py:408 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_stock.py:429 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_stock.py:438 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_stock.py:458 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_stock.py:466 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_stock.py:551 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_traceability.py:38 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_traceability.py:334 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_traceability.py:381 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_traceability.py:449 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_traceability.py:504 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_traceability.py:693 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_traceability.py:816 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp/tests/test_unbuild.py:14 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS03014 17.0/addons/mrp/wizard/change_production_qty.py:104 | installed with the module (depends + auto_install + their depends) | mrp
+A OLS05001 17.0/addons/mrp_account/tests/test_analytic_account.py:414 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_account/tests/test_valuation_layers.py:479 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_account/tests/test_valuation_layers.py:480 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_account/tests/test_valuation_layers.py:556 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_account/tests/test_valuation_layers.py:557 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_landed_costs/tests/test_stock_landed_costs_mrp.py:16 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_landed_costs/tests/test_stock_landed_costs_mrp.py:17 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_repair/tests/test_tracability.py:110 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_repair/tests/test_tracability.py:223 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_repair/tests/test_tracability.py:269 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:76 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:160 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:229 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:297 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:366 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:376 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:427 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:455 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:497 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:531 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:548 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:582 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:751 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:792 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:798 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:861 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:882 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:913 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:948 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:995 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1202 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1278 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1357 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1405 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1505 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1509 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1577 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1581 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1678 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1791 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1794 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1824 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1831 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting.py:1848 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting/tests/test_subcontracting_portal_ui.py:53 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:16 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:86 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:129 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:184 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:264 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:309 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:383 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:424 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:466 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_account/tests/test_subcontracting_account.py:509 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_dropshipping/tests/test_purchase_subcontracting.py:480 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_dropshipping/tests/test_purchase_subcontracting.py:485 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/mrp_subcontracting_purchase/tests/test_mrp_subcontracting_purchase.py:1026 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS03001 17.0/addons/payment_custom/models/payment_provider.py:55 | runtime check of the module before it | 36: def _compute_view_configuration_fields(self): | 41: super()._compute_view_configuration_fields() | 51: account_payment_module = self.env['ir.module.module']._get('account_payment') | 52: if account_payment_module.state == 'installed':
+A OLS03028 17.0/addons/payment_custom/models/payment_transaction.py:47 | runtime check of the module before it | 26: if self.provider_code != 'custom': | 46: if hasattr(self, 'invoice_ids') and self.invoice_ids:
+A OLS03028 17.0/addons/payment_custom/models/payment_transaction.py:49 | runtime check of the module before it | 26: if self.provider_code != 'custom': | 46: if hasattr(self, 'invoice_ids') and self.invoice_ids: | 48: elif hasattr(self, 'sale_order_ids') and self.sale_order_ids:
+A OLS03001 17.0/addons/payment_custom/tests/test_payment_transaction.py:21 | runtime check of the module before it | 17: if 'product.product' not in cls.env: | 18: raise unittest.SkipTest("requires product")
+A OLS03001 17.0/addons/payment_custom/tests/test_payment_transaction.py:38 | runtime check of the module before it | 17: if 'product.product' not in cls.env: | 18: raise unittest.SkipTest("requires product") | 34: account_payment_module = self.env['ir.module.module']._get('account_payment') | 35: if account_payment_module.state != 'installed': | 36: self.skipTest("account_payment module is not installed")
+A OLS03001 17.0/addons/payment_custom/tests/test_payment_transaction.py:57 | runtime check of the module before it | ']._get('account_payment') | 35: if account_payment_module.state != 'installed': | 36: self.skipTest("account_payment module is not installed") | 53: sale_module = self.env['ir.module.module']._get('sale') | 54: if sale_module.state != 'installed': | 55: self.skipTest("sale module is not installed")
+A OLS03028 17.0/addons/payment_razorpay/models/payment_transaction.py:85 | installed with the module (depends + auto_install + their depends) | phone_validation <-[auto_install True]- base,mail
+A OLS03014 17.0/addons/point_of_sale/tests/test_frontend.py:1395 | installed with the module (depends + auto_install + their depends) | pos_epson_printer <-[auto_install True]- point_of_sale
+A OLS03028 17.0/addons/portal/controllers/portal.py:406 | runtime check of the module before it |  and not partner.can_edit_vat(): | 392: if field_name == 'zipcode': | 396: if data.get('email') and not tools.single_email_re.match(data.get('email')): | 401: if data.get("vat") and partner and partner.vat != data.get("vat"): | 404: if hasattr(partner, "check_vat"): | 405: if data.get("country_id"):
+A OLS03028 17.0/addons/portal/controllers/portal.py:413 | runtime check of the module before it | ld_name == 'zipcode': | 396: if data.get('email') and not tools.single_email_re.match(data.get('email')): | 401: if data.get("vat") and partner and partner.vat != data.get("vat"): | 404: if hasattr(partner, "check_vat"): | 405: if data.get("country_id"): | 410: if data.get('country_id') else False),
+A OLS03014 17.0/addons/pos_loyalty/tests/test_frontend.py:839 | runtime check of the module before it | 805: if not self.env["ir.module.module"].search([("name", "=", "pos_discount"), ("state", "=", "installed | 806: self.skipTest("pos_discount module is required for this test")
+A OLS03014 17.0/addons/pos_loyalty/tests/test_frontend.py:840 | runtime check of the module before it | 805: if not self.env["ir.module.module"].search([("name", "=", "pos_discount"), ("state", "=", "installed | 806: self.skipTest("pos_discount module is required for this test")
+A OLS03014 17.0/addons/pos_loyalty/tests/test_frontend.py:2701 | runtime check of the module before it | 2683: if not self.env["ir.module.module"].search([("name", "=", "pos_discount"), ("state", "=", "installed | 2684: self.skipTest("pos_discount module is required for this test")
+A OLS03014 17.0/addons/pos_loyalty/tests/test_frontend.py:2702 | runtime check of the module before it | 2683: if not self.env["ir.module.module"].search([("name", "=", "pos_discount"), ("state", "=", "installed | 2684: self.skipTest("pos_discount module is required for this test")
+A OLS03014 17.0/addons/pos_restaurant/tests/test_frontend.py:38 | installed with the module (depends + auto_install + their depends) | pos_epson_printer <-[auto_install True]- point_of_sale <-[depends]- pos_restaurant
+A OLS03014 17.0/addons/pos_restaurant/tests/test_frontend.py:337 | installed with the module (depends + auto_install + their depends) | pos_epson_printer <-[auto_install True]- point_of_sale <-[depends]- pos_restaurant
+A OLS03028 17.0/addons/pos_sale/models/sale_order.py:84 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/models/stock_picking.py:18 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03001 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:38 | runtime check of the module before it | 13: if not self.env["ir.module.module"].search([("name", "=", "mrp"), ("state", "=", "installed")]): | 14: self.skipTest("mrp module is required for this test")
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:59 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:79 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:80 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:81 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:82 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:165 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:167 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:250 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:251 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:252 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:253 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:264 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:302 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:831 | runtime check of the module before it | 784: if not self.env["ir.module.module"].search([("name", "=", "purchase"), ("state", "=", "installed")]) | 785: self.skipTest("purchase module is required for this test")
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:835 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:836 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:842 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:907 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:922 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_flow.py:1328 | installed with the module (depends + auto_install + their depends) | account <-[depends]- stock_account <-[depends]- point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale/tests/test_pos_sale_report.py:120 | installed with the module (depends + auto_install + their depends) | point_of_sale <-[depends]- pos_sale
+A OLS03028 17.0/addons/pos_sale_loyalty/tests/test_pos_sale_loyalty.py:81 | installed with the module (depends + auto_install + their depends) | sale_loyalty <-[auto_install True]- sale,loyalty <-[depends]- sale_management <-[depends]- pos_sale <-[depends]- pos_sale_loyalty
+A OLS03028 17.0/addons/pos_self_order_sale/models/product_product.py:14 | installed with the module (depends + auto_install + their depends) | sale_product_configurator <-[auto_install True]- sale <-[depends]- sale_management <-[depends]- pos_sale <-[depends]- pos_self_order_sale
+A OLS05001 17.0/addons/product/data/product_demo.xml:730 | xml id of an _inherits parent record | <field name="product_tmpl_id" ref="product_product_24_product_template"/>
+A OLS03014 17.0/addons/product/models/product_template.py:507 | installed with the module (depends + auto_install + their depends) | base
+A OLS03014 17.0/addons/product_expiry/models/production_lot.py:94 | installed with the module (depends + auto_install + their depends) | product_expiry
+A OLS05001 17.0/addons/product_expiry/tests/test_stock_lot.py:305 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/product_expiry/tests/test_stock_lot.py:353 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/product_expiry/tests/test_stock_lot.py:411 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/product_expiry/tests/test_stock_lot.py:436 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/product_expiry/tests/test_stock_lot.py:471 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/product_expiry/tests/test_stock_lot.py:657 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/product_expiry/tests/test_stock_lot.py:679 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS03014 17.0/addons/project/models/project_project.py:577 | installed with the module (depends + auto_install + their depends) | project
+A OLS03014 17.0/addons/project_timesheet_holidays/models/hr_holidays.py:141 | installed with the module (depends + auto_install + their depends) | hr_holidays <-[depends]- project_timesheet_holidays
+A OLS03001 17.0/addons/purchase/tests/test_purchase.py:924 | runtime check of the module before it | 917: if 'website_id' not in self.env.company: | 918: self.skipTest("The `website` module is required to support multiple company websites.")
+A OLS05001 17.0/addons/purchase_requisition_stock/tests/test_purchase_requisition_stock.py:34 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_requisition_stock/tests/test_purchase_requisition_stock.py:159 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:99 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:101 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:241 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:243 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:388 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:391 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:545 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_create_picking.py:673 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_move_cancel_propagation.py:31 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_move_cancel_propagation.py:255 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_move_cancel_propagation.py:257 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:68 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:144 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:204 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:214 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:251 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:355 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:401 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:453 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:498 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_reordering_rule.py:832 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_stockvaluation.py:24 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/purchase_stock/tests/test_stockvaluation.py:305 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS03014 17.0/addons/repair/models/stock_move.py:142 | installed with the module (depends + auto_install + their depends) | sale <-[depends]- sale_stock <-[depends]- repair
+A OLS05001 17.0/addons/repair/tests/test_repair.py:753 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS03014 17.0/addons/sms/wizard/sms_resend.py:112 | installed with the module (depends + auto_install + their depends) | mail <-[depends]- sms
+A OLS03014 17.0/addons/stock/models/stock_move.py:1089 | installed with the module (depends + auto_install + their depends) | stock
+A OLS03014 17.0/addons/stock/models/stock_package_level.py:166 | installed with the module (depends + auto_install + their depends) | stock
+A OLS03014 17.0/addons/stock/models/stock_package_level.py:167 | installed with the module (depends + auto_install + their depends) | stock
+A OLS03014 17.0/addons/stock/models/stock_package_level.py:171 | installed with the module (depends + auto_install + their depends) | stock
+A OLS03014 17.0/addons/stock/models/stock_package_level.py:172 | installed with the module (depends + auto_install + their depends) | stock
+A OLS03014 17.0/addons/stock/models/stock_picking.py:1307 | installed with the module (depends + auto_install + their depends) | stock
+A OLS03014 17.0/addons/stock/models/stock_warehouse.py:924 | installed with the module (depends + auto_install + their depends) | barcodes <-[depends]- barcodes_gs1_nomenclature <-[depends]- stock
+A OLS03014 17.0/addons/stock/models/stock_warehouse.py:947 | installed with the module (depends + auto_install + their depends) | base
+A OLS03014 17.0/addons/stock/models/stock_warehouse.py:948 | installed with the module (depends + auto_install + their depends) | base
+A OLS03014 17.0/addons/stock/models/stock_warehouse.py:951 | installed with the module (depends + auto_install + their depends) | base
+A OLS03014 17.0/addons/stock/models/stock_warehouse.py:952 | installed with the module (depends + auto_install + their depends) | base
+A OLS05001 17.0/addons/stock/tests/common.py:38 | xml id created by _update_xmlids | stock.location_pack_zone in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/common.py:41 | xml id created by _update_xmlids | stock.stock_location_output in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_immediate.py:12 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_inventory.py:14 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_inventory.py:15 | xml id created by _update_xmlids | stock.location_pack_zone in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:24 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:35 | xml id created by _update_xmlids | stock.location_pack_zone in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:129 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:172 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:320 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:2846 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:2861 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:2963 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:2978 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:3033 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:3048 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:3404 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4261 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4416 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4446 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4496 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4555 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4610 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4634 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4685 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4718 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4735 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4757 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4784 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:4962 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5008 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5167 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5203 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5236 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5287 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5342 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5358 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5452 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5469 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5546 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5568 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5585 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5609 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5643 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5666 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5685 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5705 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5748 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5759 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5796 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5844 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5855 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5865 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:5922 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6081 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6092 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6102 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6138 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6149 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6187 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6198 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6254 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6420 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6451 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6537 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6589 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6620 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6651 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6691 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6765 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6788 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6803 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6900 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6912 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move.py:6933 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:2743 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3017 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3034 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3066 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3074 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3090 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3098 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3559 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3580 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3594 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3878 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3895 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3927 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move2.py:3968 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move_lines.py:144 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move_lines.py:146 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move_lines.py:170 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_move_lines.py:172 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_packing.py:16 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_packing.py:23 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_packing.py:1665 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_packing.py:1682 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_packing.py:1699 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_packing.py:1722 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_packing.py:1737 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_picking_tours.py:10 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_picking_tours.py:12 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_picking_tours.py:193 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_proc_rule.py:30 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_proc_rule.py:532 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:24 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:29 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:35 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:43 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:48 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:56 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:102 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:148 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_product.py:155 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_quant.py:450 | xml id created by _update_xmlids | stock.location_pack_zone in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_quant.py:663 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_quant.py:772 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_quant.py:843 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_quant.py:1095 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_replenish.py:18 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_replenish.py:34 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_replenish.py:48 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_replenish.py:58 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_robustness.py:14 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_robustness.py:291 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_stock_flow.py:2455 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_stock_location_search.py:11 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:56 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:96 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:154 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:160 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:198 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:205 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:289 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:372 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock/tests/test_warehouse.py:420 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/data/stock_account_data.xml:7 | xml id built by the registry for a field (field_<model>__<field>) | <field name="fields_id" ref="field_product_category__property_cost_method"/>
+A OLS05001 17.0/addons/stock_account/data/stock_account_data.xml:13 | xml id built by the registry for a field (field_<model>__<field>) | <field name="fields_id" ref="field_product_category__property_valuation"/>
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:55 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:116 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:120 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:137 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:141 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:947 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:1501 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:1585 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:4203 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:4236 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:4469 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluation.py:4473 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluationlayer.py:17 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluationlayer.py:26 | xml id created by _update_xmlids | stock.picking_type_in in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_account/tests/test_stockvaluationlayer.py:27 | xml id created by _update_xmlids | stock.picking_type_out in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_delivery/tests/test_carrier_propagation.py:45 | xml id created by _update_xmlids | stock.stock_location_output in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_delivery/tests/test_carrier_propagation.py:155 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_picking_batch/tests/test_batch_picking.py:19 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_picking_batch/tests/test_batch_picking.py:687 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_picking_batch/tests/test_batch_picking.py:696 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_picking_batch/tests/test_batch_picking.py:1155 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_picking_batch/tests/test_batch_picking.py:1170 | xml id created by _update_xmlids | stock.picking_type_internal in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/stock_picking_batch/tests/test_wave_picking.py:30 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS03014 17.0/addons/test_mail_full/tests/test_mail_performance.py:221 | installed with the module (depends + auto_install + their depends) | portal_rating <-[auto_install True]- portal,rating <-[depends]- test_mail_full
+A OLS03014 17.0/addons/test_mail_full/tests/test_mail_performance.py:222 | installed with the module (depends + auto_install + their depends) | portal_rating <-[auto_install True]- portal,rating <-[depends]- test_mail_full
+A OLS03014 17.0/addons/test_mail_full/tests/test_mail_performance.py:223 | installed with the module (depends + auto_install + their depends) | portal_rating <-[auto_install True]- portal,rating <-[depends]- test_mail_full
+A oxc_eslint(constructor-super) 17.0/addons/web/static/src/core/utils/concurrency.js:185 | a derived constructor returning an object needs no super() | return Object.assign(prom, { resolve, reject });
+A oxc_unicorn(no-useless-spread) 17.0/addons/web/static/src/core/utils/render.js:22 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...render(template, context).children])
+A OLS03001 17.0/addons/web/tests/test_click_everywhere.py:52 | runtime check of the module before it | 42: if 'pos_preparation_display.display' in self.env: | 51: if 'project.task' in self.env and 'is_fsm' in self.env['project.task']:
+A OLS03003 17.0/addons/web_editor/controllers/main.py:27 | installed with the module (depends + auto_install + their depends) | iap <-[auto_install True]- web,base_setup <-[depends]- web_editor
+A OLS03028 17.0/addons/web_editor/controllers/main.py:652 | installed with the module (depends + auto_install + their depends) | base_import_module <-[auto_install True]- web <-[depends]- web_editor
+A OLS03014 17.0/addons/web_editor/models/ir_ui_view.py:279 | installed with the module (depends + auto_install + their depends) | base
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:78 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...snippet.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:93 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...col.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:186 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...container.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:213 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...bootstrapRow.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:236 | the copy is needed: the loop changes what it copies | for (... of [...bootstrapColumns]) with bootstrapColumns.<change>(...) in the loop
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:315 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...bootstrapColumn.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:350 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...card.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:357 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...child.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/backend/convert_inline.js:1118 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...listGroup.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/OdooEditor.js:1306 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...this.editable.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/OdooEditor.js:3582 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...container.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/OdooEditor.js:3594 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...container.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/OdooEditor.js:3704 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...node.attributes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/OdooEditor.js:3718 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...node.classList])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/OdooEditor.js:3723 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...node.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/commands/commands.js:893 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...font.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/utils/utils.js:632 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...node.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/src/utils/utils.js:2347 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...element.childNodes])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/odoo-editor/test/spec/editor.test.js:8096 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...editor.editable.children])
+A oxc_unicorn(no-useless-spread) 17.0/addons/web_editor/static/src/js/editor/snippets.options.js:8363 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...styleSheet.cssRules])
+A OLS03003 17.0/addons/website/models/website.py:29 | installed with the module (depends + auto_install + their depends) | iap <-[auto_install True]- web,base_setup <-[depends]- website
+A oxc_unicorn(no-useless-spread) 17.0/addons/website/static/src/components/resource_editor/utils.js:78 | the copy is needed: a live DOM collection iterated by the loop | for (... of [...el.childNodes])
+A OLS03001 17.0/addons/website/tests/test_crawl.py:42 | runtime check of the module before it | 39: if hasattr(self.env['res.partner'], 'grade_id'):
+A OLS03014 17.0/addons/website/tests/test_crawl.py:49 | runtime check of the module before it | 39: if hasattr(self.env['res.partner'], 'grade_id'):
+A OLS03001 17.0/addons/website/tests/test_snippets.py:47 | runtime check of the module before it | 20: if 'twitter.com' in url or 'youtube.com' in url: | 46: if 'mail.group' in self.env and not self.env['mail.group'].search_count([]):
+A OLS03028 17.0/addons/website_crm_livechat/models/chatbot_script_step.py:12 | installed with the module (depends + auto_install + their depends) | crm_livechat <-[auto_install True]- crm,im_livechat <-[depends]- website_crm <-[depends]- website_crm_livechat
+A OLS03028 17.0/addons/website_crm_livechat/models/discuss_channel.py:14 | installed with the module (depends + auto_install + their depends) | crm_livechat <-[auto_install True]- crm,im_livechat <-[depends]- website_crm <-[depends]- website_crm_livechat
+A OLS03028 17.0/addons/website_crm_sms/models/website_visitor.py:12 | installed with the module (depends + auto_install + their depends) | crm <-[depends]- website_crm_sms
+A OLS03028 17.0/addons/website_crm_sms/models/website_visitor.py:13 | installed with the module (depends + auto_install + their depends) | crm <-[depends]- website_crm_sms
+A OLS03028 17.0/addons/website_crm_sms/models/website_visitor.py:19 | installed with the module (depends + auto_install + their depends) | crm <-[depends]- website_crm_sms
+A OLS03028 17.0/addons/website_crm_sms/models/website_visitor.py:20 | installed with the module (depends + auto_install + their depends) | crm <-[depends]- website_crm_sms
+A OLS06001 17.0/addons/website_event_booth_sale/static/tests/tours/helpers/WebsiteEventBoothSaleTourMethods.js:3 | installed with the module (depends + auto_install + their depends) | website_event_sale <-[auto_install True]- website_event,event_sale,website_sale <-[depends]- website_event_booth <-[depends]- website_event_booth_sale
+A OLS03003 17.0/addons/website_event_booth_sale/tests/test_event_booth_sale.py:7 | installed with the module (depends + auto_install + their depends) | website_event_sale <-[auto_install True]- website_event,event_sale,website_sale <-[depends]- website_event_booth <-[depends]- website_event_booth_sale
+A OLS03003 17.0/addons/website_event_booth_sale/tests/test_website_event_booth_sale_pricelist.py:5 | installed with the module (depends + auto_install + their depends) | website_event_sale <-[auto_install True]- website_event,event_sale,website_sale <-[depends]- website_event_booth <-[depends]- website_event_booth_sale
+A OLS06001 17.0/addons/website_event_booth_sale_exhibitor/static/tests/tours/website_event_booth_sale_exhibitor.js:4 | installed with the module (depends + auto_install + their depends) | website_event_booth_exhibitor <-[auto_install True]- website_event_exhibitor,website_event_booth <-[depends]- website_event_booth_sale_exhibitor
+A OLS03028 17.0/addons/website_event_sale/tests/test_frontend_buy_tickets.py:89 | runtime check of the module before it | 73: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 74: self.skipTest("Transfer provider is not installed")
+A OLS03028 17.0/addons/website_event_sale/tests/test_frontend_buy_tickets.py:102 | runtime check of the module before it | 73: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 74: self.skipTest("Transfer provider is not installed") | 94: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 95: self.skipTest("Transfer provider is not installed")
+A OLS03028 17.0/addons/website_event_sale/tests/test_frontend_buy_tickets.py:118 | runtime check of the module before it |  not installed") | 94: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 95: self.skipTest("Transfer provider is not installed") | 110: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 111: self.skipTest("Transfer provider is not installed")
+A OLS03028 17.0/addons/website_sale/controllers/main.py:1184 | runtime check of the module before it | ial_fields(): | 1164: if fname not in data and fname in required_fields: | 1165: required_fields.remove(fname) | 1168: for field_name in required_fields: | 1176: if data.get('email') and not tools.single_email_re.match(data.get('email')): | 1182: if data.get("vat") and hasattr(Partner, "check_vat"):
+A OLS03028 17.0/addons/website_sale/controllers/main.py:1187 | runtime check of the module before it | 1165: required_fields.remove(fname) | 1168: for field_name in required_fields: | 1176: if data.get('email') and not tools.single_email_re.match(data.get('email')): | 1182: if data.get("vat") and hasattr(Partner, "check_vat"): | 1185: partner_dummy = Partner.new(self._get_vat_validation_fields(data))
+A OLS03028 17.0/addons/website_sale/tests/test_delivery_ui.py:64 | runtime check of the module before it | 56: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 57: self.skipTest("Transfer provider is not installed")
+A OLS03028 17.0/addons/website_sale/tests/test_delivery_ui.py:94 | runtime check of the module before it | 56: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 57: self.skipTest("Transfer provider is not installed") | 86: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 87: self.skipTest("Transfer provider is not installed")
+A OLS03028 17.0/addons/website_sale/tests/test_sale_process.py:94 | runtime check of the module before it | 63: if 'optional_product_ids' in self.env['product.template']: | 86: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 87: self.skipTest("Transfer provider is not installed")
+A OLS03028 17.0/addons/website_sale/tests/test_sale_process.py:106 | runtime check of the module before it | roduct.template']: | 86: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 87: self.skipTest("Transfer provider is not installed") | 98: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 99: self.skipTest("Transfer provider is not installed")
+A OLS03028 17.0/addons/website_sale/tests/test_sale_process.py:118 | runtime check of the module before it |  not installed") | 98: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 99: self.skipTest("Transfer provider is not installed") | 110: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 111: self.skipTest("Transfer provider is not installed")
+A OLS03014 17.0/addons/website_sale/tests/test_website_sequence.py:16 | installed with the module (depends + auto_install + their depends) | account <-[depends]- account_payment <-[depends]- sale <-[depends]- website_sale
+A OLS03001 17.0/addons/website_sale/tests/test_website_sequence.py:19 | runtime check of the module before it | 15: if hasattr(self.env['product.product'], 'orderpoint_ids'): | 18: if 'loyalty.program' in self.env:
+A OLS03028 17.0/addons/website_sale_loyalty/tests/test_shop_sale_coupon.py:46 | runtime check of the module before it | 37: if self.env['ir.module.module']._get('payment_custom').state != 'installed': | 38: self.skipTest("Transfer provider is not installed")
+A OLS03003 17.0/addons/website_sale_stock/tests/test_website_sale_stock_stock_message.py:5 | installed with the module (depends + auto_install + their depends) | sale_product_configurator <-[auto_install True]- sale <-[depends]- website_sale <-[depends]- website_sale_stock
+A OLS03014 17.0/addons/website_sale_stock/tests/test_website_sale_stock_stock_message.py:16 | installed with the module (depends + auto_install + their depends) | sale_product_configurator <-[auto_install True]- sale <-[depends]- website_sale <-[depends]- website_sale_stock
+A OLS05001 17.0/addons/website_sale_stock/tests/test_website_sale_stock_stock_message.py:26 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS05001 17.0/addons/website_sale_stock/tests/test_website_sale_stock_stock_message.py:44 | xml id created by _update_xmlids | stock.stock_location_stock in 17.0/addons/stock/data/stock_data.xml
+A OLS03001 17.0/odoo/addons/base/models/assetsbundle.py:314 | installed with the module (depends + auto_install + their depends) | bus <-[auto_install True]- base,web
+A OLS03028 17.0/odoo/addons/base/models/ir_module.py:941 | installed with the module (depends + auto_install + their depends) | base_import_module <-[auto_install True]- web <-[auto_install True]- base
+A OLS03028 17.0/odoo/addons/base/models/res_company.py:372 | installed with the module (depends + auto_install + their depends) | base_setup <-[auto_install True]- base,web
+A OLS05073 17.0/odoo/addons/base/report/ir_model_templates.xml:4 | template of a module installed with the module (auto_install), found once built | web <-[auto_install True]- base; <template id="html_container"> in web
+A OLS05073 17.0/odoo/addons/base/report/ir_module_report_templates.xml:5 | template of a module installed with the module (auto_install), found once built | web <-[auto_install True]- base; <template id="html_container"> in web
+A OLS05073 17.0/odoo/addons/base/report/ir_module_report_templates.xml:7 | template of a module installed with the module (auto_install), found once built | web <-[auto_install True]- base; <template id="internal_layout"> in web
+A OLS03001 17.0/odoo/addons/base/tests/test_form_create.py:27 | runtime check of the module before it | 16: if hasattr(self.env['res.partner'], 'property_account_payable_id'): | 26: if hasattr(self.env['res.partner'], 'property_account_payable_id'):
+A OLS03001 17.0/odoo/addons/base/tests/test_form_create.py:33 | runtime check of the module before it | 16: if hasattr(self.env['res.partner'], 'property_account_payable_id'): | 26: if hasattr(self.env['res.partner'], 'property_account_payable_id'):
+A OLS03014 17.0/odoo/addons/base/wizard/base_partner_merge.py:339 | installed with the module (depends + auto_install + their depends) | base
+A OLS03014 17.0/odoo/addons/base/wizard/base_partner_merge.py:340 | installed with the module (depends + auto_install + their depends) | base
+A OLS06001 17.0/odoo/addons/test_assetsbundle/static/tests/lazy_test_component/lazy_test_component.js:3 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+A OLS06001 17.0/odoo/addons/test_assetsbundle/static/tests/lazyloading_test.js:3 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+A OLS06001 17.0/odoo/addons/test_assetsbundle/static/tests/lazyloading_test.js:4 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+A OLS06001 17.0/odoo/addons/test_assetsbundle/static/tests/lazyloading_test.js:5 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+A OLS06001 17.0/odoo/addons/test_assetsbundle/static/tests/lazyloading_test.js:6 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+A OLS06001 17.0/odoo/addons/test_assetsbundle/static/tests/test_css_error.js:3 | installed with the module (depends + auto_install + their depends) | web <-[auto_install True]- base
+B OLS03030 17.0/odoo/addons/test_new_api/tests/test_properties.py:2088 | NEW: invalid Properties path, in a test asserting that Odoo raises on it | self.env['test_new_api.message'].search([('attributes', '=', '"Test"')])
+A OLS01007 17.0/odoo/models.py:5886 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | return self.__class__(self.env, ids, ids)
+A OLS01007 17.0/odoo/models.py:5930 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | return self.__class__(env, self._ids, self._prefetch_ids)
+A OLS01007 17.0/odoo/models.py:6056 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | return self.__class__(self.env, self._ids, prefetch_ids)
+A OLS01007 17.0/odoo/models.py:6364 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | return self.__class__(self.env, ids, self._prefetch_ids)
+A OLS01007 17.0/odoo/models.py:6525 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | return self.__class__(self.env, ids, prefetch_ids)
+A OLS01007 17.0/odoo/models.py:6546 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | yield self.__class__(self.env, (id_,), ids)
+A OLS01007 17.0/odoo/models.py:6549 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | yield self.__class__(self.env, (id_,), self._prefetch_ids)
+A OLS01007 17.0/odoo/models.py:6556 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | yield self.__class__(self.env, (id_,), ids)
+A OLS01007 17.0/odoo/models.py:6560 | __class__(...) is the constructor (the property setter of typeshed hid the getter) | yield self.__class__(self.env, (id_,), prefetch_ids)
+A OLS02001 17.0/odoo/service/server.py:600 | import under a platform condition (os.name == 'nt') false on Linux | import win32api
+A OLS02001 17.0/odoo/tools/osutil.py:97 | import under a platform condition (os.name == 'nt') false on Linux | import win32service as ws
+A OLS02001 17.0/odoo/tools/osutil.py:98 | import under a platform condition (os.name == 'nt') false on Linux | import win32serviceutil as wsu

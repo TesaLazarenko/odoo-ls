@@ -1,0 +1,3 @@
+toByteArray of mocha.js (lines 8069-8128) with and without j, 2000 random inputs: the same bytes (and the decoded input) 2000 times
+the two toByteArray are the same code ($1 names aside)
+node v20.20.2

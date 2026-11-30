@@ -1,0 +1,4 @@
+19.0 installed: subject renamed: 127 changed, still explained 0
+19.0 runtime check: proving strings renamed: 113 changed (115 proofs removed), still explained 0
+19.0 runtime check: its if negated: 88 changed (90 proofs removed), still explained 0
+19.0 xml id renamed: 90 changed, still explained 0

@@ -1,0 +1,5 @@
+v_account (account): odoo 44, predicted 44, differences: 0
+v_dropship (stock_dropshipping,project): odoo 74, predicted 74, differences: 0
+v_poseventsale (pos_event_sale): odoo 72, predicted 72, differences: 0
+v_crm (crm): odoo 40, predicted 40, differences: 0
+v_pwdsignup (auth_password_policy_signup): odoo 26, predicted 26, differences: 0

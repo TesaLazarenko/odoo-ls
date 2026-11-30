@@ -1,0 +1,3 @@
+A only 18.0/odoo/api.py (487, 14, 487, 42, 'OLS01007', 1, '_model_create_single takes 3 positional arguments but 1 was given')
+A only 18.0/odoo/api.py (508, 14, 508, 41, 'OLS01007', 1, '_model_create_multi takes 3 positional arguments but 1 was given')
+17236 files, 3469 vs 3467 diagnostics, 2 differences

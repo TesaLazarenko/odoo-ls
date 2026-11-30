@@ -1,0 +1,11 @@
+{
+"os.name": "posix",
+"imports": {
+"win32api": false,
+"win32service": false,
+"win32serviceutil": false
+},
+"binds": {
+"Store.Relation": true
+}
+}

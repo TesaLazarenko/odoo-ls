@@ -1,0 +1,3 @@
+a derived constructor without super() returning nothing: ReferenceError
+Deferred (Odoo web/core/utils/concurrency.js) without super(): resolved 42
+node v20.20.2

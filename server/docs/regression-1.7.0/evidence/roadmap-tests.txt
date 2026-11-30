@@ -1,0 +1,40 @@
+OK | У XML `ref` може не мати префікса `module.`: так і в `ref="..."`, і в `eval="ref('...')"`  | test_ols05000s_xml_file
+OK | Залежності модуля (`ModuleSymbol::is_in_deps`) враховують усе, що Odoo встановлює разом із | test_auto_install_is_in_dependencies
+OK | OLS05078, OLS03001, OLS03028 і OLS03014 (поле в `create`/`write`) на необов'язковий модуль | test_auto_install_is_in_dependencies
+OK | `docker compose exec <service>`, `docker container exec`, глобальні опції (`--context`, | compose_service_and_global_options, parses_docker_exec
+OK | Odoo й addons у контейнері: `odoo_path` чи шлях `addons_paths`, якого немає на хості, бере | bind_mounts_are_read_in_place, odoo_and_addons_are_taken_from_the_container
+OK | Пакет, встановлений у запущений контейнер (`docker exec … pip install`): `docker diff` (бе | copies_are_checked_at_start_for_one_run, packages_installed_in_the_container_are_copied_again
+OK | Дорогою: діагностики JS і шаблонів давав кожен завантажений модуль, хоч би де він лежав (1 | test_shadowed_modules
+OK | **Find References** довантажує незавантажені модулі, файли яких містять назву цілі (тест | test_modules_scope_references
+OK | **Вивантаження модулів**: коли замикання зменшується (прибрана залежність — і у відкритому | test_modules_scope_dependencies
+OK | **Odoo в теці робочого простору.** Власні модулі поряд з Odoo в одній теці: модулі самого  | test_modules_scope_own_modules_next_to_odoo
+OK | **Шаблони** знаходяться через індекс назв шаблонів, а не за префіксом назви (тест `test_mo | test_modules_scope_template_references
+OK | **OLS03028** називає перший за назвою модуль, що додає член, в обох режимах; модулі, що | test_modules_scope_identity
+OK | **Модель, оголошена константою** (`_name = CONST`, також імпортованою з іншого модуля), | constant_names_are_resolved
+OK | **Кеш індексу** прибирається: файли, не використані 60 днів або понад 16 найновіших (тест  | old_cache_files_are_pruned
+OK | **Rename** (з `prepareRename`) — символ робочого простору (функція, клас, змінна, поле, ме | test_rename, test_rename_field_and_model
+OK | **Code actions** — швидкі виправлення: модуль поза залежностями (OLS03001, OLS03003, OLS03 | test_code_action_add_dependency, test_code_action_typo
+OK | **Signature help** — параметри функції, методу (без `self`) чи конструктора класу під курс | test_signature_help
+OK | **Go to implementation** — визначення методу чи поля в усіх класах моделі (перевизначення  | test_call_hierarchy, test_implementation_and_type_hierarchy
+OK | **Inlay hints** — тип змінної після імені, коли значення його не показує (`env['...']`, ре | test_inlay_hints
+OK | **Code lens** — над методом моделі «N other definitions in the model», якщо його визначают | test_code_lens
+OK | **Document highlight** (входження символу у файлі, без пошуку в інших), **folding ranges** | test_document_highlight, test_folding_ranges, test_manifest_document_links
+OK | **Semantic tokens range/delta** — токени діапазону (ті, що починаються в ньому, закодовані | test_semantic_tokens_range_and_delta
+OK | **Pull diagnostics** (`textDocument/diagnostic`) — для клієнта, що їх підтримує разом із | test_pull_diagnostics
+OK | **Форматування** (`formatting`, `rangeFormatting`) файлів Python — форматером проєкту: `ru | test_formatting
+OK | **Generic-типи.** Зроблено, опис у [server/docs/generics.md](server/docs/generics.md), | test_analysis_order_does_not_matter, test_bindings_through_callables, test_bounds_literals_and_unions, test_decorated_call_results, test_decorators, test_generic_bases_have_no_diagnostics, test_generic_types_resolve, test_generics, test_hover_shows_decorated_value, test_ols01007_decorators, test_optional_and_union, test_type_var_tuples
+OK | **Кілька можливих значень.** Коли за викликаним виразом стоїть кілька функцій, результат в | test_call_results_follow_the_fitting_candidates, test_xml_fields_diagnostics
+OK | **Аргумент `*args` у виклику** більше не зупиняє перевірку: `*` літерала (`*(a, b)`, `*[a] | test_ols01007
+OK | **Поля `Properties` у доменах.** Властивості задаються даними під час виконання, тож перев | test_ols03030_properties_domain
+OK | **Умови `sys.platform`, `os.name`, `sys.version_info`** обчислюються (`core/static_conditi | test_platform_and_version_branches
+OK | **Magic-поля моделі, оголошеної лише в XML** (`id`, `display_name`, `create_uid`, `create_ | test_xml_fields_diagnostics, test_xml_model_magic_fields
+OK | **Модулі з однаковою назвою** в різних шляхах addons: завантажується перший у порядку | test_shadowed_modules
+OK | **Структура файлу (document symbols)** показує змінні з `:=` (в умовах, у генераторах, у б | test_document_symbols_walrus_and_patterns
+OK | **Поле через клас.** `Model.field` — сам дескриптор (клас поля), як `Field.__get__(None, o | test_field_through_class_is_descriptor
+OK | **XML id, оголошений пізніше за файл, що його використовує.** Файл, що чекає на id, запису | test_base_reports_find_web_templates, test_late_xml_ids
+OK | **Модель CSV-файлу** — назва до першого `-`, як у `convert_csv_import` Odoo (`filename.spl | test_late_xml_ids
+OK | **OLS06000 на `static template = ""`** (абстрактний компонент, що його не рендерять самого | test_js_templates
+OK | **Хибні діагностики лінтера oxc** на коді Odoo, знайдені перевіркою кожної з 1378 діагност | test_copy_of_a_live_collection_is_not_useless, test_derived_constructor_returning_an_object_needs_no_super
+OK | 1. ✅ `env.ref()` повертає тип запису | bind_mounts_are_read_in_place, compose_service_and_global_options, copies_are_checked_at_start_for_one_run, odoo_and_addons_are_taken_from_the_container, packages_installed_in_the_container_are_copied_again, parses_docker_exec, test_auto_install_is_in_dependencies, test_env_ref_resolves_record_model, test_modules_scope_identity, test_ols05000_2_3_py_file, test_ols05000s_xml_file, test_shadowed_modules
+OK | 3. ✅ `modules_scope = "dependencies"`: те, що бачить лише `"all"` | constant_names_are_resolved, old_cache_files_are_pruned, test_modules_scope_dependencies, test_modules_scope_identity, test_modules_scope_own_modules_next_to_odoo, test_modules_scope_references, test_modules_scope_template_references
+# items: 39, every named test passed in all 6 runs: 39, not: 0
