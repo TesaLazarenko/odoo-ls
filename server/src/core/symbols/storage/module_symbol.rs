@@ -117,24 +117,62 @@ impl ModuleSymbol {
     /// Whether `dir_name` is installed whenever the module is: the module itself, one of its
     /// dependencies, or an `auto_install` module they trigger (`project_purchase_stock` always
     /// has `purchase_stock`, which `auto_install`s with `purchase` and `stock`).
+    /// Whether Odoo installs `dir_name` with the module: one of its dependencies, or of what
+    /// installing them installs (`installed_with`).
     pub fn is_in_deps(symbol_table: &SymbolTable, module_key: ModuleKey, dir_name: &OYarn) -> bool {
         let module = &symbol_table[module_key];
         module.dir_name == *dir_name || module.all_depends.contains(dir_name)
-            || Self::is_auto_installed_with(symbol_table, module, dir_name, &mut vec![])
+            || (!symbol_table.auto_install_modules.is_empty() && Self::installed_with(symbol_table, module).contains(dir_name))
     }
 
-    fn is_auto_installed_with(symbol_table: &SymbolTable, module: &ModuleSymbol, dir_name: &OYarn, visiting: &mut Vec<OYarn>) -> bool {
-        let Some(triggers) = symbol_table.auto_install_modules.get(dir_name) else {
-            return false;
-        };
-        if visiting.contains(dir_name) {
-            return false;
+    /// What Odoo installs with the module (`button_install`): its dependencies, recursively, then
+    /// the `auto_install` modules whose trigger is installed, with their own dependencies
+    /// (`account` installs `account_payment`, `auto_install: ['account']`, and so `payment`, which
+    /// it depends on), until nothing is added. From the manifests of the loaded modules; cached
+    /// until one of them changes.
+    fn installed_with(symbol_table: &SymbolTable, module: &ModuleSymbol) -> std::sync::Arc<HashSet<OYarn>> {
+        let generation = symbol_table.manifests_generation;
+        if let Some((computed_at, set)) = symbol_table.installed_with_cache.borrow().get(&module.dir_name)
+            && *computed_at == generation
+        {
+            return set.clone();
         }
-        visiting.push(dir_name.clone());
-        let installed = triggers.iter().all(|trigger| module.dir_name == *trigger
-            || module.all_depends.contains(trigger)
-            || Self::is_auto_installed_with(symbol_table, module, trigger, visiting));
-        visiting.pop();
+        let roots: Vec<OYarn> = std::iter::once(module.dir_name.clone()).chain(module.all_depends.iter().cloned()).collect();
+        let installed = std::sync::Arc::new(Self::installed_with_all(symbol_table, &roots));
+        symbol_table.installed_with_cache.borrow_mut().insert(module.dir_name.clone(), (generation, installed.clone()));
+        installed
+    }
+
+    /// What Odoo installs with the modules `roots` together (see `installed_with`), from the
+    /// manifests of the loaded modules.
+    pub fn installed_with_all(symbol_table: &SymbolTable, roots: &[OYarn]) -> HashSet<OYarn> {
+        let mut installed: HashSet<OYarn> = HashSet::default();
+        let add = |installed: &mut HashSet<OYarn>, name: &OYarn| {
+            let mut stack = vec![name.clone()];
+            while let Some(name) = stack.pop() {
+                if installed.insert(name.clone())
+                    && let Some(depends) = symbol_table.module_depends.get(&name)
+                {
+                    stack.extend(depends.iter().cloned());
+                }
+            }
+        };
+        add(&mut installed, &OYarn::from("base"));
+        for root in roots {
+            add(&mut installed, root);
+        }
+        loop {
+            let triggered: Vec<OYarn> = symbol_table.auto_install_modules.iter()
+                .filter(|(name, triggers)| !installed.contains(*name) && triggers.iter().all(|t| installed.contains(t)))
+                .map(|(name, _)| name.clone())
+                .collect();
+            if triggered.is_empty() {
+                break;
+            }
+            for name in triggered.iter() {
+                add(&mut installed, name);
+            }
+        }
         installed
     }
 

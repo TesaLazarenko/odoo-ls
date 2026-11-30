@@ -1,5 +1,6 @@
 //! An `auto_install` module triggered by the dependencies of a module is installed whenever that
-//! module is: its models, members and XML ids are not reported as out of the dependencies.
+//! module is, and so are its own dependencies: their models, members and XML ids are not reported
+//! as out of the dependencies.
 
 use std::fs;
 use std::path::Path;
@@ -41,6 +42,25 @@ fn test_auto_install_is_in_dependencies() {
         module(&ws, "ws_both", "{'name': 'ws_both', 'depends': ['lib_a', 'lib_b']}\n", USER_CODE);
         // only one: lib_ab is not
         module(&ws, "ws_one", "{'name': 'ws_one', 'depends': ['lib_a']}\n", USER_CODE);
+        // as `account` installs `account_payment` (`auto_install: ['account']`), and so `payment`
+        module(&lib, "lib_pay", "{'name': 'lib_pay', 'depends': ['base']}\n", &model("lib.pay"));
+        module(&lib, "lib_a_pay", "{'name': 'lib_a_pay', 'depends': ['lib_a', 'lib_pay'], 'auto_install': ['lib_a']}\n", "");
+        let pay_code = "from odoo import models\n\n\nclass P(models.Model):\n    _name = 'ws.p'\n    _description = 'p'\n\n    def f(self):\n        return self.env['lib.pay']\n";
+        module(&ws, "ws_pay", "{'name': 'ws_pay', 'depends': ['lib_a']}\n", pay_code);
+        module(&ws, "ws_no_pay", "{'name': 'ws_no_pay', 'depends': ['lib_b']}\n", pay_code);
+        // outside the tests, only a check of the optional module (or of a module that installs it,
+        // or of what is used) guards: not a check of another module, nor a `try`
+        // a field of an optional module in the tests: reported, but behind a check of the module
+        module(&lib, "lib_x", "{'name': 'lib_x', 'depends': ['lib_a']}\n", "from odoo import fields, models\n\n\nclass X(models.Model):\n    _inherit = 'lib.a'\n\n    x_b = fields.Char()\n\n    @classmethod\n    def _names(cls):\n        return ['lib_x']\n");
+        // an override chaining with super() to a method only an optional module defines (`html_editor`
+        // and `http_routing`): without the dependency, the load order decides whether the override
+        // runs at all, so it is reported; with it, not
+        module(&ws, "ws_c", "{'name': 'ws_c', 'depends': ['lib_a']}\n", "from odoo import models\n\n\nclass C(models.Model):\n    _inherit = 'lib.a'\n\n    @classmethod\n    def _names(cls):\n        return ['mine', *super()._names()]\n");
+        module(&ws, "ws_cx", "{'name': 'ws_cx', 'depends': ['lib_a', 'lib_x']}\n", "from odoo import models\n\n\nclass C(models.Model):\n    _inherit = 'lib.a'\n\n    @classmethod\n    def _names(cls):\n        return ['mine', *super()._names()]\n");
+        module(&ws, "ws_t", "{'name': 'ws_t', 'depends': ['lib_a']}\n", "");
+        write(&ws, "ws_t/tests/__init__.py", "from . import test_x\n");
+        write(&ws, "ws_t/tests/test_x.py", "from unittest import skipIf, skipUnless\n\nfrom odoo.tests import common\n\nMODULES = ['lib_x']\n\n\nclass T(common.TransactionCase):\n\n    def test_unguarded(self):\n        self.env['lib.a'].create({'x_b': 'b'})\n\n    def test_guarded(self):\n        self.ensure_installed('lib_x')\n        self.env['lib.a'].create({'x_b': 'b'})\n\n    @skipUnless('lib_x' in MODULES, 'lib_x')\n    def test_skip_unless(self):\n        self.env['lib.a'].create({'x_b': 'b'})\n\n    @skipIf('lib_x' in MODULES, 'runs without lib_x')\n    def test_skip_if(self):\n        self.env['lib.a'].create({'x_b': 'b'})\n\n    @skipIf('lib_x' not in MODULES, 'lib_x')\n    def test_skip_if_not(self):\n        self.env['lib.a'].create({'x_b': 'b'})\n\n    def test_try_catching(self):\n        try:\n            self.env['lib.a'].create({'x_b': 'b'})\n        except ValueError:\n            pass\n\n    def test_try_not_catching(self):\n        try:\n            self.env['lib.a'].create({'x_b': 'b'})\n        except KeyError:\n            pass\n\n    def test_try_skip(self):\n        try:\n            self.env['lib.a']._fields['x_b']\n        except KeyError:\n            self.skipTest('lib_x')\n        self.env['lib.a'].create({'x_b': 'b'})\n\n    def test_try_skip_not_catching(self):\n        try:\n            self.env['lib.a']._fields['x_b']\n        except ValueError:\n            self.skipTest('lib_x')\n        self.env['lib.a'].create({'x_b': 'b'})\n");
+        module(&ws, "ws_guarded", "{'name': 'ws_guarded', 'depends': ['lib_b']}\n", "from odoo import models\n\n\nclass G(models.Model):\n    _name = 'ws.g'\n    _description = 'g'\n\n    def f(self):\n        pay = self.env['ir.module.module']._get('lib_a_pay')\n        if pay.state == 'installed':\n            self.env['lib.pay']\n        if 'lib.pay' in self.env:\n            self.env['lib.pay']\n        if self.env['ir.module.module']._get('lib_b').state == 'installed':\n            self.env['lib.pay']\n        try:\n            self.env['lib.pay']\n        except KeyError:\n            pass\n\n    def g(self):\n        if 'lib.pay' not in self.env:\n            return\n        return self.env['lib.pay']\n\n    def h(self):\n        if 'lib.pay' in self.env:\n            return\n        return self.env['lib.pay']\n\n    def i(self):\n        if 'lib.pay' not in self.env:\n            self.env['lib.pay']\n        else:\n            self.env['lib.pay']\n\n    def j(self):\n        if self.env['ir.module.module'].search([('name', '=', 'lib_a_pay')]):\n            self.env['lib.pay']\n        if self.env['ir.module.module']._get('lib_a_pay').state == 'uninstalled':\n            self.env['lib.pay']\n        if not self.env['ir.module.module'].search_count([('name', '=', 'lib_a_pay'), ('state', '=', 'installed')]):\n            return\n        return self.env['lib.pay']\n\n    def k(self):\n        pay = self.env['ir.module.module']._get('lib_a_pay')\n        if pay.state != 'installed':\n            pay.button_immediate_install()\n        return self.env['lib.pay']\n");
 
         let (mut odoo, mut config) = crate::common::setup_server(true);
         config.set_string_list(ConfigKey::AddonsPaths, [lib.sanitize(), ws.sanitize()]);
@@ -54,7 +74,13 @@ fn test_auto_install_is_in_dependencies() {
         let mut session = crate::common::create_init_session(&mut odoo, config);
         let both = ws.join("ws_both").join("models.py").sanitize();
         let one = ws.join("ws_one").join("models.py").sanitize();
-        let published = crate::common::get_diagnostics_for_paths(&mut session, &[both.clone(), one.clone()]);
+        let pay = ws.join("ws_pay").join("models.py").sanitize();
+        let no_pay = ws.join("ws_no_pay").join("models.py").sanitize();
+        let guarded = ws.join("ws_guarded").join("models.py").sanitize();
+        let test_x = ws.join("ws_t").join("tests").join("test_x.py").sanitize();
+        let ws_c = ws.join("ws_c").join("models.py").sanitize();
+        let ws_cx = ws.join("ws_cx").join("models.py").sanitize();
+        let published = crate::common::get_diagnostics_for_paths(&mut session, &[both.clone(), one.clone(), pay.clone(), no_pay.clone(), guarded.clone(), test_x.clone(), ws_c.clone(), ws_cx.clone()]);
         let codes = |path: &String| -> Vec<(u32, String)> {
             let mut codes: Vec<(u32, String)> = published.get(path).into_iter().flatten().filter_map(|d| match &d.code {
                 Some(NumberOrString::String(code)) => Some((d.range.start.line, code.clone())),
@@ -65,5 +91,11 @@ fn test_auto_install_is_in_dependencies() {
         };
         assert_eq!(codes(&both), [], "lib_ab is installed with lib_a and lib_b ({scope})");
         assert_eq!(codes(&one), [(7, S!("OLS03001")), (8, S!("OLS05078")), (9, S!("OLS03028"))], "lib_ab is not installed with lib_a only ({scope})");
+        assert_eq!(codes(&pay), [], "lib_pay is installed with lib_a, as a dependency of lib_a_pay ({scope})");
+        assert_eq!(codes(&no_pay), [(8, S!("OLS03001"))], "but not with lib_b ({scope})");
+        assert_eq!(codes(&guarded), [(14, S!("OLS03001")), (16, S!("OLS03001")), (28, S!("OLS03001")), (32, S!("OLS03001")), (38, S!("OLS03001")), (40, S!("OLS03001"))], "behind a check of lib_b, a try outside the tests, a check that is false, a module listed but not installed ({scope})");
+        assert_eq!(codes(&test_x), [(10, S!("OLS03014")), (22, S!("OLS03014")), (36, S!("OLS03014")), (52, S!("OLS03014"))], "a field of lib_x: not guarded, skipped when lib_x is there, an except not catching the ValueError of Odoo ({scope})");
+        assert_eq!(codes(&ws_c), [(8, S!("OLS03028"))], "super() to a method of lib_x, not a dependency ({scope})");
+        assert_eq!(codes(&ws_cx), [], "with the dependency ({scope})");
     }
 }

@@ -36,10 +36,20 @@ class TestEnvRef(common.TransactionCase):
         self.env.ref('module_1.xml_test_model')
 
     def test_other_checks(self):
+        # no module declares x_field: the check does not prove module_1 installed
         if hasattr(self.env['res.partner'], 'x_field'):
-            self.env.ref('module_1.xml_test_model')
+            self.env.ref('module_1.xml_test_model') # OLS05078
         if self.env.user.has_group('module_1.some_group'):
             self.env.ref('module_1.xml_test_model')
+        # module_2 depends on module_1: installed, it installed module_1
+        if self.env['ir.module.module']._get('module_2').state == 'installed':
+            self.env.ref('module_1.xml_test_model')
+        # a module that does not install module_1
+        if self.env['ir.module.module']._get('base').state == 'installed':
+            self.env.ref('module_1.xml_test_model') # OLS05078
+        # a module the server does not know: nothing is proven
+        if self.env['ir.module.module']._get('enterprise_only').state == 'installed':
+            self.env.ref('module_1.xml_test_model') # OLS05078
 
     def test_model(self):
         self.env['module_1.env_ref_probe'] # OLS03001

@@ -1064,7 +1064,7 @@ impl PythonArchEvalHooks {
                         // in the tests of the module, behind a check that a module declaring it is installed
                         let guarded = match (scope.and_then(|scope| session.st().get_file(scope)), from_module) {
                             (Some(file), Some(from_module)) => valid_modules.iter()
-                                .any(|module| crate::core::test_guards::is_guarded_in_tests(session, file, from_module, range.start(), module)),
+                                .any(|module| crate::core::test_guards::is_guarded(session, file, from_module, range.start(), module, s, crate::core::test_guards::Failure::KeyError)),
                             _ => false,
                         };
                         if !guarded {
@@ -1546,7 +1546,7 @@ impl PythonArchEvalHooks {
         // check of the optional module (`skipTest`, `ensure_installed`, `try`...)
         if report && well_formed && !is_unknown && !in_deps && let Some(from_module) = from_module {
             let guarded = scope.and_then(|scope| session.st().get_file(scope))
-                .is_some_and(|file| crate::core::test_guards::is_guarded_in_tests(session, file, from_module, xml_id_expr.range().start(), module_name));
+                .is_some_and(|file| crate::core::test_guards::is_guarded(session, file, from_module, xml_id_expr.range().start(), module_name, &format!("{module_name}.{xml_id}"), crate::core::test_guards::Failure::ValueError));
             if !guarded {
                 let from_name = session.st()[from_module].dir_name.clone();
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS05078, &[module_name, &from_name], xml_id_expr.range()));

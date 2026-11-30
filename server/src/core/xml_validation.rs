@@ -373,8 +373,10 @@ impl XmlValidator {
             }
             let xml_ids = SyncOdoo::get_xml_ids(session, file, t_call_str, t_call_range, diagnostics);
             if xml_ids.is_empty(&session.sync_odoo.symbol_table) {
+                // qualified, as the XML id is announced once built (`xml_arch_builder`)
+                let qualified = if t_call_str.contains('.') { t_call_name.clone() } else { Sy!(format!("{}.{}", session.st()[self.module].dir_name, t_call_str)) };
                 session.st_mut()[self.xml_symbol].not_found_data_ids.insert(
-                    MissingDataSource::XML_ID(t_call_name.clone()),
+                    MissingDataSource::XML_ID(qualified),
                     BuildSteps::VALIDATION,
                 );
                 let main_entry = session.sync_odoo.get_main_entry();

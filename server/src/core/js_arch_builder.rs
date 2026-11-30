@@ -1,6 +1,6 @@
 use crate::utils::HashMap;
 
-use oxc::ast::ast::{ArrowFunctionExpression, BindingPattern, Class, ClassElement, Expression, Function, FunctionType, MethodDefinition, MethodDefinitionKind, Program, PropertyKey, VariableDeclarator};
+use oxc::ast::ast::{ArrowFunctionExpression, BindingPattern, Class, ClassElement, Expression, Function, FunctionType, MethodDefinition, MethodDefinitionKind, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, VariableDeclarator};
 use crate::Sy;
 use crate::constants::OYarn;
 use lsp_types::SymbolKind;
@@ -120,6 +120,9 @@ struct JSArchBuilderVisitor<'e> {
     fn_depth: usize,
     /// local name -> imported(name + source)
     import_bindings: &'e HashMap<String, ImportSource>,
+    /// The templates the file registers at run time: the keys of a `templates: {...}` object
+    /// (the option of Odoo's test helpers that mount a component, `mountWithCleanup(C, { templates })`).
+    pub inline_templates: Vec<String>,
 }
 
 impl<'e> JSArchBuilderVisitor<'e> {
@@ -132,6 +135,7 @@ impl<'e> JSArchBuilderVisitor<'e> {
             container_stack: vec![],
             fn_depth: 0,
             import_bindings,
+            inline_templates: vec![],
         }
     }
 
@@ -157,6 +161,21 @@ impl<'e> JSArchBuilderVisitor<'e> {
 }
 
 impl<'a, 'e> Visit<'a> for JSArchBuilderVisitor<'e> {
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        if get_key_name(&it.key).as_deref() == Some("templates")
+            && let Expression::ObjectExpression(object) = &it.value
+        {
+            for property in object.properties.iter() {
+                if let ObjectPropertyKind::ObjectProperty(property) = property
+                    && let Some(name) = get_key_name(&property.key)
+                {
+                    self.inline_templates.push(name);
+                }
+            }
+        }
+        walk::walk_object_property(self, it);
+    }
+
     fn visit_class(&mut self, it: &Class<'a>) {
         // Anonymous classes carry no usable identity (nothing can reference them by name).
         if let Some(id) = it.id.as_ref() {
@@ -268,10 +287,10 @@ pub fn visit_file(
     file_path: &str,
     exports: &HashMap<String, JsExportKind>,
     import_bindings: &HashMap<String, ImportSource>,
-) -> (Vec<ComponentDescriptor>, Vec<JsDeclaration>) {
+) -> (Vec<ComponentDescriptor>, Vec<JsDeclaration>, Vec<String>) {
     let mut visitor = JSArchBuilderVisitor::new(file_path.to_string(), exports, import_bindings);
     visitor.visit_program(program);
-    (visitor.descriptors, visitor.decls)
+    (visitor.descriptors, visitor.decls, visitor.inline_templates)
 }
 
 #[cfg(test)]
@@ -287,7 +306,8 @@ mod tests {
         let ret = Parser::new(&allocator, src, source_type).parse();
         let program = allocator.alloc(ret.program);
         let map: HashMap<String, JsExportKind> = exports.iter().map(|(n, k)| (n.to_string(), *k)).collect();
-        visit_file(program, "/mod/foo.js", &map, &HashMap::default())
+        let (descriptors, decls, _) = visit_file(program, "/mod/foo.js", &map, &HashMap::default());
+        (descriptors, decls)
     }
 
     fn descriptors_of(src: &str, exports: &[(&str, JsExportKind)]) -> Vec<ComponentDescriptor> {

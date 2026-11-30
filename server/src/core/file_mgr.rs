@@ -126,6 +126,8 @@ pub struct ParsedJs {
     pub component_descriptors: Vec<ComponentDescriptor>,
     /// Named declarations, for workspace symbols.
     pub decls: Vec<JsDeclaration>,
+    /// The templates the file registers at run time (`templates: {...}`).
+    pub inline_templates: Vec<String>,
     pub imports: Vec<JsImport>,
     pub reexports: Vec<String>,
     pub syntax_diagnostics: Vec<OxcDiagnostic>,
@@ -194,7 +196,7 @@ pub fn parse_js_inner(contents: &str, path: &str) -> ParsedJs {
 
     // Collect template references, component descriptors and declarations before
     // semantic analysis
-    let (component_descriptors, decls) = js_arch_builder::visit_file(program, path, &exports, &import_bindings);
+    let (component_descriptors, decls, inline_templates) = js_arch_builder::visit_file(program, path, &exports, &import_bindings);
     // Vendored libraries are kept out of workspace symbols for the same reason they
     // are kept out of OXC diagnostics: they are not the user's code, and many are minified.
     let decls = if is_lib { vec![] } else { decls };
@@ -205,7 +207,7 @@ pub fn parse_js_inner(contents: &str, path: &str) -> ParsedJs {
     // Semantic analysis and the linter exist only to produce diagnostics, and
     // a vendored lib's are dropped, so stop here for them.
     if is_lib || !syntax_diagnostics.is_empty() {
-        return ParsedJs { component_descriptors, decls, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![] };
+        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![] };
     }
 
     // Look for more synxtax errors
@@ -213,7 +215,7 @@ pub fn parse_js_inner(contents: &str, path: &str) -> ParsedJs {
     syntax_diagnostics.extend(semantic_ret.diagnostics);
 
     if !syntax_diagnostics.is_empty() {
-        return ParsedJs { component_descriptors, decls, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![] };
+        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![] };
     }
     // Look for semantic errors
     let semantic = semantic_ret.semantic;
@@ -233,9 +235,11 @@ pub fn parse_js_inner(contents: &str, path: &str) -> ParsedJs {
     );
     let linter = oxc_linter::Linter::new(LintOptions::default(), config_store, None);
     let messages = linter.run(os_path, vec![context_sub_host], &allocator);
-    let lint_diagnostics = messages.into_iter().map(|m| m.error).collect();
+    let lint_diagnostics = messages.into_iter().map(|m| m.error)
+        .filter(|diagnostic| !js_utils::copies_live_collection(diagnostic, contents) && !js_utils::constructor_returns_object(diagnostic, contents))
+        .collect();
 
-    ParsedJs { component_descriptors, decls, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics }
+    ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics }
 }
 
 /// One module specifier as written by a JS file, and where it is written. A specifier
@@ -252,6 +256,8 @@ pub struct JsImport {
 pub struct JsAst {
     /// Named declarations of this JS file, for workspace symbols.
     pub js_decls: Vec<JsDeclaration>,
+    /// The templates the file registers at run time (`templates: {...}` of a test helper).
+    pub inline_templates: Vec<String>,
     /// Every module specifier this JS file imports from, verbatim as written (incl.
     /// bare `import "x"` and `export … from`), in source order.
     pub js_imports: Vec<JsImport>,
@@ -652,6 +658,7 @@ impl FileInfo {
         session.sync_odoo.component_mgr.index_file(&session.file_mgr()[key].uri.clone(), parsed.component_descriptors);
         session.file_mgr_mut()[key].file_info_ast.ast = Ast::JsAst(JsAst {
             js_decls: parsed.decls,
+            inline_templates: parsed.inline_templates,
             js_imports: parsed.imports,
             js_reexports: parsed.reexports,
             has_exports: parsed.has_exports,

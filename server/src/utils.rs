@@ -25,6 +25,12 @@ macro_rules! Sy {
     };
 }
 
+/// The model a CSV data file loads, from its name without the extension: up to the first `-`, as
+/// Odoo's `convert_csv_import` reads it (`filename.split('-')[0]`: `model-translated.csv`).
+pub fn csv_model_name(file_stem: &str) -> &str {
+    file_stem.split('-').next().unwrap_or(file_stem)
+}
+
 pub fn get_python_command() -> Option<String> {
     for cmd in &["python3", "python"] {
         if let Ok(output) = Command::new(cmd).arg("--version").output()

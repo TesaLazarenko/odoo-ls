@@ -44,7 +44,7 @@ impl CsvValidator {
             return;
         };
         let model_name_pb = Path::new(&path);
-        let model_name = model_name_pb.file_stem().unwrap().to_str().unwrap();
+        let model_name = crate::utils::csv_model_name(model_name_pb.file_stem().unwrap().to_str().unwrap());
         let csv_module = session.st().find_module(csv_symbol);
         let mut rdr = csv::ReaderBuilder::new().from_reader(data.as_bytes());
         let Some(model_key) = session.model_mgr().get_model_key(model_name) else {

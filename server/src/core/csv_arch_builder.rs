@@ -33,7 +33,9 @@ impl CsvArchBuilder {
         }
         session.st_mut()[csv_symbol].set_build_status(BuildSteps::ARCH, BuildStatus::IN_PROGRESS);
         let model_name_pb = PathBuf::from(&session.st()[csv_symbol].path);
-        let model_name = Sy!(model_name_pb.file_stem().unwrap().to_str().unwrap().to_string());
+        // the model of a CSV file is its name up to the first `-` (`model-translated.csv`), as Odoo's
+        // `convert_csv_import` reads it
+        let model_name = Sy!(crate::utils::csv_model_name(model_name_pb.file_stem().unwrap().to_str().unwrap()).to_string());
         let csv_module = session.st().find_module(csv_symbol);
         let Some(csv_module) = csv_module else {
             return diagnostics;

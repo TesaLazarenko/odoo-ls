@@ -61,9 +61,19 @@ pub struct SymbolTable {
     /// The `auto_install` modules, by directory name: what installs them (`depends` for
     /// `auto_install: True`, the modules listed otherwise). See `ModuleSymbol::is_in_deps`.
     pub(crate) auto_install_modules: crate::utils::HashMap<OYarn, Vec<OYarn>>,
+    /// The `depends` of the manifest of each loaded module, by directory name.
+    pub(crate) module_depends: crate::utils::HashMap<OYarn, Vec<OYarn>>,
+    /// Changes at each change of `auto_install_modules` or `module_depends`.
+    pub(crate) manifests_generation: u64,
+    /// `ModuleSymbol::installed_with` of each module, with the generation it was computed at.
+    pub(crate) installed_with_cache: std::cell::RefCell<crate::utils::HashMap<OYarn, InstalledWith>>,
     /// XML ids that data files create through `ir.model.data._update_xmlids` (`module.id`).
     pub(crate) dynamic_xml_ids: crate::utils::HashSet<OYarn>,
 }
+
+/// What installing a module installs (`ModuleSymbol::installed_with`), with the
+/// `manifests_generation` it was computed at.
+pub(crate) type InstalledWith = (u64, std::sync::Arc<crate::utils::HashSet<OYarn>>);
 
 impl Default for SymbolTable {
     fn default() -> Self {
@@ -96,6 +106,9 @@ impl SymbolTable {
             ext_symbols: ExtSymbolStore::new(),
             xml_declared_models: SparseSecondaryMap::new(),
             auto_install_modules: crate::utils::HashMap::default(),
+            module_depends: crate::utils::HashMap::default(),
+            manifests_generation: 0,
+            installed_with_cache: Default::default(),
             dynamic_xml_ids: crate::utils::HashSet::default(),
         }
     }

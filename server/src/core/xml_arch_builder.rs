@@ -88,7 +88,12 @@ impl XmlArchBuilder {
             if let XmlDataKey::XmlRecord(record) = xml_data {
                 data_hooks::on_record_creation(session, self.xml_symbol.into(), record);
             }
-            { let main_entry = session.sync_odoo.get_main_entry(); EntryPoint::search_rebuild_for_data_id(session, main_entry, MissingDataSource::XML_ID(Sy!(id.clone()))); }
+            // the files waiting for it recorded it qualified (`module.id`, as `t-call` and CSV give it)
+            {
+                let qualified = Sy!(format!("{}.{}", session.st()[xml_module].dir_name, id));
+                let main_entry = session.sync_odoo.get_main_entry();
+                EntryPoint::search_rebuild_for_data_id(session, main_entry, MissingDataSource::XML_ID(qualified));
+            }
             ModuleSymbol::insert_xml_id(session.st_mut(), xml_module, Sy!(id), XmlId::from(xml_data));
         }
         if let Some(t_name) = t_name {

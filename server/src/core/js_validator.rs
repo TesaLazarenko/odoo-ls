@@ -48,10 +48,16 @@ impl JsValidator {
         };
         let template_refs: Vec<_> = session.sync_odoo.component_mgr.template_refs_by_file(&session.file_mgr()[file_info].uri).cloned().collect();
         let js_imports = js_ast.js_imports.clone();
+        let inline_templates = js_ast.inline_templates.clone();
         self.validate_import_scope(session, &js_imports, &mut diagnostics);
 
         if session.sync_odoo.entry_point_mgr[session.sync_odoo.symbol_table.get_entry(self.js_symbol)].is_main() {
             for template_ref in template_refs.iter() {
+                // `static template = ""`: an abstract component, never rendered itself (its subclasses
+                // set the template, as FormGroup in Odoo); a template the file registers at run time
+                if template_ref.t_name.is_empty() || inline_templates.contains(&template_ref.t_name) {
+                    continue;
+                }
                 if !XmlAstUtils::ensure_js_template_validity(session, &template_ref.t_name) {
                     session.st_mut()[self.js_symbol].not_found_data_ids.insert(MissingDataSource::TEMPLATE(Sy!(template_ref.t_name.clone())), BuildSteps::VALIDATION);
                         let main_entry = session.sync_odoo.get_main_entry();

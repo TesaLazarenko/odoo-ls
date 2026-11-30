@@ -15,8 +15,20 @@ fn visit(source: &str) -> Vec<ComponentDescriptor> {
     assert!(ret.diagnostics.is_empty(), "unexpected parse errors: {:?}", ret.diagnostics);
     let program = allocator.alloc(ret.program);
     // No exported-symbol map needed here: these tests only assert template/class detection.
-    let (descriptors, _decls) = visit_file(program, path, &HashMap::default(), &HashMap::default());
+    let (descriptors, _decls, _inline_templates) = visit_file(program, path, &HashMap::default(), &HashMap::default());
     descriptors
+}
+
+/// The templates a file registers at run time: the keys of a `templates: {...}` object, quoted, computed or plain.
+#[test]
+fn test_inline_templates_are_collected() {
+    let source = "mountWithCleanup(Parent, {\n    templates: {\n        [\"recursive.Template\"]: `<div/>`,\n        \"other.Template\": `<span/>`,\n        plain: `<p/>`,\n    },\n    props: { templates: 1 },\n});\n";
+    let path = "owl_component.js";
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, source, SourceType::from_path(path).unwrap_or_default()).parse();
+    let program = allocator.alloc(ret.program);
+    let (_, _, inline_templates) = visit_file(program, path, &HashMap::default(), &HashMap::default());
+    assert_eq!(inline_templates, ["recursive.Template", "other.Template", "plain"]);
 }
 
 
@@ -139,4 +151,31 @@ fn test_nested_anonymous_class_template_does_not_leak_outward() {
     assert_eq!(components.len(), 1);
     assert_eq!(components[0].class_name, "Counter");
     assert_eq!(components[0].template.as_ref().unwrap().t_name, "module_owl.Counter");
+}
+
+/// `unicorn/no-useless-spread` is not given on the copy of a live DOM collection iterated while the loop moves its items,
+/// nor on the copy of an array the loop changes (the copy is needed: without it the loop skips items); it still is on
+/// the copy of an array the loop does not change.
+#[test]
+fn test_copy_of_a_live_collection_is_not_useless() {
+    let source = "/** @odoo-module **/\nexport function move(from, to, list) {\n    for (const node of [...from.childNodes]) {\n        to.append(node);\n    }\n    for (const cls of [...from.classList]) {\n        from.classList.remove(cls);\n    }\n    for (const item of [...list]) {\n        to.append(item);\n    }\n    for (const item of [...list]) {\n        list.splice(0, 1);\n    }\n    for (const element of [...elements]) {\n        to.append(element);\n    }\n}\nconst elements = [];\n";
+    let parsed = parse_js(source, "/mod/static/src/move.js");
+    let lines: Vec<usize> = parsed.lint_diagnostics.iter()
+        .filter(|d| d.code.number.as_deref() == Some("no-useless-spread"))
+        .filter_map(|d| d.labels.first().map(|l| source[..l.offset() as usize].matches('\n').count()))
+        .collect();
+    assert_eq!(lines, [8, 14], "only the copies of arrays the loop does not change (lines 9, 15; `elements` is a variable, not the live `form.elements`): not those of childNodes and classList, nor that of the array the loop splices");
+}
+
+/// `constructor-super` is not given on a derived constructor returning an object (legal without `super()`), and still
+/// is on one that returns nothing.
+#[test]
+fn test_derived_constructor_returning_an_object_needs_no_super() {
+    let source = "/** @odoo-module **/\nexport class Deferred extends Promise {\n    constructor() {\n        let resolve;\n        const prom = new Promise((res) => {\n            resolve = res;\n        });\n        return Object.assign(prom, { resolve });\n    }\n}\nexport class Broken extends Promise {\n    constructor() {\n        this.x = 1;\n    }\n}\n";
+    let parsed = parse_js(source, "/mod/static/src/deferred.js");
+    let lines: Vec<usize> = parsed.lint_diagnostics.iter()
+        .filter(|d| d.code.number.as_deref() == Some("constructor-super"))
+        .filter_map(|d| d.labels.first().map(|l| source[..l.offset() as usize].matches('\n').count()))
+        .collect();
+    assert_eq!(lines, [11], "only the constructor of Broken (line 12)");
 }

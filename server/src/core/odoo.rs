@@ -1656,8 +1656,13 @@ impl SyncOdoo {
                 ModuleSymbol::on_js_file_unload(session, file_key);
             },
             SymbolKey::Module(module_key) => {
-                let module = &session.sync_odoo.symbol_table[module_key];
-                session.sync_odoo.modules.remove(&module.dir_name);
+                let dir_name = session.sync_odoo.symbol_table[module_key].dir_name.clone();
+                session.sync_odoo.modules.remove(&dir_name);
+                // what it installs with other modules goes with it
+                let st = session.st_mut();
+                st.auto_install_modules.remove(&dir_name);
+                st.module_depends.remove(&dir_name);
+                st.manifests_generation += 1;
             },
             SymbolKey::Class(class_key) => {
                 if let Some(model_data) = &session.st()[class_key]._model {

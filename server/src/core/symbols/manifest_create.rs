@@ -104,10 +104,14 @@ impl ModuleSymbol {
             Some(None) => Some(session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect()),
             None => None,
         };
+        let depends: Vec<OYarn> = session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect();
+        let st = session.st_mut();
         match triggers {
-            Some(triggers) => { session.st_mut().auto_install_modules.insert(dir_name, triggers); },
-            None => { session.st_mut().auto_install_modules.remove(&dir_name); },
+            Some(triggers) => { st.auto_install_modules.insert(dir_name.clone(), triggers); },
+            None => { st.auto_install_modules.remove(&dir_name); },
         }
+        st.module_depends.insert(dir_name, depends);
+        st.manifests_generation += 1;
         res
     }
 

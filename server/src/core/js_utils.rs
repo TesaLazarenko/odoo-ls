@@ -9,6 +9,144 @@ use std::path::Path;
 use std::sync::LazyLock;
 use regex::Regex;
 
+/// The DOM collections that are live (DOM specification): they change with the document, so iterating one while the
+/// loop moves or removes its items skips some of them; copying it first (`for (const n of [...el.childNodes])`) is the
+/// usual way to avoid that.
+const LIVE_COLLECTIONS: [&str; 21] = [
+    "childNodes", "children", "classList", "relList", "attributes", "options", "selectedOptions", "rows", "cells",
+    "tBodies", "elements", "labels", "forms", "images", "links", "anchors", "scripts", "embeds", "plugins", "cssRules",
+    "styleSheets",
+];
+const LIVE_COLLECTION_CALLS: [&str; 4] = ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName", "getElementsByName"];
+
+/// The text of a bracketed block starting at the `{` that `text` starts with (after spaces), its braces included.
+fn block(text: &str) -> Option<&str> {
+    let start = text.find(|c: char| !c.is_whitespace())?;
+    if !text[start..].starts_with('{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, c) in text[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..start + i + 1]);
+                }
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+/// `unicorn/no-useless-spread` on a copy that is needed: of a live DOM collection (`[...el.childNodes]`,
+/// `[...getElementsByTagName(x)]`), which changes with the document, or of what the `for…of` loop iterating the copy
+/// changes itself (`for (const c of [...columns]) { columns.splice(...) }`): without the copy the loop skips items. The
+/// rule cannot know either; the server does not claim the copy is useless.
+pub fn copies_live_collection(diag: &OxcDiagnostic, source: &str) -> bool {
+    if diag.code.number.as_deref() != Some("no-useless-spread") || !diag.message.contains("creates a new array unnecessarily") {
+        return false;
+    }
+    let Some(label) = diag.labels.first() else {
+        return false;
+    };
+    // the label is the `...`: the spread argument is what follows, up to the `]` or `,` that ends it
+    let Some(after) = source.get(label.offset() as usize + label.len() as usize..) else {
+        return false;
+    };
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut end = after.len();
+    let mut previous = ' ';
+    for (i, c) in after.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q && previous != '\\' {
+                    quote = None;
+                }
+            },
+            None => match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth > 0 => depth -= 1,
+                ']' | ')' | '}' | ',' if depth == 0 => {
+                    end = i;
+                    break;
+                },
+                _ => {},
+            },
+        }
+        previous = c;
+    }
+    let mut inner = after[..end].trim();
+    while let Some(unwrapped) = inner.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        inner = unwrapped.trim();
+    }
+    // a property (`el.childNodes`) or a method (`doc.getElementsByTagName(x)`) of a node: a variable of the same name
+    // (`elements`) can be anything
+    if let Some((_, last)) = inner.rsplit_once('.')
+        && (LIVE_COLLECTIONS.contains(&last)
+            || LIVE_COLLECTION_CALLS.iter().any(|call| last.strip_prefix(call).is_some_and(|rest| rest.starts_with('(') && rest.ends_with(')'))))
+    {
+        return true;
+    }
+    // `for (const x of [...inner]) { ... inner.splice(...) ... }`: the body of the loop changes the iterable copied
+    let simple = !inner.is_empty() && inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.');
+    let rest = after[end..].trim_start();
+    let Some(rest) = rest.strip_prefix(']').map(str::trim_start).and_then(|r| r.strip_prefix(')')) else {
+        return false;
+    };
+    let Some(body) = block(rest) else {
+        return false;
+    };
+    const CHANGES: [&str; 12] = ["splice", "push", "pop", "shift", "unshift", "sort", "reverse", "fill", "copyWithin", "delete", "add", "clear"];
+    simple && CHANGES.iter().any(|method| {
+        let call = format!("{inner}.{method}(");
+        body.match_indices(&call).any(|(i, _)| !body[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+    })
+}
+
+/// `constructor-super` ("Expected to call `super()`") on a constructor that returns an object at its top level
+/// (`return Object.assign(promise, {...})`, Odoo's `Deferred extends Promise`): a derived constructor returning an
+/// object does not need `super()` (ECMAScript, [[Construct]] of a derived class); ESLint does not report it either.
+pub fn constructor_returns_object(diag: &OxcDiagnostic, source: &str) -> bool {
+    if diag.code.number.as_deref() != Some("constructor-super") {
+        return false;
+    }
+    let Some(label) = diag.labels.first() else {
+        return false;
+    };
+    let Some(after) = source.get(label.offset() as usize..) else {
+        return false;
+    };
+    let Some(open) = after.find('{') else {
+        return false;
+    };
+    let Some(body) = block(&after[open..]) else {
+        return false;
+    };
+    // the `return` statements of the constructor itself (depth 1), not those of the functions it defines
+    let mut depth = 0i32;
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            'r' if depth == 1 && body[i..].starts_with("return") && !body[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') => {
+                let value = body[i + "return".len()..].trim_start();
+                let returns_object = !(value.starts_with(';') || value.starts_with('}') || value.starts_with("undefined")
+                    || value.starts_with("null") || value.starts_with(|c: char| c.is_ascii_digit() || c == '\'' || c == '"' || c == '`'));
+                if returns_object {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
 pub fn oxc_diagnostic_to_diag(diag: &OxcDiagnostic) -> Option<Diag> {
     let labels = &diag.labels;
     let first_label = labels.first()?;

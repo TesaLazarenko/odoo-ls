@@ -1330,6 +1330,7 @@ impl Evaluation {
                                 module,
                                 on_instance,
                                 true,
+                                session.st().get_file(parent),
                             ));
                         }
                         // the arguments do not fit it, but fit another candidate: its result is not one
@@ -1590,7 +1591,7 @@ impl Evaluation {
                                         .min();
                                     // in the tests of the module, behind a check that the module is installed
                                     let guarded = match (&indirect_module, session.st().get_file(parent), module) {
-                                        (Some(dir_name), Some(file), Some(from_module)) => crate::core::test_guards::is_guarded_in_tests(session, file, from_module, expr.range().start(), dir_name),
+                                        (Some(dir_name), Some(file), Some(from_module)) => crate::core::test_guards::is_guarded(session, file, from_module, expr.range().start(), dir_name, &expr.attr, crate::core::test_guards::Failure::AttributeError),
                                         _ => false,
                                     };
                                     if !deferred && !guarded && let Some(dir_name) = indirect_module {
@@ -2161,7 +2162,8 @@ impl Evaluation {
     /// `special_args`: also check the arguments Odoo gives a meaning (domains, values of records);
     /// without it, only how the arguments match the parameters.
     #[allow(clippy::too_many_arguments)]
-    fn validate_call_arguments(session: &mut SessionInfo, function_key: FunctionKey, flags_from: FunctionKey, expr_call: &ExprCall, on_object: Wk<SymbolKey>, from_module: Option<ModuleKey>, object_instance: Option<bool>, special_args: bool) -> Vec<Diag> {
+    /// `file`: where the call is, for the runtime checks of optional modules (`test_guards`).
+    fn validate_call_arguments(session: &mut SessionInfo, function_key: FunctionKey, flags_from: FunctionKey, expr_call: &ExprCall, on_object: Wk<SymbolKey>, from_module: Option<ModuleKey>, object_instance: Option<bool>, special_args: bool, file: Option<SourceFileKey>) -> Vec<Diag> {
         let (is_static, is_class_method) = (session.st()[flags_from].is_static, session.st()[flags_from].is_class_method);
         let function = &session.st()[function_key];
         if FunctionSymbol::is_func_overloaded(session.st(), function_key) || function.is_property {
@@ -2259,7 +2261,7 @@ impl Evaluation {
             }
             if function_arg.unwrap().arg_type != ArgumentType::VARARG && !unknown_count && special_args {
                 //positional or arg
-                diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &function_arg.unwrap().clone(), arg, model, from_module));
+                diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &function_arg.unwrap().clone(), arg, model, from_module, file));
             }
             arg_index += 1;
         }
@@ -2281,7 +2283,7 @@ impl Evaluation {
                     let func_arg_name  = session.st().name(func_arg.symbol.upgrade(session.st()).unwrap()).to_string();
                     if func_arg_name == arg_identifier.id {
                         if special_args {
-                            diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &func_arg, &arg.value, model, from_module));
+                            diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &func_arg, &arg.value, model, from_module, file));
                         }
                         if func_arg.arg_type == ArgumentType::ARG {
                             found_pos_arg_with_kw += 1;
@@ -2381,7 +2383,7 @@ impl Evaluation {
         }
         let arity_codes = [DiagnosticCode::OLS01007, DiagnosticCode::OLS01008, DiagnosticCode::OLS01010, DiagnosticCode::OLS01011].map(|code| code.to_string());
         let fits: Vec<(usize, bool)> = functions.into_iter().map(|(index, checked, f, on_instance)| {
-            let diagnostics = Evaluation::validate_call_arguments(session, checked, f, expr_call, Wk::null(), None, on_instance, false);
+            let diagnostics = Evaluation::validate_call_arguments(session, checked, f, expr_call, Wk::null(), None, on_instance, false, None);
             (index, diagnostics.iter().all(|d| !arity_codes.contains(&d.code().to_string())))
         }).collect();
         if !fits.iter().any(|(_, fit)| *fit) {
@@ -2623,7 +2625,7 @@ impl Evaluation {
     }
 
     /// Diagnostics of the argument `arg` given to `function_arg` of `function_key`, when called on `model`.
-    fn validate_func_arg(session: &mut SessionInfo<'_>, function_key: FunctionKey, function_arg: &Argument, arg: &Expr, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>) -> Vec<Diag> {
+    fn validate_func_arg(session: &mut SessionInfo<'_>, function_key: FunctionKey, function_arg: &Argument, arg: &Expr, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, file: Option<SourceFileKey>) -> Vec<Diag> {
         let param = function_arg.symbol.upgrade(session.st());
         match SpecialArg::classify_call_argument(session, function_key.into(), param, None) {
             Some(SpecialArg::Domain) => Evaluation::validate_domain(session, model, from_module, arg),
@@ -2631,7 +2633,7 @@ impl Evaluation {
                 python_validator::validate_order_arg(session, model, from_module, arg)
             }
             Some(special_arg @ (SpecialArg::RecordValuesList | SpecialArg::RecordValues)) => {
-                python_validator::validate_record_values_arg(session, special_arg, model, from_module, arg)
+                python_validator::validate_record_values_arg(session, special_arg, model, from_module, arg, file)
             }
             // Field class parameters are not validated here
             Some(SpecialArg::Field(_)) | None => vec![],

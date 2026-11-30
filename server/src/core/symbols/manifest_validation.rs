@@ -23,7 +23,7 @@ impl ModuleSymbol {
             if path.extension().unwrap_or_default() != "csv" || !path.exists(){
                 continue;
             }
-            let Some(model_name) = path.file_stem().and_then(OsStr::to_str).map(|n| Sy!(n.to_string())) else {
+            let Some(model_name) = path.file_stem().and_then(OsStr::to_str).map(|n| Sy!(crate::utils::csv_model_name(n).to_string())) else {
                 continue;
             };
             let maybe_model = session.model_mgr().get_model(&model_name);
