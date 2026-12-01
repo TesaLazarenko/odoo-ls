@@ -84,3 +84,19 @@ def local_classes():
         _name = 'minor_forms.local'
 
     return LocalPlain, LocalModel
+
+
+class MinorFormsLambda(models.Model):
+    _name = 'minor_forms.lambda'
+    _description = 'Minor Forms Lambda'
+
+    name = fields.Char()
+
+    def lambdas(self):
+        self.filtered(lambda rec: rec.write({'unknown_in_lambda': 1}))
+        self.mapped(lambda rec: rec.write({'name': 'x'}))
+
+    def iterate(self):
+        for index, rec in enumerate(self):
+            rec.write({'unknown_enumerated': index})
+        sorted(self)[0].write({'name': 'x'})

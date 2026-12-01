@@ -35,6 +35,12 @@ fn test_minor_forms() {
         // a model declared in a function is not supported, any other class is
         ("class LocalPlain:", None),
         ("class LocalModel(models.Model):", Some(("OLS03024", "LocalModel"))),
+        // the parameter of a lambda given to `filtered`/`mapped` is a record of the model
+        ("self.filtered(lambda rec: rec.write({'unknown_in_lambda': 1}))", Some(("OLS03014", "'unknown_in_lambda'"))),
+        ("self.mapped(lambda rec: rec.write({'name': 'x'}))", None),
+        // records are `Iterable` of records: `enumerate`, `sorted` give them
+        ("rec.write({'unknown_enumerated': index})", Some(("OLS03014", "'unknown_enumerated'"))),
+        ("sorted(self)[0].write({'name': 'x'})", None),
     ];
     let failures = case_failures("minor_forms.py", cases);
     assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));

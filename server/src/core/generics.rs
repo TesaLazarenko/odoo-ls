@@ -284,6 +284,22 @@ pub fn with_type_args(mut ptr: EvaluationSymbolPtr, args: TypeArgs) -> Evaluatio
     ptr
 }
 
+/// `ptr` with `Self` in its type arguments (`list[Self]`, `dict[str, Self]`, nested) replaced by `receiver`.
+pub fn replace_self_args(ptr: EvaluationSymbolPtr, receiver: &EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+    fn contains_self(ptr: &EvaluationSymbolPtr) -> bool {
+        matches!(ptr, EvaluationSymbolPtr::SELF(_)) || type_args(ptr).is_some_and(|args| args.iter().flatten().any(contains_self))
+    }
+    let Some(args) = type_args(&ptr).cloned() else { return ptr };
+    if !args.iter().flatten().any(contains_self) {
+        return ptr;
+    }
+    let replaced: TypeArgs = args.into_iter().map(|alternatives| alternatives.into_iter().map(|alternative| match alternative {
+        EvaluationSymbolPtr::SELF(_) => receiver.clone(),
+        other => replace_self_args(other, receiver),
+    }).collect()).collect();
+    with_type_args(ptr, replaced)
+}
+
 fn generics_of<'a>(session: &'a SessionInfo, class: SymbolKey) -> Option<&'a ClassGenerics> {
     let SymbolKey::Class(c) = class else { return None };
     session.st()[c].generics.as_deref()
@@ -686,6 +702,26 @@ fn structural_bindings(session: &mut SessionInfo, class: SymbolKey, args: Option
             return out;
         }
     }
+    // `Iterable[T]`, `Iterator[T]`, `Reversible[T]`: `T` is an item of iterating over the object, as a `for` gives it
+    // (records of Odoo, through their `__iter__`; `__iter__ -> Iterator[X]` gives `X`, not the type variable).
+    if let [param] = params.as_slice()
+        && methods.iter().any(|method| method == "__iter__") {
+            let object = match args {
+                Some(args) => with_type_args(weak(class, Some(true)), args.clone()),
+                None => weak(class, Some(true)),
+            };
+            if let Some(items) = crate::core::python_arch_eval::PythonArchEval::iterable_items(session, &object) {
+                for item in items {
+                    let ptr = item.symbol.get_symbol_ptr().clone();
+                    if ptr.has_weak() && type_var_of(session, &ptr).is_none() {
+                        push_binding(&mut out, *param, ptr);
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
     for name in STRUCTURAL_MEMBERS {
         let (protocol_members, _) = SymbolTable::get_member_symbol(session, protocol, name, None, true, false, false, false, false);
         let Some(&SymbolKey::Function(protocol_member)) = protocol_members.first() else { continue };

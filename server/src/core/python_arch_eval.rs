@@ -123,6 +123,9 @@ impl PythonArchEval {
                     PythonArchEvalHooks::handle_func_decorators(session, func_stmt, f, self.file, self.current_step)
                 );
                 PythonArchEval::handle_function_returns(session, func_stmt, f, &ast.last().unwrap().range().end(), &mut self.diagnostics);
+                if func_stmt.returns.is_none() {
+                    self.handle_generator(session, func_stmt, f);
+                }
                 PythonArchEval::handle_func_evaluations(&mut session.sync_odoo.symbol_table, ast, f);
                 decorators::apply_decorators(session, func_stmt, f, self.file, self.current_step, self.file_mode);
             }
@@ -303,6 +306,7 @@ impl PythonArchEval {
             },
             Expr::Call(expr_call) => {
                 self.visit_expr(session, &expr_call.func);
+                self.type_lambda_parameters(session, expr_call);
                 expr_call.arguments.args.iter().for_each(|arg_expr| self.visit_expr(session, arg_expr));
                 expr_call.arguments.keywords.iter().for_each(|keyword| self.visit_expr(session, &keyword.value));
             },
@@ -575,6 +579,11 @@ impl PythonArchEval {
                             (None, _) => eval,
                             (Some(index), Some(len)) => Self::unpacked_items(session, &eval, index, len),
                             (Some(_), None) => vec![],
+                        };
+                        // `RED = 1` in the body of an `Enum`: a member, an instance of the class (not the value)
+                        let eval = match Self::enum_member_of(session, scope, &name_expr.id, assign.value.as_ref(), &eval) {
+                            Some(class) => vec![Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(class), Some(true))],
+                            None => eval,
                         };
                         let v_mut = &mut session.st_mut()[variable_key];
                         v_mut.evaluations = eval;
@@ -1253,6 +1262,9 @@ impl PythonArchEval {
             self.sym_stack.pop();
             session.current_noqa = old_noqa;
             PythonArchEval::handle_function_returns(session, func_stmt, f, &func_stmt.range.end(), &mut self.diagnostics);
+            if func_stmt.returns.is_none() {
+                self.handle_generator(session, func_stmt, f);
+            }
             PythonArchEval::handle_func_evaluations(&mut session.sync_odoo.symbol_table, &func_stmt.body, f);
             session.st_mut().set_build_status(BuildableSymbolKey::Function(f), BuildSteps::ARCH_EVAL, BuildStatus::DONE);
             decorators::apply_decorators(session, func_stmt, f, self.file, self.current_step, self.file_mode);
@@ -1360,6 +1372,47 @@ impl PythonArchEval {
                 .collect();
         }
         session.st_mut()[variable_key].evaluations = evaluations;
+    }
+
+    /// The class of which `name = value` in the body of `scope` declares a member: `scope` is a class inheriting
+    /// `enum.Enum`, the name is not `_private`, `_sunder_` or `__dunder__`, the value is no function, lambda, class,
+    /// descriptor or `nonmember(...)` (the enum HOWTO).
+    fn enum_member_of(session: &mut SessionInfo, scope: SymbolKey, name: &str, value: Option<&Expr>, evaluations: &[Evaluation]) -> Option<ClassKey> {
+        let SymbolKey::Class(class) = scope else { return None };
+        let value = value?;
+        if name.starts_with('_') || matches!(value, Expr::Lambda(_)) {
+            return None;
+        }
+        if let Expr::Call(call) = value
+            && matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "nonmember") {
+                return None;
+            }
+        let enum_class = session.sync_odoo.get_symbol("", (&["enum"], &["Enum"]), u32::MAX).last().copied();
+        let Some(SymbolKey::Class(enum_class)) = enum_class else { return None };
+        if !ClassSymbol::inherits(session, class, enum_class, &mut None) {
+            return None;
+        }
+        for evaluation in evaluations {
+            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                match followed.upgrade_weak(session.st()) {
+                    Some(SymbolKey::Function(_)) => return None,
+                    Some(SymbolKey::Class(value_class)) if followed.get_weak().instance != Some(true) => {
+                        let _ = value_class;
+                        return None;
+                    },
+                    Some(SymbolKey::Class(value_class)) => {
+                        // a descriptor (`property(...)`) is no member
+                        let (getters, _) = SymbolTable::get_member_symbol(session, value_class.into(), "__get__", None, true, false, true, false, false);
+                        if !getters.is_empty() {
+                            return None;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        Some(class)
     }
 
     /// `narrowed_from` with the narrowings that change nothing replaced by what they shadow, recursively.
@@ -1796,6 +1849,140 @@ impl PythonArchEval {
     // First we check if it is a function signature with no body ( like in stubs ) like def func():...
     // If so we give it an Any evaluation because it is undetermined, otherwise we give it None, because that means
     // we have a body but no return statement, which defaults to return None at the end
+    /// The first parameter of a lambda given to a call gets its type from the call (contextual typing), before the
+    /// body of the lambda is evaluated:
+    /// - `records.filtered(lambda r: ...)`, `sorted`, `mapped`, `grouped` on records: the records of the model;
+    /// - `sorted(items, key=lambda x: ...)`, `max`, `min`: an item of `items`; `filter(lambda x: ..., items)`, `map`:
+    ///   an item of `items`.
+    fn type_lambda_parameters(&mut self, session: &mut SessionInfo, call: &ruff_python_ast::ExprCall) {
+        let lambda_args: Vec<&ruff_python_ast::ExprLambda> = call.arguments.args.iter()
+            .chain(call.arguments.keywords.iter().map(|keyword| &keyword.value))
+            .filter_map(|arg| arg.as_lambda_expr())
+            .collect();
+        if lambda_args.is_empty() {
+            return;
+        }
+        let scope = *self.sym_stack.last().unwrap();
+        let position = call.range().start();
+        let mut deps = vec![vec![], vec![]];
+        if !self.file_mode {
+            deps.push(vec![]);
+        }
+        let mut followed_values = |session: &mut SessionInfo, expr: &Expr| -> Vec<EvaluationSymbolPtr> {
+            let (evals, _) = Evaluation::eval_from_ast(session, expr, scope, &position, false, &mut deps);
+            let mut ptrs = vec![];
+            for eval in evals {
+                let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
+                for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                    if followed.has_weak() && followed.get_weak().instance == Some(true) && !ptrs.contains(&followed) {
+                        ptrs.push(followed);
+                    }
+                }
+            }
+            ptrs
+        };
+        let (lambda, types): (Option<&ruff_python_ast::ExprLambda>, Vec<Evaluation>) = match call.func.as_ref() {
+            Expr::Attribute(attribute) if matches!(attribute.attr.as_str(), "filtered" | "sorted" | "mapped" | "grouped") => {
+                // the records of one model only: a receiver of several (`self[field_name]`) says nothing sure
+                let values = followed_values(session, &attribute.value);
+                let models: Vec<OYarn> = values.iter()
+                    .filter_map(|ptr| match ptr.upgrade_weak(session.st()) {
+                        Some(SymbolKey::Class(class)) => session.st()[class]._model.as_ref().map(|model| model.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let one_model = models.len() == values.len() && models.windows(2).all(|pair| pair[0] == pair[1]);
+                let records = if one_model { values } else { vec![] };
+                (lambda_args.first().copied(), records.iter().map(Evaluation::eval_from_ptr).collect())
+            },
+            Expr::Name(name) if matches!(name.id.as_str(), "sorted" | "max" | "min" | "filter" | "map") => {
+                let (lambda, items_arg) = if matches!(name.id.as_str(), "filter" | "map") {
+                    (call.arguments.args.first().and_then(|arg| arg.as_lambda_expr()), call.arguments.args.get(1))
+                } else {
+                    (call.arguments.find_keyword("key").and_then(|keyword| keyword.value.as_lambda_expr()), call.arguments.args.first())
+                };
+                let mut items = vec![];
+                if let Some(items_arg) = items_arg
+                    && let [iterable] = followed_values(session, items_arg).as_slice() {
+                        items = Self::iterable_items(session, iterable).unwrap_or_default();
+                    }
+                (lambda, items)
+            },
+            _ => (None, vec![]),
+        };
+        session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+        let (Some(lambda), false) = (lambda, types.is_empty()) else { return };
+        let Some(SymbolKey::Function(lambda_function)) = session.st().get_positioned_symbol(scope, LAMBDA_NAME, &lambda.range) else { return };
+        let Some(first) = session.st()[lambda_function].args.first().and_then(|arg| arg.symbol.upgrade(session.st())) else { return };
+        session.st_mut()[first].evaluations = types;
+    }
+
+    /// A function with `yield` in its own body (not in nested functions) gives a generator, `Generator[Y, Any, R]`:
+    /// `Y` the values of its `yield` (`None` for a bare one; unknown with `yield from`), `R` those of its `return`.
+    /// `return x` is not the result of a call (PEP 255): `gen().one()` is no method of `x`.
+    fn handle_generator(&mut self, session: &mut SessionInfo, func_stmt: &StmtFunctionDef, f: FunctionKey) {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct Yields<'a> {
+            values: Vec<Option<&'a Expr>>,
+            from: bool,
+        }
+        impl<'a> Visitor<'a> for Yields<'a> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                    visitor::walk_stmt(self, stmt);
+                }
+            }
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::Yield(yield_expr) => self.values.push(yield_expr.value.as_deref()),
+                    Expr::YieldFrom(_) => self.from = true,
+                    Expr::Lambda(_) => return,
+                    _ => {},
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut yields = Yields { values: vec![], from: false };
+        for stmt in func_stmt.body.iter() {
+            yields.visit_stmt(stmt);
+        }
+        if yields.values.is_empty() && !yields.from {
+            return;
+        }
+        let Some(&SymbolKey::Class(generator)) = session.sync_odoo.get_symbol("", (&["typing"], &["Generator"]), u32::MAX).last() else {
+            return;
+        };
+        let mut yielded: Vec<EvaluationSymbolPtr> = vec![];
+        if !yields.from {
+            for value in yields.values {
+                match value {
+                    None => yielded.push(EvaluationSymbolPtr::NONE),
+                    Some(value) => {
+                        let mut deps = vec![vec![], vec![]];
+                        if !self.file_mode {
+                            deps.push(vec![]);
+                        }
+                        let (evals, _) = Evaluation::eval_from_ast(session, value, f, &value.range().start(), false, &mut deps);
+                        session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+                        for eval in evals {
+                            let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
+                            if (ptr.has_weak() || matches!(ptr, EvaluationSymbolPtr::NONE)) && !yielded.contains(&ptr) {
+                                yielded.push(ptr);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        let returned: Vec<EvaluationSymbolPtr> = session.st()[f].evaluations.iter()
+            .map(|eval| eval.symbol.get_symbol_ptr().clone())
+            .filter(|ptr| ptr.has_weak() || matches!(ptr, EvaluationSymbolPtr::NONE))
+            .collect();
+        let returned = if returned.is_empty() { vec![EvaluationSymbolPtr::NONE] } else { returned };
+        let ptr = generics::with_type_args(generics::weak(generator, Some(true)), vec![yielded, vec![], returned]);
+        session.st_mut()[f].evaluations = vec![Evaluation::eval_from_ptr(&ptr)];
+    }
+
     fn handle_func_evaluations(
         symbol_table: &mut SymbolTable,
         func_body: &[Stmt],

@@ -747,6 +747,30 @@ impl Evaluation {
         vec![]
     }
 
+    /// Whether `records[index]` is records again: for a model, an integer or a slice (`records[0]`, `records[1:]`); a
+    /// string (`records[field_name]`) reads the value of a field, and an index of unknown type says nothing. For
+    /// another class, always (`__getitem__ -> Self`).
+    fn is_index_of_records(session: &mut SessionInfo, base: SymbolKey, index: &Expr, parent: SymbolKey, max_infer: &TextSize, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> bool {
+        let SymbolKey::Class(class) = base else { return true };
+        if session.st()[class]._model.is_none() {
+            return true;
+        }
+        match index {
+            Expr::NumberLiteral(_) | Expr::Slice(_) => true,
+            Expr::UnaryOp(unary) => matches!(unary.operand.as_ref(), Expr::NumberLiteral(_)),
+            Expr::StringLiteral(_) => false,
+            other => {
+                let (evals, _) = Evaluation::eval_from_ast(session, other, parent, max_infer, false, required_dependencies);
+                let int = session.sync_odoo.get_symbol("", (&["builtins"], &["int"]), u32::MAX).last().copied();
+                !evals.is_empty() && evals.iter().all(|eval| {
+                    let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
+                    let followed = SymbolTable::follow_ref(&ptr, session, None, false, false, None, None);
+                    !followed.is_empty() && followed.iter().all(|value| value.upgrade_weak(session.st()) == int)
+                })
+            },
+        }
+    }
+
     /// The method of a binary operator: `__add__` for `+` (`__radd__` of the right operand is not tried).
     fn operator_method(op: ruff_python_ast::Operator) -> &'static str {
         use ruff_python_ast::Operator;
@@ -782,8 +806,22 @@ impl Evaluation {
                 diagnostics.extend(diags);
                 evals
             };
-            evals.iter().map(|eval| eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent))).collect()
+            evals.iter().map(|eval| {
+                let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
+                // `list[Self]` in a class: the class of the object, replaced by the receiver of a call (PEP 673)
+                if let Some(class) = session.st().get_in_parents(parent, &[SymType::CLASS], true)
+                    && Evaluation::names_typing_self(session, eval) {
+                        return EvaluationSymbolPtr::SELF(EvaluationSymbolWeak { weak: class.into(), context: Context::default(), instance: Some(true), is_super: false });
+                    }
+                ptr
+            }).collect()
         }).collect()
+    }
+
+    /// Whether `eval` is `typing.Self` (or `typing_extensions.Self`).
+    fn names_typing_self(session: &mut SessionInfo, eval: &Evaluation) -> bool {
+        let symbol = eval.symbol.get_symbol(session, None, &mut vec![], None);
+        [&["typing"], &["typing_extensions"]].iter().any(|module| !SymbolTable::follow_ref(&symbol, session, None, false, false, Some((*module, &["Self"])), None).is_empty())
     }
 
     /// `Callable[[A, B], R]`, `Callable[..., R]`, `Callable[P, R]`: an instance of `builtins.function`
@@ -1534,6 +1572,10 @@ impl Evaluation {
                                         && let Some(ContextValue::TypeArgs(args)) = base_sym_weak_eval.context.get(ContextKey::ReceiverTypeArgs) {
                                         eval_ptr = generics::with_type_args(eval_ptr, args.clone());
                                     }
+                                    // `-> list[Self]`, `-> dict[Any, Self]`: the class of the receiver in the type arguments
+                                    if let Some(receiver) = call_parent.upgrade(session.st()) {
+                                        eval_ptr = generics::replace_self_args(eval_ptr, &generics::weak(receiver, Some(true)));
+                                    }
                                     results.extend(generics::substitute(session, &eval_ptr, &call_bindings));
                                 }
                                 // A generic function (`def first(xs: Iterable[T]) -> T`): its type variables from the arguments.
@@ -1921,7 +1963,8 @@ impl Evaluation {
                                 // merged over the overloads below.
                                 typed_items.extend(generics::substitute(session, get_item_eval.symbol.get_symbol_ptr(), &item_bindings));
                             }
-                            if let EvaluationSymbolPtr::SELF(_) = get_item_eval.symbol.get_symbol_ptr() {
+                            if let EvaluationSymbolPtr::SELF(_) = get_item_eval.symbol.get_symbol_ptr()
+                                && Evaluation::is_index_of_records(session, base, &sub.slice, parent, max_infer, required_dependencies) {
                                 // Evaluate to the base itself
                                 // For example for models, since you get the same type of recordset when subscripted
                                 evals.push(Evaluation{
