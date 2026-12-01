@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <!-- an extension: Odoo registers it with registerTemplateExtension(inheritFrom, ...), its t-name is not used -->
+    <t t-name="diag_stock_probe.WebDialogPatch" t-inherit="web.Dialog" t-inherit-mode="extension">
+        <xpath expr="." position="inside"><span>a</span></xpath>
+    </t>
+</templates>

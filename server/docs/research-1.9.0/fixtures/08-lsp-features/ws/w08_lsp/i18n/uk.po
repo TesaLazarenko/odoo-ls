@@ -1,0 +1,13 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+#. module: w08_lsp
+#: model:ir.model.fields,field_description:w08_lsp.field_w08_thing__name
+msgid "Name"
+msgstr "Назва"
+
+#. module: w08_lsp
+#: model:ir.actions.act_window,name:w08_lsp.w08_thing_action
+msgid "Things"
+msgstr "Речі"

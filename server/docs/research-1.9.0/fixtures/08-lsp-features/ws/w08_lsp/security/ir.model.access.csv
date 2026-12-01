@@ -1,0 +1,3 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_w08_thing,w08.thing,model_w08_thing,base.group_user,1,1,1,1
+access_w08_thing_line,w08.thing.line,model_w08_thing_line,w08_group,1,1,1,1

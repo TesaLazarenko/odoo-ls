@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="diag_stock_probe.WebDialogPatch" t-inherit="web.Dialog" t-inherit-mode="extension">
+        <xpath expr="." position="inside"><span>b</span></xpath>
+    </t>
+</templates>

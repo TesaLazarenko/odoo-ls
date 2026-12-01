@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <template id="report_thing">
+        <t t-call="web.html_container">
+            <t t-foreach="docs" t-as="doc">
+                <span t-field="doc.name"/>
+            </t>
+        </t>
+    </template>
+    <template id="report_thing_inherit" inherit_id="report_thing">
+        <xpath expr="//span" position="after"><span t-esc="doc.total"/></xpath>
+    </template>
+</odoo>

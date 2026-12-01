@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="w08_thing_form" model="ir.ui.view">
+        <field name="name">w08.thing.form</field>
+        <field name="model">w08.thing</field>
+        <field name="arch" type="xml">
+            <form>
+                <header>
+                    <button name="action_confirm" type="object" string="Confirm" groups="base.group_user"/>
+                </header>
+                <field name="name"/>
+                <field name="partner_id" domain="[('name', '!=', False)]" context="{'default_name': name}" invisible="not total"/>
+                <field name="total" groups="base.group_system"/>
+                <field name="total" string="T2" groups="w08_lsp.w08_group"/>
+                <field name="line_ids">
+                    <list>
+                        <field name="name"/>
+                        <field name="qty"/>
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="w08_thing_form_inherit" model="ir.ui.view">
+        <field name="name">w08.thing.form.inherit</field>
+        <field name="inherit_id" ref="w08_thing_form"/>
+        <field name="arch" type="xml">
+            <field name="name" position="after">
+                <field name="partner_id"/>
+            </field>
+            <xpath expr="//field[@name='total']" position="attributes">
+                <attribute name="invisible">1</attribute>
+            </xpath>
+        </field>
+    </record>
+    <record id="w08_thing_action" model="ir.actions.act_window">
+        <field name="name">Things</field>
+        <field name="res_model">w08.thing</field>
+        <field name="view_mode">list,form</field>
+        <field name="domain">[('total', '>', 0)]</field>
+        <field name="context">{'search_default_name': 1}</field>
+    </record>
+    <menuitem id="w08_menu_root" name="W08" groups="w08_group"/>
+    <menuitem id="w08_menu_thing" parent="w08_menu_root" action="w08_thing_action" groups="base.group_user,base.group_system"/>
+</odoo>

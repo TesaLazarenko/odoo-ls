@@ -1,0 +1,68 @@
+flow.py 38 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 77 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 87 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 97 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 106 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 115 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 125 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 127 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 146 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 155 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 164 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 173 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 182 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 191 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 200 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 210 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 219 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 229 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 262 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 272 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 289 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 297 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 310 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 321 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 337 OLS01007 m takes 1 positional arguments but 2 was given
+flow.py 345 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 351 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 357 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 363 OLS01007 m takes 2 positional arguments but 1 was given
+flow.py 379 OLS01007 m takes 1 positional arguments but 2 was given
+flow.py 392 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 406 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 417 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 427 OLS01009 Arguments are not valid for all function or method definitions
+flow.py 436 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 53 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 59 OLS01007 m takes 2 positional arguments but 1 was given
+flow2.py 61 OLS01007 m takes 2 positional arguments but 1 was given
+flow2.py 62 OLS01007 m takes 2 positional arguments but 1 was given
+flow2.py 103 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 112 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 123 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 135 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 147 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 159 OLS01009 Arguments are not valid for all function or method definitions
+flow2.py 169 OLS01009 Arguments are not valid for all function or method definitions
+flow3.py 48 OLS01007 checked takes 0 positional arguments but 1 was given
+odoo_flow.py 11 OLS03011 Invalid search domain field: login is not a member of Partner
+odoo_flow.py 16 OLS03011 Invalid search domain field: login is not a member of Partner
+odoo_flow.py 30 OLS03011 Invalid search domain field: zz_nonexistent is not a member of BaseModel
+odoo_flow.py 37 OLS03011 Invalid search domain field: zz_nonexistent is not a member of BaseModel
+odoo_flow.py 44 OLS03011 Invalid search domain field: zz_nonexistent is not a member of Model
+odoo_flow.py 48 OLS03014 Field does not exist on model or not in dependencies
+odoo_flow.py 50 OLS03014 Field does not exist on model or not in dependencies
+odoo_flow.py 57 OLS03011 Invalid search domain field: login is not a member of Partner
+odoo_flow.py 66 OLS03014 Field does not exist on model or not in dependencies
+odoo_flow.py 67 OLS03011 Invalid search domain field: name is not a member of BaseModel
+odoo_flow.py 73 OLS03011 Invalid search domain field: is_company is not a member of BaseModel
+odoo_flow.py 78 OLS03011 Invalid search domain field: state is not a member of Model
+odoo_flow.py 88 OLS03011 Invalid search domain field: is_company is not a member of NfMixin
+odoo_flow.py 90 OLS03011 Invalid search domain field: is_company is not a member of NfMixin
+odoo_flow.py 91 OLS03011 Invalid search domain field: zz_none is not a member of NfMixin
+odoo_flow.py 100 OLS03011 Invalid search domain field: login is not a member of Partner
+odoo_flow.py 109 OLS03011 Invalid search domain field: email_normalized is not a member of NfUsers
+walrus_compare.py 18 OLS01007 m takes 2 positional arguments but 1 was given
+walrus_compare.py 24 OLS01007 m takes 2 positional arguments but 1 was given
+walrus_compare.py 29 OLS01007 m takes 2 positional arguments but 1 was given
+walrus_compare.py 45 OLS01007 m takes 2 positional arguments but 1 was given

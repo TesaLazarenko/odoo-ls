@@ -1,0 +1,4 @@
+[
+ {"file": "addons/js_lint_cfg/static/src/bad_imports.js", "marker": "import { not|There }", "method": "hover"},
+ {"file": "addons/js_lint_cfg/static/src/bad_imports.js", "marker": "import { registry, not|Exported }", "method": "hover"}
+]

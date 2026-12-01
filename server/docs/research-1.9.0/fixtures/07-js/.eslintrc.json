@@ -1,0 +1,9 @@
+{
+    "root": true,
+    "rules": {
+        "no-unused-vars": "off",
+        "no-unused-expressions": "off",
+        "unicorn/no-new-array": "off",
+        "unicorn/no-useless-fallback-in-spread": "off"
+    }
+}

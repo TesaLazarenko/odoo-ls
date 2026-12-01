@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="w08_thing_1" model="w08.thing">
+        <field name="name">First</field>
+        <field name="partner_id" ref="base.main_partner"/>
+    </record>
+    <record id="w08_group" model="res.groups">
+        <field name="name">W08</field>
+        <field name="implied_ids" eval="[(4, ref('base.group_user'))]"/>
+    </record>
+    <function model="w08.thing" name="action_confirm"/>
+</odoo>

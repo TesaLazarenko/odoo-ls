@@ -1,0 +1,25 @@
+res.partner.category.csv 3 OLS05069 CSV record has 2 fields but expected 3
+imports.py 2 OLS02001 collections.abc.Buffer not found
+imports.py 5 OLS03003 sale is not in the dependencies of the module
+imports.py 26 OLS01007 _unaccent takes 1 positional arguments but 2 was given
+imports.py 31 OLS02001 lxml.html._contains_block_level_tag not found
+imports.py 31 OLS02001 lxml.html._looks_like_full_html_bytes not found
+more.py 19 OLS03022 Inverse field is neither a Many2one nor a Many2oneReference field
+more.py 27 OLS03019 Compute method not set to modify this field
+more.py 31 OLS05001 Unknown XML ID
+more.py 32 OLS05001 Unknown XML ID
+more.py 36 OLS03024 Models declared in a function are not supported by OdooLS. OdooLS will use it as a normal class for the rest of the func
+probe.py 13 OLS01009 Arguments are not valid for all function or method definitions
+probe.py 17 OLS03014 Field does not exist on model or not in dependencies
+probe.py 21 OLS03002 Unknown model. Check your addons path
+probe.py 26 OLS03014 Field does not exist on model or not in dependencies
+probe.py 30 OLS03001 This model is not in the dependencies of your module.
+probe.py 35 OLS03001 This model is not in the dependencies of your module.
+probe.py 41 OLS03028 'sale_order_ids' is only defined through indirect inheritance from module 'sale', which are not declared as a dependency
+probe.py 46 OLS03002 Unknown model. Check your addons path
+probe.py 51 OLS03014 Field does not exist on model or not in dependencies
+probe.py 54 OLS05003 Unknown module
+probe.py 60 OLS03014 Field does not exist on model or not in dependencies
+probe.py 69 OLS03014 Field does not exist on model or not in dependencies
+ext_a.xml 4 OLS05072 Duplicate template ID
+ext_b.xml 3 OLS05072 Duplicate template ID

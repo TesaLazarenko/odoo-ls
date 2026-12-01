@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+    <t t-name="js_owl18.Counter">
+        <div class="o_counter" t-on-click="increment">
+            <span t-esc="state.count"/>
+            <span t-esc="props.label"/>
+            <span t-out="this.state.count"/>
+            <t t-call="js_owl18.Row"/>
+        </div>
+    </t>
+    <t t-name="js_owl18.Row">
+        <span t-esc="state.count"/>
+    </t>
+</templates>

@@ -1,0 +1,235 @@
+=== run1
+# loaded in 3.7s ok
+py field hover                                hover                        hover: ```python  \ (variable) partner_id: (res.partner) Many2one   ```   ***   From module `w08_lsp`  \ &nbsp;The va
+py depends string def                         definition                   1 -> models/thing.py:28:4
+py depends string completion                  completion                   1 items: qty
+py domain string def                          definition                   1 -> O/odoo/addons/base/models/res_partner.py:225:4
+py env.ref def                                definition                   1 -> data/thing_data.xml:7:4
+py env.ref refs                               references                   3 -> data/thing_data.xml:7:16, models/thing.py:19:29, security/ir.model.access.csv:3:58
+py field name refs                            references                   4 -> data/thing_data.xml:4:21, models/thing.py:8:4, views/thing_views.xml:11:29, views/thing_views.xml:17:37
+py field name rename                          rename                       data/thing_data.xml@4:21; models/thing.py@8:4; views/thing_views.xml@11:29,17:37
+py field total refs                           references                   4 -> models/thing.py:11:4, models/thing.py:16:12, views/thing_views.xml:13:29, views/thing_views.xml:14:29
+py field total rename                         rename                       views/thing_views.xml@13:29,14:29; models/thing.py@11:4,16:16
+py field qty refs (line)                      references                   2 -> models/thing.py:13:27, models/thing.py:28:4
+py method refs                                references                   5 -> models/probe_compl.py:19:12, models/probe_lsp.py:27:8, models/probe_more.py:15:8, models/thing.py:18:4, views/thing_views.xml:9:34
+py model name refs                            references                   11 -> data/thing_data.xml:3:36, models/mixin_ext.py:10:15, models/mixin_ext.py:9:0, models/probe_compl.py:16:26, models/probe_lsp.py:19:26, models/probe_lsp.py:9:31, models/probe_more.py:13:26, models/thing.py:29:31, models/thing.py:5:12, views/thing_views.xml:38:32, views/thing_views.xml:5:28
+py compute= def                               definition                   1 -> models/thing.py:13:4
+py implementation                             implementation               1 -> models/thing.py:18:8
+xml field name hover                          hover                        hover: ```python  \ (variable) partner_id: (res.partner) Many2one   ```   ***   From module `w08_lsp`  \ &nbsp;The va
+xml field name def                            definition                   1 -> models/thing.py:9:4
+xml nested o2m list field name def            definition                   1 -> models/thing.py:8:4
+xml nested o2m list field qty def             definition                   0 -> 
+xml nested o2m list field qty hover           hover                        null
+xml inherit view field def (no model)         definition                   1 -> O/odoo/addons/base/models/ir_ui_view.py:149:4
+xml inherit view field partner_id def         definition                   0 -> 
+xml xpath @name def                           definition                   0 -> 
+xml domain attr field def                     definition                   0 -> 
+xml invisible expr field def                  definition                   0 -> 
+xml context attr def                          definition                   0 -> 
+xml button name def                           definition                   1 -> models/thing.py:18:4
+xml button groups def                         definition                   3 -> O/odoo/addons/base/data/ir_module_category_data.xml:152:8, O/odoo/addons/base/security/base_groups.xml:25:8, O/odoo/addons/base/security/base_groups.xml:50:8
+xml field groups def                          definition                   0 -> 
+xml inherit_id ref def                        definition                   1 -> views/thing_views.xml:3:4
+xml res_model text def                        definition                   2 -> models/mixin_ext.py:9:0, models/thing.py:4:0
+xml action domain text def                    definition                   0 -> 
+xml menuitem parent def                       definition                   0 -> 
+xml menuitem action def                       definition                   1 -> views/thing_views.xml:36:4
+xml menuitem groups 2nd def                   definition                   0 -> 
+xml menuitem groups 1st def                   definition                   0 -> 
+xml record id refs                            references                   2 -> views/thing_views.xml:36:16, views/thing_views.xml:44:65
+xml field name refs                           references                   4 -> data/thing_data.xml:5:21, models/thing.py:20:30, models/thing.py:9:4, views/thing_views.xml:12:29
+xml field name rename                         rename                       views/thing_views.xml@12:29; data/thing_data.xml@5:21; models/thing.py@9:4,20:30
+xml completion field name                     completion                   null
+xml completion ref                            completion                   null
+xml completion record model                   completion                   null
+xml completion groups                         completion                   null
+xml hover record model                        hover                        hover: ```python  \ (class) View   ```   ***   From modules `base, web`   ***   ```python  \ (class) IrUiView   ```  
+xml hover ref                                 hover                        hover: ``` (XML record) w08_lsp.w08_thing_form model: ir.ui.view file: thing_views.xml ```
+xml documentHighlight field                   documentHighlight            1 -> -:12:29
+data ref def                                  definition                   1 -> O/odoo/addons/base/data/res_partner_data.xml:4:8
+data eval ref() def                           definition                   0 -> 
+data record field def                         definition                   1 -> models/thing.py:9:4
+data <function> model def                     definition                   0 -> 
+data <function> name def                      definition                   0 -> 
+data record model hover                       hover                        hover: ```python  \ (class) W08Thing   ```   ***   From module `w08_lsp`   ***   ```python  \ (class) W08ThingHelper 
+qweb t-call server tmpl def                   definition                   0 -> 
+qweb t-field def                              definition                   0 -> 
+qweb template inherit_id def                  definition                   0 -> 
+qweb template id refs                         references                   null
+csv hover model_id                            hover                        null
+csv def model_id                              definition                   2 -> models/mixin_ext.py:9:0, models/thing.py:4:0
+csv def group base.group_user                 definition                   15 -> O/addons/hr_attendance/security/hr_attendance_security.xml:13:4, O/addons/hr_recruitment/security/hr_recruitment_security.xml:51:4, O/addons/mrp/data/mrp_demo.xml:10:8, O/addons/product/data/product_demo.xml:5:8, O/addons/project/data/project_demo.xml:11:8, O/addons/purchase/security/purchase_security.xml:35:4, O/addons/sale_management/data/sale_order_template_demo.xml:4:8, O/addons/sale_timesheet
+csv def group local w08_group                 definition                   1 -> data/thing_data.xml:7:4
+csv def header                                definition                   1 -> O/odoo/addons/base/models/ir_model.py:2084:4
+csv completion value                          completion                   null
+csv refs local id                             references                   null
+manifest depends hover                        hover                        hover: Module: web   ***   Dependencies:   - base
+manifest depends def                          definition                   1 -> O/addons/web/__manifest__.py:1:0
+manifest depends refs                         references                   36 -> O/addons/attachment_indexation/__manifest__.py:15:16, O/addons/auth_oauth/__manifest__.py:11:24, O/addons/auth_passkey/__manifest__.py:13:30, O/addons/auth_password_policy/__manifest__.py:5:30, O/addons/auth_signup/__manifest__.py:16:8, O/addons/auth_totp/__manifest__.py:17:16, O/addons/barcodes/__manifest__.py:6:16, O/addons/base_iban/__manifest__.py:13:27, O/addons/base_import/__manifest__.py:24
+manifest depends completion                   completion                   0 items: 
+manifest data path def                        definition                   0 -> 
+manifest asset bundle def                     definition                   0 -> 
+manifest assets path def                      definition                   0 -> 
+po hover xmlid                                hover                        null
+po def xmlid                                  definition                   null
+po def action                                 definition                   null
+js hover Component                            hover                        hover: ```typescript import Component ```
+js def template string                        definition                   1 -> static/src/thing.xml:3:4
+owl xml t-name def                            definition                   1 -> static/src/thing.js:4:13
+owl xml this.count hover                      hover                        hover: ```typescript (property) W08Thing.count: number ```
+scss hover                                    hover                        null
+scss def                                      definition                   null
+toml hover                                    hover                        null
+toml completion                               completion                   null
+models/thing.py                documentSymbol=5  foldingRange=5  documentLink=null  full=29 tok  inlayHint=9  codeLens=0  formatting=1
+views/thing_views.xml          documentSymbol=1  foldingRange=12  documentLink=null  full=null  inlayHint=null  codeLens=null  formatting=null
+data/thing_data.xml            documentSymbol=1  foldingRange=3  documentLink=null  full=null  inlayHint=null  codeLens=null  formatting=null
+report/thing_report.xml        documentSymbol=1  foldingRange=5  documentLink=null  full=null  inlayHint=null  codeLens=null  formatting=null
+security/ir.model.access.csv   documentSymbol=null  foldingRange=0  documentLink=null  full=null  inlayHint=null  codeLens=null  formatting=null
+__manifest__.py                documentSymbol=null  foldingRange=1  documentLink=7  full=3 tok  inlayHint=0  codeLens=0  formatting=1
+i18n/uk.po                     documentSymbol=null  foldingRange=null  documentLink=null  full=null  inlayHint=null  codeLens=null  formatting=null
+static/src/thing.js            documentSymbol=2  foldingRange=0  documentLink=null  full=4 tok  inlayHint=null  codeLens=null  formatting=null
+static/src/thing.scss          documentSymbol=null  foldingRange=null  documentLink=null  full=null  inlayHint=null  codeLens=null  formatting=null
+static/src/thing.xml           documentSymbol=1  foldingRange=2  documentLink=null  full=1 tok  inlayHint=null  codeLens=null  formatting=null
+<scratch>/research/w08/T/ws/odools.toml documentSymbol=null  foldingRange=0  documentLink=null  full=null  inlayHint=null  codeLens=null  formatting=null
+workspace/symbol w08_thing_form: [('xmlid.w08_thing_form_inherit', '/w08_lsp/views/thing_views.xml'), ('xmlid.w08_thing_form', '/w08_lsp/views/thing_views.xml')]
+workspace/symbol w08.thing: [('"w08.thing.line"', '8/T/ws/w08_lsp/models/thing.py'), ('"w08.thing"', '8/T/ws/w08_lsp/models/thing.py'), ('"w08.thing"', 'ws/w08_lsp/models/mixin_ext.py'), ('template.w08_lsp.Thing', 's/w08_lsp/static/src/thing.xml')]
+DIAG views/thing_views.xml 43 OLS05054 Group(s) with id(s) 'w08_group' does not exist
+DIAG models/probe_lsp.py 10 OLS03014 Field does not exist on model or not in dependencies
+DIAG models/probe_lsp.py 11 OLS03018 Method does not exist on current model
+DIAG models/probe_lsp.py 7 OLS03014 Field does not exist on model or not in dependencies
+DIAG models/probe_lsp.py 13 OLS03014 Field does not exist on model or not in dependencies
+DIAG models/probe_lsp.py 19 OLS03011 Invalid search domain field: par is not a member of W08Thing
+DIAG models/probe_lsp.py 23 OLS03014 Field does not exist on model or not in dependencies
+DIAG models/probe_lsp.py 26 OLS05001 Unknown XML ID
+DIAG models/probe_lsp.py 33 OLS03016 Field comodel_name's values does not exist
+DIAG models/probe_lsp.py 32 OLS03005 This model is inherited, but never declared.
+=== run2
+# loaded in 3.7s ok
+qweb hover template id                        hover                        null
+qweb def template id                          definition                   0 -> 
+qweb hover inherit_id                         hover                        null
+qweb def inherit_id                           definition                   0 -> 
+qweb refs inherit_id                          references                   null
+view hover record id                          hover                        hover: ``` (XML record) w08_lsp.w08_thing_form model: ir.ui.view file: thing_views.xml ```
+view refs record id                           references                   2 -> views/thing_views.xml:26:38, views/thing_views.xml:3:16
+py hover method                               hover                        hover: ```python  \ (method) def action_confirm(self) -> W08Thing   ```   ***   From module `w08_lsp`
+textDocument/typeDefinition -> {"__dead__": 101}
+=== run3
+# loaded in 3.7s ok
+_inherit completion                           completion                   11 items: res.partner, res.partner.category, res.partner.industry, res.partner.bank, res.partner.title, res.part, res.partner.autocomplete.sync, res.partner.grade, res.partner.activation, res.partner.iap, res.partner.tag
+_order completion                             completion                   0 items: 
+Many2one comodel completion                   completion                   2 items: w08.thing, w08.thing.line
+related= completion                           completion                   1 items: name
+compute= completion                           completion                   1 items: _compute_count
+depends completion                            completion                   1 items: total
+domain field completion                       completion                   1 items: partner_id
+mapped path completion                        completion                   0 items: 
+lambda attr completion                        completion                   0 items: 
+read_group 'total:sum' def                    definition                   0 -> 
+read_group groupby def                        definition                   0 -> 
+write dict key def                            definition                   0 -> 
+write dict key completion                     completion                   1 items: total
+with_context kw def                           definition                   0 -> 
+env.ref menuitem def                          definition                   1 -> views/thing_views.xml:43:4
+env.ref template def                          definition                   1 -> report/thing_report.xml:3:4
+env.ref completion                            completion                   2 items: w08_lsp.w08_menu_thing, w08_lsp.w08_menu_root
+signature help                                signatureHelp                sig: action_confirm()
+xml menuitem id hover                         hover                        null
+xml menuitem id refs                          references                   null
+xml template id hover                         hover                        null
+prepareRename xml id                          prepareRename                prepare: {"range": {"start": {"line": 35, "character": 16}, "end": {"line": 35, "character": 32}}, "placeholder": "w08_thing_action"}
+rename xml id                                 rename                       views/thing_views.xml@36:16,44:65
+prepareRename xml field                       prepareRename                prepare: {"range": {"start": {"line": 11, "character": 29}, "end": {"line": 11, "character": 39}}, "placeholder": "partner_id"}
+prepareRename model str                       prepareRename                prepare: {"range": {"start": {"line": 4, "character": 13}, "end": {"line": 4, "character": 22}}, "placeholder": "w08.thing"}
+rename model str                              rename                       models/thing.py@5:13,29:32; views/thing_views.xml@5:28,38:32; models/probe_lsp.py@9:32,19:27; models/probe_compl.py@16:27; models/mixin_ext.py@10:16; data/thing_data.xml@3:36; models/probe_more.py@13:27
+rename field qty (line)                       rename                       models/thing.py@13:27,28:4
+=== run4
+# loaded in 3.8s ok
+mapped('qty') def                             definition                   0 -> 
+mapped path def                               definition                   0 -> 
+mapped path 2nd seg def                       definition                   0 -> 
+lambda param hover                            hover                        hover: ```python  \ (parameter) t: Any   ```   ***   From module `w08_lsp`
+lambda attr hover                             hover                        hover: ```python  \ (parameter) t: Any   ```   ***   From module `w08_lsp`
+things hover                                  hover                        hover: ```python  \ (variable) things: W08Thing   ```   ***   From module `w08_lsp`
+filtered completion at t.                     completion                   0 items: 
+field qty refs (incl mapped?)                 references                   2 -> models/thing.py:13:27, models/thing.py:28:4
+=== run5
+# loaded in 3.7s ok
+co-model py mixin member completion           completion                   0 items: 
+co-model py mixin member completion (prefix act) completion                   1 items: action_confirm
+co-model py mixin member def                  definition                   1 -> models/mixin_ext.py:5:4
+import completion symlinked file              completion                   1 items: linked_helper
+import completion non-symlink (thi)           completion                   0 items: 
+symlinked import def                          definition                   1 -> models/linked_helper.py:1:0
+_rec_name def                                 definition                   0 -> 
+_rec_name completion                          completion                   0 items: 
+DIAGS probe_more: []
+=== run6
+# loaded in 3.7s ok
+import completion zz_                         completion                   2 items: zz_plainpkg, zz_plain
+=== run8
+# loaded in 3.8s ok
+comprehension elt attr completion             completion                   7 items: names, DUP, models, W08Compl, self, things, fields
+comprehension elt attr hover                  hover                        null
+comprehension elt attr def                    definition                   0 -> 
+with item completion                          completion                   7 items: names, DUP, models, W08Compl, self, things, fields
+with item hover                               hover                        null
+with body completion                          completion                   1 items: action_confirm
+has_group def                                 definition                   1 -> data/thing_data.xml:7:4
+groups= kw def                                definition                   1 -> data/thing_data.xml:7:4
+refs of res.groups xml id (decl)              references                   3 -> data/thing_data.xml:7:16, models/thing.py:19:29, security/ir.model.access.csv:3:58
+menuitem groups (local) def                   definition                   1 -> data/thing_data.xml:7:4
+outline: ['fields', 'models', 'DUP', 'DUP', 'W08Compl', '  _name', '  _description', '  secret', '  go', '    self', '    things', '    names']
+xml outline: ['odoo', '  [record] w08_thing_1', '    [field] name', '    [field] partner_id', '  [record] w08_group', '    [field] name', '    [field] implied_ids', '  [function] action_confirm']
+=== run9
+# loaded in 3.8s ok
+comprehension target t hover                  hover                        null
+comprehension elt t hover                     hover                        null
+comprehension elt .name hover                 hover                        null
+comprehension iter things hover               hover                        hover: ```python  \ (variable) things: W08Thing   ```   ***   From module `w08_lsp`
+comprehension n hover                         hover                        null
+with item self hover                          hover                        hover: ```python  \ (parameter) self: W08Compl   ```   ***   From module `w08_lsp`
+with item env hover                           hover                        hover: ```python  \ (variable) env: Environment   ```   ***   &nbsp;The environment stores various contextual data us
+with item cr hover                            hover                        hover: ```python  \ (variable) cr: Any   ```
+with body things hover                        hover                        hover: ```python  \ (variable) things: W08Thing   ```   ***   From module `w08_lsp`
+has_group hover                               hover                        hover: ```python  \ (method) def has_group(self, group_ext_id: str) -> bool   ```   ***   From module `base`  \ &nbsp
+=== run10
+# loaded in 3.7s ok
+with item completion self.en                  completion                   7 items: names, DUP, models, W08Compl, self, things, fields
+with item completion self.env.c               completion                   7 items: names, DUP, models, W08Compl, self, things, fields
+plain stmt completion self.env.u              completion                   1 items: user
+plain stmt completion things.act              completion                   1 items: action_confirm
+=== run11
+# loaded in 3.8s ok
+csv refs value w08_group                      references                   3 -> data/thing_data.xml:7:16, models/thing.py:19:29, security/ir.model.access.csv:3:58
+csv refs model_w08_thing                      references                   21 -> data/thing_data.xml:3:36, models/mixin_ext.py:10:15, models/mixin_ext.py:9:0, models/probe_compl.py:16:17, models/probe_compl.py:16:26, models/probe_compl.py:19:12, models/probe_lsp.py:19:17, models/probe_lsp.py:19:26, models/probe_lsp.py:21:8, models/probe_lsp.py:27:8, models/probe_lsp.py:28:15, models/probe_lsp.py:9:31, models/probe_more.py:13:17, models/probe_more.py:13:26, models/probe_more.py
+csv refs header model_id                      references                   51 -> O/addons/auth_totp/security/ir.model.access.csv:1:12, O/addons/auth_totp/security/security.xml:4:21, O/addons/auth_totp_portal/security/security.xml:5:21, O/addons/base_import/security/ir.model.access.csv:1:8, O/addons/base_import_module/security/ir.model.access.csv:1:12, O/addons/base_install_request/security/ir.model.access.csv:1:8, O/addons/bus/security/ir.model.access.csv:1:8, O/addons/digest/
+csv highlight w08_group                       documentHighlight            0 -> 
+csv rename w08_group                          rename                       models/thing.py@19:38; security/ir.model.access.csv@3:58; data/thing_data.xml@7:16
+xml refs field total (view)                   references                   4 -> models/thing.py:11:4, models/thing.py:16:12, views/thing_views.xml:13:29, views/thing_views.xml:14:29
+=== run12
+# loaded in 3.7s ok
+xml implementation button                     implementation               1 -> models/thing.py:18:8
+xml typeHierarchy prepare record model        prepareTypeHierarchy         [{"name": "W08ThingHelper", "kind": 5, "detail": "w08.thing", "uri": "file://<scratch>/research/w08/T/ws/w08_lsp/models/mixi
+xml callHierarchy prepare button              prepareCallHierarchy         [{"name": "action_confirm", "kind": 6, "detail": "W08Thing", "uri": "file://<scratch>/research/w08/T/ws/w08_lsp/models/thing
+js implementation                             implementation               0 -> 
+js references W08Thing                        references                   1 -> static/src/thing.js:4:13
+js rename prepare                             prepareRename                null
+js signatureHelp                              signatureHelp                null
+py signatureHelp search(                      signatureHelp                sig: search(domain, offset=…, limit=…, order=…)
+manifest completion data path                 completion                   0 items: 
+=== cli w08_todo
+w08_todo/models/mixin.py 13 OLS01007 helper_m takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 12 OLS01007 move_to_end takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 14 OLS01007 move_to_end takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 36 OLS01007 move_to_end takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 41 OLS01007 move_to_end takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 71 OLS01007 helper_m takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 102 OLS01007 move_to_end takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 104 OLS01007 move_to_end takes 2 positional arguments but 1 was given
+w08_todo/models/todo.py 121 OLS01007 m takes 1 positional arguments but 2 was given
+w08_todo/models/todo.py 127 OLS01009 Arguments are not valid for all function or method definitions
+w08_todo_bad/__manifest__.py 1 OLS04010 Module w08_todo_bad depends on w08_missing_dep which is not found. Please review your addons paths
+w08_todo_bad/m.py 7 OLS03002 Unknown model. Check your addons path
+cyclic-evaluation warnings: 74

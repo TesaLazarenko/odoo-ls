@@ -1,0 +1,47 @@
+bases.py 14 OLS01007 own takes 1 positional arguments but 2 was given  |  A(1, 2).own(1)                      # probe own method
+bases.py 28 OLS01001 TypedDict() not found  |  class D(TypedDict("D", {"p": Probe})):
+bases.py 40 OLS03024 Models declared in a function are not supported by OdooLS. OdooLS will use it as a normal   |  class Inner(Probe):
+bases.py 49 OLS01007 m takes 1 positional arguments but 2 was given  |  F().m(1)                            # probe
+bases.py 59 OLS01003 Multiple definition found for base class  |  class G(StrEnum):                   # base defined twice: tr
+bases.py 71 OLS01003 Multiple definition found for base class  |  class H(HBase):                     # base defined in if / e
+bases.py 79 OLS01002 Alias1 not found  |  class I(Alias1):                    # base from a dynamic im
+bases.py 86 OLS01002 Alias3 not found  |  class J(Alias3):                    # same, plain assignment
+bases.py 93 OLS01003 Multiple definition found for base class  |  class K(K_BASE):                    # conditional expression
+bases2.py 7 OLS01003 Multiple definition found for base class  |  class SameClassTwice(X):            # both definitions are t
+bases2.py 31 OLS01001 type.__new__() not found  |  class WithMetaclassHelper(type.__new__(type, "Tmp", (), {}))
+dc.py 14 OLS01007 m takes 1 positional arguments but 2 was given  |  pt.y.m(1)                          # probe: type of field fr
+dc.py 21 OLS01007 m takes 1 positional arguments but 2 was given  |  r.y.m(1)                           # probe: replace returns 
+dc.py 33 OLS01007 m takes 1 positional arguments but 2 was given  |  f.b.m(1)                           # probe
+dc.py 57 OLS01007 m takes 1 positional arguments but 2 was given  |  c.z.m(1)                            # probe
+dc.py 58 OLS01007 m takes 1 positional arguments but 2 was given  |  c.y.m(1)                            # probe through base
+dc.py 67 OLS01007 m takes 1 positional arguments but 2 was given  |  Plain.Inner(Probe()).v.m(1)         # probe
+dc.py 78 OLS01007 append takes 2 positional arguments but 3 was given  |  pt.tags.append(1, 2)               # probe: field typed by i
+dyn.py 67 OLS01007 m takes 2 positional arguments but 3 was given  |  Gen().m2(1, 2)                      # probe (wrong in Python
+dyn.py 79 OLS01007 m takes 1 positional arguments but 2 was given  |  UsesDesc().d.m(1)                   # probe descriptor __get
+dyn.py 94 OLS01007 _plain takes 1 positional arguments but 2 was given  |  reg.unaccent("a")                   # correct in Python: a f
+dyn.py 95 OLS01007 <lambda> takes 0 positional arguments but 1 was given  |  reg.on_close()                      # correct in Python
+dyn.py 97 OLS01007 _plain takes 1 positional arguments but 2 was given  |  reg.late("a")                       # correct in Python
+en.py 52 OLS01003 Multiple definition found for base class  |  class Mode(StrEnum):
+en.py 72 OLS01007 describe takes 1 positional arguments but 2 was given  |  Color("g").describe(1)              # probe: call by value -
+en.py 83 OLS01007 count takes 2 positional arguments but 1 was given  |  Kind.A.count()                      # correct in Python: Kin
+en_odoo.py 4 OLS01007 clear takes 1 positional arguments but 2 was given  |  Command.clear(1)                    # probe: clear() takes n
+en_odoo.py 5 OLS01007 bit_length takes 1 positional arguments but 2 was given  |  Command.CREATE.bit_length(1)        # probe: member of an In
+libs.py 28 OLS01007 own takes 1 positional arguments but 2 was given  |  st.own(1)                           # probe own method -> OL
+libs.py 32 OLS01007 own takes 1 positional arguments but 2 was given  |  parse_obj_as(List[Status], [])[0].own(1)        # probe gene
+libs.py 43 OLS01007 m takes 1 positional arguments but 2 was given  |  A1(Probe()).p.m(1)                  # probe
+libs.py 52 OLS01007 m takes 1 positional arguments but 2 was given  |  A2(Probe()).p.m(1)                  # probe
+modga_use.py 2 OLS02001 /.home.whoami.odoo_linter..odoo-src.19.0.odoo.addons.rc05.modga.lazy_value not found  |  from .modga import lazy_value       # PEP 562: works in Pyth
+nt.py 16 OLS01007 m takes 1 positional arguments but 2 was given  |  pr.b.m(1)                           # probe field
+nt.py 24 OLS01007 total takes 1 positional arguments but 2 was given  |  pr.total(1)                         # probe own method -> OL
+nt.py 41 OLS01007 norm takes 1 positional arguments but 2 was given  |  Sub(1, 2).norm(1)                   # probe own method -> OL
+odoo_models.py 46 OLS01007 mixin_method takes 1 positional arguments but 2 was given  |  rec.mixin_method(1)                                     # pr
+odoo_models.py 67 OLS03011 Invalid search domain field: f_1 is not a member of LoopFields  |  self.search([('f_1', '=', 'x')])                            
+odoo_models.py 88 OLS03011 Invalid search domain field: g_a is not a member of SynthCheck  |  return self.search([('g_a', '=', 'x')])                     
+odoo_models.py 101 OLS01007 mixin_method takes 1 positional arguments but 2 was given  |  self.mixin_method(1)                                        
+odoo_models.py 102 OLS01007 parent_method takes 1 positional arguments but 2 was given  |  return self.parent_method(1)                                
+odoo_models.py 117 OLS03011 Invalid search domain field: create_date is not a member of BaseExt  |  return self.search([('create_date', '>', '2020-01-01')])    
+probe.py 8 OLS01007 m takes 1 positional arguments but 2 was given  |  p.m(1)  # baseline: OLS01007 expected
+slots_meta.py 13 OLS01007 m takes 1 positional arguments but 2 was given  |  Slotted().a.m(1)                    # probe
+slots_meta.py 60 OLS01007 m takes 1 positional arguments but 2 was given  |  Impl().run().m(1)                   # probe
+imp.py 4 OLS03301 Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form  |  from odoo.tests.common import Form                      # od
+imp.py 8 OLS02001 pygments.lexers.PythonLexer not found  |  from pygments.lexers import PythonLexer                 # ty
