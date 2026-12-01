@@ -12,6 +12,8 @@ pub struct Assign {
     pub value: Option<Expr>,
     pub annotation: Option<Expr>,
     pub index: Option<usize>, //If index is set, it means that value is not unpackable, and that the target should be associated to the 'index' element of value
+    /// With `index`: the number of targets unpacked (`a, b = pair()`: 2).
+    pub unpacked_len: Option<usize>,
 }
 
 fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
@@ -29,6 +31,7 @@ fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
                     annotation: None,
                     value: Some(values.get(index).unwrap().clone()),
                     index: None,
+                    unpacked_len: None,
                 });
             }
             Expr::Tuple(expr) => {
@@ -51,6 +54,7 @@ fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
                                         annotation: None,
                                         value: Some(value.clone()),
                                         index: Some(index),
+                                unpacked_len: Some(expr.elts.len()),
                                     });
                                 }
                                 _ => {continue;}
@@ -79,6 +83,7 @@ fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
                                         annotation: None,
                                         value: Some(value.clone()),
                                         index: Some(index),
+                                unpacked_len: Some(expr.elts.len()),
                                     });
                                 }
                                 _ => {continue;}
@@ -142,6 +147,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             annotation: annotation.cloned(),
                             value: Some(value.clone()),
                             index: None,
+                    unpacked_len: None,
                         });
                     },
                     None => {
@@ -150,6 +156,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             annotation: annotation.cloned(),
                             value: None,
                             index: None,
+                    unpacked_len: None,
                         });
                     }
                 }
@@ -163,6 +170,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             annotation: annotation.cloned(),
                             value: Some(value.clone()),
                             index: None,
+                    unpacked_len: None,
                         });
                     },
                     None => {
@@ -171,6 +179,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             annotation: annotation.cloned(),
                             value: None,
                             index: None,
+                    unpacked_len: None,
                         });
                     }
                 }
@@ -204,6 +213,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 annotation: None,
                                 value: value.cloned(),
                                 index: Some(index),
+                                unpacked_len: Some(expr.elts.len()),
                             });
                         }
                         _ => {continue;}
@@ -237,6 +247,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 annotation: None,
                                 value: value.cloned(),
                                 index: Some(index),
+                                unpacked_len: Some(expr.elts.len()),
                             });
                         }
                         _ => {continue;}

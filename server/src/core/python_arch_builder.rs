@@ -1218,6 +1218,21 @@ impl PythonArchBuilder {
                 }
             }
         }
+        // the names of nested targets (`for i, (k, x) in enumerate(...)`)
+        fn nested_names<'e>(expr: &'e Expr, depth: usize, names: &mut Vec<&'e ruff_python_ast::ExprName>) {
+            match expr {
+                Expr::Name(name) if depth > 1 => names.push(name),
+                Expr::Tuple(tuple) => tuple.elts.iter().for_each(|elt| nested_names(elt, depth + 1, names)),
+                Expr::List(list) => list.elts.iter().for_each(|elt| nested_names(elt, depth + 1, names)),
+                Expr::Starred(starred) if depth > 1 => nested_names(&starred.value, depth, names),
+                _ => {},
+            }
+        }
+        let mut names = vec![];
+        nested_names(&for_stmt.target, 0, &mut names);
+        for name in names {
+            session.st_mut().add_new_variable(scope, &name.id, name.range);
+        }
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let previous_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
         if let Some(first_body_stmt) = for_stmt.body.first() {

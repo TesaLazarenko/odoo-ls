@@ -20,6 +20,7 @@ pub mod type_checking_names;
 pub mod forward_refs;
 pub mod bool_ops;
 pub mod operators;
+pub mod iteration;
 pub mod ols01000;
 pub mod ols01001;
 pub mod ols01002;
@@ -70,6 +71,7 @@ use crate::{
     forward_refs::test_forward_refs,
     bool_ops::test_bool_ops,
     operators::test_operators,
+    iteration::test_iteration,
     ols01004::test_ols01004,
     ols01005::test_ols01005,
     ols01006::test_ols01006,
@@ -141,6 +143,7 @@ fn test_diagnostics_no_odoo() {
         &test_forward_refs,
         &test_bool_ops,
         &test_operators,
+        &test_iteration,
         &test_ols01004,
         &test_ols01005,
         &test_ols01006,
