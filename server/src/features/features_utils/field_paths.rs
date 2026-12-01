@@ -15,12 +15,27 @@ pub(super) fn find_nested_fields(
     string: &ExprStringLiteral,
     pick: SegmentPick,
 ) -> Vec<(SymbolKey, TextRange)> {
+    find_nested_fields_in(session, base_symbol, from_module, string, string.value.to_str().len(), pick)
+}
+
+/// The fields of the path made of the first `path_len` bytes of `string` (`'total'` of
+/// `'total:sum'`), with the range of each segment.
+pub(super) fn find_nested_fields_in(
+    session: &mut SessionInfo,
+    base_symbol: ModelSymbolKey,
+    from_module: Option<ModuleKey>,
+    string: &ExprStringLiteral,
+    path_len: usize,
+    pick: SegmentPick,
+) -> Vec<(SymbolKey, TextRange)> {
     if let SymbolKey::Class(class) = base_symbol.into()
     && session.st()[class]._model.is_none() {
         return vec![];
     }
     // Fields of the path, as (start, end) indexes in the string
-    let field_name = string.value.to_str();
+    let Some(field_name) = string.value.to_str().get(..path_len) else {
+        return vec![];
+    };
     let mut segments = vec![];
     let mut segment_start = 0;
     for name in field_name.split(".") {

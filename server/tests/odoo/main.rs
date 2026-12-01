@@ -28,6 +28,7 @@ mod test_late_xml_ids;
 mod test_js_templates;
 mod test_start_server;
 mod test_xml_fields;
+mod test_xml_lsp;
 
 use crate::{
     common::{build_once_run_isolated, setup_server},
@@ -165,5 +166,21 @@ fn test_features() {
         &|mut s| test_order_completion_annotated(&mut s),
         &|mut s| test_order_completion_outside_model(&mut s),
         &|mut s| test_object_members_completion(&mut s),
+    ]);
+}
+
+#[test]
+fn test_xml_lsp() {
+    let (odoo, config) = setup_server(true);
+    build_once_run_isolated(odoo, config, &[
+        &test_xml_lsp::test_xml_lsp_module_is_valid,
+        &test_xml_lsp::test_with_item_completion,
+        &test_xml_lsp::test_menuitem_and_template_ids,
+        &test_xml_lsp::test_eval_ref,
+        &test_xml_lsp::test_groups,
+        &test_xml_lsp::test_recordset_method_strings,
+        &test_xml_lsp::test_rename_model_xml_ids,
+        &test_xml_lsp::test_xml_completion,
+        &test_xml_lsp::test_view_expressions,
     ]);
 }

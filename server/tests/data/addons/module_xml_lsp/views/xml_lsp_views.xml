@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="thing_form" model="ir.ui.view">
+        <field name="name">xml_lsp.thing.form</field>
+        <field name="model">xml_lsp.thing</field>
+        <field name="arch" type="xml">
+            <form>
+                <header>
+                    <button name="action_confirm" type="object" string="Confirm" groups="group_xml_lsp"/>
+                </header>
+                <field name="name" readonly="total &gt; 0"/>
+                <field name="partner_id" domain="[('name', '!=', False)]" context="{'default_name': name}" invisible="not total"/>
+                <field name="total" groups="base.group_system,!module_xml_lsp.group_xml_lsp"/>
+                <field name="secret" groups="module_xml_lsp.group_xml_lsp"/>
+                <field name="line_ids">
+                    <list>
+                        <field name="name"/>
+                        <field name="qty" required="name"/>
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="thing_form_inherit" model="ir.ui.view">
+        <field name="name">xml_lsp.thing.form.inherit</field>
+        <field name="model">xml_lsp.thing</field>
+        <field name="inherit_id" ref="thing_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='total']" position="attributes">
+                <attribute name="invisible">1</attribute>
+            </xpath>
+            <xpath expr="//field[@name='line_ids']/list/field[@name='qty']" position="attributes">
+                <attribute name="readonly">1</attribute>
+            </xpath>
+            <xpath expr="//button[@name='action_confirm']" position="attributes">
+                <attribute name="invisible">1</attribute>
+            </xpath>
+        </field>
+    </record>
+    <record id="thing_search" model="ir.ui.view">
+        <field name="name">xml_lsp.thing.search</field>
+        <field name="model">xml_lsp.thing</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="name" filter_domain="[('partner_id.name', 'ilike', self)]"/>
+                <filter name="positive" string="Positive" domain="[('total', '&gt;', 0)]"/>
+                <filter name="by_partner" string="Partner" context="{'group_by': 'partner_id'}"/>
+            </search>
+        </field>
+    </record>
+    <record id="thing_action" model="ir.actions.act_window">
+        <field name="name">Things</field>
+        <field name="res_model">xml_lsp.thing</field>
+        <field name="view_mode">list,form</field>
+        <field name="domain">[('total', '>', 0)]</field>
+    </record>
+    <menuitem id="menu_root" name="XML LSP" groups="group_xml_lsp"/>
+    <menuitem id="menu_thing" parent="menu_root" action="thing_action" groups="base.group_user,module_xml_lsp.group_xml_lsp"/>
+    <menuitem id="menu_thing_2" parent="module_xml_lsp.menu_root" action="thing_action"/>
+</odoo>

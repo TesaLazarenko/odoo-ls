@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="group_xml_lsp" model="res.groups">
+        <field name="name">XML LSP</field>
+        <field name="implied_ids" eval="[(4, ref('base.group_user'))]"/>
+    </record>
+    <record id="group_xml_lsp_manager" model="res.groups">
+        <field name="name">XML LSP manager</field>
+        <field name="implied_ids" eval="[(4, ref('group_xml_lsp')), (4, ref('module_xml_lsp.group_xml_lsp'))]"/>
+    </record>
+    <record id="thing_1" model="xml_lsp.thing">
+        <field name="name">First</field>
+        <field name="partner_id" ref="base.main_partner"/>
+    </record>
+    <record id="action_server_thing" model="ir.actions.server">
+        <field name="name">Confirm things</field>
+        <field name="model_id" ref="model_xml_lsp_thing"/>
+        <field name="state">code</field>
+        <field name="code">records.action_confirm()</field>
+    </record>
+    <function model="xml_lsp.thing" name="action_confirm"/>
+</odoo>

@@ -10,6 +10,7 @@ use lsp_types::{
 use crate::constants::SymType;
 use crate::core::entry_point::EntryPointType;
 use crate::core::file_mgr::FileMgr;
+use crate::core::symbols::ModuleSymbol;
 use crate::core::symbols::symbol_keys::SymbolKey;
 use crate::features::goto_utils::GotoSourceType;
 use crate::features::lsp_requests::opened_file;
@@ -46,17 +47,49 @@ impl RenameFeature {
         let locations = ReferenceFeature::get_references(session, file.symbol?, file.info, position.position.line, position.position.character)?;
         let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
         let mut texts: HashMap<String, Option<String>> = HashMap::new();
-        for location in locations.iter().chain(std::iter::once(&Location { uri: position.text_document.uri.clone(), range: target.range })) {
+        let mut edit_at = |session: &SessionInfo, location: &Location, name: &str, new_name: &str, model: bool| {
             let path = FileMgr::uri2pathname(location.uri.as_str());
             let text = texts.entry(path.clone()).or_insert_with(|| Self::text_of(session, &path));
-            let Some(text) = text.as_deref() else { continue };
-            let Some(range) = Self::name_range(text, location.range, &target.name, target.model) else { continue };
+            let Some(text) = text.as_deref() else { return };
+            let Some(range) = Self::name_range(text, location.range, name, model) else { return };
             let edits = changes.entry(location.uri.clone()).or_default();
             if !edits.iter().any(|edit| edit.range == range) {
-                edits.push(TextEdit { range, new_text: params.new_name.clone() });
+                edits.push(TextEdit { range, new_text: new_name.to_string() });
+            }
+        };
+        for location in locations.iter().chain(std::iter::once(&Location { uri: position.text_document.uri.clone(), range: target.range })) {
+            edit_at(session, location, &target.name, &params.new_name, target.model);
+        }
+        // the XML id `model_<name>` Odoo gives the `ir.model` record of a model, in each module
+        // declaring or extending it (`ref="model_x"`, `model_id:id` of a CSV, `env.ref`)
+        if target.model {
+            let old_id = format!("model_{}", target.name.replace('.', "_"));
+            let new_id = format!("model_{}", params.new_name.replace('.', "_"));
+            for location in Self::model_xml_id_references(session, &target.name, &old_id) {
+                edit_at(session, &location, &old_id, &new_id, false);
             }
         }
         Some(WorkspaceEdit { changes: Some(changes), document_changes: None, change_annotations: None })
+    }
+
+    /// The uses of the XML id `xml_id` (`model_<name>`) of the model `model_name` in each module
+    /// that has a class of the model.
+    fn model_xml_id_references(session: &mut SessionInfo, model_name: &str, xml_id: &str) -> Vec<Location> {
+        let Some(model) = session.model_mgr().get_model_key(model_name) else { return vec![] };
+        let mut modules: Vec<_> = session.model_mgr()[model].get_model_symbols(session.st(), None)
+            .filter_map(|symbol| symbol.as_class_key())
+            .filter_map(|class| session.st().find_module(class))
+            .collect();
+        modules.sort();
+        modules.dedup();
+        let mut locations = vec![];
+        for module in modules {
+            // only where the module has the id (a class of the model registers it)
+            if ModuleSymbol::get_xml_id(session.st(), module, xml_id).is_some_and(|ids| !ids.is_empty(session.st())) {
+                locations.extend(ReferenceFeature::xml_id_references(session, module, xml_id).unwrap_or_default());
+            }
+        }
+        locations
     }
 
     fn is_identifier(name: &str) -> bool {

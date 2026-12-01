@@ -358,56 +358,9 @@ impl ReferenceFeature {
                     let xml_data_key = definition_source.as_xml_data_key().unwrap();
                     let xml_id = session.st().get_xml_id(xml_data_key);
                     let Some(xml_id) = xml_id else {continue;};
-                    //we do not have any dependency for xml-id usage. So let's search in the current module and all modules that depend on it.
                     let xml_id_file = session.st().get_file(definition_source).unwrap();
                     let current_module = session.st().find_module(xml_id_file).unwrap();
-                    let data_module_name = session.st()[current_module].dir_name.clone();
-                    let mut files_to_process = HashSet::default();
-                    //TODO do not process all modules in the dep tree, but use dependencies on XML files when we will have them
-                    let modules: Vec<_> = session.sync_odoo.modules.values().copied().collect();
-                    for module in modules {
-                        let Some(module) = module.upgrade(session.st()) else {continue;};
-                        let name = &session.st()[current_module].name;
-                        if ModuleSymbol::is_in_deps(session.st(), module, name) {
-                            for &data in session.st()[module].data_file_symbols().values() {
-                                files_to_process.insert(data);
-                            }
-                        }
-                    }
-                    //add python dependencies
-                    let dependents = session.st()[current_module].dependents();
-                    for dep_level in [BuildSteps::ARCH, BuildSteps::ARCH_EVAL] {
-                        for dep_set in dependents[dep_level as usize].iter() {
-                            for dep_symbol_key in dep_set.iter_valid(session.st()) {
-                                files_to_process.insert(dep_symbol_key);
-                            }
-                        }
-                    }
-                    for source_file in files_to_process {
-                        let file_info = session.file_mgr().get_file_info(session.st().file_path(source_file));
-                        if let Some(file_info) = file_info {
-                            let full_xml_id = format!("{}.{}", data_module_name, xml_id);
-                            match source_file {
-                                SourceFileKey::File(_)| SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_) => {
-                                    locations.extend(ReferenceFeature::references_in_file(session, source_file, file_info, &ReferenceTarget::String(full_xml_id)));
-                                },
-                                SourceFileKey::XmlFile(xml_file) => {
-                                    let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
-                                    let document = roxmltree::Document::parse(&data);
-                                    if let Ok(document) = document {
-                                        let root = document.root_element();
-                                        locations.extend(XmlAstReferenceVisitor::search_target(session, xml_file, root, &ReferenceTarget::String(full_xml_id)));
-                                    }
-                                },
-                                SourceFileKey::CsvFile(csv_file) => {
-                                    let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
-                                    let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
-                                    locations.extend(CsvAstReferenceVisitor::search_target(session, csv_file, &mut csv_reader, None, &ReferenceTarget::String(full_xml_id), &data));
-                                },
-                                SourceFileKey::JsFile(_) => {unreachable!("tsserverbridge should have handled js references")}
-                            }
-                        }
-                    }
+                    locations.extend(ReferenceFeature::xml_id_references(session, current_module, &xml_id)?);
                 },
                 _ => {
                     error!("Unsupported definition source type for reference: {}", definition_source.typ());
@@ -618,6 +571,90 @@ impl ReferenceFeature {
             }
         }
         locations
+    }
+
+    /// The uses of the XML id `xml_id` of `current_module` (unqualified): in the data files of the
+    /// modules depending on it, and in their Python files that spell it. `None` when a data file
+    /// cannot be read.
+    pub(crate) fn xml_id_references(session: &mut SessionInfo, current_module: ModuleKey, xml_id: &str) -> Option<Vec<Location>> {
+        let mut locations = vec![];
+        //we do not have any dependency for xml-id usage. So let's search in the current module and all modules that depend on it.
+        let data_module_name = session.st()[current_module].dir_name.clone();
+        let mut files_to_process = HashSet::default();
+        //TODO do not process all modules in the dep tree, but use dependencies on XML files when we will have them
+        let modules: Vec<_> = session.sync_odoo.modules.values().copied().collect();
+        for module in modules {
+            let Some(module) = module.upgrade(session.st()) else {continue;};
+            let name = &session.st()[current_module].name;
+            if ModuleSymbol::is_in_deps(session.st(), module, name) {
+                for &data in session.st()[module].data_file_symbols().values() {
+                    files_to_process.insert(data);
+                }
+                // the Python code naming the id in a string (`groups=`, `has_group`,
+                // `env.ref`) has no dependency on its file: the files that spell it
+                for file in ReferenceFeature::python_files_of(session, module) {
+                    let spells_id = session.file_mgr().get_file_info(session.st().file_path(file))
+                        .is_some_and(|info| session.file_mgr()[info].text_document().is_some_and(|td| td.contents().contains(xml_id)));
+                    if spells_id {
+                        files_to_process.insert(file);
+                    }
+                }
+            }
+        }
+        //add python dependencies
+        let dependents = session.st()[current_module].dependents();
+        for dep_level in [BuildSteps::ARCH, BuildSteps::ARCH_EVAL] {
+            for dep_set in dependents[dep_level as usize].iter() {
+                for dep_symbol_key in dep_set.iter_valid(session.st()) {
+                    files_to_process.insert(dep_symbol_key);
+                }
+            }
+        }
+        for source_file in files_to_process {
+            let file_info = session.file_mgr().get_file_info(session.st().file_path(source_file));
+            if let Some(file_info) = file_info {
+                let full_xml_id = format!("{}.{}", data_module_name, xml_id);
+                match source_file {
+                    SourceFileKey::File(_)| SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_) => {
+                        locations.extend(ReferenceFeature::references_in_file(session, source_file, file_info, &ReferenceTarget::String(full_xml_id)));
+                    },
+                    SourceFileKey::XmlFile(xml_file) => {
+                        let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
+                        let document = roxmltree::Document::parse(&data);
+                        if let Ok(document) = document {
+                            let root = document.root_element();
+                            locations.extend(XmlAstReferenceVisitor::search_target(session, xml_file, root, &ReferenceTarget::String(full_xml_id)));
+                        }
+                    },
+                    SourceFileKey::CsvFile(csv_file) => {
+                        let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
+                        let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
+                        locations.extend(CsvAstReferenceVisitor::search_target(session, csv_file, &mut csv_reader, None, &ReferenceTarget::String(full_xml_id), &data));
+                    },
+                    SourceFileKey::JsFile(_) => {unreachable!("tsserverbridge should have handled js references")}
+                }
+            }
+        }
+        Some(locations)
+    }
+
+    /// The Python files of `module`: its `__init__.py`, its packages and their files.
+    fn python_files_of(session: &SessionInfo, module: ModuleKey) -> Vec<SourceFileKey> {
+        let mut files = vec![SourceFileKey::Module(module)];
+        let mut to_visit: Vec<SymbolKey> = vec![module.into()];
+        while let Some(parent) = to_visit.pop() {
+            for child in session.st().all_symbols(parent) {
+                match child {
+                    SymbolKey::File(file) => files.push(SourceFileKey::File(file)),
+                    SymbolKey::PythonPackage(package) => {
+                        files.push(SourceFileKey::PythonPackage(package));
+                        to_visit.push(child);
+                    },
+                    _ => {},
+                }
+            }
+        }
+        files
     }
 
     fn get_manifest_ast(session: &mut SessionInfo, module: ModuleKey) -> Option<(String, Arc<IndexedModule>)> {

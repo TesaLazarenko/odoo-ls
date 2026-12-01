@@ -15,6 +15,7 @@ use super::field_params::resolve_field_param;
 use super::field_paths;
 use super::model_members;
 use super::order;
+use super::recordset_args::RecordsetArg;
 use super::special_args::SpecialArg;
 use super::string_resolution::{SegmentPick, StringResolution};
 
@@ -29,9 +30,10 @@ pub(super) fn resolve_call_argument(
 ) -> Option<StringResolution> {
     let argument = find_argument(&call_expr.arguments, string)?;
     let (_, value, keyword_name) = argument;
-    if keyword_name
-        .is_some_and(|name| !SpecialArg::can_be_special_keyword(session, name, value, string))
-    {
+    if keyword_name.is_some_and(|name| {
+        !SpecialArg::can_be_special_keyword(session, name, value, string)
+            && !matches!(name, "func" | "key" | "fields" | "groupby" | "aggregates")
+    }) {
         return None;
     }
     resolve_callables(session, scope, call_expr)
@@ -152,6 +154,12 @@ fn resolve_string_argument(
         call_expr,
         arg_index,
     );
+    if let Some(recordset_arg) = RecordsetArg::classify(session, callable_sym, param, arg_index, keyword_name)
+        .filter(|recordset_arg| recordset_arg.is_in_value(value, string))
+    {
+        let model = model_called_on(session, callable)?;
+        return StringResolution::from_members(recordset_arg.find_fields(session, model, from_module, string, pick));
+    }
     match SpecialArg::classify_call_argument(session, callable_sym, param, keyword_name)
         .filter(|special_arg| special_arg.is_in_value(value, string))?
     {

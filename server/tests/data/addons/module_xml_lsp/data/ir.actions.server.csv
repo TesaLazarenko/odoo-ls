@@ -1,0 +1,3 @@
+id,name,model_id:id,state,code
+action_server_thing_csv,Confirm the things,model_xml_lsp_thing,code,records.action_confirm()
+action_server_line_csv,Nothing on the lines,module_xml_lsp.model_xml_lsp_thing_line,code,records

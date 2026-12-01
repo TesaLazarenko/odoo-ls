@@ -1,0 +1,468 @@
+//! Navigation, references, rename and completion in the XML data and views of `module_xml_lsp`,
+//! and in the strings of its Python code that name fields and XML ids.
+
+use std::path::{Path, PathBuf};
+
+use lsp_types::{CompletionResponse, Location, PartialResultParams, Position, WorkDoneProgressParams};
+use odoo_ls_server::core::file_mgr::FileMgr;
+use odoo_ls_server::core::odoo::{Odoo, SyncOdoo};
+use odoo_ls_server::features::completion::CompletionFeature;
+use odoo_ls_server::threads::SessionInfo;
+use odoo_ls_server::utils::PathSanitizer;
+
+use crate::common::position_after;
+
+fn module_file(relative: &str) -> String {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons").join("module_xml_lsp");
+    for part in relative.split('/') {
+        path = path.join(part);
+    }
+    path.sanitize()
+}
+
+/// The position of the `nth` occurrence (0-based) of `needle` in `content`, plus `delta` characters.
+fn position_of(content: &str, needle: &str, nth: usize, delta: u32) -> Position {
+    let start = content.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("{needle:?} #{nth} not found")).0;
+    let line = content[..start].matches('\n').count() as u32;
+    let character = (start - content[..start].rfind('\n').map_or(0, |i| i + 1)) as u32;
+    Position::new(line, character + delta)
+}
+
+fn completion_labels(session: &mut SessionInfo, path: &str, position: Position) -> Vec<String> {
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(path)).expect("file symbol");
+    let file_info = session.file_mgr().get_file_info(path).expect("file info");
+    let items = match CompletionFeature::autocomplete(session, file_symbol, file_info, None, position.line, position.character) {
+        Some(CompletionResponse::Array(items)) => items,
+        Some(CompletionResponse::List(list)) => list.items,
+        None => vec![],
+    };
+    items.into_iter().map(|item| item.label).collect()
+}
+
+fn references(session: &mut SessionInfo, path: &str, position: Position) -> Vec<Location> {
+    let params = lsp_types::ReferenceParams {
+        text_document_position: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },
+            position,
+        },
+        context: lsp_types::ReferenceContext { include_declaration: true },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    };
+    Odoo::handle_references(session, params).expect("references").unwrap_or_default()
+}
+
+/// `(file name, line, character)` of each location, sorted.
+fn spots(locations: &[Location]) -> Vec<(String, u32, u32)> {
+    let mut spots: Vec<_> = locations.iter()
+        .map(|l| (l.uri.as_str().rsplit('/').next().unwrap().to_string(), l.range.start.line, l.range.start.character))
+        .collect();
+    spots.sort();
+    spots
+}
+
+/// The module is valid Odoo: what the tests navigate is what Odoo loads.
+pub fn test_xml_lsp_module_is_valid(mut session: SessionInfo) {
+    let files: Vec<String> = ["models/xml_lsp_thing.py", "data/xml_lsp_data.xml", "data/ir.actions.server.csv", "views/xml_lsp_views.xml", "views/xml_lsp_templates.xml"]
+        .iter().map(|f| module_file(f)).collect();
+    let diagnostics = crate::common::get_diagnostics_for_paths(&mut session, &files);
+    let found: Vec<String> = diagnostics.iter()
+        .flat_map(|(path, diags)| diags.iter().map(move |d| format!("{}:{}: {:?} {}", path.rsplit('/').next().unwrap(), d.range.start.line + 1, d.code, d.message)))
+        .collect();
+    assert!(found.is_empty(), "the module has diagnostics: {found:#?}");
+}
+
+/// `(file name, line)` of the targets of go-to-definition at `position`, sorted.
+fn definition_targets(session: &mut SessionInfo, path: &str, position: Position) -> Vec<(String, u32)> {
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(path)).expect("file symbol");
+    let file_info = session.file_mgr().get_file_info(path).expect("file info");
+    let mut targets: Vec<_> = crate::common::get_definition_locs(session, file_symbol, file_info, position.line, position.character)
+        .iter()
+        .map(|l| (l.target_uri.as_str().rsplit('/').next().unwrap().to_string(), l.target_range.start.line))
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+fn hover_xml(session: &mut SessionInfo, path: &str, position: Position) -> Option<String> {
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(path)).expect("file symbol");
+    let file_info = session.file_mgr().get_file_info(path).expect("file info");
+    crate::common::get_hover_xml_markdown(session, file_symbol, file_info, position.line, position.character)
+}
+
+/// The line of the first occurrence of `needle` in `content`.
+fn line_of(content: &str, needle: &str) -> u32 {
+    position_of(content, needle, 0, 0).line
+}
+
+/// A menu and a server template are XML ids like the records: `<menuitem parent>`, `<template
+/// inherit_id>` and `t-call` lead to them, and their references hold these uses.
+pub fn test_menuitem_and_template_ids(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_views.xml");
+    let views_content = std::fs::read_to_string(&views).unwrap();
+    let menu_root = line_of(&views_content, r#"<menuitem id="menu_root""#);
+    for (needle, nth) in [(r#"parent="menu_root"#, 0), (r#"parent="module_xml_lsp.menu_root"#, 0), (r#"<menuitem id="menu_root"#, 0)] {
+        let position = position_of(&views_content, needle, nth, needle.len() as u32 - 2);
+        assert_eq!(definition_targets(&mut session, &views, position), vec![("xml_lsp_views.xml".to_string(), menu_root)], "definition of {needle}");
+    }
+    let hover = hover_xml(&mut session, &views, position_of(&views_content, r#"<menuitem id="menu_root"#, 0, 16)).unwrap_or_default();
+    assert!(hover.contains("(XML menuitem) module_xml_lsp.menu_root"), "hover of a menu: {hover}");
+
+    let templates = module_file("views/xml_lsp_templates.xml");
+    let templates_content = std::fs::read_to_string(&templates).unwrap();
+    let layout = line_of(&templates_content, r#"<template id="report_layout""#);
+    let thing = line_of(&templates_content, r#"<template id="report_thing""#);
+    for (needle, expected) in [
+        (r#"t-call="module_xml_lsp.report_layout"#, layout),
+        (r#"<t t-call="report_layout"#, layout),
+        (r#"inherit_id="report_thing"#, thing),
+        (r#"<template id="report_layout"#, layout),
+    ] {
+        let position = position_of(&templates_content, needle, 0, needle.len() as u32 - 2);
+        assert_eq!(definition_targets(&mut session, &templates, position), vec![("xml_lsp_templates.xml".to_string(), expected)], "definition of {needle}");
+    }
+
+    let found = spots(&references(&mut session, &views, position_of(&views_content, r#"<menuitem id="menu_root"#, 0, 16)));
+    let expected = value_spots("xml_lsp_views.xml", &views_content, &[r#"<menuitem id=""#, r#"parent=""#, r#"parent=""#], &[0, 0, 1]);
+    assert_eq!(found, expected, "references of a menu");
+    let found = spots(&references(&mut session, &templates, position_of(&templates_content, r#"<template id="report_layout"#, 0, 16)));
+    let expected = value_spots("xml_lsp_templates.xml", &templates_content, &[r#"<template id=""#, r#"t-call=""#, r#"t-call=""#], &[0, 0, 1]);
+    assert_eq!(found, expected, "references of a template");
+}
+
+/// The spots of the values of the attributes `prefixes[i]` (their `nth[i]` occurrence), sorted.
+fn value_spots(file: &str, content: &str, prefixes: &[&str], nth: &[usize]) -> Vec<(String, u32, u32)> {
+    let mut spots: Vec<_> = prefixes.iter().zip(nth).map(|(prefix, &n)| {
+        let position = position_of(content, prefix, n, prefix.len() as u32);
+        (file.to_string(), position.line, position.character)
+    }).collect();
+    spots.sort();
+    spots
+}
+
+/// The texts of the files the rename at `position` changes, with its edits applied, by file name.
+fn renamed_texts(session: &mut SessionInfo, path: &str, position: Position, new_name: &str) -> std::collections::BTreeMap<String, String> {
+    use odoo_ls_server::features::rename::RenameFeature;
+    let params = lsp_types::RenameParams {
+        text_document_position: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },
+            position,
+        },
+        new_name: new_name.to_string(),
+        work_done_progress_params: Default::default(),
+    };
+    let edit = RenameFeature::rename(session, params).expect("a rename");
+    let mut texts = std::collections::BTreeMap::new();
+    for (uri, mut edits) in edit.changes.unwrap_or_default() {
+        let file_path = FileMgr::uri2pathname(uri.as_str());
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        let mut lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+        // from the end, so the positions of the others stay valid (the edits are on one line each)
+        edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.character)));
+        for edit in edits {
+            assert_eq!(edit.range.start.line, edit.range.end.line, "an edit on one line");
+            let line = &mut lines[edit.range.start.line as usize];
+            let chars: Vec<char> = line.chars().collect();
+            let (start, end) = (edit.range.start.character as usize, edit.range.end.character as usize);
+            *line = chars[..start].iter().chain(edit.new_text.chars().collect::<Vec<_>>().iter()).chain(chars[end..].iter()).collect();
+        }
+        texts.insert(file_path.rsplit('/').next().unwrap().to_string(), lines.join("\n"));
+    }
+    texts
+}
+
+/// `ref('xml_id')` in an `eval` names an XML id: definition, references and rename see it.
+pub fn test_eval_ref(mut session: SessionInfo) {
+    let data = module_file("data/xml_lsp_data.xml");
+    let content = std::fs::read_to_string(&data).unwrap();
+    let group = line_of(&content, r#"<record id="group_xml_lsp""#);
+    for (needle, nth) in [("ref('group_xml_lsp", 0), ("ref('module_xml_lsp.group_xml_lsp", 0)] {
+        let position = position_of(&content, needle, nth, needle.len() as u32 - 1);
+        assert_eq!(definition_targets(&mut session, &data, position), vec![("xml_lsp_data.xml".to_string(), group)], "definition of {needle}");
+    }
+    let base = definition_targets(&mut session, &data, position_of(&content, "ref('base.group_user", 0, 10));
+    // the record of base, declared (and extended) in several of its files
+    assert!(!base.is_empty() && base.iter().all(|(file, _)| file.ends_with(".xml") && file != "xml_lsp_data.xml"), "ref('base.group_user') leads to the group of base: {base:?}");
+    let hover = hover_xml(&mut session, &data, position_of(&content, "ref('group_xml_lsp", 0, 7)).unwrap_or_default();
+    assert!(hover.contains("module_xml_lsp.group_xml_lsp"), "hover of an eval ref: {hover}");
+
+    let found = spots(&references(&mut session, &data, position_of(&content, r#"<record id="group_xml_lsp""#, 0, 14)));
+    for expected in value_spots("xml_lsp_data.xml", &content, &["ref('", "ref('"], &[1, 2]) {
+        assert!(found.contains(&expected), "the references of the group hold the eval ref {expected:?}: {found:?}");
+    }
+
+    let texts = renamed_texts(&mut session, &data, position_of(&content, r#"<record id="group_xml_lsp""#, 0, 14), "group_renamed");
+    let renamed = &texts["xml_lsp_data.xml"];
+    assert!(renamed.contains(r#"<record id="group_renamed""#), "{renamed}");
+    assert!(renamed.contains("[(4, ref('group_renamed')), (4, ref('module_xml_lsp.group_renamed'))]"), "{renamed}");
+    assert!(renamed.contains("ref('base.group_user')"), "{renamed}");
+}
+
+/// `groups` on any element, a list of groups: definition and hover of each, references of a group
+/// in XML and in the Python strings naming it.
+pub fn test_groups(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_views.xml");
+    let content = std::fs::read_to_string(&views).unwrap();
+    let data = module_file("data/xml_lsp_data.xml");
+    let data_content = std::fs::read_to_string(&data).unwrap();
+    let group = line_of(&data_content, r#"<record id="group_xml_lsp""#);
+    let ours = vec![("xml_lsp_data.xml".to_string(), group)];
+    // on a button, a field, a menu; alone, first or second of a list, negated
+    for (needle, nth) in [
+        (r#"groups="group_xml_lsp"#, 0),
+        (r#"!module_xml_lsp.group_xml_lsp"#, 0),
+        (r#"groups="module_xml_lsp.group_xml_lsp"#, 0),
+        (r#"groups="group_xml_lsp"#, 1),
+        (r#"base.group_user,module_xml_lsp.group_xml_lsp"#, 0),
+    ] {
+        let position = position_of(&content, needle, nth, needle.len() as u32 - 2);
+        assert_eq!(definition_targets(&mut session, &views, position), ours, "definition of {needle} #{nth}");
+    }
+    let system = definition_targets(&mut session, &views, position_of(&content, r#"groups="base.group_system"#, 0, 12));
+    assert!(!system.is_empty() && !system.contains(&ours[0]), "the first group of the list is base.group_system: {system:?}");
+    let hover = hover_xml(&mut session, &views, position_of(&content, r#"!module_xml_lsp.group_xml_lsp"#, 0, 20)).unwrap_or_default();
+    assert!(hover.contains("module_xml_lsp.group_xml_lsp") && !hover.contains("group_system"), "hover of the second group: {hover}");
+
+    let python = module_file("models/xml_lsp_thing.py");
+    let python_content = std::fs::read_to_string(&python).unwrap();
+    let found = spots(&references(&mut session, &data, position_of(&data_content, r#"<record id="group_xml_lsp""#, 0, 14)));
+    let mut expected = value_spots("xml_lsp_data.xml", &data_content, &[r#"<record id=""#, "ref('", "ref('"], &[0, 1, 2]);
+    for (needle, nth) in [
+        (r#"groups=""#, 0),
+        (r#",!"#, 0),
+        (r#"groups=""#, 2),
+        (r#"groups=""#, 3),
+        (r#"base.group_user,"#, 0),
+    ] {
+        let position = position_of(&content, needle, nth, needle.len() as u32);
+        expected.push(("xml_lsp_views.xml".to_string(), position.line, position.character));
+    }
+    // the string literals, quotes included
+    for needle in ["groups='", "has_group('"] {
+        let position = position_of(&python_content, needle, 0, needle.len() as u32 - 1);
+        expected.push(("xml_lsp_thing.py".to_string(), position.line, position.character));
+    }
+    expected.sort();
+    assert_eq!(found, expected, "references of a group");
+}
+
+/// The strings of `mapped`, `filtered`, `sorted`, `grouped` and the field specs of `read_group`
+/// and `_read_group` name fields of the model they are called on: definition, completion,
+/// references (so rename).
+pub fn test_recordset_method_strings(mut session: SessionInfo) {
+    let path = module_file("models/xml_lsp_thing.py");
+    let content = std::fs::read_to_string(&path).unwrap();
+    let file = "xml_lsp_thing.py".to_string();
+    let line_qty = line_of(&content, "    qty = fields.Integer()");
+    let line_name = position_of(&content, "    name = fields.Char()", 1, 0).line;
+    let line_thing_id = line_of(&content, "    thing_id = fields.Many2one");
+    let thing_total = line_of(&content, "    total = fields.Integer");
+    let thing_partner = line_of(&content, "    partner_id = fields.Many2one");
+    for (needle, nth, expected) in [
+        ("mapped('qty", 0, line_qty),
+        ("mapped('line_ids.name", 0, line_name),
+        ("filtered('qty", 0, line_qty),
+        ("sorted('qty", 0, line_qty),
+        ("grouped('thing_id", 0, line_thing_id),
+        ("read_group([], ['total", 0, thing_total),
+        ("['partner_id", 0, thing_partner),
+        ("_read_group([], ['partner_id", 0, thing_partner),
+        ("['total", 1, thing_total),
+        ("mapped('line_ids.qty", 0, line_qty),
+    ] {
+        let position = position_of(&content, needle, nth, needle.len() as u32 - 1);
+        assert_eq!(definition_targets(&mut session, &path, position), vec![(file.clone(), expected)], "definition of {needle} #{nth}");
+    }
+    // `line_ids` of the path is a field of the model of `self`
+    let position = position_of(&content, "mapped('line_ids.name", 0, 9);
+    assert_eq!(definition_targets(&mut session, &path, position), vec![(file.clone(), line_of(&content, "    line_ids = fields"))]);
+    // the aggregate is not a field
+    let position = position_of(&content, "'total:sum", 0, 8);
+    assert_eq!(definition_targets(&mut session, &path, position), vec![], "the aggregate of a spec");
+
+    let labels = completion_labels(&mut session, &path, position_of(&content, "mapped('line_ids.q", 0, 18));
+    assert!(labels.contains(&"qty".to_string()) && !labels.contains(&"name".to_string()), "completion of a path: {labels:?}");
+    let labels = completion_labels(&mut session, &path, position_of(&content, "read_group([], ['tot", 0, 20));
+    assert!(labels.contains(&"total".to_string()), "completion of a group spec: {labels:?}");
+    let labels = completion_labels(&mut session, &path, position_of(&content, "filtered('q", 0, 11));
+    assert!(labels.contains(&"qty".to_string()) && !labels.contains(&"total".to_string()), "completion on the comodel: {labels:?}");
+
+    let found = spots(&references(&mut session, &path, position_of(&content, "    qty = fields.Integer()", 0, 4)));
+    for (needle, nth) in [("mapped('qty", 0), ("filtered('qty", 0), ("sorted('qty", 0), ("mapped('line_ids.qty", 0)] {
+        let position = position_of(&content, needle, nth, needle.len() as u32 - 3);
+        assert!(found.contains(&(file.clone(), position.line, position.character)), "references of qty hold {needle}: {found:?}");
+    }
+    let texts = renamed_texts(&mut session, &path, position_of(&content, "    qty = fields.Integer()", 0, 4), "quantity");
+    let renamed = &texts["xml_lsp_thing.py"];
+    for expected in ["mapped('quantity')", "filtered('quantity')", "sorted('quantity')", "mapped('line_ids.quantity')", "@api.depends('line_ids.quantity')"] {
+        assert!(renamed.contains(expected), "rename of qty changes {expected}: {renamed}");
+    }
+}
+
+/// The rename of a model also renames its XML id `model_<name>` (CSV `:id`, `ref=`) and the
+/// `model` of `<function>`, and `<function model>` leads to the model.
+pub fn test_rename_model_xml_ids(mut session: SessionInfo) {
+    let data = module_file("data/xml_lsp_data.xml");
+    let data_content = std::fs::read_to_string(&data).unwrap();
+    let python = module_file("models/xml_lsp_thing.py");
+    let content = std::fs::read_to_string(&python).unwrap();
+    let class_line = line_of(&content, "class XmlLspThing(");
+    let targets = definition_targets(&mut session, &data, position_of(&data_content, r#"<function model="xml_lsp.thing"#, 0, 20));
+    assert_eq!(targets, vec![("xml_lsp_thing.py".to_string(), class_line)], "definition of <function model>");
+
+    let texts = renamed_texts(&mut session, &python, position_of(&content, "_name = 'xml_lsp.thing'", 0, 10), "xml_lsp.item");
+    let csv = &texts["ir.actions.server.csv"];
+    assert!(csv.contains("action_server_thing_csv,Confirm the things,model_xml_lsp_item,"), "{csv}");
+    assert!(csv.contains("module_xml_lsp.model_xml_lsp_thing_line"), "the id of another model is kept: {csv}");
+    let xml = &texts["xml_lsp_data.xml"];
+    assert!(xml.contains(r#"<field name="model_id" ref="model_xml_lsp_item"/>"#), "{xml}");
+    assert!(xml.contains(r#"<function model="xml_lsp.item" name="action_confirm"/>"#), "{xml}");
+    assert!(xml.contains(r#"<record id="thing_1" model="xml_lsp.item">"#), "{xml}");
+    let views = &texts["xml_lsp_views.xml"];
+    assert!(views.contains("<field name=\"model\">xml_lsp.item</field>") && views.contains("<field name=\"res_model\">xml_lsp.item</field>"), "{views}");
+    let py = &texts["xml_lsp_thing.py"];
+    assert!(py.contains("_name = 'xml_lsp.item'") && py.contains("fields.Many2one('xml_lsp.item')"), "{py}");
+}
+
+/// The fields named in the expressions of the views and actions: modifiers, domains, context,
+/// xpaths. Definition, references and rename see them.
+pub fn test_view_expressions(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_views.xml");
+    let content = std::fs::read_to_string(&views).unwrap();
+    let python = module_file("models/xml_lsp_thing.py");
+    let python_content = std::fs::read_to_string(&python).unwrap();
+    let py = "xml_lsp_thing.py".to_string();
+    let total = line_of(&python_content, "    total = fields");
+    let name = line_of(&python_content, "    name = fields");
+    let partner = line_of(&python_content, "    partner_id = fields");
+    let line_name = position_of(&python_content, "    name = fields", 1, 0).line;
+    let qty = line_of(&python_content, "    qty = fields");
+    let confirm = line_of(&python_content, "    def action_confirm");
+    // (text ending inside the name, its occurrence, the expected target)
+    let cases: Vec<(&str, usize, (String, u32))> = vec![
+        (r#"readonly="tot"#, 0, (py.clone(), total)),
+        (r#"invisible="not tot"#, 0, (py.clone(), total)),
+        (r#"{'default_name': na"#, 0, (py.clone(), name)),
+        (r#"<field name="qty" required="na"#, 0, (py.clone(), line_name)),
+        (r#"//field[@name='tot"#, 0, (py.clone(), total)),
+        (r#"/list/field[@name='qt"#, 0, (py.clone(), qty)),
+        (r#"//button[@name='action_conf"#, 0, (py.clone(), confirm)),
+        (r#"<field name="domain">[('tot"#, 0, (py.clone(), total)),
+        (r#"filter_domain="[('partner_"#, 0, (py.clone(), partner)),
+        (r#"domain="[('tot"#, 0, (py.clone(), total)),
+        (r#"{'group_by': 'partner_"#, 0, (py.clone(), partner)),
+    ];
+    let mut failures = vec![];
+    for (before, nth, expected) in cases {
+        let position = position_of(&content, before, nth, before.chars().count() as u32);
+        let targets = definition_targets(&mut session, &views, position);
+        if targets != vec![expected.clone()] {
+            failures.push(format!("{before}: {targets:?}, expected {expected:?}"));
+        }
+    }
+    // on the comodel: `name` of res.partner, in the domain of `partner_id` and after `partner_id.`
+    for before in [r#"domain="[('na"#, r#"filter_domain="[('partner_id.na"#] {
+        let position = position_of(&content, before, 0, before.chars().count() as u32);
+        let targets = definition_targets(&mut session, &views, position);
+        if targets.is_empty() || targets.iter().any(|(file, _)| file == &py) {
+            failures.push(format!("{before}: {targets:?}, expected the name of res.partner"));
+        }
+    }
+    // not a field: a name of the evaluation context of a search view
+    let targets = definition_targets(&mut session, &views, position_of(&content, "'ilike', sel", 0, 12));
+    if !targets.is_empty() {
+        failures.push(format!("self of a filter_domain: {targets:?}"));
+    }
+    assert!(failures.is_empty(), "definition failures:\n{}", failures.join("\n"));
+
+    let found = spots(&references(&mut session, &python, position_of(&python_content, "    total = fields", 0, 4)));
+    for (before, nth) in [(r#"readonly=""#, 0), (r#"invisible="not "#, 0), (r#"//field[@name='"#, 0), (r#"<field name="domain">[('"#, 0), (r#"<filter name="positive" string="Positive" domain="[('"#, 0)] {
+        let position = position_of(&content, before, nth, before.chars().count() as u32);
+        assert!(found.contains(&("xml_lsp_views.xml".to_string(), position.line, position.character)), "references of total hold {before}: {found:?}");
+    }
+    let texts = renamed_texts(&mut session, &python, position_of(&python_content, "    total = fields", 0, 4), "amount");
+    let renamed = &texts["xml_lsp_views.xml"];
+    for expected in [r#"readonly="amount &gt; 0""#, r#"invisible="not amount""#, "//field[@name='amount']", "<field name=\"domain\">[('amount', '>', 0)]", "domain=\"[('amount', '&gt;', 0)]\"", r#"<field name="amount" groups"#] {
+        assert!(renamed.contains(expected), "rename of total changes {expected}: {renamed}");
+    }
+}
+
+/// The labels the XML completion offers at `position` (through the LSP handler).
+fn xml_completion_labels(session: &mut SessionInfo, path: &str, position: Position) -> Vec<String> {
+    let params = lsp_types::CompletionParams {
+        text_document_position: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },
+            position,
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+        context: None,
+    };
+    match Odoo::handle_autocomplete(session, params).expect("completion") {
+        Some(CompletionResponse::Array(items)) => items.into_iter().map(|i| i.label).collect(),
+        Some(CompletionResponse::List(list)) => list.items.into_iter().map(|i| i.label).collect(),
+        None => vec![],
+    }
+}
+
+/// (file, content, text before the cursor, its occurrence, labels offered, labels not offered)
+type CompletionCase<'a> = (&'a str, &'a str, &'a str, usize, &'a [&'a str], &'a [&'a str]);
+
+/// Completion in XML data and views: field names (of the record, the view, the subview),
+/// button methods, models, and XML ids by what the attribute takes.
+pub fn test_xml_completion(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_views.xml");
+    let views_content = std::fs::read_to_string(&views).unwrap();
+    let data = module_file("data/xml_lsp_data.xml");
+    let data_content = std::fs::read_to_string(&data).unwrap();
+    let templates = module_file("views/xml_lsp_templates.xml");
+    let templates_content = std::fs::read_to_string(&templates).unwrap();
+    let cases: Vec<CompletionCase> = vec![
+        // the field of a view, of a subview (the comodel), of a record
+        (&views, &views_content, r#"<field name="par"#, 0, &["partner_id"], &["qty"]),
+        (&views, &views_content, r#"<field name="q"#, 0, &["qty"], &["partner_id"]),
+        (&data, &data_content, r#"<field name="par"#, 0, &["partner_id"], &["qty"]),
+        // the method of a button
+        (&views, &views_content, r#"<button name="action_c"#, 0, &["action_confirm"], &["name"]),
+        // a model
+        (&data, &data_content, r#"<record id="thing_1" model="xml_lsp.th"#, 0, &["xml_lsp.thing", "xml_lsp.thing.line"], &["res.partner"]),
+        (&data, &data_content, r#"<function model="xml_lsp.th"#, 0, &["xml_lsp.thing"], &[]),
+        (&views, &views_content, r#"<field name="model">xml_lsp.th"#, 0, &["xml_lsp.thing"], &[]),
+        // the records of the comodel, by their full id or, for the module itself, the local one
+        (&data, &data_content, r#"ref="base.main_"#, 0, &["base.main_partner"], &["base.main_company"]),
+        (&data, &data_content, r#"ref="model_xml_lsp_th"#, 0, &["model_xml_lsp_thing", "model_xml_lsp_thing_line"], &[]),
+        // groups, alone or in a list
+        (&views, &views_content, r#"groups="gro"#, 0, &["group_xml_lsp", "group_xml_lsp_manager"], &["thing_1"]),
+        (&views, &views_content, r#"!module_xml_lsp.gro"#, 0, &["module_xml_lsp.group_xml_lsp"], &["module_xml_lsp.thing_1"]),
+        (&views, &views_content, r#"groups="base.group_sy"#, 0, &["base.group_system"], &["base.main_partner"]),
+        // the parent of a menu, the view a template inherits, the template a template calls
+        (&views, &views_content, r#"parent="menu_r"#, 0, &["menu_root"], &["thing_action"]),
+        (&templates, &templates_content, r#"inherit_id="report_t"#, 0, &["report_thing"], &[]),
+        (&templates, &templates_content, r#"t-call="module_xml_lsp.report_l"#, 0, &["module_xml_lsp.report_layout"], &[]),
+    ];
+    let mut failures = vec![];
+    for (path, content, before, nth, expected, unexpected) in cases {
+        let position = position_of(content, before, nth, before.chars().count() as u32);
+        let labels = xml_completion_labels(&mut session, path, position);
+        if !expected.iter().all(|e| labels.iter().any(|l| l == e)) || unexpected.iter().any(|u| labels.iter().any(|l| l == u)) {
+            failures.push(format!("{before}: {labels:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "completion failures:\n{}", failures.join("\n"));
+}
+
+/// The expression of a `with` item is completed like any other expression, not with the names
+/// of the scope.
+pub fn test_with_item_completion(mut session: SessionInfo) {
+    let path = module_file("models/xml_lsp_thing.py");
+    let content = std::fs::read_to_string(&path).unwrap();
+    let labels = completion_labels(&mut session, &path, position_of(&content, "with self.env.cr.savepoint", 0, "with self.env.c".len() as u32));
+    assert!(labels.contains(&"cr".to_string()), "self.env.c completes the attributes of Environment, got: {labels:?}");
+    assert!(!labels.contains(&"XmlLspThing".to_string()), "not the names of the scope, got: {labels:?}");
+    // `Environment.cr` has a type from 18.0 (`cr: BaseCursor`)
+    if !crate::common::skip_before(&session, (18, 0), "the type of self.env.cr") {
+        let labels = completion_labels(&mut session, &path, position_after(&content, "with self.env.cr.savepoint"));
+        assert!(labels.contains(&"savepoint".to_string()), "self.env.cr.savepoint completes the attributes of the cursor, got: {labels:?}");
+    }
+}

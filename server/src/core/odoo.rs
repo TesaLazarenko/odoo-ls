@@ -24,6 +24,7 @@ use crate::features::references::{ReferenceFeature, ReferenceTarget};
 use crate::features::workspace_symbols::WorkspaceSymbolFeature;
 use crate::features::declaration::DeclarationFeature;
 use crate::features::completion::CompletionFeature;
+use crate::features::completion_xml::XmlCompletionFeature;
 use crate::features::definition::DefinitionFeature;
 use crate::features::hover::HoverFeature;
 use crate::progress_reporter::ProgressReporterPercentage;
@@ -2036,7 +2037,14 @@ impl SyncOdoo {
             for (local_id, xml_ids) in session.st()[module_key].xml_ids.iter().filter(|(local_id, _)| local_id.starts_with(id_prefix.unwrap_or(""))) {
                 if xml_ids.iter_valid(session.st()).any(|xml_id| match model_filter {
                     None => true,
-                    Some(model) => matches!(xml_id, XmlId::XmlRecord(record_key) if session.st()[record_key].model.0 == *model),
+                    // a menu, a template and a model are records of these models too
+                    Some(model) => match xml_id {
+                        XmlId::XmlRecord(record_key) => session.st()[record_key].model.0 == *model,
+                        XmlId::XmlMenuItem(_) => model.as_str() == "ir.ui.menu",
+                        XmlId::XmlTemplate(_) => model.as_str() == "ir.ui.view",
+                        XmlId::PythonClass(_) => model.as_str() == "ir.model",
+                        XmlId::XmlAsset(_) | XmlId::XmlDelete(_) => false,
+                    },
                 }) {
                     results.push((module_key, local_id.clone(), in_deps));
                 }
@@ -2737,6 +2745,10 @@ impl Odoo {
                         return Ok(None);
                     },
                     AstKind::XmlAst => {
+                        // the data and views of a module (fields, models, XML ids), else an OWL expression
+                        if let Some(list) = XmlCompletionFeature::autocomplete(session, file_symbol, file_info, params.text_document_position.position.line, params.text_document_position.position.character) {
+                            return Ok(Some(CompletionResponse::List(list)));
+                        }
                         if let Some(list) = owl_virtual::completion_xml_owl(session, file_info, params.text_document_position.position.line, params.text_document_position.position.character, trigger_kind) {
                             return Ok(Some(CompletionResponse::List(list)));
                         }

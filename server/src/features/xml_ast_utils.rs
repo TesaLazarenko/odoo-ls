@@ -10,6 +10,7 @@ use crate::{
             symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlId},
         },
     },
+    features::xml_expressions,
     threads::SessionInfo, utils::range_to_text_range,
 };
 use roxmltree::{Attribute, Node};
@@ -30,12 +31,16 @@ pub struct XmlScope<'a> {
     /// Inside the subview of a relational `<field>` (`<field name="line_ids"><list>...`): the comodel of
     /// that field, which the subview is built on, or `Some(None)` when it is unknown (nothing resolves).
     pub subview_model: Option<Option<ModelKey>>,
+    /// Inside a server QWeb `<template>`, whose `t-call` values are XML ids of other templates.
+    pub in_qweb_template: bool,
+    /// Inside the arch of a view, whose expressions (modifiers, domains, xpaths) name fields.
+    pub in_view_arch: bool,
 }
 
 /// Elements that make the children of a `<field>` an embedded view of the field's comodel.
 const SUBVIEW_TAGS: &[&str] = &["list", "tree", "form", "kanban", "graph", "pivot", "calendar", "gantt", "activity", "map", "cohort", "hierarchy", "search"];
 
-impl XmlScope<'_> {
+impl<'a> XmlScope<'a> {
     /// The model the fields and buttons of this scope belong to.
     pub fn model_name(&self, session: &SessionInfo) -> Option<OYarn> {
         match self.subview_model {
@@ -43,6 +48,39 @@ impl XmlScope<'_> {
             Some(None) => None,
             None => self.record_model.filter(|m| !m.is_empty()).map(|m| oyarn!("{}", m)),
         }
+    }
+
+    /// The scope of the children of the element `node`, as the visitors build it: the model of a
+    /// `<record>`, the target model of the arch of a view, the comodel of a subview, a QWeb template.
+    pub fn for_children(mut self, session: &mut SessionInfo, node: &Node<'a, '_>) -> Self {
+        match node.tag_name().name() {
+            "record" => {
+                if let Some(model) = node.attribute("model") {
+                    self.record_model = Some(model);
+                    self.subview_model = None;
+                }
+                if self.record_model == Some("ir.ui.view") {
+                    self.view_target_model = XmlAstUtils::view_target_model(node);
+                }
+            },
+            "field" => {
+                let mut child_scope = self;
+                if let Some(name) = node.attribute("name") {
+                    child_scope.field_name = Some(name);
+                }
+                if node.attribute("name") == Some("arch") {
+                    child_scope.in_view_arch = true;
+                    if let Some(target) = self.view_target_model {
+                        child_scope.record_model = Some(target);
+                        child_scope.subview_model = None;
+                    }
+                }
+                return child_scope.for_field_children(session, node);
+            },
+            "template" => self.in_qweb_template = true,
+            _ => {},
+        }
+        self
     }
 
     /// The scope of the children of `<field>` `node`: when they hold a subview, the comodel of the field
@@ -81,6 +119,15 @@ impl XmlAstUtils {
         }
         if node.is_element() {
             XmlAstUtils::scan_format_xml_id_under_cursor(session, node, offset, from_module, results, on_dep_only);
+            if scope.in_qweb_template {
+                XmlAstUtils::scan_t_call_under_cursor(session, node, offset, from_module, results, on_dep_only);
+            }
+            XmlAstUtils::scan_eval_ref_under_cursor(session, node, offset, from_module, results, on_dep_only);
+            XmlAstUtils::scan_group_under_cursor(session, node, offset, from_module, results, on_dep_only);
+            if scope.in_view_arch && node.attributes().any(|attr| attr.range_value().start <= offset && offset <= attr.range_value().end) {
+                let mentions = xml_expressions::element_mentions(session, node, &scope, None);
+                XmlAstUtils::add_mention_result(session, &mentions, offset, from_module, results, on_dep_only);
+            }
             match node.tag_name().name()  {
                 "record" => {
                     XmlAstUtils::visit_record(session, node, offset, from_module, scope, results, on_dep_only);
@@ -96,6 +143,20 @@ impl XmlAstUtils {
                 }
                 "button" => {
                     XmlAstUtils::visit_button(session, node, offset, from_module, scope, results, on_dep_only);
+                }
+                "function" => {
+                    // `<function model="x" name="method">`: the model whose method is called
+                    if let Some(attr) = node.attribute_node("model")
+                        && attr.range_value().start <= offset && attr.range_value().end >= offset
+                        && let Some(model) = session.model_mgr().get_model_key(attr.value())
+                    {
+                        let from_module = if on_dep_only { from_module } else { None };
+                        results.0.extend(session.model_mgr()[model].get_model_symbols(session.st(), from_module).map(SymbolKey::from));
+                        results.1 = Some(attr.range_value());
+                    }
+                    for child in node.children() {
+                        XmlAstUtils::visit_node(session, &child, offset, from_module, scope, results, on_dep_only);
+                    }
                 }
                 _ => {
                     for child in node.children() {
@@ -113,19 +174,13 @@ impl XmlAstUtils {
         // the xml-id case (handled by scan_format_xml_id_under_cursor).
         let is_action_type = node.attribute("type") == Some("action");
         let attr_at_offset = node.attributes().find(|attr| attr.range_value().start <= offset && attr.range_value().end >= offset);
-        if let Some(attr) = attr_at_offset {
-            if attr.name() == "name" && !is_action_type
-                && let Some(model_name) = scope.model_name(session)
-            {
-                let found = XmlAstUtils::resolve_member_on_model(session, &model_name, attr.value(), from_module, on_dep_only);
-                if !found.is_empty() {
-                    results.0.extend(found);
-                    results.1 = Some(attr.range_value());
-                }
-            } else if attr.name() == "groups"
-            && let Some(file_module) = from_module
-            {
-                XmlAstUtils::add_xml_id_result(session, attr.value(), file_module.into(), attr.range_value(), results, on_dep_only);
+        if let Some(attr) = attr_at_offset
+            && attr.name() == "name" && !is_action_type
+            && let Some(model_name) = scope.model_name(session)
+        {
+            let found = XmlAstUtils::resolve_member_on_model(session, &model_name, attr.value(), from_module, on_dep_only);
+            if !found.is_empty() {
+                results.0.extend(found);
                 results.1 = Some(attr.range_value());
             }
         }
@@ -156,7 +211,7 @@ impl XmlAstUtils {
         None
     }
 
-    fn resolve_member_on_model(session: &mut SessionInfo, model_name: &str, member_name: &str, from_module: Option<ModuleKey>, on_dep_only: bool) -> Vec<SymbolKey> {
+    pub(crate) fn resolve_member_on_model(session: &mut SessionInfo, model_name: &str, member_name: &str, from_module: Option<ModuleKey>, on_dep_only: bool) -> Vec<SymbolKey> {
         let mut out = Vec::new();
         let Some(model) = session.model_mgr().get_model_key(model_name) else { return out };
         let from_module = if on_dep_only { from_module } else { None };
@@ -240,11 +295,12 @@ impl XmlAstUtils {
         // Inside a view's `<field name="arch">`, sub-elements resolve against the
         // view's target model (captured at the ir.ui.view record), not the
         // surrounding ir.ui.view itself.
-        if node.attribute("name") == Some("arch")
-            && let Some(target) = scope.view_target_model
-        {
-            child_scope.record_model = Some(target);
-            child_scope.subview_model = None;
+        if node.attribute("name") == Some("arch") {
+            child_scope.in_view_arch = true;
+            if let Some(target) = scope.view_target_model {
+                child_scope.record_model = Some(target);
+                child_scope.subview_model = None;
+            }
         }
         let child_scope = child_scope.for_field_children(session, node);
         for child in node.children() {
@@ -263,13 +319,16 @@ impl XmlAstUtils {
             if field == "model" || field == "res_model" { //do not check model, let's assume it will contains a model name
                 XmlAstUtils::add_model_result(session, node, from_module, results, on_dep_only);
             }
+            // the domain of an action
+            let mentions = xml_expressions::text_mentions(node, &scope, None);
+            XmlAstUtils::add_mention_result(session, &mentions, offset, from_module, results, on_dep_only);
         }
     }
 
     fn visit_menu_item<'a>(session: &mut SessionInfo<'_>, node: &Node<'a, '_>, offset: usize, from_module: Option<ModuleKey>, scope: XmlScope<'a>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
         let attr_at_offset = node.attributes().find(|attr| attr.range_value().start <= offset && attr.range_value().end >= offset);
         if let Some(attr) = attr_at_offset
-            && matches!(attr.name(), "action" | "groups")
+            && matches!(attr.name(), "id" | "parent" | "action")
         {
             XmlAstUtils::add_xml_id_result(session, attr.value(), from_module.unwrap().into(), attr.range_value(), results, on_dep_only);
             results.1 = Some(attr.range_value());
@@ -279,17 +338,198 @@ impl XmlAstUtils {
         }
     }
 
-    fn visit_template<'a>(session: &mut SessionInfo<'_>, node: &Node<'a, '_>, offset: usize, from_module: Option<ModuleKey>, scope: XmlScope<'a>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
+    fn visit_template<'a>(session: &mut SessionInfo<'_>, node: &Node<'a, '_>, offset: usize, from_module: Option<ModuleKey>, mut scope: XmlScope<'a>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
         let attr_at_offset = node.attributes().find(|attr| attr.range_value().start <= offset && attr.range_value().end >= offset);
         if let Some(attr) = attr_at_offset
-            && matches!(attr.name(), "inherit_id" | "groups")
+            && matches!(attr.name(), "id" | "inherit_id")
         {
             XmlAstUtils::add_xml_id_result(session, attr.value(), from_module.unwrap().into(), attr.range_value(), results, on_dep_only);
             results.1 = Some(attr.range_value());
         }
+        scope.in_qweb_template = true;
         for child in node.children() {
             XmlAstUtils::visit_node(session, &child, offset, from_module, scope, results, on_dep_only);
         }
+    }
+
+    /// The `t-call` of an element of a server QWeb `<template>`: the XML id of the template it
+    /// renders. A dynamic value (`{{ … }}`) names no template.
+    fn scan_t_call_under_cursor(session: &mut SessionInfo, node: &Node, offset: usize, from_module: Option<ModuleKey>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
+        let Some(file_module) = from_module else { return };
+        if let Some(attr) = node.attribute_node("t-call")
+            && attr.range_value().start <= offset && offset <= attr.range_value().end
+            && XmlAstUtils::is_static_t_call(attr.value())
+        {
+            XmlAstUtils::add_xml_id_result(session, attr.value(), file_module.into(), attr.range_value(), results, on_dep_only);
+            results.1 = Some(attr.range_value());
+        }
+    }
+
+    /// The `ref('xml_id')` of an `eval` attribute under the cursor: the XML id it names.
+    fn scan_eval_ref_under_cursor(session: &mut SessionInfo, node: &Node, offset: usize, from_module: Option<ModuleKey>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
+        let Some(file_module) = from_module else { return };
+        if !node.attribute_node("eval").is_some_and(|attr| attr.range_value().start <= offset && offset <= attr.range_value().end) {
+            return;
+        }
+        let mut hit = None;
+        XmlAstUtils::for_each_eval_ref(node, |xml_id, range| {
+            if range.start <= offset && offset <= range.end {
+                hit = Some((xml_id.to_string(), range));
+            }
+        });
+        if let Some((xml_id, range)) = hit {
+            XmlAstUtils::add_xml_id_result(session, &xml_id, file_module.into(), range.clone(), results, on_dep_only);
+            results.1 = Some(range);
+        }
+    }
+
+    /// The field (or method) of the segment of a mention under the cursor.
+    fn add_mention_result(session: &mut SessionInfo, mentions: &[xml_expressions::FieldMention], offset: usize, from_module: Option<ModuleKey>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
+        let from_module = if on_dep_only { from_module } else { None };
+        for mention in mentions {
+            let Some(index) = mention.segments.iter().position(|(_, range)| range.start <= offset && offset <= range.end) else { continue };
+            let resolved = xml_expressions::resolve_mention(session, mention, index, from_module);
+            if let Some((_, symbols)) = resolved.get(index).filter(|(_, symbols)| !symbols.is_empty()) {
+                results.0.extend(symbols.iter().copied());
+                results.1 = Some(mention.segments[index].1.clone());
+            }
+            return;
+        }
+    }
+
+    /// The group under the cursor in a `groups` attribute, on any element: the XML id it names.
+    fn scan_group_under_cursor(session: &mut SessionInfo, node: &Node, offset: usize, from_module: Option<ModuleKey>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
+        let Some(file_module) = from_module else { return };
+        let Some(attr) = node.attribute_node("groups") else { return };
+        if offset < attr.range_value().start || offset > attr.range_value().end {
+            return;
+        }
+        let mut hit = None;
+        XmlAstUtils::for_each_group(&attr, node.document().input_text(), |group, range| {
+            if range.start <= offset && offset <= range.end {
+                hit = Some((group.to_string(), range));
+            }
+        });
+        if let Some((group, range)) = hit {
+            XmlAstUtils::add_xml_id_result(session, &group, file_module.into(), range.clone(), results, on_dep_only);
+            results.1 = Some(range);
+        }
+    }
+
+    /// For each group of the `groups` attribute `attr` (XML ids of `res.groups` separated by
+    /// commas, each may be negated by `!` in a view, or removed by `-` on a menu), invoke `f` with
+    /// the XML id and its range in the file.
+    pub fn for_each_group(attr: &Attribute, doc_text: &str, mut f: impl FnMut(&str, Range<usize>)) {
+        let Some(offsets) = XmlAstUtils::attr_value_offsets(attr, doc_text) else { return };
+        let value = attr.value();
+        let mut start = 0;
+        for part in value.split(',') {
+            let skipped = part.len() - part.trim_start_matches(|c: char| c.is_whitespace() || c == '!' || c == '-').len();
+            let group = part[skipped..].trim_end();
+            if !group.is_empty() {
+                let group_start = start + skipped;
+                f(group, offsets[group_start]..offsets[group_start + group.len()]);
+            }
+            start += part.len() + 1;
+        }
+    }
+
+    /// For each `ref('xml_id')` call of the `eval` attribute of a `<field>`, `<value>` or
+    /// `<function>` (the `ref` of the evaluation context of Odoo's `convert.py`), invoke `f` with
+    /// the XML id and its range in the file, quotes excluded. A string with a prefix, escapes or
+    /// several parts is skipped, as is an `eval` that does not parse.
+    pub fn for_each_eval_ref(node: &Node, mut f: impl FnMut(&str, Range<usize>)) {
+        use ruff_python_ast::visitor::{self, Visitor};
+        use ruff_text_size::Ranged;
+        if !matches!(node.tag_name().name(), "field" | "value" | "function") {
+            return;
+        }
+        let Some(attr) = node.attribute_node("eval") else { return };
+        let value = attr.value();
+        if !value.contains("ref") {
+            return;
+        }
+        let Some(offsets) = XmlAstUtils::attr_value_offsets(&attr, node.document().input_text()) else { return };
+        let Ok(parsed) = ruff_python_parser::parse_expression(value) else { return };
+        struct Refs(Vec<Range<usize>>);
+        impl<'a> Visitor<'a> for Refs {
+            fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
+                if let ruff_python_ast::Expr::Call(call) = expr
+                    && matches!(&*call.func, ruff_python_ast::Expr::Name(n) if n.id == "ref")
+                    && let Some(ruff_python_ast::Expr::StringLiteral(id)) = call.arguments.args.first() {
+                        self.0.push(id.range().start().to_usize()..id.range().end().to_usize());
+                    }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut refs = Refs(vec![]);
+        refs.visit_expr(parsed.expr());
+        for literal in refs.0 {
+            // a plain one-part string: `'id'` or `"id"`, the id without quote nor escape
+            let Some(text) = value.get(literal.clone()) else { continue };
+            let bytes = text.as_bytes();
+            if bytes.len() < 3 || !matches!(bytes[0], b'\'' | b'"') || bytes[bytes.len() - 1] != bytes[0] {
+                continue;
+            }
+            let inner = literal.start + 1..literal.end - 1;
+            let inner_text = &value[inner.clone()];
+            if inner_text.contains(['\\', '\'', '"']) {
+                continue;
+            }
+            f(inner_text, offsets[inner.start]..offsets[inner.end]);
+        }
+    }
+
+    /// The offset in the file of each byte of the value of `attr` as roxmltree decoded it, and of
+    /// its end: an entity or a character reference (`&gt;`) is one character of the value, several
+    /// of the file. `None` when the text of the file does not decode to the value.
+    pub fn attr_value_offsets(attr: &Attribute, doc_text: &str) -> Option<Vec<usize>> {
+        let raw_range = attr.range_value();
+        let raw = doc_text.get(raw_range.clone())?;
+        let mut decoded = String::with_capacity(raw.len());
+        let mut offsets = Vec::with_capacity(raw.len() + 1);
+        let mut index = 0;
+        while index < raw.len() {
+            let rest = &raw[index..];
+            let (character, raw_len) = if let Some(entity) = rest.strip_prefix('&') {
+                let end = entity.find(';')?;
+                let name = &entity[..end];
+                let character = match name {
+                    "lt" => '<',
+                    "gt" => '>',
+                    "amp" => '&',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    _ => {
+                        let code = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                            None => name.strip_prefix('#')?.parse().ok()?,
+                        };
+                        char::from_u32(code)?
+                    }
+                };
+                (character, end + 2)
+            } else if rest.starts_with("\r\n") {
+                // the end of line is normalized to `\n`, then to a space in an attribute value
+                (' ', 2)
+            } else {
+                let character = rest.chars().next()?;
+                let normalized = if matches!(character, '\n' | '\t' | '\r') { ' ' } else { character };
+                (normalized, character.len_utf8())
+            };
+            for _ in 0..character.len_utf8() {
+                offsets.push(raw_range.start + index);
+            }
+            decoded.push(character);
+            index += raw_len;
+        }
+        offsets.push(raw_range.end);
+        (decoded == attr.value()).then_some(offsets)
+    }
+
+    /// Whether a `t-call` value is a template XML id, not an expression (`{{ … }}`, `#{ … }`).
+    pub fn is_static_t_call(value: &str) -> bool {
+        !value.is_empty() && !value.contains("{{") && !value.contains("#{")
     }
 
     fn scan_format_xml_id_under_cursor(session: &mut SessionInfo, node: &Node, offset: usize, from_module: Option<ModuleKey>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
@@ -387,10 +627,14 @@ impl XmlAstUtils {
                     ) {
                         continue;
                     }
-            if let XmlId::XmlRecord(record_key) = xml_id {
-                results.0.push(record_key.into());
-            } else if let XmlId::PythonClass(record_key) = xml_id {
-                results.0.push(record_key.into());
+            match xml_id {
+                XmlId::XmlRecord(key) => results.0.push(key.into()),
+                XmlId::PythonClass(key) => results.0.push(key.into()),
+                XmlId::XmlMenuItem(key) => results.0.push(key.into()),
+                XmlId::XmlTemplate(key) => results.0.push(key.into()),
+                XmlId::XmlAsset(key) => results.0.push(key.into()),
+                // a `<delete>` removes a record, it does not declare it
+                XmlId::XmlDelete(_) => {},
             }
         }
     }
@@ -415,6 +659,17 @@ impl XmlAstUtils {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ids of `ref()` in an `eval`, at their place in the file even after entities and
+    /// multi-byte characters; a string with an escape is skipped.
+    #[test]
+    fn for_each_eval_ref_maps_ids_to_the_file() {
+        let xml = "<field name=\"x\" eval=\"[(4, ref(&quot;mod.a&quot;)), '\u{1F600}', ref('b'), ref('c\\x41'), other('d')]\"/>";
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let mut hits = vec![];
+        XmlAstUtils::for_each_eval_ref(&doc.root_element(), |id, range| hits.push((id.to_string(), xml[range].to_string())));
+        assert_eq!(hits, vec![("mod.a".to_string(), "mod.a".to_string()), ("b".to_string(), "b".to_string())]);
+    }
 
     /// Entity + multi-byte char before a `%(...)d` ref used to land mid-character.
     #[test]

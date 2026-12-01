@@ -249,14 +249,7 @@ impl ParamOwner {
     /// Whether the given `owner` matches this `ParamOwner`.
     fn matches(self, session: &SessionInfo, owner: SymbolKey) -> bool {
         match self {
-            ParamOwner::ModelMethods(methods) => {
-                let models: &[&str] = if session.sync_odoo.version >= (18, 1) {
-                    &["odoo", "orm", "models"]
-                } else {
-                    &["odoo", "models"]
-                };
-                is_method_of(session, owner, methods, models, "BaseModel")
-            }
+            ParamOwner::ModelMethods(methods) => is_base_model_method(session, owner, methods),
             ParamOwner::WebBaseMethods(methods) => {
                 let web_models: &[&str] = &["odoo", "addons", "web", "models", "models"];
                 is_method_of(session, owner, methods, web_models, "Base")
@@ -268,6 +261,16 @@ impl ParamOwner {
                 .is_some_and(|class| SymbolTable::is_field_class(session, class.into())),
         }
     }
+}
+
+/// Whether `owner` is one of the `methods` of Odoo's `BaseModel`, not an override.
+pub(super) fn is_base_model_method(session: &SessionInfo, owner: SymbolKey, methods: &[&str]) -> bool {
+    let models: &[&str] = if session.sync_odoo.version >= (18, 1) {
+        &["odoo", "orm", "models"]
+    } else {
+        &["odoo", "models"]
+    };
+    is_method_of(session, owner, methods, models, "BaseModel")
 }
 
 /// Whether `owner` is one of the `methods` of `class` in `module`, not an override.

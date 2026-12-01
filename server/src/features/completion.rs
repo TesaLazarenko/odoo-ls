@@ -17,7 +17,7 @@ use crate::core::symbols::symbol_keys::{
 use crate::core::symbols::storage::SymbolTable;
 use crate::features::ast_utils::AstUtils;
 use crate::features::features_utils;
-use crate::features::features_utils::{ApiDecorator, FieldParam, OrderItem, SpecialArg};
+use crate::features::features_utils::{ApiDecorator, FieldParam, OrderItem, RecordsetArg, SpecialArg};
 use crate::threads::SessionInfo;
 use crate::{Sy, S};
 use itertools::Itertools;
@@ -52,6 +52,7 @@ pub enum ExpectedType {
     RECORD_VALUES_LIST(ModelSymbolKey), // A list (or values directly for Backwards compatibility) of field values of the model for `create`
     MODEL_FIELD(ModelSymbolKey), // A field of the model, like the keys of the values given to `write({'name': 'x'})`
     XML_ID(Option<OYarn>), // the model the record must have, e.g. res.groups for a groups list
+    FIELD_PATH(SymbolKey), // A path of fields of the model, like `mapped('line_ids.qty')`, or each item of a list of them
 }
 
 pub struct CompletionFeature;
@@ -275,14 +276,16 @@ fn complete_if_stmt(session: &mut SessionInfo<'_>, file: SourceFileKey, stmt_if:
 }
 
 fn complete_with_stmt(session: &mut SessionInfo<'_>, file: SourceFileKey, stmt_with: &ruff_python_ast::StmtWith, offset: usize) -> Option<CompletionResponse> {
-    //TODO complete with items
-    // if stmt_with.items.len() > 0 {
-    //     for item in stmt_with.items.iter() {
-    //         if offset > item.range().start().to_usize() && offset < item.range().end().to_usize() {
-    //             return complete_expr( item, session, file, offset);
-    //         }
-    //     }
-    // }
+    // An item is an expression like any other: `with self.env.cr.savepoint():`. Its `as` target
+    // is a new name, never completed.
+    for item in stmt_with.items.iter() {
+        if offset > item.context_expr.range().start().to_usize() && offset <= item.context_expr.range().end().to_usize() {
+            return complete_expr(&item.context_expr, session, file, offset, false, &[]);
+        }
+        if item.optional_vars.as_ref().is_some_and(|vars| offset > vars.range().start().to_usize() && offset <= vars.range().end().to_usize()) {
+            return Some(CompletionResponse::List(CompletionList { is_incomplete: false, items: vec![] }));
+        }
+    }
     if !stmt_with.body.is_empty()
         && offset > stmt_with.body.first().unwrap().range().start().to_usize() && stmt_with.body.last().unwrap().range().end().to_usize() >= offset {
             return complete_vec_stmt(&stmt_with.body, session, file, offset);
@@ -671,6 +674,16 @@ fn complete_call(session: &mut SessionInfo, file: SourceFileKey, expr_call: &ruf
             return complete_expr(value, session, file, offset, is_param, &[xml_id_type]);
         }
         let model = features_utils::model_called_on(session, callable);
+        // A string of a recordset method naming fields of the model it is called on: `mapped('a.b')`
+        if let Some(recordset_arg) = RecordsetArg::classify(session, callable_sym, param, arg_index, keyword_name)
+            && let Some(model) = model
+            && let Some(expected) = match recordset_arg {
+                RecordsetArg::FieldPath | RecordsetArg::GroupSpecs => Some(ExpectedType::FIELD_PATH(model.into())),
+                RecordsetArg::Order => model.as_class_key().map(ExpectedType::ORDER),
+            }
+        {
+            return complete_expr(value, session, file, offset, is_param, &[expected]);
+        }
         // If a callable has a special argument (e.g. the base method), use its expected type and ignore the others
         if let Some(special_expected_type) =
             SpecialArg::classify_call_argument(session, callable_sym, param, keyword_name).and_then(
@@ -776,82 +789,7 @@ fn complete_string_literal(session: &mut SessionInfo, file: SourceFileKey, expr_
     for expected_type in expected_type.iter() {
         match expected_type {
             ExpectedType::MODEL_NAME => {
-                let prefix = expr_string_literal.value.to_str();
-                let prefix_head = match prefix.rfind('.') {
-                    Some(index) => &prefix[..=index],
-                    None => "",
-                };
-                for (model_name, &model) in session.model_mgr().iter_models() {
-                    if !session.model_mgr()[model].has_symbols(session.st()) {
-                        continue;
-                    }
-                    if model_name.starts_with(prefix) && model_name != "_unknown" {
-                        let label = model_name.clone();
-                        let insert_text = model_name.strip_prefix(prefix_head).map(|s| s.to_string());
-                        let mut label_details = None;
-                        let mut sort_text = Some(format!("_{}", label.clone()));
-
-
-                        if let Some(current_module) = current_module {
-                            let model_class_definitions = session.model_mgr()[model].get_main_symbols(session, None);
-                            let modules = model_class_definitions.flat_map(|model_key|
-                                session.st().find_module(model_key));
-                            let required_modules = modules.filter(|&module|
-                                !ModuleSymbol::is_in_deps(session.st(), current_module, &session.st()[module].dir_name));
-                            let dep_names: Vec<OYarn> = required_modules.map(|module| session.st()[module].dir_name.clone()).collect();
-                            if !dep_names.is_empty() {
-                                if !session.sync_odoo.config.ac_filter_model_names(){
-                                    continue
-                                }
-                                label_details = Some(CompletionItemLabelDetails {
-                                    detail: None,
-                                    description: Some(S!(format!(
-                                        "require {}",
-                                        dep_names.join(", ")
-                                    ))),
-                                });
-                                sort_text = Some(label.to_string());
-                            };
-                        }
-
-                        items.push(CompletionItem {
-                            label: label.to_string(),
-                            insert_text,
-                            kind: Some(lsp_types::CompletionItemKind::CLASS),
-                            label_details,
-                            sort_text,
-                            ..Default::default()
-                    });
-                    }
-                }
-                // modules_scope = "dependencies": the models of the modules that are not loaded
-                // are never in the dependencies of the current module.
-                if (current_module.is_none() || session.sync_odoo.config.ac_filter_model_names())
-                    && let Some(addons) = session.sync_odoo.addons_namespace()
-                    && let Some(index) = session.sync_odoo.module_index.as_ref() {
-                    for (model_name, modules) in index.models() {
-                        if !model_name.starts_with(prefix) || session.model_mgr().get_model_key(model_name).is_some_and(|model| session.model_mgr()[model].has_symbols(session.st())) {
-                            continue;
-                        }
-                        let unloaded: Vec<&str> = modules.iter().map(String::as_str)
-                            .filter(|m| !SyncOdoo::is_module_loaded(session, addons, m))
-                            .collect();
-                        if unloaded.is_empty() {
-                            continue;
-                        }
-                        items.push(CompletionItem {
-                            label: model_name.to_string(),
-                            insert_text: model_name.strip_prefix(prefix_head).map(|s| s.to_string()),
-                            kind: Some(lsp_types::CompletionItemKind::CLASS),
-                            label_details: Some(CompletionItemLabelDetails {
-                                detail: None,
-                                description: Some(format!("require {}", unloaded.join(", "))),
-                            }),
-                            sort_text: Some(model_name.to_string()),
-                            ..Default::default()
-                        });
-                    }
-                }
+                add_model_name_items(session, &mut items, file, expr_string_literal.value.to_str());
             },
             ExpectedType::DOMAIN(_) => {},
             ExpectedType::DOMAIN_OPERATOR => {
@@ -909,6 +847,17 @@ fn complete_string_literal(session: &mut SessionInfo, file: SourceFileKey, expr_
             ExpectedType::DOMAIN_FIELD(parent) => {
                 add_nested_field_names(session, &mut items, current_module, expr_string_literal.value.to_str(), *parent, true, &None);
             },
+            ExpectedType::FIELD_PATH(model) => {
+                // what is typed before the cursor; after the `:` of a group spec (`total:sum`)
+                // comes an aggregate or a granularity, not a field
+                let value = expr_string_literal.value.to_str();
+                let typed = AstUtils::index_in_string(expr_string_literal, TextSize::new(offset as u32))
+                    .and_then(|index| value.get(..index))
+                    .unwrap_or(value);
+                if !typed.contains(':') {
+                    add_nested_field_names(session, &mut items, current_module, typed, *model, false, &None);
+                }
+            },
             ExpectedType::SIMPLE_FIELD(_) | ExpectedType::NESTED_FIELD(_) | ExpectedType::METHOD_NAME => {
                 let scope = get_and_build_scope(session, file, expr_string_literal.range().start().to_u32(), true);
                 let Some(SymbolKey::Class(parent_class)) = session.st().get_in_parents(scope, &[SymType::CLASS], true) else {
@@ -949,51 +898,7 @@ fn complete_string_literal(session: &mut SessionInfo, file: SourceFileKey, expr_
             &ExpectedType::MODEL_FIELD(model) => add_model_attributes(
                 session, &mut items, current_module, model.into(), false, true, false, expr_string_literal.value.to_str(), &None),
             ExpectedType::XML_ID(model_filter) => {
-                // a `groups` value is a list, so only the segment being typed is completed
-                let prefix = expr_string_literal.value.to_str().rsplit(',').next().unwrap_or_default().trim_start().trim_start_matches('!');
-                // unfiltered ids number in the hundreds of thousands, so the module is named first
-                if model_filter.is_none() && !prefix.contains('.') {
-                    for (module_key, in_deps) in SyncOdoo::get_visible_modules(session, file, |module| !module.xml_ids.is_empty() && module.dir_name.starts_with(prefix)) {
-                        if !in_deps && !session.sync_odoo.config.ac_filter_model_names() {
-                            continue;
-                        }
-                        let dir_name = session.st()[module_key].dir_name.clone();
-                        let sort_prefix = if !in_deps { "~" } else if current_module == Some(module_key) { "_" } else { "" };
-                        items.push(CompletionItem {
-                            insert_text: Some(format!("{dir_name}.")),
-                            sort_text: Some(format!("{sort_prefix}{dir_name}")),
-                            kind: Some(lsp_types::CompletionItemKind::MODULE),
-                            label_details: (!in_deps).then(|| CompletionItemLabelDetails {
-                                detail: None,
-                                description: Some(format!("require {dir_name}")),
-                            }),
-                            label: dir_name.to_string(),
-                            ..Default::default()
-                        });
-                    }
-                    continue;
-                }
-                let prefix_head = prefix.rfind('.').map_or("", |index| &prefix[..=index]);
-                for (module_key, local_id, in_deps) in SyncOdoo::get_xml_ids_by_prefix(session, file, prefix, model_filter.as_ref()) {
-                    if !in_deps && !session.sync_odoo.config.ac_filter_model_names() {
-                        continue;
-                    }
-                    let dir_name = session.st()[module_key].dir_name.clone();
-                    let label = format!("{}.{}", dir_name, local_id);
-                    // out of deps last, then the other modules, then the current one
-                    let sort_prefix = if !in_deps { "~" } else if current_module == Some(module_key) { "_" } else { "" };
-                    items.push(CompletionItem {
-                        insert_text: label.strip_prefix(prefix_head).map(str::to_string),
-                        sort_text: Some(format!("{sort_prefix}{label}")),
-                        kind: Some(lsp_types::CompletionItemKind::REFERENCE),
-                        label_details: (!in_deps).then(|| CompletionItemLabelDetails {
-                            detail: None,
-                            description: Some(format!("require {dir_name}")),
-                        }),
-                        label,
-                        ..Default::default()
-                    });
-                }
+                add_xml_id_items(session, &mut items, file, expr_string_literal.value.to_str(), model_filter.as_ref());
             },
             ExpectedType::CLASS(_) => {},
             ExpectedType::INHERITS => {},
@@ -1152,6 +1057,14 @@ fn complete_list_or_tuple(session: &mut SessionInfo, file: SourceFileKey, list_o
                     return complete_expr(expr, session, file, offset, is_param, &[ExpectedType::MODEL_NAME]);
                 }
             }
+            &ExpectedType::FIELD_PATH(model) => {
+                // the group specs: `read_group([], ['total:sum'], ['partner_id'])`
+                if let Some(Expr::StringLiteral(expr_string_literal)) = list_or_tuple_elts.iter().find(|expr| {
+                    offset > expr.range().start().to_usize() && offset <= expr.range().end().to_usize()
+                }) {
+                    return complete_string_literal(session, file, expr_string_literal, offset, is_param, &[ExpectedType::FIELD_PATH(model)]);
+                }
+            }
             ExpectedType::NESTED_FIELD(field_type) => {
                 if let Some(Expr::StringLiteral(expr_string_literal)) =
                     list_or_tuple_elts.iter().find(|expr| {
@@ -1216,7 +1129,7 @@ fn complete_slice(session: &mut SessionInfo, file: SourceFileKey, expr_slice: &E
 **************************** Common utils ******************************
 ********************************************************************** */
 
-fn add_nested_field_names(
+pub(crate) fn add_nested_field_names(
     session: &mut SessionInfo,
     items: &mut Vec<CompletionItem>,
     from_module: Option<ModuleKey>,
@@ -1305,7 +1218,138 @@ fn add_nested_field_names(
     }
 }
 
-fn add_model_attributes(
+/// The model names starting with `prefix`, for a string naming a model (`env['x']`, `<record model>`).
+pub(crate) fn add_model_name_items(session: &mut SessionInfo, items: &mut Vec<CompletionItem>, file: SourceFileKey, prefix: &str) {
+    let current_module = session.st().find_module(file);
+    let prefix_head = match prefix.rfind('.') {
+        Some(index) => &prefix[..=index],
+        None => "",
+    };
+    for (model_name, &model) in session.model_mgr().iter_models() {
+        if !session.model_mgr()[model].has_symbols(session.st()) {
+            continue;
+        }
+        if model_name.starts_with(prefix) && model_name != "_unknown" {
+            let label = model_name.clone();
+            let insert_text = model_name.strip_prefix(prefix_head).map(|s| s.to_string());
+            let mut label_details = None;
+            let mut sort_text = Some(format!("_{}", label.clone()));
+
+
+            if let Some(current_module) = current_module {
+                let model_class_definitions = session.model_mgr()[model].get_main_symbols(session, None);
+                let modules = model_class_definitions.flat_map(|model_key|
+                    session.st().find_module(model_key));
+                let required_modules = modules.filter(|&module|
+                    !ModuleSymbol::is_in_deps(session.st(), current_module, &session.st()[module].dir_name));
+                let dep_names: Vec<OYarn> = required_modules.map(|module| session.st()[module].dir_name.clone()).collect();
+                if !dep_names.is_empty() {
+                    if !session.sync_odoo.config.ac_filter_model_names(){
+                        continue
+                    }
+                    label_details = Some(CompletionItemLabelDetails {
+                        detail: None,
+                        description: Some(S!(format!(
+                            "require {}",
+                            dep_names.join(", ")
+                        ))),
+                    });
+                    sort_text = Some(label.to_string());
+                };
+            }
+
+            items.push(CompletionItem {
+                label: label.to_string(),
+                insert_text,
+                kind: Some(lsp_types::CompletionItemKind::CLASS),
+                label_details,
+                sort_text,
+                ..Default::default()
+        });
+        }
+    }
+    // modules_scope = "dependencies": the models of the modules that are not loaded
+    // are never in the dependencies of the current module.
+    if (current_module.is_none() || session.sync_odoo.config.ac_filter_model_names())
+        && let Some(addons) = session.sync_odoo.addons_namespace()
+        && let Some(index) = session.sync_odoo.module_index.as_ref() {
+        for (model_name, modules) in index.models() {
+            if !model_name.starts_with(prefix) || session.model_mgr().get_model_key(model_name).is_some_and(|model| session.model_mgr()[model].has_symbols(session.st())) {
+                continue;
+            }
+            let unloaded: Vec<&str> = modules.iter().map(String::as_str)
+                .filter(|m| !SyncOdoo::is_module_loaded(session, addons, m))
+                .collect();
+            if unloaded.is_empty() {
+                continue;
+            }
+            items.push(CompletionItem {
+                label: model_name.to_string(),
+                insert_text: model_name.strip_prefix(prefix_head).map(|s| s.to_string()),
+                kind: Some(lsp_types::CompletionItemKind::CLASS),
+                label_details: Some(CompletionItemLabelDetails {
+                    detail: None,
+                    description: Some(format!("require {}", unloaded.join(", "))),
+                }),
+                sort_text: Some(model_name.to_string()),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// The XML ids `value` can be completed into (the last of a list of groups), of records of
+/// `model_filter` if given: the modules first when no model is given.
+pub(crate) fn add_xml_id_items(session: &mut SessionInfo, items: &mut Vec<CompletionItem>, file: SourceFileKey, value: &str, model_filter: Option<&OYarn>) {
+    let current_module = session.st().find_module(file);
+    // a `groups` value is a list, so only the segment being typed is completed
+    let prefix = value.rsplit(',').next().unwrap_or_default().trim_start().trim_start_matches(['!', '-']);
+    // unfiltered ids number in the hundreds of thousands, so the module is named first
+    if model_filter.is_none() && !prefix.contains('.') {
+        for (module_key, in_deps) in SyncOdoo::get_visible_modules(session, file, |module| !module.xml_ids.is_empty() && module.dir_name.starts_with(prefix)) {
+            if !in_deps && !session.sync_odoo.config.ac_filter_model_names() {
+                continue;
+            }
+            let dir_name = session.st()[module_key].dir_name.clone();
+            let sort_prefix = if !in_deps { "~" } else if current_module == Some(module_key) { "_" } else { "" };
+            items.push(CompletionItem {
+                insert_text: Some(format!("{dir_name}.")),
+                sort_text: Some(format!("{sort_prefix}{dir_name}")),
+                kind: Some(lsp_types::CompletionItemKind::MODULE),
+                label_details: (!in_deps).then(|| CompletionItemLabelDetails {
+                    detail: None,
+                    description: Some(format!("require {dir_name}")),
+                }),
+                label: dir_name.to_string(),
+                ..Default::default()
+            });
+        }
+        return;
+    }
+    let prefix_head = prefix.rfind('.').map_or("", |index| &prefix[..=index]);
+    for (module_key, local_id, in_deps) in SyncOdoo::get_xml_ids_by_prefix(session, file, prefix, model_filter) {
+        if !in_deps && !session.sync_odoo.config.ac_filter_model_names() {
+            continue;
+        }
+        let dir_name = session.st()[module_key].dir_name.clone();
+        let label = format!("{}.{}", dir_name, local_id);
+        // out of deps last, then the other modules, then the current one
+        let sort_prefix = if !in_deps { "~" } else if current_module == Some(module_key) { "_" } else { "" };
+        items.push(CompletionItem {
+            insert_text: label.strip_prefix(prefix_head).map(str::to_string),
+            sort_text: Some(format!("{sort_prefix}{label}")),
+            kind: Some(lsp_types::CompletionItemKind::REFERENCE),
+            label_details: (!in_deps).then(|| CompletionItemLabelDetails {
+                detail: None,
+                description: Some(format!("require {dir_name}")),
+            }),
+            label,
+            ..Default::default()
+        });
+    }
+}
+
+pub(crate) fn add_model_attributes(
     session: &mut SessionInfo,
     items: &mut Vec<CompletionItem>,
     from_module: Option<ModuleKey>,

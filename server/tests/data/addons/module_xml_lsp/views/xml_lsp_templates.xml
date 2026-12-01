@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <template id="report_layout">
+        <div class="layout"><t t-out="0"/></div>
+    </template>
+    <template id="report_thing">
+        <t t-call="module_xml_lsp.report_layout">
+            <t t-foreach="docs" t-as="doc">
+                <span t-field="doc.name"/>
+            </t>
+        </t>
+    </template>
+    <template id="report_thing_inherit" inherit_id="report_thing">
+        <xpath expr="//span" position="after">
+            <t t-call="report_layout"/>
+        </xpath>
+    </template>
+</odoo>

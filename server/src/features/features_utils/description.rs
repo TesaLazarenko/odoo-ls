@@ -2,7 +2,7 @@ use ruff_text_size::TextRange;
 use itertools::Itertools;
 use crate::core::file_mgr::FileMgr;
 use crate::core::odoo::SyncOdoo;
-use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlId, XmlRecordKey};
+use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlDataKey, XmlId, XmlRecordKey};
 use crate::core::symbols::storage::SymbolTable;
 use crate::features::ast_utils::StringContext;
 use crate::utils::HashMap;
@@ -168,8 +168,8 @@ pub fn build_markdown_description(
             }
             continue;
         };
-        if let SymbolKey::XmlRecord(xml_key) = symbol {
-            if let Some(block) = format_xml_record_block(session, xml_key) {
+        if let Some(xml_data) = symbol.as_xml_data_key() {
+            if let Some(block) = format_xml_data_block(session, xml_data) {
                 blocks.push(block);
             }
             continue;
@@ -394,6 +394,26 @@ fn remove_base_attr(session: &mut SessionInfo, syms: &[SymbolKey]) {
                 }
         }
     }
+}
+
+/// The hover of an XML data element: a record (with its model), a menu, a template, an asset.
+fn format_xml_data_block(session: &SessionInfo, xml_data: XmlDataKey) -> Option<String> {
+    let kind = match xml_data {
+        XmlDataKey::XmlRecord(record) => return format_xml_record_block(session, record),
+        XmlDataKey::XmlMenuItem(_) => "XML menuitem",
+        XmlDataKey::XmlTemplate(_) => "XML template",
+        XmlDataKey::XmlAsset(_) => "XML asset",
+        XmlDataKey::XmlDelete(_) => return None,
+    };
+    let st = &session.sync_odoo.symbol_table;
+    let local_id = st.get_xml_id(xml_data)?;
+    let symbol: SymbolKey = xml_data.into();
+    let module_name = st.find_module(symbol).map(|mk| st[mk].name.clone()).unwrap_or_default();
+    let full_xml_id = if module_name.is_empty() { local_id.to_string() } else { format!("{}.{}", module_name, local_id) };
+    let file_name = st.get_file(symbol)
+        .map(|f| Path::new(st.file_path(f)).file_name().unwrap_or_default().to_str().unwrap_or_default().to_string())
+        .unwrap_or_default();
+    Some(format!("```\n({}) {}\nfile: {}\n```", kind, full_xml_id, file_name))
 }
 
 fn format_xml_record_block(session: &SessionInfo, xml_record_key: XmlRecordKey) -> Option<String> {

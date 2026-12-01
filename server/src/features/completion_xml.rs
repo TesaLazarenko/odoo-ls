@@ -1,0 +1,137 @@
+//! Completion in the XML data and views of a module: the field names of `<field name>` (of the
+//! record, the view or the subview), the methods of `<button name>`, the models of
+//! `<record model>`, `<function model>` and the text of `<field name="model">`, and the XML ids of
+//! `ref`, `groups`, `menuitem parent`/`action`, `template inherit_id` and `t-call`.
+
+use lsp_types::{CompletionItem, CompletionList};
+use roxmltree::Node;
+
+use crate::constants::OYarn;
+use crate::core::file_mgr::FileInfoKey;
+use crate::core::odoo::SyncOdoo;
+use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey};
+use crate::features::completion::{add_model_attributes, add_model_name_items, add_xml_id_items};
+use crate::features::xml_ast_utils::{XmlAstUtils, XmlScope};
+use crate::threads::SessionInfo;
+use crate::Sy;
+
+pub struct XmlCompletionFeature;
+
+impl XmlCompletionFeature {
+    /// The completion at the position of an XML file of a module, or `None` when the cursor is in
+    /// nothing this completes (or the file does not parse, as while a tag is being typed).
+    pub fn autocomplete(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<CompletionList> {
+        if !matches!(file_symbol, SourceFileKey::XmlFile(_)) {
+            return None;
+        }
+        let from_module = session.st().find_module(file_symbol)?;
+        let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
+        let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
+        let document = roxmltree::Document::parse(&data).ok()?;
+        let (node, scope) = document.root_element().children()
+            .find_map(|child| Self::node_at(session, child, offset, XmlScope::default()))?;
+        let mut items = vec![];
+        if node.is_text() {
+            // `<field name="model">res.part|</field>` of a view, `res_model` of an action
+            let (Some(_), Some("model" | "res_model")) = (scope.record_model.filter(|m| !m.is_empty()), scope.field_name) else { return None };
+            let typed = data.get(node.range().start..offset)?.trim_start();
+            if typed.contains(char::is_whitespace) {
+                return None;
+            }
+            add_model_name_items(session, &mut items, file_symbol, typed);
+            return Some(CompletionList { is_incomplete: false, items });
+        }
+        let attr = node.attributes().find(|attr| attr.range_value().start <= offset && offset <= attr.range_value().end)?;
+        // the value up to the cursor
+        let offsets = XmlAstUtils::attr_value_offsets(&attr, &data)?;
+        let typed_len = offsets.iter().position(|&o| o >= offset)?;
+        let typed = attr.value().get(..typed_len)?;
+        let tag = node.tag_name().name();
+        let parent_tag = node.parent_element().map(|parent| parent.tag_name().name());
+        match (tag, attr.name()) {
+            ("record" | "function", "model") => add_model_name_items(session, &mut items, file_symbol, typed),
+            ("field", "name") => {
+                let model = scope.model_name(session)?;
+                Self::add_members(session, &mut items, from_module, &model, typed, true);
+            },
+            ("button", "name") => {
+                if node.attribute("type") == Some("action") {
+                    return None;
+                }
+                let model = scope.model_name(session)?;
+                Self::add_members(session, &mut items, from_module, &model, typed, false);
+            },
+            ("field", "ref") if parent_tag == Some("record") => {
+                // the records of the comodel of the field, when it is known; any action is an
+                // `ir.actions.actions`, whatever its model
+                let comodel = match (scope.model_name(session), node.attribute("name")) {
+                    (Some(model), Some(field)) => XmlAstUtils::field_comodel(session, &model, field)
+                        .map(|comodel| session.model_mgr()[comodel].name().clone()),
+                    _ => None,
+                };
+                let filter = comodel.filter(|comodel| comodel.as_str() != "ir.actions.actions");
+                Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, filter.as_ref());
+            },
+            (_, "groups") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("res.groups"))),
+            ("menuitem", "parent") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.menu"))),
+            ("menuitem", "action") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, None),
+            ("template", "inherit_id") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.view"))),
+            (_, "t-call") if scope.in_qweb_template && XmlAstUtils::is_static_t_call(typed) =>
+                Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.view"))),
+            _ => return None,
+        }
+        Some(CompletionList { is_incomplete: false, items })
+    }
+
+    /// The element whose attribute holds `offset`, or the text node holding it, with the scope
+    /// it is in (the scope of the children of its parent).
+    fn node_at<'a, 'input>(session: &mut SessionInfo, node: Node<'a, 'input>, offset: usize, scope: XmlScope<'a>) -> Option<(Node<'a, 'input>, XmlScope<'a>)> {
+        if offset < node.range().start || offset > node.range().end {
+            return None;
+        }
+        if node.is_text() {
+            return Some((node, scope));
+        }
+        if !node.is_element() {
+            return None;
+        }
+        if node.attributes().any(|attr| attr.range_value().start <= offset && offset <= attr.range_value().end) {
+            return Some((node, scope));
+        }
+        let child_scope = scope.for_children(session, &node);
+        node.children().find_map(|child| Self::node_at(session, child, offset, child_scope))
+    }
+
+    /// The XML ids `typed` can be completed into (see `add_xml_id_items`), and in XML, where an
+    /// id of the module itself needs no module name, its ids starting with `typed`.
+    fn add_xml_ids(session: &mut SessionInfo, items: &mut Vec<CompletionItem>, file_symbol: SourceFileKey, from_module: ModuleKey, typed: &str, model_filter: Option<&OYarn>) {
+        add_xml_id_items(session, items, file_symbol, typed, model_filter);
+        let segment = typed.rsplit(',').next().unwrap_or_default().trim_start().trim_start_matches(['!', '-']);
+        if segment.contains('.') {
+            return;
+        }
+        let dir_name = session.st()[from_module].dir_name.clone();
+        let qualified = format!("{dir_name}.{segment}");
+        for (module_key, local_id, _) in SyncOdoo::get_xml_ids_by_prefix(session, file_symbol, &qualified, model_filter) {
+            if module_key != from_module {
+                continue;
+            }
+            items.push(CompletionItem {
+                label: local_id.to_string(),
+                sort_text: Some(format!("_{local_id}")),
+                kind: Some(lsp_types::CompletionItemKind::REFERENCE),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// The fields (or the methods) of `model` starting with `typed`.
+    fn add_members(session: &mut SessionInfo, items: &mut Vec<CompletionItem>, from_module: ModuleKey, model: &OYarn, typed: &str, fields: bool) {
+        let Some(model) = session.model_mgr().get_model_key(model) else { return };
+        let main_symbols: Vec<ModelSymbolKey> = session.model_mgr()[model].get_main_symbols(session, Some(from_module)).collect();
+        // one main symbol stands for the model: its members are those of all its classes
+        if let Some(&main) = main_symbols.first() {
+            add_model_attributes(session, items, Some(from_module), main.into(), false, fields, !fields, typed, &None);
+        }
+    }
+}
