@@ -173,6 +173,14 @@ pub fn special_form(session: &SessionInfo, sym: SymbolKey) -> Option<SpecialForm
         .then_some(form)
 }
 
+/// `typing.LiteralString` (PEP 675): a subtype of `str`, for the server `str` itself, so that the overloads of the
+/// methods of `str` (`(self: LiteralString) -> LiteralString` and `(self) -> str`) give the same type.
+pub fn is_literal_string(session: &SessionInfo, sym: SymbolKey) -> bool {
+    let sym = resolve_imports(session, sym);
+    session.st().name(sym) == "LiteralString"
+        && TYPING_MODULES.iter().any(|module| session.sync_odoo.match_tree_from_any_entry(sym, (&[module], &["LiteralString"])))
+}
+
 /// Follows import variables (`from typing import Optional`) to the symbol they import.
 pub fn resolve_imports(session: &SessionInfo, sym: SymbolKey) -> SymbolKey {
     let mut current = sym;
@@ -279,6 +287,12 @@ pub fn with_type_args(mut ptr: EvaluationSymbolPtr, args: TypeArgs) -> Evaluatio
 fn generics_of<'a>(session: &'a SessionInfo, class: SymbolKey) -> Option<&'a ClassGenerics> {
     let SymbolKey::Class(c) = class else { return None };
     session.st()[c].generics.as_deref()
+}
+
+/// Whether `class` declares type parameters (`class Box(Generic[T])`, `class Box[T]`): `str`, which only gives
+/// arguments to its bases (`Sequence[str]`), does not.
+pub fn has_type_params(session: &SessionInfo, class: SymbolKey) -> bool {
+    generics_of(session, class).is_some_and(|generics| !generics.params.is_empty())
 }
 
 /// Whether a member found on `owner` of an object of class `receiver` may depend on type

@@ -747,6 +747,26 @@ impl Evaluation {
         vec![]
     }
 
+    /// The method of a binary operator: `__add__` for `+` (`__radd__` of the right operand is not tried).
+    fn operator_method(op: ruff_python_ast::Operator) -> &'static str {
+        use ruff_python_ast::Operator;
+        match op {
+            Operator::Add => "__add__",
+            Operator::Sub => "__sub__",
+            Operator::Mult => "__mul__",
+            Operator::MatMult => "__matmul__",
+            Operator::Div => "__truediv__",
+            Operator::Mod => "__mod__",
+            Operator::Pow => "__pow__",
+            Operator::LShift => "__lshift__",
+            Operator::RShift => "__rshift__",
+            Operator::BitOr => "__or__",
+            Operator::BitXor => "__xor__",
+            Operator::BitAnd => "__and__",
+            Operator::FloorDiv => "__floordiv__",
+        }
+    }
+
     /// The type arguments of a subscript (`[A, B | C]` -> `[[A], [B, C]]`), as instances.
     fn eval_type_args(session: &mut SessionInfo, slice: &Expr, parent: SymbolKey, max_infer: &TextSize, context: &mut Context, required_dependencies: &mut Vec<Vec<SourceFileKey>>, diagnostics: &mut Vec<Diag>) -> generics::TypeArgs {
         let elements: Vec<&Expr> = match slice {
@@ -1464,12 +1484,20 @@ impl Evaluation {
                             }
                             let is_wrapper_candidate = wrapper == Some(f);
                             let call_bindings = generics::bindings(&base_sym_weak_eval.context).cloned().unwrap_or_default();
-                            // A method of a stub or a library says something only on a receiver
-                            // with type arguments (see `SyncOdoo::ensure_evaluations_for_use`).
-                            if call_bindings.is_empty() && !SyncOdoo::readable_without_bindings(session, f) {
+                            // A method of a stub or a library says something only on a receiver with type arguments
+                            // (see `SyncOdoo::ensure_evaluations_for_use`), or of a class without type parameters
+                            // (`str.strip`, `datetime.now`): its result does not depend on bindings, it is evaluated on
+                            // demand as a generic call.
+                            let readable = SyncOdoo::readable_without_bindings(session, f);
+                            let plain_class_method = call_bindings.is_empty() && !readable
+                                && generics::owner_class(session, f.into()).is_some_and(|owner| !generics::has_type_params(session, owner));
+                            if call_bindings.is_empty() && !readable && !plain_class_method {
                                 continue;
                             }
-                            let is_generic_call = !call_bindings.is_empty()
+                            if plain_class_method {
+                                SyncOdoo::ensure_generic_func_evaluations(session, f);
+                            }
+                            let is_generic_call = !call_bindings.is_empty() || plain_class_method
                                 || session.st()[f].evaluations.iter().any(|eval| generics::has_type_vars(session, eval.symbol.get_symbol_ptr()));
                             let on_object = generics::binds_first_param(session, f, &base_sym_weak_eval.context);
                             // On a generic class (`dict[str, Item].get(...)`) or of a generic function, the overloads matching the call.
@@ -1724,6 +1752,14 @@ impl Evaluation {
                         }
                         _ => None
                     };
+                    // `-> LiteralString`: `str`
+                    if for_annotation
+                        && matches!(inferred_sym, SymbolKey::Variable(_))
+                        && generics::is_literal_string(session, inferred_sym)
+                        && let Some(&str_class) = session.sync_odoo.get_symbol("", (&["builtins"], &["str"]), u32::MAX).last() {
+                            evals.push(Evaluation::eval_from_ptr(&generics::weak(str_class, Some(true))));
+                            continue;
+                        }
                     // `@to_factory class C`: the name is what the decorators made of the class
                     if let SymbolKey::Class(class) = inferred_sym
                         && !for_annotation
@@ -1924,11 +1960,53 @@ impl Evaluation {
                             evals.push(eval);
                         }
                     }
-                } else if is_in_validation || odoo.evaluation_search.is_some() {
-                    let (_, diags) = Evaluation::eval_from_ast(session, &operator.left, parent, max_infer, false, required_dependencies);
-                    diagnostics.extend(diags);
-                    let (_, diags) = Evaluation::eval_from_ast(session, &operator.right, parent, max_infer, false, required_dependencies);
-                    diagnostics.extend(diags);
+                } else {
+                    let odoo_search = session.sync_odoo.evaluation_search.is_some();
+                    // `a + b`, `rec1 | rec2`, `"%s" % x`: the result of `a.__add__(b)`. Each operand is evaluated once
+                    // (a chain `a + b + c + ...` would be evaluated again at each level otherwise).
+                    let (left, diags) = Evaluation::eval_from_ast(session, &operator.left, parent, max_infer, false, required_dependencies);
+                    if is_in_validation {
+                        diagnostics.extend(diags);
+                    }
+                    // the right operand only binds type variables (`list[T].__add__(list[S])`): evaluated for the
+                    // checks, as before, not for the type (that would evaluate `"%s" % (...)` and every chain twice)
+                    let right = if is_in_validation || odoo_search {
+                        let (right, diags) = Evaluation::eval_from_ast(session, &operator.right, parent, max_infer, false, required_dependencies);
+                        if is_in_validation {
+                            diagnostics.extend(diags);
+                        }
+                        right
+                    } else {
+                        vec![]
+                    };
+                    let follow = |session: &mut SessionInfo, evals: &[Evaluation]| -> Vec<EvaluationSymbolPtr> {
+                        let mut ptrs = vec![];
+                        for eval in evals {
+                            let ptr = eval.symbol.get_symbol(session, None, &mut vec![], Some(parent));
+                            for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                                if !ptrs.contains(&followed) {
+                                    ptrs.push(followed);
+                                }
+                            }
+                        }
+                        ptrs
+                    };
+                    let objects = follow(session, &left);
+                    let right_types = follow(session, &right);
+                    let method = Evaluation::operator_method(operator.op);
+                    let mut results = vec![];
+                    for object in objects.iter().filter(|object| object.has_weak() && object.get_weak().instance == Some(true)) {
+                        for result in decorators::operator_results(session, object, method, right_types.clone()) {
+                            if !results.contains(&result) {
+                                results.push(result);
+                            }
+                        }
+                    }
+                    for result in generics::merge_alternatives(session, results) {
+                        let mut eval = Evaluation::eval_from_ptr(&result);
+                        eval.range = Some(operator.range());
+                        evals.push(eval);
+                    }
                 }
             },
             ExprOrIdent::Expr(Expr::If(if_expr)) => {
@@ -2044,13 +2122,15 @@ impl Evaluation {
                 }
             },
             ExprOrIdent::Expr(Expr::BoolOp(bool_op_expr)) => {
-                if is_in_validation || odoo.evaluation_search.is_some() {
-                    for value in bool_op_expr.values.iter() {
-                        let (_, diags) = Evaluation::eval_from_ast(session, value, parent, max_infer, false, required_dependencies);
-                        if is_in_validation {
-                            diagnostics.extend(diags);
-                        }
+                // `a or b`, `a and b`: one of the operands (`self.partner_id or self.env.user.partner_id`). Each is
+                // evaluated where it stands, as the branches of a ternary, so that it sees the narrowing of the
+                // operands before it (`isinstance(x, A) and x`).
+                for value in bool_op_expr.values.iter() {
+                    let (value_evals, diags) = Evaluation::eval_from_ast(session, value, parent, &value.range().end(), false, required_dependencies);
+                    if is_in_validation {
+                        diagnostics.extend(diags);
                     }
+                    evals.extend(value_evals);
                 }
             },
             ExprOrIdent::Expr(Expr::Compare(compare_expr)) => {

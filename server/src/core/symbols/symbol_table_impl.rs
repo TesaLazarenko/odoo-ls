@@ -956,7 +956,13 @@ impl SymbolTable {
         // ext symbols of a class are instance attributes, not names of its body: they are handled by get_member_symbol.
         // Functions are not modules either: their ext symbols are attributes of the function object (see get_sub_symbol)
         if matches!(target, SymbolKey::File(_) | SymbolKey::Module(_) | SymbolKey::PythonPackage(_)) {
-            let ext_sym = self.get_ext_symbol(target, name);
+            // A name a library defines itself is not replaced by what another library assigns to it at run time
+            // (freezegun's `datetime.datetime = FakeDatetime`): only the code of the workspace can.
+            let ext_sym = if !content.symbols.is_empty() && self.is_external(target) {
+                self.get_ext_symbol_of(target, name, |owner| !self.is_external(owner))
+            } else {
+                self.get_ext_symbol(target, name)
+            };
             if !ext_sym.is_empty() {
                 content.symbols.extend(ext_sym.into_iter().map(SymbolKey::from));
                 content.always_defined = true;

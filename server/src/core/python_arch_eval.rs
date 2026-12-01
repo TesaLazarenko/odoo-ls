@@ -698,12 +698,14 @@ impl PythonArchEval {
             SymbolTable::follow_ref(&symbol, session, None, false, false, None, None)
                 .iter().any(|followed| followed.has_weak() && followed.get_weak().instance == Some(true))
         });
-        let plain_functions = !evaluations.is_empty() && evaluations.iter().all(|evaluation| {
-            let ptr = evaluation.symbol.get_symbol_ptr();
-            ptr.has_weak()
-                && matches!(ptr.get_weak().weak.upgrade(session.st()), Some(SymbolKey::Function(_)))
-                && !matches!(ptr.get_weak().context.get(ContextKey::IsAttrOfInstance), Some(ContextValue::BOOLEAN(true)))
-        });
+        // the other values (`is_alive or (lambda: True)`: a callable value, None) are never bound either
+        let functions: Vec<&EvaluationSymbolPtr> = evaluations.iter()
+            .map(|evaluation| evaluation.symbol.get_symbol_ptr())
+            .filter(|ptr| ptr.has_weak() && matches!(ptr.get_weak().weak.upgrade(session.st()), Some(SymbolKey::Function(_))))
+            .collect();
+        let plain_functions = !functions.is_empty() && functions.iter().all(|ptr|
+            !matches!(ptr.get_weak().context.get(ContextKey::IsAttrOfInstance), Some(ContextValue::BOOLEAN(true)))
+        );
         for target in targets {
             let variable = session.st_mut().add_new_ext_symbol(target, &attr_expr.attr.id, attr_expr.attr.range, owner);
             session.st_mut()[variable].evaluations = evaluations.clone();

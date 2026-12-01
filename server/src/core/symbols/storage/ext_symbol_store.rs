@@ -105,6 +105,11 @@ impl ExtSymbolStore {
 impl SymbolTable {
 
     pub fn get_ext_symbol(&self, target: SymbolKey, name: &str) -> Vec<VariableKey> {
+        self.get_ext_symbol_of(target, name, |_| true)
+    }
+
+    /// The ext symbols `name` injected into `target` by the owners `keep` accepts.
+    pub fn get_ext_symbol_of(&self, target: SymbolKey, name: &str, keep: impl Fn(SymbolKey) -> bool) -> Vec<VariableKey> {
         let Some(ext_symbols) = self.ext_symbols.owners_by_target.get(&target) else {
             return vec![];
         };
@@ -112,7 +117,9 @@ impl SymbolTable {
         let mut result = vec![];
         if let Some(owners) = ext_symbols.get(name) {
             for owner in owners.iter_valid(self) {
-                result.extend(self.ext_symbols.get(owner, target, name));
+                if keep(owner) {
+                    result.extend(self.ext_symbols.get(owner, target, name));
+                }
             }
         }
         result

@@ -1,3 +1,6 @@
+from typing import Callable
+
+
 def _plain(x):
     return x
 
@@ -30,3 +33,11 @@ class Guesser:
 
     def use(self):
         return self.guess(b"x")
+
+
+class Runner:
+    def __init__(self, is_alive: Callable[[], bool] | None = None):
+        self._is_alive = is_alive or (lambda: True)
+
+    def alive(self):
+        return self._is_alive()

@@ -18,6 +18,7 @@ pub mod comprehension_scope;
 pub mod flow_names;
 pub mod type_checking_names;
 pub mod forward_refs;
+pub mod bool_ops;
 pub mod ols01000;
 pub mod ols01001;
 pub mod ols01002;
@@ -33,7 +34,6 @@ pub mod ols01011;
 pub mod ols02001;
 pub mod ols02002;
 pub mod ols03000_1_to_23;
-pub mod ols03009_operators;
 pub mod ols03018_compute_sql;
 pub mod ols03011_search_methods;
 pub mod ols03014_record_values;
@@ -66,6 +66,7 @@ use crate::{
     flow_names::test_flow_names,
     type_checking_names::test_type_checking_names,
     forward_refs::test_forward_refs,
+    bool_ops::test_bool_ops,
     ols01004::test_ols01004,
     ols01005::test_ols01005,
     ols01006::test_ols01006,
@@ -77,7 +78,6 @@ use crate::{
     ols02001::test_ols02001,
     ols02002::test_ols02002,
     ols03000_1_to_23::test_ols03001_23,
-    ols03009_operators::test_ols03009_version_operators,
     ols03018_compute_sql::test_ols03018_compute_sql_method,
     ols03025_to_27::test_ols03025_to_27_access_operator,
     ols03028::test_ols03028_indirect_method_inheritance,
@@ -100,7 +100,6 @@ fn test_diagnostics_with_odoo() {
     let (odoo, config) = setup_server(true);
     build_once_run_isolated(odoo, config, &[
         &test_ols03001_23,
-        &test_ols03009_version_operators,
         &test_ols03018_compute_sql_method,
         &test_ols03025_to_27_access_operator,
         &test_ols03028_indirect_method_inheritance,
@@ -135,6 +134,7 @@ fn test_diagnostics_no_odoo() {
         &test_flow_names,
         &test_type_checking_names,
         &test_forward_refs,
+        &test_bool_ops,
         &test_ols01004,
         &test_ols01005,
         &test_ols01006,
