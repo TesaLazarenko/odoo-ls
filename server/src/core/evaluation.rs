@@ -1629,7 +1629,26 @@ impl Evaluation {
                 }
                 diagnostics.extend(Evaluation::process_argument_diagnostics(session, expr, call_argument_diagnostics, base_eval_ptrs.len()));
             },
-            ExprOrIdent::Expr(Expr::Attribute(expr)) => {
+            ExprOrIdent::Expr(Expr::Attribute(expr)) => 'attribute: {
+                // `self.x` narrowed by `isinstance(self.x, T)` on every path to here, without an assignment since
+                if let Some(path) = crate::core::type_narrowing::attribute_path(ast.expr()) {
+                    let found = SymbolTable::infer_name(session.sync_odoo, parent, &path, Some(max_infer.to_u32()));
+                    let narrowed = found.always_defined && !found.symbols.is_empty() && found.symbols.iter().all(|symbol| matches!(symbol,
+                        SymbolKey::Variable(v) if session.st()[*v].narrowing_check_range.is_some() && !session.st()[*v].narrowing_reset));
+                    if narrowed {
+                        for symbol in found.symbols.iter() {
+                            let SymbolKey::Variable(v) = symbol else { continue };
+                            for eval in session.st()[*v].evaluations.clone() {
+                                let mut eval = eval;
+                                eval.range = Some(expr.range());
+                                evals.push(eval);
+                            }
+                        }
+                        if !evals.is_empty() {
+                            break 'attribute;
+                        }
+                    }
+                }
                 let (base_evals, diags) = Evaluation::eval_from_ast(session, &expr.value, parent, max_infer, false, required_dependencies);
                 diagnostics.extend(diags);
                 if base_evals.is_empty() {

@@ -42,6 +42,8 @@ pub struct VariableSymbol {
     /// A narrowing that changes nothing (`else` of `isinstance(x, Dog)` on an `Animal`): skipped by the name lookup,
     /// which finds the declarations before it.
     pub noop_narrowing: bool,
+    /// `self.x = ...` after a narrowing of the attribute `self.x`: its narrowing ends here.
+    pub narrowing_reset: bool,
 
     // parent symbol (no children)
     parent: FileContentParent,
@@ -66,6 +68,7 @@ impl VariableSymbol {
             is_instance_attribute: false,
             bound_at: None,
             noop_narrowing: false,
+            narrowing_reset: false,
         }
     }
 

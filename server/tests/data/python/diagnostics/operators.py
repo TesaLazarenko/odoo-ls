@@ -50,3 +50,19 @@ def through_protocol(x):
     if isinstance(x, Buffer):
         x = Vec()
     x.norm(1, 2) # OLS01007
+
+
+# an attribute is narrowed too (`self.x`), until it is assigned
+class Pet:
+    def __init__(self, value: Vec | Other):
+        self.value = value
+
+    def narrowed(self):
+        if isinstance(self.value, Vec):
+            self.value.norm() # OLS01007
+            self.value.norm(1)
+        if not isinstance(self.value, Other):
+            self.value.norm() # OLS01007
+        if isinstance(self.value, Vec):
+            self.value = Other()
+            self.value.norm(1, 2)

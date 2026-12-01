@@ -63,8 +63,7 @@ fn sorted_resolved_names(
     names
 }
 
-/// Spec suite for `isinstance()`-based type narrowing. Attribute narrowing is not implemented
-/// and lives in its own `#[ignore]`d test below, so this suite stays green.
+/// Spec suite for `isinstance()`-based type narrowing; attribute narrowing has its own test below.
 #[test]
 fn test_isinstance_narrowing() {
     with_fixture(|session, file_info, file_symbol| {
@@ -260,8 +259,8 @@ fn test_isinstance_narrowing() {
     });
 }
 
+/// `isinstance(self.animal, Dog)` narrows the attribute `self.animal` in the body.
 #[test]
-#[ignore = "attribute narrowing (self.x) not implemented - needs attribute type-hint resolution first"]
 fn test_narrows_attribute() {
     with_fixture(|session, file_info, file_symbol| {
         let dog = session.st().get_sub_symbol(file_symbol.into(), "Dog", u32::MAX).symbols[0];

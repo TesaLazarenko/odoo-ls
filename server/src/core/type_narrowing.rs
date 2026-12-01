@@ -4,10 +4,12 @@
 use ruff_python_ast::{BoolOp, Expr, ExprBoolOp, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-/// An `isinstance` check on a plain name. Attribute targets (`self.x`) aren't recognized yet.
+/// An `isinstance` check on a plain name, or on a chain of attributes of a name (`self.x`, named `self.x`).
 pub struct IsinstanceCheck<'a> {
-    pub target_name: &'a str,
+    pub target_name: std::borrow::Cow<'a, str>,
     pub target_range: TextRange,
+    /// The checked expression (`self.x`): an attribute is narrowed from its values where it is checked.
+    pub target: &'a Expr,
     pub type_exprs: Vec<&'a Expr>,
     /// The check is known to be false here (`else` of `isinstance(x, B)`, after `if isinstance(x, B): return`): the
     /// name is none of `type_exprs`, which are removed from its known types.
@@ -80,8 +82,9 @@ fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, out
             .map(|operand| operand.iter().find(|other| !other.exclude && other.target_name == check.target_name))
             .collect::<Option<Vec<_>>>() else { continue };
         out.push(IsinstanceCheck {
-            target_name: check.target_name,
+            target_name: check.target_name.clone(),
             target_range: check.target_range,
+            target: check.target,
             type_exprs: check.type_exprs.iter()
                 .chain(same_name.iter().flat_map(|other| other.type_exprs.iter()))
                 .copied().collect(),
@@ -110,15 +113,29 @@ fn match_isinstance_call(expr: &Expr) -> Option<IsinstanceCheck<'_>> {
     if call.arguments.args.len() != 2 || !call.arguments.keywords.is_empty() {
         return None;
     }
-    let Expr::Name(target) = &call.arguments.args[0] else { return None };
+    let target = &call.arguments.args[0];
+    let target_name = attribute_path(target)?;
     let mut type_exprs = Vec::new();
     collect_type_exprs(&call.arguments.args[1], &mut type_exprs);
     Some(IsinstanceCheck {
-        target_name: target.id.as_str(),
+        target_name,
         target_range: target.range(),
+        target,
         type_exprs,
         exclude: false,
     })
+}
+
+/// The name of a plain name (`x`), or the path of a chain of attributes of a name (`self.a.b`).
+pub fn attribute_path(expr: &Expr) -> Option<std::borrow::Cow<'_, str>> {
+    match expr {
+        Expr::Name(name) => Some(std::borrow::Cow::Borrowed(name.id.as_str())),
+        Expr::Attribute(attribute) => {
+            let base = attribute_path(&attribute.value)?;
+            Some(std::borrow::Cow::Owned(format!("{base}.{}", attribute.attr.id)))
+        },
+        _ => None,
+    }
 }
 
 /// The types `isinstance` will accept: a tuple or a `X | Y` union, nested either way.

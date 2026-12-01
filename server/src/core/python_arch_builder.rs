@@ -763,7 +763,8 @@ impl PythonArchBuilder {
                     let variable_key = session.sync_odoo.symbol_table.add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
                     session.st_mut()[variable_key].bound_at = Some(ann_assign_stmt.range.end());
                 },
-                AssignTargetType::Attribute(ref _attr_expr) => {
+                AssignTargetType::Attribute(ref attr_expr) => {
+                    self.reset_attribute_narrowing(session, attr_expr, ann_assign_stmt.range.end());
                 }
             }
         }
@@ -814,10 +815,24 @@ impl PythonArchBuilder {
                             }
                     }
                 },
-                AssignTargetType::Attribute(ref _attr_expr) => {
+                AssignTargetType::Attribute(ref attr_expr) => {
+                    self.reset_attribute_narrowing(session, attr_expr, assign_stmt.range.end());
                 }
             }
         }
+    }
+
+    /// `self.x = ...` after `isinstance(self.x, T)`: the narrowing of `self.x` ends after the statement.
+    fn reset_attribute_narrowing(&self, session: &mut SessionInfo, attr_expr: &ruff_python_ast::ExprAttribute, statement_end: TextSize) {
+        let Some(base) = crate::core::type_narrowing::attribute_path(&attr_expr.value) else { return };
+        let path = format!("{base}.{}", attr_expr.attr.id);
+        let scope = *self.sym_stack.last().unwrap();
+        let narrowed = SymbolTable::infer_name(session.sync_odoo, scope, &path, Some(statement_end.to_u32()));
+        if narrowed.symbols.is_empty() {
+            return;
+        }
+        let reset = session.st_mut().add_new_variable(scope, &path, narrowing_range(statement_end));
+        session.st_mut()[reset].narrowing_reset = true;
     }
 
     fn visit_named_expr(&mut self, session: &mut SessionInfo, named_expr: &ExprNamed) {
@@ -1073,7 +1088,11 @@ impl PythonArchBuilder {
 
     /// What `check.target_name` resolves to at `test_start`, or `None` if it resolves to nothing.
     fn infer_narrowed_name(session: &SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, test_start: TextSize) -> Option<Vec<Wk<SymbolKey>>> {
-        let shadowed = SymbolTable::infer_name(session.sync_odoo, scope, check.target_name, Some(test_start.to_u32()));
+        // an attribute (`self.x`) is narrowed from its values where it is checked: nothing to shadow
+        if check.target_name.contains('.') {
+            return Some(vec![]);
+        }
+        let shadowed = SymbolTable::infer_name(session.sync_odoo, scope, &check.target_name, Some(test_start.to_u32()));
         if shadowed.symbols.is_empty() {
             return None;
         }
@@ -1082,7 +1101,7 @@ impl PythonArchBuilder {
 
     /// `narrowed_from` lets go-to-definition and find-references see the real declaration.
     fn declare_narrowing_for_check(&self, session: &mut SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, shadowed: &[Wk<SymbolKey>], anchor: TextSize) {
-        let variable_key = session.st_mut().add_new_variable(scope, check.target_name, narrowing_range(anchor));
+        let variable_key = session.st_mut().add_new_variable(scope, &check.target_name, narrowing_range(anchor));
         session.st_mut()[variable_key].narrowed_from = shadowed.to_vec();
         session.st_mut()[variable_key].narrowing_check_range = Some(check.target_range);
     }
