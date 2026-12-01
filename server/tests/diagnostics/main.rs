@@ -12,6 +12,7 @@ pub mod abstract_fields;
 pub mod minor_forms;
 pub mod safe_imports;
 pub mod loop_models;
+pub mod instance_functions;
 pub mod ols01000;
 pub mod ols01001;
 pub mod ols01002;
@@ -54,6 +55,7 @@ use crate::{
     ols01001::test_ols01001_subscripted_base,
     ols01002::test_ols01002,
     ols01003::test_ols01003,
+    instance_functions::test_instance_functions,
     ols01004::test_ols01004,
     ols01005::test_ols01005,
     ols01006::test_ols01006,
@@ -117,6 +119,7 @@ fn test_diagnostics_no_odoo() {
         &test_ols01001_subscripted_base,
         &test_ols01002,
         &test_ols01003,
+        &test_instance_functions,
         &test_ols01004,
         &test_ols01005,
         &test_ols01006,

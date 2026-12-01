@@ -31,7 +31,8 @@ OLS01001, DiagnosticSetting::Warning, "{0} not found",
 */
 OLS01002, DiagnosticSetting::Warning, "{0} not found",
 /**
-* The extension is unable to handle a base class that has multiple possible definitions. This Warning should disappear in the future
+* A base class that has multiple possible definitions. No longer reported: one definition runs, and the server takes
+* the first one (the `try` or `if` branch).
 */
 OLS01003, DiagnosticSetting::Warning, "Multiple definition found for base class",
 /**
@@ -227,6 +228,11 @@ OLS03302, DiagnosticSetting::Warning, "The active key is deprecated",
  * XML Defined Model with the same name already exists. This can lead to unexpected behavior.
  */
 OLS03303, DiagnosticSetting::Warning, "Model {0} is already defined in XML. This can lead to unexpected behavior.",
+/**
+* Since Odoo 20.0, `odoo.tools.ormcache` and `odoo.tools.cache` are given by the `__getattr__` of `odoo.tools` with a
+* DeprecationWarning: they are in `odoo.api` (`odoo.orm.cache`).
+*/
+OLS03304, DiagnosticSetting::Warning, "Deprecation Warning: Since 20.0 import {0} from odoo.api",
 /**
 * A __manifest__.py file should be evaluated with a literal_eval to a single dictionary.
 * Do not store any other information in it.

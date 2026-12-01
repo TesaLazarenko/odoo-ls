@@ -24,3 +24,6 @@ class A(common.Form): # OLS01001, OLS03301
 
     def test(self):
         Form = common.Form # OLS03301
+
+
+from odoo.tools import ormcache, cache  # Ok up to 19.x, deprecated since 20.0

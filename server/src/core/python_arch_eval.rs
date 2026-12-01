@@ -497,6 +497,15 @@ impl PythonArchEval {
                         }
                         let mut ann_evaluations = assign.annotation.as_ref().map(|annotation| Evaluation::eval_from_ast(session, annotation, parent, &range.start(), true, &mut deps));
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+                        // an annotation naming a function or a module (`guess: callable`) is no type: nothing is known
+                        if let Some((evaluations, _)) = ann_evaluations.as_mut() {
+                            let st = session.st();
+                            evaluations.retain(|evaluation| {
+                                let ptr = evaluation.symbol.get_symbol_ptr();
+                                !(ptr.has_weak() && matches!(ptr.get_weak().weak.upgrade(st),
+                                    Some(SymbolKey::Function(_) | SymbolKey::File(_) | SymbolKey::PythonPackage(_) | SymbolKey::Namespace(_) | SymbolKey::Module(_))))
+                            });
+                        }
                         deps = vec![vec![], vec![]];
                         if !self.file_mode {
                             deps.push(vec![]);
@@ -669,9 +678,22 @@ impl PythonArchEval {
             vec![]
         };
         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+        // plain functions stored on an instance are not bound to it (a bound method `other.m` keeps its binding)
+        let through_instance = base_evaluations.iter().any(|evaluation| {
+            let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            SymbolTable::follow_ref(&symbol, session, None, false, false, None, None)
+                .iter().any(|followed| followed.has_weak() && followed.get_weak().instance == Some(true))
+        });
+        let plain_functions = !evaluations.is_empty() && evaluations.iter().all(|evaluation| {
+            let ptr = evaluation.symbol.get_symbol_ptr();
+            ptr.has_weak()
+                && matches!(ptr.get_weak().weak.upgrade(session.st()), Some(SymbolKey::Function(_)))
+                && !matches!(ptr.get_weak().context.get(ContextKey::IsAttrOfInstance), Some(ContextValue::BOOLEAN(true)))
+        });
         for target in targets {
             let variable = session.st_mut().add_new_ext_symbol(target, &attr_expr.attr.id, attr_expr.attr.range, owner);
             session.st_mut()[variable].evaluations = evaluations.clone();
+            session.st_mut()[variable].is_instance_attribute = through_instance && plain_functions && matches!(target, SymbolKey::Class(_));
         }
     }
 
@@ -885,6 +907,7 @@ impl PythonArchEval {
 
     fn load_base_classes(&mut self, session: &mut SessionInfo, loc_sym: ClassKey, class_stmt: &StmtClassDef) {
         session.st_mut()[loc_sym].bases.clear();
+        session.st_mut()[loc_sym].uncertain_bases = false;
         session.st_mut()[loc_sym].generics = None;
         // `class C[T](Base[T])`: the bases see the type parameters, declared in the class.
         let pep695 = Self::pep695_type_params(session, loc_sym.into(), class_stmt.type_params.as_deref());
@@ -911,21 +934,33 @@ impl PythonArchEval {
                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01001, &[&AstUtils::flatten_expr(base)], base.range()));
                 continue;
             }
-            if eval_base.len() > 1 {
-                self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01003, &[&AstUtils::flatten_expr(base)], base.range()));
-                continue;
+            // Several definitions of the base (`try: from a import X` / `except ImportError: from b import X`,
+            // `if`/`else`): one runs. The same class under several names is one base; of different classes, the
+            // first definition is taken (the `try` or `if` branch). What is not a class matters only without any.
+            let mut chosen: Option<(SymbolKey, Option<generics::TypeArgs>)> = None;
+            let mut not_class: Option<SymbolKey> = None;
+            for eval in eval_base.iter() {
+                let eval_symbol = eval.symbol.get_symbol(session, None, &mut vec![], None);
+                let eval_type_args = generics::type_args(&eval_symbol).cloned();
+                for weak in SymbolTable::follow_ref(&eval_symbol, session, None, false, true, None, None) {
+                    let Some(symbol) = weak.upgrade_weak(session.st()) else {
+                        continue;
+                    };
+                    if matches!(symbol, SymbolKey::Class(_) | SymbolKey::Compiled(_)) {
+                        match &chosen {
+                            None => chosen = Some((symbol, eval_type_args.clone())),
+                            Some((first, _)) if *first != symbol => session.st_mut()[loc_sym].uncertain_bases = true,
+                            Some(_) => {},
+                        }
+                    } else {
+                        not_class.get_or_insert(symbol);
+                    }
+                }
             }
-            let eval_base = &eval_base[0];
-            let eval_symbol = eval_base.symbol.get_symbol(session, None, &mut vec![], None);
-            let eval_type_args = generics::type_args(&eval_symbol).cloned();
-            let ref_sym = SymbolTable::follow_ref(&eval_symbol, session, None, false, true, None, None);
-            if ref_sym.len() > 1 {
-                self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01003, &[&AstUtils::flatten_expr(base)], base.range()));
-                continue;
-            }
-            let symbol = ref_sym[0].upgrade_weak(session.st());
-            let Some(symbol) = symbol else {
-                continue;
+            let (symbol, eval_type_args) = match (chosen, not_class) {
+                (Some(chosen), _) => chosen,
+                (None, Some(symbol)) => (symbol, None),
+                (None, None) => continue,
             };
             if matches!(symbol, SymbolKey::Compiled(_)) {
                 continue; //Compiled classes do not have their bases loaded

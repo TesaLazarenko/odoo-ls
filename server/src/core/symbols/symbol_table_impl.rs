@@ -2102,7 +2102,7 @@ impl SymbolTable {
     TODO Consider refactoring.
         */
     fn member_symbol_hook(session: &SessionInfo, target: SymbolKey, name: &str, diagnostics: &mut Vec<Diag>){
-        if session.sync_odoo.version.major >= 17 && name == "Form"{
+        if (17..20).contains(&session.sync_odoo.version.major) && name == "Form"{
             let tree = session.sync_odoo.symbol_table.get_tree(target);
             if tree.0.ends_with_strs(&["odoo", "tests", "common"]) && tree.1.is_empty()
                 && let Some(mut diag) = create_diag(session, DiagnosticCode::OLS03301, &[], TextRange::default()) {

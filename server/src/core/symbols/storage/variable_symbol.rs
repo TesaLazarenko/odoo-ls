@@ -33,6 +33,9 @@ pub struct VariableSymbol {
     pub narrowed_from: Vec<Wk<SymbolKey>>,
     /// The target expression range if the variable is a type-narrowing one
     pub narrowing_check_range: Option<TextRange>,
+    /// Assigned through an instance (`self.f = _plain`, `obj.f = lambda: 0`) with plain functions: Python stores them
+    /// in the `__dict__` of the instance, so they are not bound to it when called.
+    pub is_instance_attribute: bool,
 
     // parent symbol (no children)
     parent: FileContentParent,
@@ -54,6 +57,7 @@ impl VariableSymbol {
             evaluations: vec![],
             narrowed_from: vec![],
             narrowing_check_range: None,
+            is_instance_attribute: false,
         }
     }
 
@@ -111,8 +115,9 @@ impl VariableSymbol {
         vec![]
     }
 
+    /// Whether the variable is known to hold values only (`X = 5`): not when nothing is known of it.
     pub fn is_value(&self) -> bool {
-        !self.evaluations.iter().any(|x| x.value.is_none())
+        !self.evaluations.is_empty() && !self.evaluations.iter().any(|x| x.value.is_none())
     }
 
     pub fn parent(&self) -> FileContentParent {

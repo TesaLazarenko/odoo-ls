@@ -20,6 +20,9 @@ pub struct ClassSymbol {
     pub is_external: bool,
     pub doc_string: Option<String>,
     pub bases: Vec<Wk<ClassKey>>,
+    /// A base was taken among several definitions of different classes (`if TYPE_CHECKING: B = Protocol` /
+    /// `else: B = object`): which one runs is not known, so `super()` gives nothing to check calls against.
+    pub uncertain_bases: bool,
     /// Type parameters and type arguments given to the bases, for a generic class only.
     pub generics: Option<Box<crate::core::generics::ClassGenerics>>,
     pub range: TextRange,
@@ -50,6 +53,7 @@ impl ClassSymbol {
             sections: vec![],
             symbols: HashMap::default(),
             bases: vec![],
+            uncertain_bases: false,
             generics: None,
             _model: None,
             noqas: NoqaInfo::None,

@@ -20,4 +20,7 @@ pub fn test_ols01002(mut session: SessionInfo) {
     };
     assert!(code == &S!("OLS01002"));
     assert!(diag.severity.is_some_and(|s| s == DiagnosticSeverity::WARNING));
+    // a base whose value is unknown (`mod.Probe` of an imported module) is not reported
+    let all = get_diagnostics_for_path(&mut session, &path);
+    assert!(diag_on_line(&all, 12).is_empty(), "{all:?}");
 }

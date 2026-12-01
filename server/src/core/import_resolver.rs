@@ -37,8 +37,33 @@ pub struct ImportCache {
     pub is_dir_cs: HashMap<String, bool>,
 }
 
+/// The attributes of every module object (`__path__` of a package).
+const MODULE_ATTRIBUTES: [&str; 7] = ["__path__", "__file__", "__name__", "__spec__", "__loader__", "__package__", "__doc__"];
+
 fn resolve_import_stmt_hook(alias: &Alias, from_symbols: &Option<Vec<SymbolKey>>, session: &mut SessionInfo, source_file_symbol: SymbolKey, from_stmt: Option<&Identifier>, level: u32, diagnostics: Option<&mut Vec<Diag>>) -> Option<ImportResult>{
-    if !(session.sync_odoo.version.major >= 17 && alias.name.as_str() == "Form"){
+    // Odoo 20: `odoo.tools.__getattr__` gives `odoo.orm.cache` and its `ormcache`, with a DeprecationWarning
+    if session.sync_odoo.version.major >= 20 && matches!(alias.name.as_str(), "ormcache" | "cache") {
+        for &from_symbol in from_symbols.iter().flatten() {
+            if session.sync_odoo.get_main_entry_tree(from_symbol).0 != ["odoo", "tools"] {
+                continue;
+            }
+            let (module, name) = if alias.name.as_str() == "cache" { ("odoo.orm", "cache") } else { ("odoo.orm.cache", "ormcache") };
+            let target = Alias { name: Identifier::new(name, alias.name.range), ..alias.clone() };
+            let mut results = resolve_import_stmt(session, source_file_symbol, Some(&Identifier::new(S!(module), from_stmt.unwrap().range)), std::slice::from_ref(&target), level, None);
+            if let Some(diagnostic) = diagnostics
+                && let Some(mut diag) = create_diag(session, DiagnosticCode::OLS03304, &["ormcache"], alias.range) {
+                    diag.add_tag(DiagnosticTag::DEPRECATED);
+                    diagnostic.push(diag);
+                }
+            let mut result = results.pop()?;
+            result.name = oyarn!("{}", alias.name);
+            result.var_name = oyarn!("{}", alias.asname.as_ref().unwrap_or(&alias.name));
+            return Some(result);
+        }
+        return None;
+    }
+    // `odoo.tests.common.__getattr__` gives `Form` from 17.0 to 19.x; 20.0 has neither
+    if !((17..20).contains(&session.sync_odoo.version.major) && alias.name.as_str() == "Form"){
         return None;
     }
     for &from_symbol in from_symbols.iter().flatten() {
@@ -159,6 +184,35 @@ pub fn resolve_import_stmt(session: &mut SessionInfo, source_file_symbol: Symbol
             //check the last name is not a symbol in the file
             let name_symbol_vec = from_symbols.iter().flat_map(|&s| session.st().get_symbol(s, (&[], &name_first_part), u32::MAX)).collect::<Vec<_>>();
             next_symbol = if !name_symbol_vec.is_empty() {Some(name_symbol_vec.clone())} else {None};
+            // PEP 562: a module with a `__getattr__` (an incomplete stub, a lazy module) gives any other name, of
+            // a type the server does not know. Not the modules of Odoo whose `__getattr__` gives the names of the
+            // hooks above only (`odoo.tools` in 20.0, `odoo.tests.common` up to 19.x).
+            if next_symbol.is_none()
+                && from_symbols.iter().any(|&s| {
+                    let tree = session.sync_odoo.get_main_entry_tree(s).0;
+                    tree != ["odoo", "tools"] && tree != ["odoo", "tests", "common"]
+                        && session.st().get_symbol(s, (&[], &["__getattr__"]), u32::MAX)
+                            .iter().any(|getattr| matches!(getattr, SymbolKey::Function(_)))
+                })
+            {
+                result[name_index as usize].found = true;
+                result[name_index as usize].symbols = vec![];
+                continue;
+            }
+            // the attributes every module has (`from odoo.addons import __path__`), and the private names of a
+            // module described by a stub (`.pyi`), which leaves them out: they exist in the module itself
+            if next_symbol.is_none()
+                && (MODULE_ATTRIBUTES.contains(&name)
+                    || (name.starts_with('_') && !name.starts_with("__") && from_symbols.iter().any(|&s| match s {
+                        SymbolKey::PythonPackage(package) => session.st()[package].i_ext == "i",
+                        SymbolKey::File(_) => session.st().paths(s).iter().any(|path| path.ends_with(".pyi")),
+                        _ => false,
+                    })))
+            {
+                result[name_index as usize].found = true;
+                result[name_index as usize].symbols = vec![];
+                continue;
+            }
         }
         if next_symbol.is_none() {
             result[name_index as usize].symbols = fallback_sym.clone().unwrap_or_else(|| vec![source_root]);

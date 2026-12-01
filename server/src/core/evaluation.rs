@@ -1170,6 +1170,8 @@ impl Evaluation {
                                             diagnostics.extend(create_diag(session, DiagnosticCode::OLS01006, &[], expr.range()));
                                             vec![]
                                         },
+                                        // a base taken among several classes: `super()` may be another one at run time
+                                        Some(SymbolKey::Class(parent_class)) if session.st()[parent_class].uncertain_bases => vec![],
                                         Some(parent_class) => {
                                             let mut instance = Some(true);
                                             if let SymbolKey::Function(f)  = parent {
@@ -1527,9 +1529,12 @@ impl Evaluation {
                             }
                             diagnostics.extend(attributes_diagnostics);
                             if !attributes.is_empty() {
-                                let is_instance = ibase.get_weak().instance.unwrap_or(false);
+                                let base_is_instance = ibase.get_weak().instance.unwrap_or(false);
                                 let receiver_args = generics::type_args(ibase).cloned();
                                 attributes.iter().for_each(|&attribute|{
+                                    // a plain function stored on an instance is not bound to it
+                                    let is_instance = base_is_instance
+                                        && !matches!(attribute, SymbolKey::Variable(v) if session.st()[v].is_instance_attribute);
                                     let instance = match attribute {
                                         SymbolKey::Class(_) => match for_annotation {
                                             true => Some(true),

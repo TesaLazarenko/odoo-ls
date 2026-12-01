@@ -380,6 +380,7 @@ impl PythonArchBuilder {
                 Stmt::AugAssign(aug_assign_stmt) => {
                     self.visit_expr(session, &aug_assign_stmt.target);
                     self.visit_expr(session, &aug_assign_stmt.value);
+                    self.extend_all(session, aug_assign_stmt);
                 }
                 Stmt::Delete(stmt_delete) => {
                     stmt_delete.targets.iter().for_each(|del_target_expr| self.visit_expr(session, del_target_expr));
@@ -963,6 +964,29 @@ impl PythonArchBuilder {
         } else {
             self.visit_expr(session, test);
             None
+        }
+    }
+
+    /// `__all__ += [...]` of a module (`if sys.version_info >= (3, 12): __all__ += ["Buffer"]` in typeshed, in a
+    /// branch the interpreter runs): the names are added to the value of `__all__` read by the star imports.
+    fn extend_all(&mut self, session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign) {
+        if !self.file_mode || aug_assign.op != ruff_python_ast::Operator::Add
+            || !matches!(aug_assign.target.as_ref(), Expr::Name(name) if name.id.as_str() == "__all__") {
+            return;
+        }
+        let added = match aug_assign.value.as_ref() {
+            Expr::List(list) => &list.elts,
+            Expr::Tuple(tuple) => &tuple.elts,
+            _ => return,
+        };
+        let scope = *self.sym_stack.last().unwrap();
+        let Some(&SymbolKey::Variable(all)) = session.st().get_symbol(scope, (&[], &["__all__"]), u32::MAX).last() else {
+            return;
+        };
+        if let Some(evaluation) = session.st_mut()[all].evaluations.first_mut()
+            && let Some(EvaluationValue::LIST(names) | EvaluationValue::TUPLE(names)) = evaluation.value.as_mut()
+        {
+            names.extend(added.iter().cloned());
         }
     }
 
