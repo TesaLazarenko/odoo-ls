@@ -105,3 +105,31 @@ fn symlinked_addon_directories_are_mapped() {
     assert_eq!(paths.get("@linked_addon/../lib/helper"), Some(&vec![link.join("static/lib/helper.js").sanitize()]));
     assert_eq!(paths.len(), 3);
 }
+
+/// Odoo 17-19 run Owl 2, whose types come with the npm package `@odoo/owl`, not with Odoo: `@types/owl.d.ts` re-exports
+/// `@odoo/owl/dist/types/owl` (18, 19) or is missing (17). The server maps the package's types (its own copy, unless the
+/// package is installed next to Odoo). Odoo 20 types its Owl 3 itself: nothing is added.
+#[test]
+fn owl2_types_are_mapped_for_the_odoo_versions_on_owl2() {
+    let community = PathBuf::from(std::env::var("COMMUNITY_PATH").expect("COMMUNITY_PATH must point at an Odoo checkout"));
+    let web = community.join("addons/web");
+    let owl_js = std::fs::read_to_string(web.join("static/lib/owl/owl.js")).unwrap();
+    let owl_types = web.join("static/src/@types/owl.d.ts");
+    let paths = generate_paths_map(&[community.join("addons")]);
+    if owl_js.contains("version = \"3.") {
+        assert_eq!(paths.get("@odoo/owl"), Some(&vec![owl_types.sanitize()]));
+        assert_eq!(paths.get("@odoo/owl/dist/types/owl"), None);
+        return;
+    }
+    let key = if owl_types.is_file() {
+        assert_eq!(paths.get("@odoo/owl"), Some(&vec![owl_types.sanitize()]));
+        "@odoo/owl/dist/types/owl"
+    } else {
+        "@odoo/owl"
+    };
+    let types = paths.get(key).unwrap_or_else(|| panic!("no {key} in {paths:?}"));
+    assert_eq!(types.len(), 1, "{types:?}");
+    let text = std::fs::read_to_string(&types[0]).unwrap();
+    assert!(text.contains("declare class Component<Props = any, Env = any>"), "{}", types[0]);
+    assert!(text.contains("declare function useState<T extends object>(state: T): T;"), "{}", types[0]);
+}

@@ -636,4 +636,16 @@ OLS06000, DiagnosticSetting::Error, "Template not found",
 * manifest dependencies. 
 */
 OLS06001, DiagnosticSetting::Error, "'{0}' is not in the dependencies of module '{1}'",
+/**
+* A JS import names a module that does not exist: an `@module/...` path of a loaded module, or a
+* relative path, with no such file, and no file defining that name (`@odoo-module alias=`,
+* `odoo.define`). Odoo's loader cannot load the importing module ("The following modules are
+* needed by other modules but have not been defined").
+*/
+OLS06002, DiagnosticSetting::Info, "Cannot find module '{0}'",
+/**
+* A JS import asks a module for a name it does not export (and it has no `export *`). Odoo's
+* transpiled `import` gives `undefined` for it.
+*/
+OLS06003, DiagnosticSetting::Info, "'{0}' is not exported by '{1}'",
 }

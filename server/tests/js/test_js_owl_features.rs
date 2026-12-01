@@ -55,6 +55,13 @@ fn test_js_owl_features() {
             test_hover_in_js,
             test_hover_in_template,
             test_hover_in_subclass_template,
+            test_bare_names_in_owl2_template,
+            test_owl_is_typed,
+            test_owl2_props_typed_from_static_props,
+            test_owl2_optional_prop,
+            test_owl2_any_prop,
+            test_owl2_props_not_a_literal,
+            test_owl2_props_in_template,
 
             // Definition
             test_definition_in_js,
@@ -122,6 +129,100 @@ fn test_hover_in_subclass_template(session: &mut SessionInfo, fixtures: &Fixture
     assert_hover(session, sub_xml, "this.|shout(", "shout(count: any): string");
     assert_hover(session, sub_xml, "this.shout(this.|volume)", "volume: number");
     assert_hover(session, sub_xml, "t-out=\"th|is.title\"", "this: LoudGreeting");
+}
+
+/// Owl 2 (Odoo 17–19): a template names the component's members bare (`state.count`), which the virtual doc reads as
+/// `this.state.count`; template locals and arrow function parameters stay what they are. Owl 3 (Odoo 20) writes
+/// `this.` itself: a bare name is no member there.
+fn test_bare_names_in_owl2_template(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { tally_js, tally_xml, .. } = fixtures;
+    if session.sync_odoo.version.major >= 20 {
+        let found = definitions(session, tally_xml, "t-esc=\"sta|te.count\"");
+        assert!(found.is_empty(), "Owl 3: a bare name is no member, got {found:?}");
+        return;
+    }
+    assert_hover(session, tally_xml, "t-esc=\"state.|count\"", "count: number");
+    assert_definition(session, tally_xml, "t-esc=\"sta|te.count\"", tally_js, "this.|state = {");
+    assert_definition(session, tally_xml, "() => incr|ement(1)", tally_js, "|increment(step) {");
+    assert_completions(session, tally_xml, "t-esc=\"state.|count\"", &[("count", CompletionItemKind::PROPERTY)]);
+    // A `t-foreach` collection named bare, and the local it binds.
+    assert_hover(session, tally_xml, "t-esc=\"record.|name\"", "name: string");
+    assert_definition(session, tally_xml, "t-esc=\"rec|ord.name\"", tally_xml, "t-as=\"|record\"");
+    // `this.` written out still works.
+    assert_hover(session, tally_xml, "t-out=\"this.state.|count\"", "count: number");
+}
+
+/// `@odoo/owl` is typed on every Odoo version: by Odoo for Owl 3 (20), by the types of Owl 2 the server maps (17-19).
+fn test_owl_is_typed(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { js, .. } = fixtures;
+    assert_hover(session, js, "export class Greeting extends Comp|onent", "class Component");
+}
+
+/// Owl 2 (17-19): `this.props` has the type `static props` describes; a prop's definition is its
+/// key there. Owl 3 (20) is unchanged: no props doc, its props are typed by `useProps`.
+fn test_owl2_props_typed_from_static_props(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { tally_card_js, .. } = fixtures;
+    let has_props_doc = session.sync_odoo.tsserver_bridge.as_ref().is_some_and(|bridge| bridge.has_props_doc(&tally_card_js.path));
+    if session.sync_odoo.version.major >= 20 {
+        assert!(!has_props_doc, "Owl 3: no props doc");
+        let hover = hover(session, tally_card_js, "this.props.|title.toUpperCase()");
+        assert!(!hover.contains("title: string"), "Owl 3: `static props` types nothing, got {hover:?}");
+        return;
+    }
+    assert!(has_props_doc, "Owl 2: the open component file has a props doc");
+    assert_hover(session, tally_card_js, "this.props.|title.toUpperCase()", "title: string");
+    assert_hover(session, tally_card_js, "this.props.|onPick(", "onPick: (...args: any[]) => any");
+    assert_definition(session, tally_card_js, "this.props.|title.toUpperCase()", tally_card_js, "|title: String,");
+    assert_completions(session, tally_card_js, "this.props.|title.toUpperCase()", &[
+        ("title", CompletionItemKind::PROPERTY),
+        ("total", CompletionItemKind::PROPERTY),
+        ("onPick", CompletionItemKind::PROPERTY),
+    ]);
+    // `this.props` itself is declared by the props doc, which never reaches the client.
+    let found = definitions(session, tally_card_js, "this.|props.onPick(");
+    assert!(found.iter().all(|(path, _)| !path.contains("__ols_")), "an internal path leaked: {found:?}");
+}
+
+/// Owl 2: a prop with `optional` is optional.
+fn test_owl2_optional_prop(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { tally_card_js, .. } = fixtures;
+    if session.sync_odoo.version.major >= 20 {
+        return;
+    }
+    assert_hover(session, tally_card_js, "this.props.onPick(this.props.|total)", "total?: number");
+    assert_definition(session, tally_card_js, "this.props.onPick(this.props.|total)", tally_card_js, "|total: { type: Number");
+}
+
+/// Owl 2: with `"*": true` the described props keep their type, any other name is `any`.
+fn test_owl2_any_prop(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { tally_card_js, .. } = fixtures;
+    if session.sync_odoo.version.major >= 20 {
+        return;
+    }
+    assert_hover(session, tally_card_js, "this.props.|size * ", "size: number");
+    assert_hover(session, tally_card_js, "this.props.|width;", "any");
+    let found = definitions(session, tally_card_js, "this.props.|width;");
+    assert!(found.iter().all(|(path, _)| !path.contains("__ols_")), "an internal path leaked: {found:?}");
+}
+
+/// `static props` that is no object literal (an array of names, a variable) types nothing.
+fn test_owl2_props_not_a_literal(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { tally_card_js, .. } = fixtures;
+    for snippet in ["caption() {\n        return this.props.|label;", "legend() {\n        return this.props.|label;"] {
+        let hover = hover(session, tally_card_js, snippet);
+        assert!(!hover.contains("label: string"), "hover at {snippet:?} is {hover:?}, expected no type from `static props`");
+    }
+}
+
+/// Owl 2: a template sees the props of its component, whether the component's file is open
+/// (TallyCard) or not (TallyBadge).
+fn test_owl2_props_in_template(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { tally_card_xml, .. } = fixtures;
+    if session.sync_odoo.version.major >= 20 {
+        return;
+    }
+    assert_hover(session, tally_card_xml, "t-esc=\"props.|title\"", "title: string");
+    assert_hover(session, tally_card_xml, "t-esc=\"props.|count\"", "count: number");
 }
 
 /// Definition in the `.js`: imports resolved through the `@web/*` alias map
@@ -347,11 +448,17 @@ fn test_lib_module_paths(session: &mut SessionInfo, fixtures: &Fixtures) {
     assert_import_unresolved(session, lib_imports, "@fixture/opted_out");
 }
 
-/// `@odoo/owl` is named by the `.d.ts` that types it
+/// `@odoo/owl` is named by the `.d.ts` that types it: Odoo's, else (Odoo 17) the types of Owl 2 the server maps
 /// `@odoo/hoot-mock` is the `alias=` of a real `static/lib` file
 fn test_odoo_scoped_module_paths(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { js, tests_js, .. } = fixtures;
-    assert_import_resolves_in(session, js, "@odoo/owl", "web/static/src/@types/owl.d.ts");
+    let community = std::path::PathBuf::from(std::env::var("COMMUNITY_PATH").expect("setup_server checked it already"));
+    let owl_types = if community.join("addons/web/static/src/@types/owl.d.ts").is_file() {
+        "web/static/src/@types/owl.d.ts"
+    } else {
+        "odoo-ls/typings/owl-2.8.3/owl.d.ts"
+    };
+    assert_import_resolves_in(session, js, "@odoo/owl", owl_types);
     assert_import_resolves_in(session, tests_js, "@odoo/hoot-mock", "web/static/lib/hoot/hoot-mock.js");
 }
 

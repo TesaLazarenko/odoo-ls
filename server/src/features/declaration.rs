@@ -5,6 +5,7 @@ use crate::core::file_mgr::{AstKind, FileInfoKey};
 use crate::core::symbols::symbol_keys::SourceFileKey;
 use crate::core::tsserver_bridge;
 use crate::features::goto_utils::{GotoRequest, GotoUtils};
+use crate::features::owl_virtual;
 use crate::threads::SessionInfo;
 
 pub struct DeclarationFeature {}
@@ -40,6 +41,8 @@ impl DeclarationFeature {
             //declaration is not available in javascript, so let's call definition if this route is called for js files.
             bridge.get_definition(&file_path, line, character)
                 .iter()
+                // A props doc (`this.props` itself, a prop `static props` does not name) is internal.
+                .filter(|loc| !owl_virtual::is_owl_artifact_path(&loc.0))
                 .map(tsserver_bridge::ts_to_lsp_location)
                 .collect()
         } else {

@@ -29,6 +29,12 @@ pub struct Fixtures {
     pub import_statements: FixtureFile,
     /// greeting_tests.js, in `static/tests`, imports helpers_js and js_utils
     pub tests_js: FixtureFile,
+    /// tally.xml, the template of Tally written for Owl 2: its members are named bare
+    pub tally_xml: FixtureFile,
+    /// tally_card.js, Owl 2 components whose props `static props` describes (or not, as a literal)
+    pub tally_card_js: FixtureFile,
+    /// tally_card.xml, the templates of TallyCard and of TallyBadge (whose file is not opened)
+    pub tally_card_xml: FixtureFile,
 
     // Unopened fixtures: the test never opens them, so they are never a tsserver root of their own.
     /// unopened: quiet_greeting.js, home of QuietGreeting component, which extends Greeting
@@ -47,6 +53,8 @@ pub struct Fixtures {
     pub mini_js: FixtureFile,
     /// unopened: lib/bundle/bundle.js, a `static/lib` file with no header
     pub bundle_js: FixtureFile,
+    /// unopened: tally.js, home of Tally component
+    pub tally_js: FixtureFile,
 }
 
 impl Fixtures {
@@ -60,6 +68,9 @@ impl Fixtures {
         let import_completions = FixtureFile::open(session, &["src", "imports", "import_completions.js"]);
         let import_statements = FixtureFile::open(session, &["src", "imports", "import_statements.js"]);
         let tests_js = FixtureFile::open(session, &["tests", "greeting_tests.js"]);
+        let tally_xml = FixtureFile::open(session, &["src", "tally", "tally.xml"]);
+        let tally_card_js = FixtureFile::open(session, &["src", "tally", "tally_card.js"]);
+        let tally_card_xml = FixtureFile::open(session, &["src", "tally", "tally_card.xml"]);
         let quiet_js = FixtureFile::unopened(&["src", "greeting", "quiet_greeting.js"]);
         let shouty_js = FixtureFile::unopened(&["src", "greeting", "shouty_greeting.js"]);
         let report_js = FixtureFile::unopened(&["src", "greeting", "greeting_report.js"]);
@@ -68,9 +79,11 @@ impl Fixtures {
         let aliased_js = FixtureFile::unopened(&["lib", "aliased", "aliased.js"]);
         let mini_js = FixtureFile::unopened(&["lib", "mini", "mini.js"]);
         let bundle_js = FixtureFile::unopened(&["lib", "bundle", "bundle.js"]);
+        let tally_js = FixtureFile::unopened(&["src", "tally", "tally.js"]);
         Fixtures {
-            js, xml, sub_js, sub_xml, js_utils, lib_imports, import_completions, import_statements, tests_js,
-            quiet_js, shouty_js, report_js, ext_xml, helpers_js, aliased_js, mini_js, bundle_js,
+            js, xml, sub_js, sub_xml, js_utils, lib_imports, import_completions, import_statements, tests_js, tally_xml,
+            tally_card_js, tally_card_xml,
+            quiet_js, shouty_js, report_js, ext_xml, helpers_js, aliased_js, mini_js, bundle_js, tally_js,
         }
     }
 }

@@ -9,9 +9,11 @@
 //!
 //! Positions: tsserver speaks UTF-16 (converted at the boundary); everything internal is
 //! bytes. The compiled expression is byte-aligned with the XML attribute value, so mapping
-//! between the two is a constant offset per expression.
+//! between the two is a constant offset per expression — but for the `this.` an Owl 2 template
+//! (Odoo 17–19) gets before each bare member name, which the expression records.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionTriggerKind,
@@ -24,7 +26,8 @@ use crate::core::file_mgr::{FileInfoKey, FileMgr, offset_to_position_with_line_i
 use crate::core::js_arch_builder::JsExportKind;
 use crate::features::owl_component_utils::{template_reference_resolves};
 use crate::core::tsserver_bridge::{ts_to_lsp_location, TsLocation, TsServerBridge};
-use crate::features::owl_expr::{compile_owl_expr, interp_chunk_ranges, this_token_at};
+use crate::features::owl_props;
+use crate::features::owl_expr::{compile_owl2_expr, compile_owl_expr, interp_chunk_ranges, this_token_at};
 use crate::features::owl_xml_utils::{TEMPLATE_NAME_ATTRS, component_tag_name_range, is_owl_expression_attr, is_owl_interpolation_attr, is_prop_expr_attr, tag_is_component, template_name_of};
 use crate::features::semantic_tokens::{SemanticTokensFeature, TokMod, TokType, U16ToByte};
 use crate::threads::SessionInfo;
@@ -101,6 +104,9 @@ struct CollectedExpr {
     /// a `const Tag = Class.components["Tag"];` local. Carries no preamble (a tag resolves
     /// against the class, never shadowed by a template-local).
     is_component_tag: bool,
+    /// `true` for a `t-ref`: in Owl 2 its value is the name of the ref, not an expression, so
+    /// its bare name is no member of the component.
+    is_ref: bool,
 }
 
 /// A spliced expression placed in the virtual `.js`, carrying the data needed to map a
@@ -109,10 +115,16 @@ struct SplicedExpr {
     /// Byte offset of the compiled expression's start inside the virtual file.
     v_byte_start: usize,
     /// The compiled expression text. Byte-aligned with the XML raw text (word-op
-    /// replacement is length-preserving), so byte offsets within it are valid XML offsets.
+    /// replacement is length-preserving), but for [`Self::inserts`].
     compiled: String,
     /// Byte offset of the expression's first char in the XML source.
     xml_byte_start: usize,
+    /// Byte length of the expression in the XML source.
+    xml_len: usize,
+    /// The text inserted before a bare member name of an Owl 2 template (`this.`, or
+    /// `name: this.` for a shorthand key), as `(offset in the XML expression, inserted length)`,
+    /// ascending. Empty for Owl 3.
+    inserts: Vec<(usize, usize)>,
     /// `true` for a static component-tag expression. `compiled` is the tag name verbatim (the
     /// `const Tag` the splice declares), byte-aligned with the XML like any other expression;
     /// only go-to-definition differs, asking tsserver for the *type* of that local.
@@ -129,7 +141,31 @@ impl SplicedExpr {
     /// after the last typed character (the common completion case) still counts; distinct
     /// expressions are never byte-adjacent, so two can't both match.
     fn contains_cursor(&self, xml_byte: usize) -> bool {
-        self.xml_byte_start <= xml_byte && xml_byte <= self.xml_byte_start + self.compiled.len()
+        self.xml_byte_start <= xml_byte && xml_byte <= self.xml_byte_start + self.xml_len
+    }
+
+    /// The offset into `compiled` of an offset into the XML expression. A cursor right before
+    /// a bare name lands on the name, past the `this.` inserted before it.
+    fn to_compiled(&self, xml_rel: usize) -> usize {
+        xml_rel + self.inserts.iter().filter(|(at, _)| *at <= xml_rel).map(|(_, len)| len).sum::<usize>()
+    }
+
+    /// The offset into the XML expression of an offset into `compiled`; `None` inside an
+    /// inserted `this.`, which is nowhere in the XML. `is_end`: the exclusive end of a range,
+    /// which may stop right before an insert.
+    fn to_xml(&self, compiled_rel: usize, is_end: bool) -> Option<usize> {
+        let mut shift = 0;
+        for (at, len) in &self.inserts {
+            let compiled_at = at + shift;
+            if compiled_rel < compiled_at || (is_end && compiled_rel == compiled_at) {
+                break;
+            }
+            if compiled_rel < compiled_at + len {
+                return None;
+            }
+            shift += len;
+        }
+        Some(compiled_rel - shift)
     }
 
     /// Whether a virtual byte falls inside the compiled expression text (as opposed to the
@@ -178,6 +214,9 @@ pub(crate) struct OwlVirtualDoc {
     real_index: LineIndex,
     /// The component name this doc is built for
     class_name: String,
+    /// The props doc of the real file, `(path, content)`, if it types its components' props
+    /// (Owl 2, see [`owl_props`]).
+    props_doc: Option<(String, String)>,
 }
 
 impl OwlVirtualDoc {
@@ -207,7 +246,7 @@ impl OwlVirtualDoc {
     /// sitting on one of our expressions.
     pub(crate) fn cursor_ts_pos(&self, xml_byte: usize) -> Option<(u32, u32)> {
         let expr = self.expr_at_cursor(xml_byte)?;
-        Some(self.v_byte_to_ts_pos(expr.v_byte_start + (xml_byte - expr.xml_byte_start)))
+        Some(self.v_byte_to_ts_pos(expr.v_byte_start + expr.to_compiled(xml_byte - expr.xml_byte_start)))
     }
     
     /// Whether a completion item points to an artifact of the virtual doc - one that
@@ -246,10 +285,10 @@ pub(crate) fn is_owl_shim_path(path: &str) -> bool {
     path.ends_with(SHIM_JS_SUFFIX)
 }
 
-/// Whether a path is any of our OWL virtual artefacts (doc or shim). Such paths are
-/// internal and must never surface to the client verbatim: remapped or dropped.
+/// Whether a path is any of our OWL virtual artefacts (doc, shim or props doc). Such paths
+/// are internal and must never surface to the client verbatim: remapped or dropped.
 pub(crate) fn is_owl_artifact_path(path: &str) -> bool {
-    is_owl_doc_path(path) || is_owl_shim_path(path)
+    is_owl_doc_path(path) || is_owl_shim_path(path) || owl_props::is_props_doc_path(path)
 }
 
 /// The real `.js` a shim was copied from (`<stem>.__ols_shim__.js` → `<stem>.js`).
@@ -346,7 +385,9 @@ pub(crate) fn locate_doc_at_cursor(
 
 /// Stage a doc and, if shim-backed, its shim (so the doc's `import` resolves), without
 /// committing — callers commit once per batch. Staging is idempotent (deduped in the bridge).
+/// The props doc of the component's file (Owl 2) goes with them, ahead of the doc.
 pub(crate) fn stage_doc_and_shim(bridge: &mut TsServerBridge, doc: &OwlVirtualDoc) {
+    owl_props::stage_props_doc(bridge, &doc.props_doc);
     if let Some(shim) = &doc.shim {
         bridge.stage_virtual_doc(&shim.path, &shim.content);
     }
@@ -457,7 +498,7 @@ pub fn definition_xml_owl(
     // has no answer at all) and a component tag (whose `definition` is the synthetic
     // `const Tag` local the splice declares, not the class it holds).
     let expr = doc.expr_at_cursor(xml_byte)?;
-    let wants_type = expr.is_tag || this_token_at(&expr.compiled, xml_byte - expr.xml_byte_start);
+    let wants_type = expr.is_tag || this_token_at(&expr.compiled, expr.to_compiled(xml_byte - expr.xml_byte_start));
 
     let (v_line, v_char) = doc.cursor_ts_pos(xml_byte)?;
     open_doc_with_shim(session, &doc)?;
@@ -526,9 +567,11 @@ pub(crate) fn map_virtual_ref(
     let v_start = doc.ts_pos_to_v_byte(sl, sc);
     let v_end = doc.ts_pos_to_v_byte(el, ec);
     if let Some(expr) = doc.exprs.iter().find(|e| e.contains_v_byte(v_start)) {
-        // Inside a template expression ⇒ map back onto the XML (byte-aligned with `compiled`).
-        let xml_start = expr.xml_byte_start + (v_start - expr.v_byte_start);
-        let xml_end = xml_start + v_end.saturating_sub(v_start);
+        // Inside a template expression ⇒ map back onto the XML (byte-aligned with `compiled`, but
+        // for the inserted `this.`, which maps nowhere).
+        let xml_start = expr.xml_byte_start + expr.to_xml(v_start - expr.v_byte_start, false)?;
+        let v_end = v_end.clamp(v_start, expr.v_byte_end());
+        let xml_end = expr.xml_byte_start + expr.to_xml(v_end - expr.v_byte_start, true)?;
         let range = session.file_mgr()[xml_fi].std_range_to_range(&(xml_start..xml_end), encoding);
         return Some(MappedRef::Xml(Location {
             uri: FileMgr::pathname2uri(&session.file_mgr()[xml_fi].uri),
@@ -583,6 +626,7 @@ pub(crate) fn build_virtual_docs(session: &mut SessionInfo, file_info: FileInfoK
  
     // 4. Per template: resolve its declaring component, form the import line, and splice the functions.
     // One doc per component.
+    let owl2 = uses_owl2(session);
     let mut docs = vec![];
     for (template_name, exprs) in by_template {
         let Some(component) = session.sync_odoo.component_mgr.component_for_template(session, &template_name) else {
@@ -609,12 +653,13 @@ pub(crate) fn build_virtual_docs(session: &mut SessionInfo, file_info: FileInfoK
                 (format!("import {{ {class_name} }} from \"{}\";", shim_module_specifier(&file_path)), Some(shim))
             }
         };
-        let (content, exprs, local_decls) = build_virtual(&import_line, &class_name, exprs);
+        let (content, exprs, local_decls) = build_virtual(&import_line, &class_name, exprs, owl2);
         if exprs.is_empty() {
             continue;
         }
         let index = LineIndex::from_source_text(&content);
         let real_index = LineIndex::from_source_text(&real);
+        let props_doc = if owl2 { owl_props::props_doc_for_component(session, &file_path, &real) } else { None };
         docs.push(OwlVirtualDoc {
             virtual_path: virtual_js_path(&file_path, &class_name),
             content,
@@ -626,9 +671,25 @@ pub(crate) fn build_virtual_docs(session: &mut SessionInfo, file_info: FileInfoK
             index,
             real_index,
             class_name,
+            props_doc,
         });
     }
     docs
+}
+
+/// Whether the session's Odoo runs Owl 2 (Odoo 17–19), whose templates name the component's
+/// members bare (`state.count`), as the version `web/static/lib/owl/owl.js` declares. Owl 3
+/// (Odoo 20: `this.state.count`), or no `web` module: `false`. The `web` module is the loaded one,
+/// else the one of `odoo_path` (a module that does not depend on `web` still runs its Owl).
+pub(crate) fn uses_owl2(session: &SessionInfo) -> bool {
+    let web = match session.sync_odoo.modules.get("web").and_then(|web| web.upgrade(session.st())) {
+        Some(web) => PathBuf::from(&session.st()[web].path),
+        None => match session.sync_odoo.config.odoo_path() {
+            Some(odoo_path) => PathBuf::from(odoo_path).join("addons").join("web"),
+            None => return false,
+        },
+    };
+    crate::core::js_utils::owl_major_version_of_web(&web) == Some(2)
 }
 
 /// Build the shim for `file_path` (`real` verbatim + `export { A, B };` naming every
@@ -687,6 +748,7 @@ fn collect_exprs<'a>(
                 xml_byte_start: offset,
                 locals: vec![],
                 is_component_tag: true,
+                is_ref: false,
             });
         }
 
@@ -712,6 +774,7 @@ fn collect_exprs<'a>(
                         xml_byte_start: range.start + inner_start,
                         locals: inner_scope.clone(),
                         is_component_tag: false,
+                        is_ref: false,
                     });
                 }
                 continue;
@@ -732,12 +795,17 @@ fn collect_exprs<'a>(
                 xml_byte_start: range.start,
                 locals: expr_scope.to_vec(),
                 is_component_tag: false,
+                is_ref: name == "t-ref",
             });
         }
     }
 
-    // Children see `inner_scope`, extended by each preceding sibling's `t-set` var.
+    // Children see `inner_scope` and the slot's scope variable (`t-slot-scope`), extended by each
+    // preceding sibling's `t-set` var.
     let mut sibling_scope = inner_scope;
+    if let Some(local) = extract_slot_scope_local(node) {
+        sibling_scope.push(local);
+    }
     for child in node.children() {
         collect_exprs(child, xml, current_template, &sibling_scope, out);
         if child.is_element() && let Some(local) = extract_tset_local(child) 
@@ -758,6 +826,16 @@ fn extract_foreach_local(node: roxmltree::Node) -> Option<TemplateLocal> {
     Some(TemplateLocal::Foreach { name: name.to_string(), collection: collection.to_string(), decl_offset })
 }
 
+/// Extract the scope variable `t-slot-scope="name"` declares for the content of a slot, an `any`.
+fn extract_slot_scope_local(node: roxmltree::Node) -> Option<TemplateLocal> {
+    let attr = node.attributes().find(|a| a.name() == "t-slot-scope")?;
+    let name = attr.value().trim();
+    if name.is_empty() || name != attr.value() {
+        return None;
+    }
+    Some(TemplateLocal::SetBody { name: name.to_string(), decl_offset: attr.range_value().start })
+}
+
 /// Extract the local declared by `t-set="name"` on an element (value form or body form).
 fn extract_tset_local(node: roxmltree::Node) -> Option<TemplateLocal> {
     let name = node.attribute("t-set")?;
@@ -775,9 +853,13 @@ fn extract_tset_local(node: roxmltree::Node) -> Option<TemplateLocal> {
 /// the position of each declared identifier (for mapping go-to-definition back to the XML).
 /// De-duplicates by name so a shadowing inner declaration replaces the outer one (avoids a
 /// `let` redeclaration error); the innermost declaration wins.
-fn emit_preamble(locals: &[TemplateLocal]) -> (String, Vec<PreDecl>) {
+/// With `owl2`, the bare names of a `t-value` / `t-foreach` that are no template local are the
+/// component's members (see [`compile_owl2_expr`]).
+fn emit_preamble(locals: &[TemplateLocal], owl2: bool) -> (String, Vec<PreDecl>) {
     let mut out = String::new();
     let mut decls = vec![];
+    let names = bound_names(locals);
+    let compile = |expr: &str| if owl2 { compile_owl2_expr(expr, |name| names.contains(name)).0 } else { compile_owl_expr(expr) };
     for local in dedup_locals(locals) {
         let xml_offset = local.decl_offset();
         let xml_name_len = local.name().len();
@@ -793,7 +875,7 @@ fn emit_preamble(locals: &[TemplateLocal]) -> (String, Vec<PreDecl>) {
         };
         match local {
             TemplateLocal::Set { name, value, .. } => {
-                push_let(&mut out, name, &format!("({})", compile_owl_expr(value)));
+                push_let(&mut out, name, &format!("({})", compile(value)));
             }
             TemplateLocal::SetBody { name, .. } => {
                 // Body form renders markup; expose it as `any` so member access resolves.
@@ -803,7 +885,7 @@ fn emit_preamble(locals: &[TemplateLocal]) -> (String, Vec<PreDecl>) {
                 // `(COLL)[0]` is the element type for the dominant array/iterable case;
                 // object/Map *keys* are knowingly mistyped as the element (hover-only impact).
                 // Every derived name maps back to the same `t-as` declaration.
-                let c = format!("({})[0]", compile_owl_expr(collection));
+                let c = format!("({})[0]", compile(collection));
                 push_let(&mut out, name, &c);
                 push_let(&mut out, &format!("{name}_value"), &c);
                 push_let(&mut out, &format!("{name}_index"), "0");
@@ -813,6 +895,21 @@ fn emit_preamble(locals: &[TemplateLocal]) -> (String, Vec<PreDecl>) {
         }
     }
     (out, decls)
+}
+
+/// Every name the locals bind, the derived ones of a `t-foreach` included.
+fn bound_names(locals: &[TemplateLocal]) -> crate::utils::HashSet<String> {
+    let mut names = crate::utils::HashSet::default();
+    for local in locals {
+        let name = local.name();
+        names.insert(name.to_string());
+        if matches!(local, TemplateLocal::Foreach { .. }) {
+            for suffix in ["_value", "_index", "_first", "_last"] {
+                names.insert(format!("{name}{suffix}"));
+            }
+        }
+    }
+    names
 }
 
 /// Keep only the last (innermost) declaration of each name, preserving order. Cheap O(n²)
@@ -829,7 +926,8 @@ fn dedup_locals(locals: &[TemplateLocal]) -> Vec<&TemplateLocal> {
 /// Assemble the virtual `.js` content — `import_line`, then one `@this` function per
 /// expression — returning the spliced expressions and the preamble `let` declarations
 /// needed to map results back. All expressions belong to one component (`class_name`).
-fn build_virtual(import_line: &str, class_name: &str, exprs: Vec<CollectedExpr>) -> (String, Vec<SplicedExpr>, Vec<LocalDecl>) {
+/// `owl2`: the templates name the component's members bare (see [`compile_owl2_expr`]).
+fn build_virtual(import_line: &str, class_name: &str, exprs: Vec<CollectedExpr>, owl2: bool) -> (String, Vec<SplicedExpr>, Vec<LocalDecl>) {
     let mut content = String::with_capacity(import_line.len() + 1 + exprs.len() * 96);
     content.push_str(import_line);
     content.push('\n');
@@ -838,7 +936,7 @@ fn build_virtual(import_line: &str, class_name: &str, exprs: Vec<CollectedExpr>)
 
     for (idx, expr) in exprs.into_iter().enumerate() {
         content.push_str(&format!("\n/** @this {{{class_name}}} */ function {SYNTHETIC_FN_PREFIX}{idx}() {{ "));
-        let (preamble, pre_decls) = emit_preamble(&expr.locals);
+        let (preamble, pre_decls) = emit_preamble(&expr.locals, owl2);
         for pd in pre_decls {
             let v_byte_start = content.len() + pd.rel_offset;
             local_decls.push(LocalDecl {
@@ -855,10 +953,14 @@ fn build_virtual(import_line: &str, class_name: &str, exprs: Vec<CollectedExpr>)
             // rather than as a key of `components`. `Class.components["Tag"]` is how Owl itself
             // resolves a tag, so an aliased or spread entry resolves too.
             content.push_str(&format!("const {0} = {class_name}.components[\"{0}\"]; ", expr.text));
-            expr.text.clone()
+            (expr.text.clone(), vec![])
+        } else if owl2 && !expr.is_ref {
+            let names = bound_names(&expr.locals);
+            compile_owl2_expr(&expr.text, |name| names.contains(name))
         } else {
-            compile_owl_expr(&expr.text)
+            (compile_owl_expr(&expr.text), vec![])
         };
+        let (compiled, inserts) = compiled;
         content.push_str("return (");
         let v_byte_start = content.len();
         content.push_str(&compiled);
@@ -867,6 +969,8 @@ fn build_virtual(import_line: &str, class_name: &str, exprs: Vec<CollectedExpr>)
             v_byte_start,
             compiled,
             xml_byte_start: expr.xml_byte_start,
+            xml_len: expr.text.len(),
+            inserts,
             is_tag: expr.is_component_tag,
         });
     }
@@ -896,8 +1000,10 @@ fn remap_spans_to_xml(
         else {
             continue;
         };
-        let xml_start = expr.xml_byte_start + (b_start - expr.v_byte_start);
-        let xml_end = xml_start + (b_end - b_start);
+        let (Some(start), Some(end)) = (expr.to_xml(b_start - expr.v_byte_start, false), expr.to_xml(b_end - expr.v_byte_start, true)) else {
+            continue; // the `this` of an inserted `this.`
+        };
+        let (xml_start, xml_end) = (expr.xml_byte_start + start, expr.xml_byte_start + end);
         let range = session.file_mgr()[file_info].std_range_to_range(&(xml_start..xml_end), encoding);
         out.push((range, token_type, modifiers));
     }
@@ -978,6 +1084,7 @@ mod tests {
             xml_byte_start,
             locals: vec![],
             is_component_tag: false,
+            is_ref: false,
         }
     }
 
@@ -985,7 +1092,7 @@ mod tests {
     fn build_virtual_is_import_plus_this_typed_functions() {
         let import_line = "import { Foo } from \"./foo\";";
         let exprs = vec![expr("mod.Foo", "this.x", 100)];
-        let (virtual_content, spliced, _decls) = build_virtual(import_line, "Foo", exprs);
+        let (virtual_content, spliced, _decls) = build_virtual(import_line, "Foo", exprs, false);
 
         // The import line is the prefix; no copied real code, just the synthetic function(s).
         assert!(virtual_content.starts_with(import_line));
@@ -1005,7 +1112,7 @@ mod tests {
         // recorded byte range lands on the right compiled text.
         let import_line = "import { A } from \"./a\";";
         let exprs = vec![expr("m.A", "this.a", 10), expr("m.A", "this.b", 20)];
-        let (virtual_content, spliced, _decls) = build_virtual(import_line, "A", exprs);
+        let (virtual_content, spliced, _decls) = build_virtual(import_line, "A", exprs, false);
         assert!(virtual_content.starts_with(import_line));
         for exp in &spliced {
             assert_eq!(&virtual_content[exp.v_byte_start..exp.v_byte_end()], exp.compiled);
@@ -1022,7 +1129,7 @@ mod tests {
         let import_line = "import { Parent } from \"./parent\";";
         let mut tag = expr("m.Parent", "ChangeLine", 40);
         tag.is_component_tag = true;
-        let (content, spliced, _decls) = build_virtual(import_line, "Parent", vec![tag]);
+        let (content, spliced, _decls) = build_virtual(import_line, "Parent", vec![tag], false);
 
         assert!(content.contains(
             r#"{ const ChangeLine = Parent.components["ChangeLine"]; return (ChangeLine); }"#
@@ -1328,6 +1435,8 @@ mod tests {
             v_byte_start: 0,
             compiled: "this.x".to_string(),
             xml_byte_start: 10,
+            xml_len: 6,
+            inserts: vec![],
             is_tag: false,
         };
         assert!(!expr.contains_cursor(9)); // before
@@ -1335,6 +1444,59 @@ mod tests {
         assert!(expr.contains_cursor(13)); // middle
         assert!(expr.contains_cursor(16)); // end (10 + len 6) — completion cursor
         assert!(!expr.contains_cursor(17)); // past end
+    }
+
+    /// Owl 2: a bare member name gets `this.` in the doc; positions map across it both ways, and
+    /// the inserted text maps nowhere in the XML. Locals and `t-ref` names are left alone.
+    #[test]
+    fn owl2_bare_names_map_across_the_inserted_this() {
+        let import_line = "import { Foo } from \"./foo\";";
+        let mut tally = expr("m.Foo", "state.count + rec.n", 40);
+        tally.locals = vec![TemplateLocal::Foreach { name: "rec".into(), collection: "records".into(), decl_offset: 0 }];
+        let mut reference = expr("m.Foo", "input", 80);
+        reference.is_ref = true;
+        let (content, spliced, _decls) = build_virtual(import_line, "Foo", vec![tally, reference], true);
+        assert!(content.contains("let rec = (this.records)[0];"), "{content}");
+        let e = &spliced[0];
+        assert_eq!(&content[e.v_byte_start..e.v_byte_end()], "this.state.count + rec.n");
+        assert_eq!(e.inserts, vec![(0, 5)]);
+        assert_eq!(&content[spliced[1].v_byte_start..spliced[1].v_byte_end()], "input");
+        // XML -> doc: a cursor before `state` lands on `state`, past the `this.`.
+        assert_eq!(e.to_compiled(0), 5);
+        assert_eq!(e.to_compiled(6), 11); // on `count`
+        assert!(e.contains_cursor(40 + 19) && !e.contains_cursor(40 + 20));
+        // Doc -> XML: `state` and `count` map back; the inserted `this` maps nowhere.
+        assert_eq!(e.to_xml(5, false), Some(0));
+        assert_eq!(e.to_xml(11, false), Some(6));
+        assert_eq!(e.to_xml(16, true), Some(11));
+        assert_eq!(e.to_xml(0, false), None);
+        assert_eq!(e.to_xml(4, false), None);
+        assert_eq!(e.to_xml(0, true), Some(0));
+        // A bare `this` is still asked as a type: the inserted one is never under a cursor.
+        assert!(!this_token_at(&e.compiled, e.to_compiled(0)));
+    }
+
+    #[test]
+    fn owl_major_version_reads_owl_js() {
+        use crate::core::js_utils::owl_major_version;
+        assert_eq!(owl_major_version("x;\n    const version = \"2.8.4\";\n"), Some(2));
+        assert_eq!(owl_major_version("  var version = \"3.0.0-beta.1\";"), Some(3));
+        assert_eq!(owl_major_version("no version here"), None);
+    }
+
+    #[test]
+    fn collect_exprs_scopes_the_slot_scope_variable_to_the_slot() {
+        let xml = r#"<templates><t t-name="mod.A">
+            <Dropdown t-slot-scope="scope" items="items">
+                <span t-esc="scope.close"/>
+            </Dropdown>
+            <span t-esc="scope"/>
+        </t></templates>"#;
+        let document = roxmltree::Document::parse(xml).unwrap();
+        let mut out = vec![];
+        collect_exprs(document.root_element(), xml, None, &[], &mut out);
+        let scoped: Vec<(&str, Vec<&str>)> = out.iter().filter(|c| !c.is_component_tag).map(|c| (c.text.as_str(), local_names(c))).collect();
+        assert_eq!(scoped, vec![("items", vec![]), ("scope.close", vec!["scope"]), ("scope", vec![])]);
     }
 
     /// Names of the locals in scope for a collected expression, in order.
@@ -1374,7 +1536,7 @@ mod tests {
         let foreach = vec![TemplateLocal::Foreach {
             name: "rec".into(), collection: "this.records".into(), decl_offset: 0,
         }];
-        let (preamble, decls) = emit_preamble(&foreach);
+        let (preamble, decls) = emit_preamble(&foreach, false);
         assert_eq!(
             preamble,
             "let rec = (this.records)[0]; let rec_value = (this.records)[0]; \
@@ -1390,13 +1552,13 @@ mod tests {
         }
         // t-set value form declares the compiled expression; word-ops are rewritten.
         let set = vec![TemplateLocal::Set { name: "x".into(), value: "a or b".into(), decl_offset: 7 }];
-        let (preamble, decls) = emit_preamble(&set);
+        let (preamble, decls) = emit_preamble(&set, false);
         assert_eq!(preamble, "let x = (a || b); ");
         assert_eq!(&preamble[decls[0].rel_offset..decls[0].rel_offset + decls[0].v_name_len], "x");
         assert_eq!(decls[0].xml_offset, 7);
         // t-set body form is an `any`.
         let body = vec![TemplateLocal::SetBody { name: "y".into(), decl_offset: 0 }];
-        assert_eq!(emit_preamble(&body).0, "let y = /** @type {any} */ (undefined); ");
+        assert_eq!(emit_preamble(&body, false).0, "let y = /** @type {any} */ (undefined); ");
     }
 
     #[test]
@@ -1406,7 +1568,7 @@ mod tests {
             TemplateLocal::Foreach { name: "item".into(), collection: "outer".into(), decl_offset: 0 },
             TemplateLocal::Foreach { name: "item".into(), collection: "item.children".into(), decl_offset: 0 },
         ];
-        let preamble = emit_preamble(&locals).0;
+        let preamble = emit_preamble(&locals, false).0;
         assert_eq!(preamble.matches("let item = ").count(), 1);
         // The innermost declaration wins.
         assert!(preamble.contains("let item = (item.children)[0];"));
@@ -1426,8 +1588,9 @@ mod tests {
                 name: "rec".into(), collection: "this.records".into(), decl_offset: 0,
             }],
             is_component_tag: false,
+            is_ref: false,
         }];
-        let (content, spliced, _decls) = build_virtual(import_line, "Foo", exprs);
+        let (content, spliced, _decls) = build_virtual(import_line, "Foo", exprs, false);
 
         assert!(content.contains("let rec = (this.records)[0];"));
         assert_eq!(&content[spliced[0].v_byte_start..spliced[0].v_byte_end()], "rec.name");
@@ -1447,8 +1610,9 @@ mod tests {
                 name: "greeting".into(), value: "'hi'".into(), decl_offset: 42,
             }],
             is_component_tag: false,
+            is_ref: false,
         }];
-        let (content, _spliced, decls) = build_virtual(import_line, "Foo", exprs);
+        let (content, _spliced, decls) = build_virtual(import_line, "Foo", exprs, false);
 
         assert_eq!(decls.len(), 1);
         let decl = &decls[0];
@@ -1493,6 +1657,7 @@ mod tests {
             exprs: vec![],
             local_decls: vec![],
             class_name: "Foo".to_string(),
+            props_doc: None,
         };
         let item = |label: &str, kind| CompletionItem {
             label: label.to_string(),

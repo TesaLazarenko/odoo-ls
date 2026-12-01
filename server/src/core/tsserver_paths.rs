@@ -6,7 +6,7 @@
 //!   "addons/web/static/src/foo.js", it gets inserted as @web/foo
 
 use std::path::{Path, PathBuf};
-use crate::core::js_utils::read_module_header;
+use crate::core::js_utils::{owl_major_version_of_web, read_module_header};
 use crate::utils::{HashMap, HashSet, PathSanitizer};
 
 /// Generate the mapping of paths and glob-patterns to feed the tsserver. e.g.
@@ -14,6 +14,7 @@ use crate::utils::{HashMap, HashSet, PathSanitizer};
 ///   "@web/*" -> ["/path/to/addons/web/static/src/*"]
 ///   "@web/../tests/*" -> ["/path/to/addons/web/static/tests/*"]
 ///   "@odoo/owl" -> ["/path/to/addons/web/static/src/@types/owl.d.ts"]
+///   "@odoo/owl/dist/types/owl" -> ["~/.cache/odoo-ls/typings/owl-2.8.3/owl.d.ts"] (Odoo 18, 19)
 /// ```
 pub fn generate_paths_map(addon_dirs: &[PathBuf])-> HashMap<String, Vec<String>> {
     let mut paths: HashMap<String, Vec<String>> = HashMap::default();
@@ -38,6 +39,47 @@ fn add_type_declaration_paths(module_name: &str, root: &Path, paths: &mut HashMa
             paths.entry(key.to_string()).or_default().push(file_path.sanitize());
         }
     }
+    add_owl2_types(root, paths);
+}
+
+/// The types of Owl 2 (`dist/types/owl.d.ts` of the npm package `@odoo/owl` 2.8.3).
+const OWL2_TYPES: &str = include_str!("../../typings/owl-2.8.3.d.ts");
+
+/// Odoo 17-19 run Owl 2, whose types Odoo does not ship: `@types/owl.d.ts` re-exports
+/// `@odoo/owl/dist/types/owl`, the npm package its tooling installs (18, 19), or there is no
+/// such file (17). Without the package `Component`, `useState`... are `any`. The package's types
+/// are mapped, from `<odoo>/node_modules` if installed there, else the server's copy
+/// ([`OWL2_TYPES`]): to `@odoo/owl/dist/types/owl` (18, 19) or to `@odoo/owl` itself (17).
+fn add_owl2_types(web: &Path, paths: &mut HashMap<String, Vec<String>>) {
+    if owl_major_version_of_web(web) != Some(2) {
+        return;
+    }
+    let installed = web.parent().and_then(Path::parent)
+        .map(|odoo| odoo.join("node_modules/@odoo/owl/dist/types/owl.d.ts"))
+        .filter(|file| file.is_file());
+    let Some(types) = installed.or_else(write_owl2_types) else { return };
+    let key = if web.join("static/src/@types/owl.d.ts").is_file() { "@odoo/owl/dist/types/owl" } else { "@odoo/owl" };
+    paths.entry(key.to_string()).or_default().push(types.sanitize());
+}
+
+/// [`OWL2_TYPES`] as a file of the user's cache directory (written if missing or different, through a
+/// rename, as servers may start at the same time).
+fn write_owl2_types() -> Option<PathBuf> {
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("odoo-ls").join("typings").join("owl-2.8.3");
+    let file = dir.join("owl.d.ts");
+    if std::fs::read_to_string(&file).is_ok_and(|text| text == OWL2_TYPES) {
+        return Some(file);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("owl.d.ts.{}.{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, OWL2_TYPES).ok()?;
+    if std::fs::rename(&tmp, &file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    Some(file)
 }
 
 /// @foo/* -> addons/foo/static/src/*
@@ -74,6 +116,15 @@ fn add_lib_paths(module_name: &str, root: &Path, paths: &mut HashMap<String, Vec
     }
 }
 
+/// The `alias=` names of the `static/lib` files of the module at `root` (with a header, not `ignore`).
+pub(crate) fn lib_aliases(root: &Path) -> Vec<String> {
+    collect_js_files(&root.join("static/lib")).iter()
+        .filter_map(|file| read_module_header(file))
+        .filter(|header| !header.ignore)
+        .filter_map(|header| header.alias)
+        .collect()
+}
+
 /// Every Odoo module directory under `addon_dirs`, as `(name, path)`
 fn collect_modules(addon_dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut modules = vec![];
@@ -95,7 +146,7 @@ fn collect_modules(addon_dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
 }
 
 /// Recursively search js/ts files under dir
-fn collect_js_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_js_files(dir: &Path) -> Vec<PathBuf> {
     fn collect_js_files_inner(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {

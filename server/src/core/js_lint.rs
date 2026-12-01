@@ -8,7 +8,8 @@
 //!    `.eslintrc.json` / `.eslintrc` (JSON) translated, cascading up to `"root": true` like ESLint 8;
 //! 3. Odoo's profile, `<odoo_path>/addons/web/tooling/_eslintrc.json` translated, limited to the
 //!    rules oxc runs by default (the server ran nothing else before: the other rules of the profile,
-//!    `curly`, `prefer-const`, `no-empty`..., are left for later) and kept at warning severity;
+//!    `curly`, `prefer-const`, `no-empty`..., are left for later) and kept at warning severity; it
+//!    ignores the generated `o_spreadsheet.js`, as Odoo's `_eslintignore` does;
 //! 4. oxc's default set (correctness rules), when there is no Odoo profile either.
 //!
 //! An ESLint config is translated in part: `rules` (with their options), `extends`
@@ -72,6 +73,10 @@ const OXLINTRC_FILE: &str = ".oxlintrc.json";
 const ESLINT_FLAT_FILES: &[&str] = &["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts"];
 /// Where Odoo keeps its ESLint config (copied to the repository root as `.eslintrc.json` by `enable.sh`).
 const ODOO_PROFILE: &str = "addons/web/tooling/_eslintrc.json";
+/// Generated files Odoo's `addons/web/tooling/_eslintignore` excludes by name ("blacklist o-spreadsheet lib"), relative
+/// to the Odoo root. The rest of that file is a whitelist of the modules Odoo lints (everything else ignored) and the
+/// `static/lib` directories, which the server never lints: it is not read.
+const ODOO_PROFILE_IGNORES: &[&str] = &["addons/spreadsheet/static/src/o_spreadsheet/o_spreadsheet.js"];
 
 /// Whether a file name is one of the lint configs read here, or one that makes the server fall back:
 /// a change of such a file has to drop the cached linters.
@@ -180,7 +185,7 @@ impl JsLint {
         let profile = self.odoo_path.as_ref()
             .map(|odoo| odoo.join(ODOO_PROFILE))
             .filter(|file| file.is_file())
-            .and_then(|file| build_odoo_profile(&file));
+            .and_then(|file| build_odoo_profile(&file, self.odoo_path.as_deref().unwrap_or(Path::new(""))));
         let setup = Arc::new(profile.unwrap_or_else(oxc_default));
         info!("JS lint: files without a project config use {}", setup.source);
         state.fallback = Some(setup.clone());
@@ -306,8 +311,9 @@ fn translation_ignores(chain: &[PathBuf]) -> Vec<(Vec<String>, PathBuf)> {
     }).collect()
 }
 
-/// Odoo's `_eslintrc.json`, translated, limited to the rules of oxc's default set, at warning severity.
-fn build_odoo_profile(file: &Path) -> Option<JsLintSetup> {
+/// Odoo's `_eslintrc.json`, translated, limited to the rules of oxc's default set, at warning severity, ignoring
+/// [`ODOO_PROFILE_IGNORES`] under `odoo_path`.
+fn build_odoo_profile(file: &Path, odoo_path: &Path) -> Option<JsLintSetup> {
     let config = read_eslintrc(file)?;
     let mut translation = Translation::default();
     let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -328,7 +334,8 @@ fn build_odoo_profile(file: &Path) -> Option<JsLintSetup> {
             keep
         });
     }
-    let setup = build_setup(&json, file, true, vec![], format!("Odoo's profile {}", file.display()));
+    let ignores = vec![(ODOO_PROFILE_IGNORES.iter().map(|p| p.to_string()).collect(), odoo_path.to_path_buf())];
+    let setup = build_setup(&json, file, true, ignores, format!("Odoo's profile {}", file.display()));
     log_built(file, &skipped, setup.is_some());
     setup
 }

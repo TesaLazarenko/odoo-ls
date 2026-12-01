@@ -219,7 +219,7 @@ pub fn read_module_header(file: &Path) -> Option<ModuleHeader> {
 }
 
 /// Only the first line is read, so a whole source may be handed over as well as a head.
-fn parse_module_header(head: &str) -> Option<ModuleHeader> {
+pub(crate) fn parse_module_header(head: &str) -> Option<ModuleHeader> {
     let captures = ODOO_MODULE_RE.captures(head)?;
     Some(ModuleHeader {
         ignore: captures.name("ignore").is_some(),
@@ -231,6 +231,24 @@ fn parse_module_header(head: &str) -> Option<ModuleHeader> {
 /// Useful for defining whether a file in `static/lib` is one of Odoo's JS modules.
 pub fn is_headed_odoo_module(contents: &str) -> bool {
     parse_module_header(contents).is_some_and(|header| !header.ignore)
+}
+
+/// The major version an `owl.js` declares: `const version = "2.8.4";` (Owl 2, Odoo 17-19), `var version =
+/// "3.0.0-beta.1";` (Owl 3, Odoo 20).
+pub fn owl_major_version(owl_js: &str) -> Option<u32> {
+    let at = owl_js.find("version = \"")? + "version = \"".len();
+    owl_js[at..].split('.').next()?.parse().ok()
+}
+
+/// The major version of the Owl of the `web` module at `web` (`static/lib/owl/owl.js`).
+pub fn owl_major_version_of_web(web: &Path) -> Option<u32> {
+    owl_major_version(&std::fs::read_to_string(web.join("static/lib/owl/owl.js")).ok()?)
+}
+
+/// Whether `path` is in a `lib/` directory under `static/`: `static/lib/`, or a vendored library
+/// deeper down (`static/src/lib/markerclusterer.js`, `static/src/.../test/lib/mocha.js`).
+pub fn is_vendored_path(path: &str) -> bool {
+    path.rfind("/static/").is_some_and(|static_dir| path[static_dir + "/static".len()..].contains("/lib/"))
 }
 
 #[cfg(test)]

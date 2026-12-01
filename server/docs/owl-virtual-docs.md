@@ -19,6 +19,16 @@ pass feeding the indexes).
 Targets **OWL 3**: `props` is a declared, natively-typed instance field; `env` is gone; all
 member access in a template is explicit `this.*`.
 
+**OWL 2** (Odoo 17–19, read from the version `web/static/lib/owl/owl.js` declares): a template
+names the component's members bare (`state.count`, `t-on-click="increment"`), as OWL 2 evaluates
+a bare name in a context whose prototype is the component (`ctx['state']`). Such a name is
+spliced as `this.state` (`compile_owl2_expr`), with OWL 2's own rules for what is not a context
+name: a member after `.`, an object key, an arrow function parameter, a `RESERVED_WORDS` entry, a
+template local. A shorthand key `{ label }` becomes `{ label: this.label }`, as OWL expands it. A
+`t-ref` value is a ref name in OWL 2, not an expression, and is left as it is. The inserted text
+breaks the byte alignment below: each `SplicedExpr` records its inserts, and a position maps
+across them (an offset inside an inserted `this.` maps nowhere in the XML).
+
 ## 1. The evaluation context of a template expression
 
 Ground truth from the Owl compiler (`compileExpr` / `parseComponent` in owl.js):

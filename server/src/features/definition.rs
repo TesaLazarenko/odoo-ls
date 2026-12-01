@@ -62,6 +62,8 @@ impl DefinitionFeature {
         let locs: Vec<Location> = if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
             bridge.get_definition(&file_path, line, character)
                 .iter()
+                // A props doc (`this.props` itself, a prop `static props` does not name) is internal.
+                .filter(|loc| !owl_virtual::is_owl_artifact_path(&loc.0))
                 .map(tsserver_bridge::ts_to_lsp_location)
                 .collect()
         } else {

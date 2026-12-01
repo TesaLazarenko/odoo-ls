@@ -220,6 +220,8 @@ pub struct SyncOdoo {
     pub member_cache: Option<MemberCache>, // enabled during read-only work, see `MemberCache`
     languages_by_source: WeakMap<SourceFileKey, HashSet<String>>,
     language_dependents: WeakSet<SymbolKey>,
+    /// The JS files with an import diagnostic (OLS06002, OLS06003), validated again when a JS file changes.
+    js_import_dependents: WeakSet<SymbolKey>,
     pre_parse_cache: Option<Arc<PreParseCache>>, // used by `build_modules`
 
     pub test_mode: bool,
@@ -301,6 +303,7 @@ impl Clone for SyncOdoo {
             member_cache: self.member_cache.clone(),
             languages_by_source: self.languages_by_source.clone(),
             language_dependents: self.language_dependents.clone(),
+            js_import_dependents: self.js_import_dependents.clone(),
             pre_parse_cache: None,
             test_mode: self.test_mode,
             tsserver_bridge: None,
@@ -429,6 +432,7 @@ impl SyncOdoo {
             typeshed_weak_cache: TypeshedWeakReferences::new(),
             languages_by_source: WeakMap::new(),
             language_dependents: WeakSet::new(),
+            js_import_dependents: WeakSet::new(),
             functions_in_build: vec![],
             member_cache: None,
             pre_parse_cache: None,
@@ -466,6 +470,7 @@ impl SyncOdoo {
         session.sync_odoo.watched_file_updates = 0;
         session.sync_odoo.languages_by_source = WeakMap::new();
         session.sync_odoo.language_dependents = WeakSet::new();
+        session.sync_odoo.js_import_dependents = WeakSet::new();
         session.sync_odoo.tsserver_bridge = None;
         //drop all entries, except entries of opened files
         session.sync_odoo.entry_point_mgr.reset_entry_points(&mut session.sync_odoo.symbol_table, false);
@@ -2192,6 +2197,22 @@ impl SyncOdoo {
             .collect()
     }
 
+    /// Register a JS file with an import diagnostic, see [`Self::revalidate_js_import_dependents`].
+    pub fn add_js_import_dependent(&mut self, js_file: SymbolKey) {
+        self.js_import_dependents.insert(js_file);
+    }
+
+    /// A JS file changed, appeared or went away: the files with an import diagnostic are
+    /// validated again, as the missing file or name may be there now.
+    pub(crate) fn revalidate_js_import_dependents(session: &mut SessionInfo) {
+        let to_revalidate = session.sync_odoo.js_import_dependents.drain_valid(&session.sync_odoo.symbol_table);
+        for sym in to_revalidate {
+            if let Some(source_file) = sym.as_source_file_key() {
+                SymbolTable::invalidate(session, source_file, BuildSteps::VALIDATION);
+            }
+        }
+    }
+
     /// Schedule revalidation for all language-dependent symbols.
     pub(crate) fn revalidate_language_dependents(session: &mut SessionInfo) {
         let to_revalidate = session.sync_odoo.language_dependents.drain_valid(&session.sync_odoo.symbol_table);
@@ -2910,6 +2931,7 @@ impl Odoo {
                             // and the module's importable JS.
                             let type_files = js_module_scope::type_files_for(session, &sanitized_path);
                             let importable_files = js_module_scope::importable_files_for(session, &sanitized_path);
+                            crate::features::owl_props::open_props_doc(session, &sanitized_path, &params.text_document.text);
                             if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
                                 bridge.stage_permanent_roots(&type_files);
                                 bridge.stage_permanent_roots(&importable_files);
@@ -3266,6 +3288,7 @@ impl Odoo {
                             }
                         }
                     }
+                    crate::features::owl_props::refresh_props_doc(session, &path);
                 }
         }
     }

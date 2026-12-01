@@ -6,6 +6,7 @@
         'web.assets_backend': [
             'module_owl/static/src/counter/counter.js',
             'module_owl/static/src/counter/counter.xml',
+            'module_owl/static/src/tally/*',
             'module_owl/static/src/greeting/*',
             'module_owl/static/src/imports/*',
             'module_owl/static/lib/mini/mini.js',

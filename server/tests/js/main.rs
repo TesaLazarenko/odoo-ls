@@ -14,7 +14,7 @@ use crate::{
     common::{build_once_run_isolated, setup_server},
     test_js_module_scope::{
         test_importable_files_are_scoped_to_manifest_depends, test_importable_prefixes_cover_the_same_closure,
-        test_only_importable_files_are_roots, test_out_of_scope_import_is_flagged,
+        test_only_importable_files_are_roots, test_out_of_scope_import_is_flagged, test_unresolved_imports_are_flagged,
         test_type_files_are_scoped_to_manifest_depends,
     },
     test_owl_templates::{
@@ -35,6 +35,7 @@ fn test_js_without_tsserver() {
         &|s| test_only_importable_files_are_roots(&s),
         &|s| test_importable_prefixes_cover_the_same_closure(&s),
         &|mut s| test_out_of_scope_import_is_flagged(&mut s),
+        &|mut s| test_unresolved_imports_are_flagged(&mut s),
         &|s| test_js_lint_config::test_session_lints_with_odoo_profile(&s),
     ]);
 }

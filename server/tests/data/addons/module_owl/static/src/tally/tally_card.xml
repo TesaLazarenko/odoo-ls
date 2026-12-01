@@ -1,0 +1,11 @@
+<templates>
+    <t t-name="module_owl.TallyCard">
+        <div class="o_tally_card" t-on-click="() => pick()">
+            <span t-esc="props.title"/>
+            <span t-esc="heading"/>
+        </div>
+    </t>
+    <t t-name="module_owl.TallyBadge">
+        <span class="badge" t-esc="props.count"/>
+    </t>
+</templates>

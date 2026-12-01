@@ -20,6 +20,7 @@ pub mod hover;
 pub mod js_references;
 pub mod node_index_ast;
 pub mod owl_expr;
+pub mod owl_props;
 pub mod owl_virtual;
 pub mod references;
 pub mod references_csv;

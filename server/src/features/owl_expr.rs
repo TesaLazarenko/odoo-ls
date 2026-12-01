@@ -266,6 +266,125 @@ pub(super) fn compile_owl_expr(expr: &str) -> String {
     out
 }
 
+/// The names Owl 2 does not look up in the rendering context (its `RESERVED_WORDS`), and the
+/// JS keywords: a keyword is no member name to splice (`this.typeof` would not even parse),
+/// and OWL reads `typeof `, `in ` and `new ` as operators anyway.
+const OWL2_NOT_IN_CONTEXT: &[&str] = &[
+    // `RESERVED_WORDS` of Owl 2's `inline_expressions.ts`
+    "true", "false", "NaN", "null", "undefined", "debugger", "console", "window", "in", "instanceof", "new",
+    "function", "return", "eval", "void", "Math", "RegExp", "Array", "Object", "Date", "__globals__",
+    // JS keywords (`this` is the component already)
+    "this", "typeof", "delete", "class", "super", "var", "let", "const", "if", "else", "for", "while", "do",
+    "switch", "case", "break", "continue", "try", "catch", "finally", "throw", "with", "yield", "await",
+    "async", "of", "import", "export", "default", "extends", "static", "enum", "implements", "interface",
+    "package", "private", "protected", "public",
+];
+
+/// An identifier token and the bracket (`(`, `[` or `{`) it sits directly in, if any.
+struct GroupedIdent {
+    start: usize,
+    end: usize,
+    group: Option<u8>,
+}
+
+/// The identifier tokens of `expr` as [`ident_tokens`] finds them, each with its innermost open
+/// bracket, plus the byte offsets of the `=>` arrows of the code. A template literal's `${…}`
+/// substitutions are scanned on their own, outside any bracket: OWL compiles them apart.
+fn scan_code(expr: &str, base: usize, idents: &mut Vec<GroupedIdent>, arrows: &mut Vec<usize>) {
+    let bytes = expr.as_bytes();
+    let mut groups: Vec<u8> = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if matches!(c, b'\'' | b'"' | b'`') {
+            let end = string_literal_end(bytes, i);
+            if c == b'`' {
+                for (start, stop) in subst_ranges(&expr[i..end]) {
+                    scan_code(&expr[i + start..i + stop], base + i + start, idents, arrows);
+                }
+            }
+            i = end;
+        } else if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            idents.push(GroupedIdent { start: base + start, end: base + i, group: groups.last().copied() });
+        } else {
+            match c {
+                b'(' | b'[' | b'{' => groups.push(c),
+                b')' | b']' | b'}' => {
+                    groups.pop();
+                }
+                b'=' if bytes.get(i + 1) == Some(&b'>') => arrows.push(base + i),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Compile one OWL **2** expression (Odoo 17–19): [`compile_owl_expr`], then every name Owl 2
+/// reads from the rendering context — the component, `Object.create(component)` — is made the
+/// member access it is at run time: `state.count` → `this.state.count`, `{ label }` →
+/// `{ label: this.label }`. As in Owl 2's `compileExprToArray`, a name is left alone after a `.`
+/// (a member), before the `:` of an object key, as an arrow function's parameter (anywhere in
+/// the expression: OWL assumes one scope), and in its `RESERVED_WORDS`; so are the template
+/// locals in scope (`is_local`), which the virtual doc declares itself, and a name glued to a
+/// number (`1e5`), which OWL breaks and the splice keeps parseable.
+///
+/// Gives back the JS and where `this.` (or `name: this.`) was inserted: `(source offset,
+/// inserted length)`, ascending, an offset into the source expression (which [`compile_owl_expr`]
+/// keeps byte-aligned).
+pub(super) fn compile_owl2_expr(expr: &str, is_local: impl Fn(&str) -> bool) -> (String, Vec<(usize, usize)>) {
+    let compiled = compile_owl_expr(expr);
+    let mut idents = vec![];
+    let mut arrows = vec![];
+    scan_code(&compiled, 0, &mut idents, &mut arrows);
+
+    // Arrow function parameters: `x => …`, `(a, { b }) => …` (back to the nearest `(`, as OWL).
+    let mut params: Vec<&str> = vec![];
+    for arrow in arrows {
+        let before = compiled[..arrow].trim_end();
+        if let Some(head) = before.strip_suffix(')') {
+            let open = head.rfind('(').unwrap_or(0);
+            params.extend(idents.iter().filter(|t| open < t.start && t.end <= head.len()).map(|t| &compiled[t.start..t.end]));
+        } else if let Some(t) = idents.iter().find(|t| t.end == before.len()) {
+            params.push(&compiled[t.start..t.end]);
+        }
+    }
+
+    let mut out = String::with_capacity(compiled.len() + 16);
+    let mut inserts = vec![];
+    let mut copied = 0;
+    for token in &idents {
+        let word = &compiled[token.start..token.end];
+        if OWL2_NOT_IN_CONTEXT.contains(&word) || params.contains(&word) || is_local(word) {
+            continue;
+        }
+        if token.start > 0 && compiled.as_bytes()[token.start - 1].is_ascii_digit() {
+            continue;
+        }
+        let before = compiled[..token.start].trim_end();
+        let after = compiled[token.end..].trim_start();
+        if before.ends_with('.') && !before.ends_with("...") {
+            continue;
+        }
+        let after_separator = before.ends_with('{') || before.ends_with(',');
+        if after_separator && after.starts_with(':') {
+            continue;
+        }
+        let shorthand = token.group == Some(b'{') && after_separator && (after.starts_with('}') || after.starts_with(','));
+        let insert = if shorthand { format!("{word}: this.") } else { "this.".to_string() };
+        out.push_str(&compiled[copied..token.start]);
+        out.push_str(&insert);
+        inserts.push((token.start, insert.len()));
+        copied = token.start;
+    }
+    out.push_str(&compiled[copied..]);
+    (out, inserts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +452,56 @@ mod tests {
         // account/grouped_view_widget.xml-flavoured: both passes on one expression, each
         // padding its own replacement, and the total length is the source's.
         assert_compiles_to("a &lt; b and c", &format!("a <{} b &&  c", " ".repeat(3)));
+    }
+
+    /// `compile_owl2_expr` of `expr`, with `locals` as the template locals in scope; checks the
+    /// inserts point where the source has the names they prefix.
+    #[track_caller]
+    fn assert_owl2_compiles_to(expr: &str, locals: &[&str], expected: &str) {
+        let (compiled, inserts) = compile_owl2_expr(expr, |name| locals.contains(&name));
+        assert_eq!(compiled, expected);
+        assert_eq!(compiled.len(), expr.len() + inserts.iter().map(|(_, len)| len).sum::<usize>());
+        let mut shift = 0;
+        for (at, len) in inserts {
+            assert!(compiled[at + shift..at + shift + len].ends_with("this."), "{compiled:?}");
+            shift += len;
+        }
+    }
+
+    #[test]
+    fn owl2_bare_names_are_the_component_members() {
+        assert_owl2_compiles_to("state.count", &[], "this.state.count");
+        assert_owl2_compiles_to("props.label or ''", &[], "this.props.label || ''");
+        assert_owl2_compiles_to("increment", &[], "this.increment");
+        assert_owl2_compiles_to("a ? b : c(d, [e])", &[], "this.a ? this.b : this.c(this.d, [this.e])");
+        assert_owl2_compiles_to("{...props, x: 1}", &[], "{...this.props, x: 1}");
+        assert_owl2_compiles_to("`${count} items`", &[], "`${this.count} items`");
+        // `this.x` stays as written, and so do members, keys and strings.
+        assert_owl2_compiles_to("this.state.count", &[], "this.state.count");
+        assert_owl2_compiles_to("state?.count", &[], "this.state?.count");
+        assert_owl2_compiles_to("{ key: value }", &[], "{ key: this.value }");
+        assert_owl2_compiles_to("'state'", &[], "'state'");
+        // A shorthand key is `{ name: ctx['name'] }` for Owl 2.
+        assert_owl2_compiles_to("{ label, other }", &[], "{ label: this.label, other: this.other }");
+        // A shorthand-looking name outside an object literal is a plain name.
+        assert_owl2_compiles_to("[a, b]", &[], "[this.a, this.b]");
+    }
+
+    #[test]
+    fn owl2_leaves_locals_params_and_reserved_words_alone() {
+        // Template locals, declared by the virtual doc itself.
+        assert_owl2_compiles_to("rec.name or state.x", &["rec"], "rec.name || this.state.x");
+        // Arrow function parameters, everywhere in the expression (OWL assumes one scope).
+        assert_owl2_compiles_to("records.map((r) => r.id)", &[], "this.records.map((r) => r.id)");
+        assert_owl2_compiles_to("(ev) => onClick(ev)", &[], "(ev) => this.onClick(ev)");
+        assert_owl2_compiles_to("x => x.y", &[], "x => x.y");
+        assert_owl2_compiles_to("({ a }, b) => a + b + c", &[], "({ a }, b) => a + b + this.c");
+        // Owl 2's `RESERVED_WORDS` and the JS keywords.
+        assert_owl2_compiles_to("Math.max(a, 1) and !undefined", &[], "Math.max(this.a, 1) &&  !undefined");
+        assert_owl2_compiles_to("typeof x === 'string'", &[], "typeof this.x === 'string'");
+        assert_owl2_compiles_to("new Date() instanceof Object", &[], "new Date() instanceof Object");
+        // A name glued to a number is OWL's own bug (`1ctx['e5']`), kept parseable.
+        assert_owl2_compiles_to("1e5 + n", &[], "1e5 + this.n");
     }
 
     #[test]
@@ -586,6 +755,50 @@ mod tests {
             }
         }
 
+        assert!(checked > 0, "no OWL templates found under {community} — is COMMUNITY_PATH an Odoo checkout?");
+        assert!(
+            failures.is_empty(),
+            "{} of {checked} expressions compile to unparseable JS:\n{}",
+            failures.len(),
+            failures.join("\n"),
+        );
+    }
+
+    /// The Owl 2 compilation ([`compile_owl2_expr`]) of an expression of Odoo's OWL templates parses whenever its
+    /// plain compilation does: an inserted `this.` that breaks the JS would silently cost the whole expression its
+    /// features. Run it on an Odoo 17–19 `COMMUNITY_PATH` (no template local is known here, so every name that is
+    /// not a member, a key, a parameter or a reserved word gets one).
+    #[test]
+    #[ignore] //mostly used for development
+    fn community_templates_compile_to_parseable_owl2_js() {
+        let Ok(community) = std::env::var("COMMUNITY_PATH") else {
+            eprintln!("COMMUNITY_PATH unset — skipping the OWL template corpus check");
+            return;
+        };
+        let (mut checked, mut rewritten) = (0usize, 0usize);
+        let mut failures: Vec<String> = vec![];
+        for path in glob::glob(&format!("{community}/**/static/src/**/*.xml")).expect("valid glob").flatten() {
+            let Ok(xml) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(document) = roxmltree::Document::parse(&xml) else {
+                continue;
+            };
+            let mut exprs = vec![];
+            template_exprs(document.root_element(), &xml, false, &mut exprs);
+            for expr in exprs {
+                if !parses_as_js(&compile_owl_expr(&expr)) {
+                    continue;
+                }
+                checked += 1;
+                let (compiled, inserts) = compile_owl2_expr(&expr, |_| false);
+                rewritten += usize::from(!inserts.is_empty());
+                if !parses_as_js(&compiled) {
+                    failures.push(format!("  {}\n    {expr}\n    {compiled}", path.display()));
+                }
+            }
+        }
+        eprintln!("{rewritten} of {checked} expressions name a member bare");
         assert!(checked > 0, "no OWL templates found under {community} — is COMMUNITY_PATH an Odoo checkout?");
         assert!(
             failures.is_empty(),

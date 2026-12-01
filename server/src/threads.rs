@@ -150,6 +150,9 @@ impl <'a> SessionInfo<'a> {
         }
         SyncOdoo::unload_path(session, path);
         Odoo::on_new_path(session, &path.sanitize_cow());
+        if path.extension().is_some_and(|ext| ext == "js" || ext == "ts") {
+            SyncOdoo::revalidate_js_import_dependents(session);
+        }
         // Without the delayed processing thread (tests, --parse), nothing would process a delayed rebuild
         if session.delayed_process_sender.is_none() {
             BuildScheduler::process_rebuilds(session, false);

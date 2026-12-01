@@ -186,6 +186,26 @@ fn test_js_lint_explicit_config() {
     assert_eq!(lint(&js_lint, &unused, UNUSED_PARAMS), [(12, "no-unused-vars".to_string())]);
 }
 
+/// Vendored and generated files are not linted: a `lib/` directory anywhere under `static/` (`static/src/lib/`, a test
+/// helper's `test/lib/`, as `markerclusterer.js` and `mocha.js` in Odoo), and, under Odoo's profile, the generated
+/// `o_spreadsheet.js` that Odoo's `_eslintignore` excludes. The files next to them still are.
+#[test]
+fn test_js_lint_skips_vendored_and_generated_files() {
+    let root = TempDir::new().unwrap();
+    let js_lint = JsLint::new(None, Some(odoo_path()));
+    for vendored in ["mod/static/src/lib/markerclusterer.js", "mod/static/src/js/editor/test/lib/mocha.js"] {
+        let file = write(&root, vendored, NOT_IN_ODOO_CONFIG);
+        assert_eq!(lint(&js_lint, &file, NOT_IN_ODOO_CONFIG), [], "{vendored}");
+    }
+    let own = write(&root, "mod/static/src/library/x.js", NOT_IN_ODOO_CONFIG);
+    assert_eq!(lint(&js_lint, &own, NOT_IN_ODOO_CONFIG), [(13, "no-debugger".to_string())]);
+
+    // Odoo's files are only read: the paths need not exist for the profile to apply.
+    let spreadsheet = odoo_path().join("addons/spreadsheet/static/src/o_spreadsheet");
+    assert_eq!(lint(&js_lint, &spreadsheet.join("o_spreadsheet.js"), NOT_IN_ODOO_CONFIG), []);
+    assert_eq!(lint(&js_lint, &spreadsheet.join("not_generated.js"), NOT_IN_ODOO_CONFIG), [(13, "no-debugger".to_string())]);
+}
+
 /// The session builds its lint configs from its config: Odoo's files, which have no project config, get Odoo's profile.
 pub fn test_session_lints_with_odoo_profile(session: &odoo_ls_server::threads::SessionInfo) {
     let odoo = session.sync_odoo.config.odoo_path().expect("the test session has an odoo_path");

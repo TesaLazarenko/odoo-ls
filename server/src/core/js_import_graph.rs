@@ -80,7 +80,7 @@ fn module_src_dirs(session: &SessionInfo) -> HashMap<String, String> {
 
 /// Collapse `.` and `..` lexically. The targets all exist under the workspace, so there is no
 /// symlink subtlety worth a filesystem round trip here.
-fn normalize(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize(path: PathBuf) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

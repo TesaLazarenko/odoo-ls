@@ -1,7 +1,7 @@
 use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, semantic::SemanticBuilder, span::SourceType};
 use oxc_linter::{ContextSubHost, ContextSubHostOptions, ModuleRecord};
 use crate::core::js_lint::JsLint;
-use oxc::syntax::module_record::{ExportExportName, ImportImportName};
+use oxc::syntax::module_record::{ExportExportName, ExportImportName, ImportImportName};
 use ruff_python_ast::{ModModule, PySourceType, token::{Token, TokenKind}};
 use ruff_python_parser::Parsed;
 use lsp_types::{DiagnosticSeverity, MessageType, NumberOrString, Position, PublishDiagnosticsParams, Range, TextDocumentContentChangeEvent, Uri};
@@ -134,6 +134,7 @@ pub struct ParsedJs {
     pub syntax_diagnostics: Vec<OxcDiagnostic>,
     pub lint_diagnostics: Vec<OxcDiagnostic>,
     pub has_exports: bool,
+    pub interface: JsModuleInterface,
 }
 
 impl ParsedJs {
@@ -149,6 +150,7 @@ struct ParsedJsImports {
     reexports: Vec<String>,
     exports: HashMap<String, JsExportKind>,
     import_bindings: HashMap<String, ImportSource>,
+    interface: JsModuleInterface,
 }
 
 /// Stack size for JS parsing threads, sized for OXC recursive descent on minified libs.
@@ -157,7 +159,9 @@ pub const JS_PARSE_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Parse `contents` as JS: OXC parse + semantic analysis + linter, plus the OWL
 /// template refs and component descriptors [`js_arch_builder::visit_file`] extracts.
 /// Vendored libs (`/static/lib/`) are cut short: one without an `@odoo-module` header is not
-/// parsed at all, one with a header stops after the parse (no diagnostics).
+/// parsed at all, one with a header stops after the parse (no diagnostics). A `lib/` directory
+/// deeper under `static/` (`static/src/lib/`, `.../test/lib/`) holds vendored code too: its files
+/// are modules as any file of `static/src` (Odoo transpiles them), but stop after the parse as well.
 /// Shared by the build thread ([`FileInfo::build_js_ast`]) and the pre-parse workers
 /// ([`crate::core::pre_parser`]).
 ///
@@ -185,6 +189,7 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     if is_lib && !js_utils::is_headed_odoo_module(contents) {
         return ParsedJs::not_an_odoo_module();
     }
+    let is_vendored = is_lib || js_utils::is_vendored_path(path);
     let os_path = std::path::Path::new(path);
     let source_type = SourceType::from_path(os_path).unwrap_or_default();
     let allocator = Allocator::default();
@@ -192,8 +197,10 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     let mut syntax_diagnostics: Vec<OxcDiagnostic> = ret.diagnostics.into_vec();
     let parser_module_record = ret.module_record;
 
-    let ParsedJsImports { imports, reexports, exports, import_bindings } =
+    let ParsedJsImports { imports, reexports, exports, import_bindings, mut interface } =
         FileInfo::collect_js_imports(&parser_module_record);
+    interface.read_header(contents);
+    interface.syntax_error = !syntax_diagnostics.is_empty();
 
     let program = allocator.alloc(ret.program);
 
@@ -202,15 +209,15 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     let (component_descriptors, decls, inline_templates) = js_arch_builder::visit_file(program, path, &exports, &import_bindings);
     // Vendored libraries are kept out of workspace symbols for the same reason they
     // are kept out of OXC diagnostics: they are not the user's code, and many are minified.
-    let decls = if is_lib { vec![] } else { decls };
+    let decls = if is_vendored { vec![] } else { decls };
     let has_exports = !parser_module_record.local_export_entries.is_empty()
         || !parser_module_record.indirect_export_entries.is_empty()
         || !parser_module_record.star_export_entries.is_empty();
 
     // Semantic analysis and the linter exist only to produce diagnostics, and
     // a vendored lib's are dropped, so stop here for them.
-    if is_lib || !syntax_diagnostics.is_empty() {
-        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![] };
+    if is_vendored || !syntax_diagnostics.is_empty() {
+        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
 
     // Look for more synxtax errors
@@ -218,7 +225,7 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     syntax_diagnostics.extend(semantic_ret.diagnostics);
 
     if !syntax_diagnostics.is_empty() {
-        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![] };
+        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
     // Look for semantic errors
     let semantic = semantic_ret.semantic;
@@ -229,14 +236,14 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     // Run the linter of the file's config (built once per config, see `js_lint`)
     let setup = lint.setup_for(os_path);
     if setup.ignores(os_path) {
-        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![] };
+        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
     let messages = setup.linter().run(os_path, vec![context_sub_host], &allocator);
     let lint_diagnostics = messages.into_iter().map(|m| m.error)
         .filter(|diagnostic| !js_utils::copies_live_collection(diagnostic, contents) && !js_utils::constructor_returns_object(diagnostic, contents))
         .collect();
 
-    ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics }
+    ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics, interface }
 }
 
 /// One module specifier as written by a JS file, and where it is written. A specifier
@@ -247,6 +254,54 @@ pub struct JsImport {
     pub specifier: String,
     /// Byte range of the specifier's string literal, quotes included.
     pub range: TextRange,
+}
+
+/// A name a JS file imports from another module: `import { a }`, `import a` (`default`), or
+/// `export { a } from`.
+#[derive(Debug, Clone)]
+pub struct JsNamedImport {
+    /// The module specifier verbatim.
+    pub specifier: String,
+    /// The name asked of the module (`default` for a default import).
+    pub name: String,
+    /// Byte range of the name as written (of `a` in `import a`).
+    pub range: TextRange,
+}
+
+/// What a JS file imports by name and defines, for the import checks of
+/// [`crate::core::js_validator`].
+#[derive(Debug, Clone, Default)]
+pub struct JsModuleInterface {
+    /// The names it imports, in source order, one per name as written.
+    pub named_imports: Vec<JsNamedImport>,
+    /// The names it exports (`default` included), re-exports by name included.
+    pub export_names: HashSet<String>,
+    /// It has an `export * from`, which exports names it does not list.
+    pub has_star_export: bool,
+    /// `@odoo-module ignore`: Odoo does not make it a module.
+    pub ignored: bool,
+    /// It does not parse: its imports and exports may be cut short.
+    pub syntax_error: bool,
+    /// The module names it defines for Odoo's loader besides the one of its path: the `alias=` of
+    /// its `@odoo-module` header, the names of its `odoo.define("name", ...)` calls.
+    pub defined_names: Vec<String>,
+}
+
+/// `odoo.define("name"` / `odoo.define('name'`.
+static ODOO_DEFINE_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"odoo\.define\(\s*["']([^"']+)["']"#).unwrap());
+
+impl JsModuleInterface {
+    /// Fill [`Self::ignored`] and [`Self::defined_names`] from the file's text.
+    pub(crate) fn read_header(&mut self, contents: &str) {
+        if let Some(header) = js_utils::parse_module_header(contents) {
+            self.ignored = header.ignore;
+            self.defined_names.extend(header.alias);
+        }
+        if contents.contains("odoo.define(") {
+            self.defined_names.extend(ODOO_DEFINE_RE.captures_iter(contents).map(|c| c[1].to_string()));
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +318,8 @@ pub struct JsAst {
     pub js_reexports: Vec<String>,
     /// Whether the file has anything importable
     pub has_exports: bool,
+    /// The names it imports and exports, for the import checks.
+    pub interface: JsModuleInterface,
 }
 
 #[derive(Debug, Clone)]
@@ -659,6 +716,7 @@ impl FileInfo {
             js_imports: parsed.imports,
             js_reexports: parsed.reexports,
             has_exports: parsed.has_exports,
+            interface: parsed.interface,
         });
         let to_diag = |diags: Vec<OxcDiagnostic>|
             diags.iter().filter_map(js_utils::oxc_diagnostic_to_diag).collect();
@@ -687,6 +745,37 @@ impl FileInfo {
 
         // Local class name → how the module exports it. A renamed export
         // (`export { Foo as Bar }`) stays `None` so it falls back to a shim.
+        let export_name = |name: &ExportExportName| match name {
+            ExportExportName::Name(n) => Some(n.name.as_str().to_string()),
+            ExportExportName::Default(_) => Some("default".to_string()),
+            ExportExportName::Null => None,
+        };
+        let mut interface = JsModuleInterface {
+            export_names: parser_module_record.local_export_entries.iter()
+                .chain(parser_module_record.indirect_export_entries.iter())
+                .filter_map(|entry| export_name(&entry.export_name))
+                .collect(),
+            has_star_export: !parser_module_record.star_export_entries.is_empty(),
+            ..Default::default()
+        };
+        for entry in parser_module_record.import_entries.iter().filter(|entry| !entry.is_type) {
+            let (name, span) = match &entry.import_name {
+                ImportImportName::Name(n) => (n.name.as_str().to_string(), n.span),
+                ImportImportName::Default(span) => ("default".to_string(), *span),
+                ImportImportName::NamespaceObject => continue,
+            };
+            interface.named_imports.push(JsNamedImport { specifier: entry.module_request.name.as_str().to_string(), name, range: span_to_range(span) });
+        }
+        // `export { a } from "x"`; the re-export of an imported binding has the span of its import
+        for entry in parser_module_record.indirect_export_entries.iter().filter(|entry| !entry.is_type) {
+            let (Some(request), ExportImportName::Name(n)) = (&entry.module_request, &entry.import_name) else { continue };
+            let range = span_to_range(n.span);
+            if !interface.named_imports.iter().any(|import| import.range == range) {
+                interface.named_imports.push(JsNamedImport { specifier: request.name.as_str().to_string(), name: n.name.as_str().to_string(), range });
+            }
+        }
+        interface.named_imports.sort_by_key(|import| import.range.start());
+
         let mut exports: HashMap<String, JsExportKind> = HashMap::default();
         for entry in parser_module_record.local_export_entries.iter() {
             let Some(local) = entry.local_name.name() else { continue };
@@ -719,7 +808,7 @@ impl FileInfo {
             );
         }
 
-        ParsedJsImports { imports, reexports, exports, import_bindings }
+        ParsedJsImports { imports, reexports, exports, import_bindings, interface }
     }
 
     /* if ast has been set to none to lower memory usage, try to reload it */
@@ -1765,5 +1854,19 @@ export class Counter extends Component {
         assert!(parsed.syntax_diagnostics.is_empty());
         assert!(parsed.lint_diagnostics.is_empty());
         assert!(!parse_js_inner(COMPONENT, "/mod/static/src/x.js", &JsLint::default()).decls.is_empty());
+    }
+
+    /// A `lib/` directory under `static/src` is vendored code as well: still a module (Odoo
+    /// transpiles every file of `static/src`), but out of workspace symbols and diagnostics.
+    #[test]
+    fn a_nested_lib_file_is_a_module_without_decls_or_diagnostics() {
+        let unused = format!("{COMPONENT}\nfunction unused() {{ debugger; }}\n");
+        for path in ["/mod/static/src/lib/x.js", "/mod/static/src/js/editor/test/lib/x.js"] {
+            let parsed = parse_js_inner(&unused, path, &JsLint::default());
+            assert_extracted(&parsed, &unused);
+            assert!(parsed.decls.is_empty(), "{path}");
+            assert!(parsed.lint_diagnostics.is_empty(), "{path}");
+        }
+        assert!(!parse_js_inner(&unused, "/mod/static/src/library/x.js", &JsLint::default()).lint_diagnostics.is_empty());
     }
 }

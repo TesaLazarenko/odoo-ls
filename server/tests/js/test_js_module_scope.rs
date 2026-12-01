@@ -180,3 +180,27 @@ pub fn test_out_of_scope_import_is_flagged(session: &mut SessionInfo) {
     assert_eq!(out_of_scope[0].range.start.line, 1, "got {:?}", out_of_scope[0]);
     assert_eq!(out_of_scope[0].severity, Some(DiagnosticSeverity::ERROR));
 }
+
+/// OLS06002 / OLS06003 (`fixtures/07-js/addons/js_lint_cfg/static/src/bad_imports.js` of the 1.9.0 research): an import
+/// of a module with no file and no other definition, and of a name the module does not export, by name, by default, by a
+/// re-export. The imports the server cannot check are not reported: an `alias=` name, an `@odoo/...` name, a package, a
+/// `static/lib` file without header (on disk, so it may be in a bundle).
+pub fn test_unresolved_imports_are_flagged(session: &mut SessionInfo) {
+    let path = abs_path("module_owl", &["src", "imports", "bad_imports.js"]);
+    let diagnostics = get_diagnostics_for_path(session, &path);
+    let mut found: Vec<(u32, &str, &str)> = diagnostics.iter().filter_map(|diagnostic| match &diagnostic.code {
+        Some(NumberOrString::String(code)) if code == "OLS06002" || code == "OLS06003" => {
+            assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::INFORMATION), "{diagnostic:?}");
+            Some((diagnostic.range.start.line, code.as_str(), diagnostic.message.as_str()))
+        }
+        _ => None,
+    }).collect();
+    found.sort();
+    assert_eq!(found, [
+        (1, "OLS06002", "Cannot find module '@module_owl/does_not_exist'"),
+        (2, "OLS06003", "'notExported' is not exported by '@module_owl/greeting/greeting'"),
+        (3, "OLS06002", "Cannot find module './not_a_file'"),
+        (4, "OLS06003", "'default' is not exported by './../greeting/utils'"),
+        (5, "OLS06003", "'alsoNotExported' is not exported by '@module_owl/greeting/greeting'"),
+    ], "{diagnostics:?}");
+}

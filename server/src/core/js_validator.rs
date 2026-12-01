@@ -1,6 +1,9 @@
+use std::path::{Path, PathBuf};
+
 use tracing::trace;
 
-use crate::{Sy, constants::{BuildStatus, DiagnosticSource, MissingDataSource}, core::{diagnostics::{Diag, DiagnosticCode, create_diag}, file_mgr::{Ast, FileInfo, FileMgr, JsImport}}, features::xml_ast_utils::XmlAstUtils};
+use crate::{Sy, constants::{BuildStatus, DiagnosticSource, MissingDataSource}, core::{diagnostics::{Diag, DiagnosticCode, create_diag}, file_mgr::{Ast, FileInfo, FileMgr, JsImport, JsModuleInterface}, js_import_graph::normalize, tsserver_paths}, features::xml_ast_utils::XmlAstUtils};
+use crate::utils::{HashMap, HashSet, PathSanitizer};
 use crate::{
     constants::{BuildSteps, DEBUG_STEPS},
     core::{
@@ -49,7 +52,10 @@ impl JsValidator {
         let template_refs: Vec<_> = session.sync_odoo.component_mgr.template_refs_by_file(&session.file_mgr()[file_info].uri).cloned().collect();
         let js_imports = js_ast.js_imports.clone();
         let inline_templates = js_ast.inline_templates.clone();
+        let interface = js_ast.interface.clone();
+        let importer = session.file_mgr()[file_info].uri.clone();
         self.validate_import_scope(session, &js_imports, &mut diagnostics);
+        self.validate_import_targets(session, &importer, &js_imports, &interface, &mut diagnostics);
 
         if session.sync_odoo.entry_point_mgr[session.sync_odoo.symbol_table.get_entry(self.js_symbol)].is_main() {
             for template_ref in template_refs.iter() {
@@ -77,6 +83,54 @@ impl JsValidator {
         session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::JS_VALIDATION, diagnostics);
         FileInfo::publish_diagnostics(session, file_info);
         session.st_mut().set_build_status(self.js_symbol.into(), BuildSteps::VALIDATION, BuildStatus::DONE);
+    }
+
+    /// Whether each import names a module that exists (OLS06002) and a name that module exports
+    /// (OLS06003). Only what can be known is reported: an import of an npm package, of an
+    /// `@odoo/...` name, of a module that is not loaded is not checked; a name is checked only
+    /// against an ES module of the session that lists all its exports (no `export *`, no
+    /// `odoo.define`, not `@odoo-module ignore`). The test code (`static/tests`) is not checked: the
+    /// test framework replaces modules by mocks that export more names, or define modules of no file
+    /// (`MODULE_MOCKS_BY_NAME` of `module_set.hoot.js`: `@web/core/utils/indexed_db` gives
+    /// `_OriginalIndexedDB` in Odoo 19). A file with such a diagnostic is validated again when any JS
+    /// file changes (the missing file or name may come with it).
+    fn validate_import_targets(&self, session: &mut SessionInfo, importer: &str, imports: &[JsImport], interface: &JsModuleInterface, diagnostics: &mut Vec<Diag>) {
+        if interface.ignored || importer.contains("/static/tests/") {
+            return;
+        }
+        let mut targets: HashMap<&str, ImportTarget> = HashMap::default();
+        let mut defined: Option<HashSet<String>> = None;
+        let count = diagnostics.len();
+        for import in imports {
+            let target = targets.entry(import.specifier.as_str()).or_insert_with(|| resolve_import_target(session, &import.specifier, importer));
+            if matches!(target, ImportTarget::Missing) {
+                let defined = defined.get_or_insert_with(|| defined_module_names(session));
+                if defined.contains(&import.specifier) || defined_in_module_files(session, &import.specifier) {
+                    *target = ImportTarget::Unknown;
+                    continue;
+                }
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS06002, &[&import.specifier], import.range));
+            }
+        }
+        for named in &interface.named_imports {
+            let Some(ImportTarget::File(path)) = targets.get(named.specifier.as_str()) else {
+                continue;
+            };
+            let Some(target_info) = session.file_mgr().get_file_info(path) else { continue };
+            if !session.file_mgr()[target_info].file_info_ast.ast.is_built() {
+                FileInfo::prepare_ast(session, target_info);
+            }
+            let Ast::JsAst(target) = &session.file_mgr()[target_info].file_info_ast.ast else { continue };
+            let target = &target.interface;
+            if target.ignored || target.syntax_error || target.has_star_export || !target.defined_names.is_empty() || target.export_names.is_empty()
+                || target.export_names.contains(&named.name) {
+                continue;
+            }
+            diagnostics.extend(create_diag(session, DiagnosticCode::OLS06003, &[&named.name, &named.specifier], named.range));
+        }
+        if diagnostics.len() > count {
+            session.sync_odoo.add_js_import_dependent(self.js_symbol.into());
+        }
     }
 
     /// Whether `mod` in "import from @mod/some/path" is part of the current module's dependencies
@@ -107,4 +161,74 @@ impl JsValidator {
             ));
         }
     }
+}
+
+/// Where an import specifier leads, see [`resolve_import_target`].
+enum ImportTarget {
+    /// A file on disk.
+    File(String),
+    /// A path of a loaded module (`@module/...`), or relative, with no file.
+    Missing,
+    /// Not checked: an npm package, an `@odoo/...` name, a module that is not loaded, a name
+    /// defined by a file of another path.
+    Unknown,
+}
+
+/// The file an import specifier names, as Odoo's transpiler names a file (`url_to_module_path`):
+/// `@module/x` is `<module>/static/src/x.js` (or `x/index.js`; `@module/../tests/x` climbs to
+/// `static/tests`), a relative specifier is relative to the importing file. Looked up on disk:
+/// a file of a bundle the server does not know still counts.
+fn resolve_import_target(session: &SessionInfo, specifier: &str, importer: &str) -> ImportTarget {
+    let base = if let Some(rest) = specifier.strip_prefix('@') {
+        let Some((name, sub_path)) = rest.split_once('/') else { return ImportTarget::Unknown };
+        let Some(module) = session.sync_odoo.modules.get(name).and_then(|module| module.upgrade(session.st())) else {
+            return ImportTarget::Unknown;
+        };
+        PathBuf::from(&session.st()[module].path).join("static").join("src").join(sub_path)
+    } else if specifier.starts_with("./") || specifier.starts_with("../") {
+        let Some(dir) = Path::new(importer).parent() else { return ImportTarget::Unknown };
+        dir.join(specifier)
+    } else {
+        return ImportTarget::Unknown;
+    };
+    let base = normalize(base).sanitize();
+    [base.clone(), format!("{base}.js"), format!("{base}.ts"), format!("{base}/index.js")]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+        .map_or(ImportTarget::Missing, ImportTarget::File)
+}
+
+/// The module names the JS files of the session define besides their paths (`alias=`,
+/// `odoo.define`), and the aliases of the `static/lib` files of the loaded modules.
+fn defined_module_names(session: &SessionInfo) -> HashSet<String> {
+    let file_mgr = session.file_mgr();
+    let mut names: HashSet<String> = HashSet::default();
+    for key in file_mgr.iter_file_keys() {
+        let file = &file_mgr[*key];
+        match &file.file_info_ast.ast {
+            Ast::JsAst(js_ast) => names.extend(js_ast.interface.defined_names.iter().cloned()),
+            // not parsed yet: read from disk
+            Ast::Pending if file.uri.ends_with(".js") => {
+                let mut interface = JsModuleInterface::default();
+                interface.read_header(&std::fs::read_to_string(&file.uri).unwrap_or_default());
+                names.extend(interface.defined_names);
+            }
+            _ => {}
+        }
+    }
+    for module in session.sync_odoo.modules.values().filter_map(|module| module.upgrade(session.st())) {
+        names.extend(tsserver_paths::lib_aliases(Path::new(&session.st()[module].path)));
+    }
+    names
+}
+
+/// Whether a JS file of the module `specifier` names (`@module/...`) defines it with
+/// `odoo.define`, read from disk: a file outside the bundles the server knows.
+fn defined_in_module_files(session: &SessionInfo, specifier: &str) -> bool {
+    let Some((name, _)) = specifier.strip_prefix('@').and_then(|rest| rest.split_once('/')) else { return false };
+    let Some(module) = session.sync_odoo.modules.get(name).and_then(|module| module.upgrade(session.st())) else { return false };
+    let quoted = [format!("\"{specifier}\""), format!("'{specifier}'")];
+    tsserver_paths::collect_js_files(&Path::new(&session.st()[module].path).join("static")).iter().any(|file| {
+        std::fs::read_to_string(file).is_ok_and(|text| text.contains("odoo.define(") && quoted.iter().any(|q| text.contains(q.as_str())))
+    })
 }

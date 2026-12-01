@@ -60,6 +60,10 @@ pub struct TsServerBridge {
     /// import candidates, accumulated per opened module.
     /// Permanent: never `open`ed, never evicted.
     permanent_roots: HashSet<String>,
+    /// The props docs of open files (`this.props` from `static props`, see
+    /// [`crate::features::owl_props`]): open file -> (doc path, content sent). `None` until the
+    /// file first types a component; a root, like its file, from then until the file is closed.
+    props_docs: HashMap<String, (String, Option<String>)>,
     project_open: bool,
     ts_check: bool,
     version: Option<String>,
@@ -178,6 +182,7 @@ impl TsServerBridge {
             project_paths: HashMap::default(),
             permanent_roots: HashSet::default(),
             project_open: false,
+            props_docs: HashMap::default(),
             ts_check,
             version: None,
         };
@@ -386,11 +391,60 @@ impl TsServerBridge {
     /// `updateGraph` then already sees it, so the first request against a new path returns
     /// real results (see `server/docs/owl-virtual-docs.md` §7).
     pub fn stage_virtual_doc(&mut self, file_path: &str, content: &str) {
-        let _ = self.send_request("open", Self::open_args(file_path, content, Some("JS")));
+        self.stage_doc_of_kind(file_path, content, "JS");
+    }
+
+    fn stage_doc_of_kind(&mut self, file_path: &str, content: &str, script_kind: &str) {
+        let _ = self.send_request("open", Self::open_args(file_path, content, Some(script_kind)));
         if self.open_virtual_docs.insert(file_path.to_string()) {
             self.transient_roots.insert(file_path.to_string());
             self.staged_roots_dirty = true;
         }
+    }
+
+    /// Whether tsserver type-checks JS (`checkJs`, the `ts_check` setting).
+    pub fn ts_check(&self) -> bool {
+        self.ts_check
+    }
+
+    /// Send the props doc of the open file `js_path` (at `doc_path`), `content` `None` when the file
+    /// types no component (see [`crate::features::owl_props`]). Staged only, as
+    /// [`Self::stage_virtual_doc`] (content first, see there), but a root until the file is
+    /// closed: a doc sent once is emptied, not closed, when the file stops typing a component.
+    /// Re-sent only when its content changes. Tracking the file (even with `None`) is what
+    /// [`Self::has_props_doc`] answers.
+    pub fn set_props_doc(&mut self, js_path: &str, doc_path: &str, content: Option<&str>) {
+        let (doc_path, sent) = self.props_docs.entry(js_path.to_string())
+            .or_insert_with(|| (doc_path.to_string(), None))
+            .clone();
+        let Some(content) = content.or(sent.as_ref().map(|_| "export {};\n")) else { return };
+        if sent.as_deref() == Some(content) {
+            return;
+        }
+        let _ = self.send_request("open", Self::open_args(&doc_path, content, Some("TS")));
+        if sent.is_none() {
+            // A copy staged for a template's virtual doc is the file's now: no eviction closes it.
+            self.open_virtual_docs.remove(&doc_path);
+            self.transient_roots.remove(&doc_path);
+            self.staged_roots_dirty = true;
+        }
+        if let Some(entry) = self.props_docs.get_mut(js_path) {
+            entry.1 = Some(content.to_string());
+        }
+    }
+
+    /// Whether the open file `js_path` has a props doc, see [`Self::set_props_doc`].
+    pub fn has_props_doc(&self, js_path: &str) -> bool {
+        self.props_docs.contains_key(js_path)
+    }
+
+    /// Stage the props doc of a component file behind a template's virtual doc: transient, as
+    /// the virtual doc. Not when the file is open: its own props doc is the one sent.
+    pub fn stage_props_doc(&mut self, doc_path: &str, content: &str) {
+        if self.props_docs.values().any(|(path, sent)| path == doc_path && sent.is_some()) {
+            return;
+        }
+        self.stage_doc_of_kind(doc_path, content, "TS");
     }
 
     /// How many transient roots are currently registered — expansion roots plus open virtual docs.
@@ -464,6 +518,7 @@ impl TsServerBridge {
             .iter()
             .chain(self.transient_roots.iter())
             .chain(self.permanent_roots.iter())
+            .chain(self.props_docs.values().filter(|(_, sent)| sent.is_some()).map(|(path, _)| path))
             .collect();
         names.sort();
         names.dedup();
@@ -666,6 +721,10 @@ impl TsServerBridge {
     pub fn close_file(&mut self, file_path: &str) {
         let _ = self.send_request("close", json!({ "file": file_path }));
         self.opened_files.remove(file_path);
+        // Its props doc goes with it, as the file: no rebuild.
+        if let Some((doc_path, Some(_))) = self.props_docs.remove(file_path) {
+            let _ = self.send_request("close", json!({ "file": doc_path }));
+        }
     }
 
     /// Returns markdown hover text for the given position, or `None` if tsserver

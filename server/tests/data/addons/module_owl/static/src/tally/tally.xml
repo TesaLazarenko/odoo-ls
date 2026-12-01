@@ -1,0 +1,11 @@
+<templates>
+    <t t-name="module_owl.Tally">
+        <div class="o_tally" t-on-click="() => increment(1)">
+            <span t-esc="state.count"/>
+            <span t-out="this.state.count"/>
+            <t t-foreach="records" t-as="record" t-key="record.id">
+                <span t-esc="record.name"/>
+            </t>
+        </div>
+    </t>
+</templates>
