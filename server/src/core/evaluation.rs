@@ -2561,6 +2561,9 @@ impl Evaluation {
                 let field_symbols =
                     deep_field_walker.get_model_fields(session, base_symbol, field_name);
                 if field_symbols.is_empty() {
+                    if crate::core::odoo::is_manual_field(session, base_symbol, field_name) {
+                        break;
+                    }
                     let fields: Vec<String> = SymbolTable::all_fields(base_symbol, session, from_module).into_keys().map(|f| f.to_string()).collect();
                     diagnostics.extend(create_diag(
                         session,

@@ -23,6 +23,7 @@ This is the description of the module for diagnostics
         "data/csv_bom/bikes.bike.csv",
         "data/file.does.not.exist", # OLS05049
         "data/file.invalid", # OLS05050
+        "data/cron_menu.xml",
     ],
     "demo": [
         "demo/bikes_demo.xml",

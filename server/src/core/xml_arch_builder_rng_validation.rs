@@ -89,7 +89,9 @@ impl XmlArchBuilder {
                     }
                     //check that action exists (in its module, loaded first if it is not)
                     if !SyncOdoo::defer_xml_id(session, attr.value(), self.xml_symbol.into(), crate::constants::BuildSteps::ARCH)
-                        && SyncOdoo::get_xml_ids(session, self.xml_symbol.into(), attr.value(), attr_range, diagnostics).is_empty(&session.sync_odoo.symbol_table) {
+                        && SyncOdoo::get_xml_ids(session, self.xml_symbol.into(), attr.value(), attr_range, diagnostics).is_empty(&session.sync_odoo.symbol_table)
+                        // the parent record of an `_inherits` model (`<id>_ir_actions_server` of an `ir.cron`)
+                        && !SyncOdoo::xml_id_is_known_from(session, self.xml_symbol.into(), attr.value()) {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS05053, &[attr.value()], attr_range));
                     }
                 }

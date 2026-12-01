@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString};
 use odoo_ls_server::utils::PathSanitizer;
 
+pub mod manual_names;
+pub mod loop_models;
 pub mod ols01000;
 pub mod ols01001;
 pub mod ols01002;
@@ -67,7 +69,7 @@ use crate::{
     ols03301::test_ols03301,
     ols03302::test_ols03302,
     ols04000_1_to_20::test_ols04001_to_20,
-    ols05000s::{test_ols05000_2_3_py_file, test_ols05000s_manifest, test_ols05000s_xml_file},
+    ols05000s::{test_ols05000_2_3_py_file, test_ols05000s_manifest, test_ols05053_inherits_parent, test_ols05000s_xml_file},
     ols05073_74::{test_ols05073_05074_backend_template, test_ols05074_frontend_template},
     panic_super_arg::{
         test_super_first_arg_any_does_not_panic, test_super_first_arg_none_does_not_panic,
@@ -93,6 +95,7 @@ fn test_diagnostics_with_odoo() {
         &test_ols05000_2_3_py_file,
         &test_ols05000s_xml_file,
         &test_ols05000s_manifest,
+        &test_ols05053_inherits_parent,
         &test_ols05073_05074_backend_template,
         &test_ols05074_frontend_template,
         &test_magic_fields_comodel,

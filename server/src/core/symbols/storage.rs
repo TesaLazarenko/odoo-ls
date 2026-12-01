@@ -69,6 +69,9 @@ pub struct SymbolTable {
     pub(crate) installed_with_cache: std::cell::RefCell<crate::utils::HashMap<OYarn, InstalledWith>>,
     /// XML ids that data files create through `ir.model.data._update_xmlids` (`module.id`).
     pub(crate) dynamic_xml_ids: crate::utils::HashSet<OYarn>,
+    /// The literal prefixes of the f-string `_name`s of model classes (`_name = f'export.{name}'` in a loop): the
+    /// models they declare exist, under names the server does not evaluate.
+    pub(crate) dynamic_model_prefixes: crate::utils::HashSet<OYarn>,
 }
 
 /// What installing a module installs (`ModuleSymbol::installed_with`), with the
@@ -110,6 +113,7 @@ impl SymbolTable {
             manifests_generation: 0,
             installed_with_cache: Default::default(),
             dynamic_xml_ids: crate::utils::HashSet::default(),
+            dynamic_model_prefixes: crate::utils::HashSet::default(),
         }
     }
 

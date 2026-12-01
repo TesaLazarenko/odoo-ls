@@ -91,7 +91,7 @@ impl XmlValidator {
         if !model_exists {
             missing_model_dependencies.insert(model_name.clone());
             let (model_name, model_range) = (model_name.clone(), model_range.clone());
-            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(&model_name), self.xml_symbol.into(), BuildSteps::VALIDATION) {
+            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(&model_name), self.xml_symbol.into(), BuildSteps::VALIDATION) && !crate::core::odoo::is_unlisted_model(session, &model_name) {
                 let range = range_to_text_range(model_range);
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&model_name], range));
                 info!("Model '{}' does not exist", model_name);
@@ -173,7 +173,7 @@ impl XmlValidator {
             2 => {
                 let module_name = xml_id_split[0];
                 if !session.sync_odoo.modules.contains_key(module_name) {
-                    if !SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), self.xml_symbol.into(), BuildSteps::VALIDATION) {
+                    if !crate::core::odoo::is_data_pseudo_module(module_name) && !SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), self.xml_symbol.into(), BuildSteps::VALIDATION) {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS05003, &[], ref_key_range));
                     }
                     return;
@@ -243,7 +243,7 @@ impl XmlValidator {
                         if !model_exists {
                             missing_model_dependencies.insert(Sy!(field_text.clone()));
                             let (field_text, record_model) = (field_text.clone(), record.model.0.clone());
-                            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(&field_text), self.xml_symbol.into(), BuildSteps::VALIDATION) {
+                            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(&field_text), self.xml_symbol.into(), BuildSteps::VALIDATION) && !crate::core::odoo::is_unlisted_model(session, &field_text) {
                                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&field_text, &record_model], field_text_range));
                             }
                         } else {
@@ -263,11 +263,11 @@ impl XmlValidator {
                 }
                 //TODO check type
             } else {
-                if has_translation {
+                let (record_model, field_range) = (session.st()[xml_data_record].model.0.clone(), field.range);
+                if has_translation || crate::core::odoo::is_manual_field_of(session, &record_model, field_name) {
                     continue;
                 }
-                let record = &session.st()[xml_data_record];
-                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05057, &[field_name, &record.model.0], field.range));
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05057, &[field_name, &record_model], field_range));
             }
         }
     }

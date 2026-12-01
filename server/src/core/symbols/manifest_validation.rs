@@ -30,7 +30,7 @@ impl ModuleSymbol {
             let model_exists = maybe_model.map(|m| m.has_symbols(session.st())).unwrap_or(false);
             if !model_exists {
                 // declared by a module that is not loaded: loaded, then this module validated again
-                if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(&model_name), module_key.into(), BuildSteps::VALIDATION) {
+                if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(&model_name), module_key.into(), BuildSteps::VALIDATION) && !crate::core::odoo::is_unlisted_model(session, &model_name) {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&model_name], *data_range));
                 }
                 session.st_mut()[module_key].not_found_models.insert(model_name.clone(), BuildSteps::VALIDATION);

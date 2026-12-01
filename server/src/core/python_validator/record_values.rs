@@ -42,6 +42,7 @@ pub(crate) fn validate_record_values_arg(
             .is_empty();
             if is_empty
                 && !guarded_field(session, model, from_module, file, field_name.value.to_str(), field_name.range().start())
+                && !crate::core::odoo::is_manual_field(session, model.into(), field_name.value.to_str())
                 && let Some(diagnostic) =
                     create_diag(session, DiagnosticCode::OLS03014, &[], field_name.range())
             {

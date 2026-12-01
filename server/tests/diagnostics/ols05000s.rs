@@ -116,6 +116,14 @@ pub fn test_ols05000s_xml_file(mut session: SessionInfo) {
     assert!(diag_on_line(&bikes_xml_diagnostics, 127).is_empty());
 }
 
+/// The action of a menu may be the parent record Odoo creates for an `_inherits` model (`<id>_ir_actions_server`).
+pub fn test_ols05053_inherits_parent(mut session: SessionInfo) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/addons/module_for_diagnostics/data/cron_menu.xml").sanitize();
+    let diagnostics = get_diagnostics_for_path(&mut session, &path);
+    let lines: Vec<(u32, String)> = diagnostics.iter().map(|d| (d.range.start.line, format!("{:?}", d.code))).collect();
+    assert_eq!(lines, vec![(9, format!("{:?}", Some(lsp_types::NumberOrString::String("OLS05053".to_string()))))], "{diagnostics:?}");
+}
+
 pub fn test_ols05000s_manifest(mut session: SessionInfo) {
     let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
     let bikes_py_path = test_addons_path.join("module_for_diagnostics").join("__manifest__.py");

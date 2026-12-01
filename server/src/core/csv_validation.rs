@@ -49,7 +49,7 @@ impl CsvValidator {
         let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
         let Some(model_key) = session.model_mgr().get_model_key(model_name) else {
             // declared by a module that is not loaded: loaded, then this file validated again
-            if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(model_name), csv_symbol.into(), BuildSteps::VALIDATION) {
+            if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(model_name), csv_symbol.into(), BuildSteps::VALIDATION) && !crate::core::odoo::is_unlisted_model(session, model_name) {
                 // End of first line, or end of file as fallback
                 let first_line_end = data.find(['\n', '\r']).unwrap_or(data.len());
                 let range = range_to_text_range(0..first_line_end);
@@ -84,6 +84,9 @@ impl CsvValidator {
                 );
                 if member_symbols.is_empty() {
                     header_is_xml[idx] = false;
+                    if crate::core::odoo::is_manual_field(session, model_main_class_sym.into(), field_name) {
+                        continue;
+                    }
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05057, &[h, model_name], range));
                 } else {
                     header_is_xml[idx] = header_elts.len() == 2
@@ -126,14 +129,14 @@ impl CsvValidator {
                 let Some(&module_symbol) = session.sync_odoo.modules.get(module_name) else {
                     // a module of the addons paths that is not loaded: loaded, then validated again
                     let module_name = module_name.to_string();
-                    if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Module(&module_name), csv_symbol.into(), BuildSteps::VALIDATION) {
+                    if !crate::core::odoo::is_data_pseudo_module(&module_name) && !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Module(&module_name), csv_symbol.into(), BuildSteps::VALIDATION) {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS05003, &[], id_range));
                     }
                     continue;
                 };
                 let complete_id = oyarn!("{}.{}", module_name, id_split.last().unwrap());
                 let Some(module) = module_symbol.upgrade(session.st()) else {continue};
-                if !session.st()[module].xml_ids.contains_key(*id_split.last().unwrap()) {
+                if !crate::core::odoo::SyncOdoo::xml_id_is_known(session, module, id_split.last().unwrap()) {
                     session.st_mut()[csv_module].not_found_data_ids.insert(MissingDataSource::XML_ID(complete_id), BuildSteps::VALIDATION);
                     let main_entry = session.sync_odoo.get_main_entry();
                     session.ep_mgr_mut()[main_entry].not_found_data_ids.insert(csv_module.into());

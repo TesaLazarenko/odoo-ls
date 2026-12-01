@@ -8,3 +8,5 @@ from . import search_order
 from . import search_domain
 from . import record_values
 from . import properties_domain
+from . import manual_names
+from . import loop_models

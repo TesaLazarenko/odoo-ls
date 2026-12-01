@@ -411,6 +411,9 @@ impl PythonValidator {
                             };
                             let syms = PythonArchEval::get_nested_sub_field(session, related_field_name, class, maybe_from_module);
                             if syms.is_empty() {
+                                if crate::core::odoo::path_has_manual_field(session, class.into(), related_field_name) {
+                                    break 'related_check;
+                                }
                                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[related_field_name, &model_name], special_arg_range));
                                 break 'related_check;
                             }
@@ -464,7 +467,8 @@ impl PythonValidator {
                                 } else {
                                     break 'comodel_check;
                                 }
-                            } else if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(comodel_field_name), file_symbol, BuildSteps::ARCH_EVAL) {
+                            } else if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(comodel_field_name), file_symbol, BuildSteps::ARCH_EVAL)
+                                && !crate::core::odoo::is_unlisted_model(session, comodel_field_name) {
                                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03016, &[comodel_field_name], special_arg_range));
                             }
                             let file_key = file_symbol.unwrap_file_key();
@@ -563,7 +567,7 @@ impl PythonValidator {
                         if valid_xml_field_found {
                             continue;
                         }
-                        if symbols.is_empty() {
+                        if symbols.is_empty() && !crate::core::odoo::is_manual_field_of(session, comodel_name, inverse_name) {
                             let Some(arg_range) = eval_weak.get_weak().context.get(ContextKey::InverseNameArgRange).map(|ctx_val| ctx_val.as_text_range()) else {
                                 continue;
                             };
@@ -779,7 +783,7 @@ impl PythonValidator {
             }
         } else {
             let file = session.st().get_file(class_key.into()).unwrap();
-            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(model_name), file, BuildSteps::ARCH_EVAL) {
+            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(model_name), file, BuildSteps::ARCH_EVAL) && !crate::core::odoo::is_unlisted_model(session, model_name) {
                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range));
             }
             let Some(file_symbol) = session.st().get_file(class_key.into()) else {

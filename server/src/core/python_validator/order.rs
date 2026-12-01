@@ -118,7 +118,7 @@ fn check_order_item(
     }
     let mut walker = DeepFieldEvalWalker::new(class.into(), maybe_from_module);
     let symbols = walker.get_model_fields(session, class.into(), field_name);
-    if symbols.is_empty() {
+    if symbols.is_empty() && !crate::core::odoo::is_manual_field(session, class.into(), field_name) {
         push_order_diagnostic(
             session,
             diagnostics,

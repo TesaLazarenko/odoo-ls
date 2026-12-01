@@ -1082,7 +1082,7 @@ impl PythonArchEvalHooks {
               return res
             };
             // Model Unknown, unless declared by a module that is not loaded: loaded, then validated again
-            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file_symbol, BuildSteps::ARCH_EVAL) {
+            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file_symbol, BuildSteps::ARCH_EVAL) && !crate::core::odoo::is_unlisted_model(session, s) {
                 let range = context.get(ContextKey::Range).unwrap().as_text_range();
                 let models: Vec<String> = session.model_mgr().iter_models().map(|(name, _)| name.to_string()).collect();
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range).map(|d| d.with_suggestions(s, models)));
@@ -1414,7 +1414,8 @@ impl PythonArchEvalHooks {
         }
         let Some(model) = session.model_mgr().get_model_key(returns_str) else {
             if !session.st().get_file(func_sym.into())
-                .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Model(returns_str), file, BuildSteps::ARCH_EVAL)) {
+                .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Model(returns_str), file, BuildSteps::ARCH_EVAL))
+                && !crate::core::odoo::is_unlisted_model(session, returns_str) {
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], expr.range()));
             }
             return diagnostics;
@@ -1448,7 +1449,7 @@ impl PythonArchEvalHooks {
             let Expr::StringLiteral(expr) = arg else {return diagnostics};
             let field_name = expr.value.to_str();
             let (syms, _) = SymbolTable::get_member_symbol(session, class_sym, field_name, from_module, false, true, false, true, false);
-            if syms.is_empty() {
+            if syms.is_empty() && !crate::core::odoo::is_manual_field(session, class_sym, field_name) {
                 let fields: Vec<String> = SymbolTable::all_fields(class_sym, session, from_module).into_keys().map(|f| f.to_string()).collect();
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[field_name, &model_name], expr.range()).map(|d| d.with_suggestions(field_name, fields)));
             }
@@ -1474,7 +1475,7 @@ impl PythonArchEvalHooks {
             let Expr::StringLiteral(expr) = arg else {return diagnostics};
             let field_name = expr.value.to_str();
             let syms = PythonArchEval::get_nested_sub_field(session, field_name, class_key, from_module);
-            if syms.is_empty() {
+            if syms.is_empty() && !crate::core::odoo::path_has_manual_field(session, class_key.into(), field_name) {
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[field_name, &model_name], expr.range()));
             }
         }
@@ -1505,7 +1506,7 @@ impl PythonArchEvalHooks {
         let module = session.sync_odoo.modules.get(module_name);
         if module.is_none() {
             // a module of the addons paths that is not loaded: loaded, then this file validated again
-            if report && !scope.and_then(|scope| session.st().get_file(scope))
+            if report && !crate::core::odoo::is_data_pseudo_module(module_name) && !scope.and_then(|scope| session.st().get_file(scope))
                 .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), file, BuildSteps::ARCH_EVAL)) {
                 if xml_id.is_empty() {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05002, &[], xml_id_expr.range()));

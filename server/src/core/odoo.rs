@@ -320,6 +320,54 @@ impl Default for SyncOdoo {
     }
 }
 
+/// The pseudo-modules of the XML ids of imported and exported records (`__import__.<id>`, `__export__.<id>`,
+/// `BaseModel._load`, `ir.model.data`): they exist in the database only.
+pub fn is_data_pseudo_module(name: &str) -> bool {
+    matches!(name, "__import__" | "__export__")
+}
+
+/// Models and fields named `x_...` are created in the database (`ir.model`/`ir.model.fields` in state `manual`,
+/// Odoo's `_is_manual_name`): the server cannot know them, so a model of that name that no module declares
+/// is never reported as unknown.
+pub fn is_manual_name(name: &str) -> bool {
+    name.starts_with("x_")
+}
+
+/// A model that no module declares under its name but that may exist: a manual model ([`is_manual_name`]), or one
+/// declared with an f-string `_name` of the same literal prefix (`f'export.{name}'` in a loop).
+pub fn is_unlisted_model(session: &SessionInfo, name: &str) -> bool {
+    is_manual_name(name)
+        || session.st().dynamic_model_prefixes.iter().any(|prefix| name.len() > prefix.len() && name.starts_with(prefix.as_str()))
+}
+
+/// A field `x_...` that no module declares on the model of class `model`: the database may add it. Only on a model
+/// with Python classes, as a model declared in XML data (`ir.model`) declares its fields there too.
+pub fn is_manual_field(session: &mut SessionInfo, model: SymbolKey, name: &str) -> bool {
+    is_manual_name(name)
+        && matches!(model, SymbolKey::Class(_))
+        && SymbolTable::get_member_symbol(session, model, name, None, false, true, false, true, false).0.is_empty()
+}
+
+/// [`is_manual_field`] on the model named `model_name`.
+pub fn is_manual_field_of(session: &mut SessionInfo, model_name: &str, name: &str) -> bool {
+    if !is_manual_name(name) {
+        return false;
+    }
+    let Some(model) = session.model_mgr().get_model_key(model_name) else {
+        return false;
+    };
+    let class = session.model_mgr()[model].get_main_symbols(session, None).find_map(|symbol| symbol.as_class_key());
+    class.is_some_and(|class| is_manual_field(session, class.into(), name))
+}
+
+/// A dotted path of fields of the model of class `model` that a manual field makes unknown: its first field, or
+/// a later one (the server does not follow which segment failed: any `x_` one after the first).
+pub fn path_has_manual_field(session: &mut SessionInfo, model: SymbolKey, path: &str) -> bool {
+    let mut segments = path.split('.');
+    let first = segments.next().unwrap_or_default();
+    is_manual_field(session, model, first) || segments.any(is_manual_name)
+}
+
 impl SyncOdoo {
 
     pub fn new() -> Self {
@@ -1908,6 +1956,9 @@ impl SyncOdoo {
             Some("ir.model.fields.selection")
         } else if xml_id.strip_prefix("field_").is_some_and(|field| field.contains("__")) {
             Some("ir.model.fields")
+        } else if xml_id.starts_with("constraint_") {
+            // `<module>.constraint_<table>_<name>` of an SQL constraint (`ir.model.constraint._reflect_constraint`)
+            Some("ir.model.constraint")
         } else {
             None
         }
@@ -1917,6 +1968,15 @@ impl SyncOdoo {
     /// its data, built by the registry (`generated_xml_id_model`, `model_<model>`), created by
     /// `ir.model.data._update_xmlids` in a data file, or the parent record of an `_inherits`
     /// model (`<id>_<parent_model>`, as `BaseModel._load_records` names it).
+    /// [`SyncOdoo::xml_id_is_known`] for `xml_id`, qualified or of the module of `from_file`.
+    pub fn xml_id_is_known_from(session: &SessionInfo, from_file: SourceFileKey, xml_id: &str) -> bool {
+        let (module, id) = match xml_id.split_once('.') {
+            Some((module_name, id)) => (session.sync_odoo.modules.get(module_name).and_then(|m| m.upgrade(session.st())), id),
+            None => (session.st().find_module(from_file), xml_id),
+        };
+        module.is_some_and(|module| SyncOdoo::xml_id_is_known(session, module, id))
+    }
+
     pub fn xml_id_is_known(session: &SessionInfo, module: ModuleKey, xml_id: &str) -> bool {
         let st = session.st();
         let module_name = st[module].dir_name.clone();

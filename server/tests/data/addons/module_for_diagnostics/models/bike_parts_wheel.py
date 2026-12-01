@@ -45,3 +45,6 @@ class BikesBike(models.Model):
         self.env.ref('module_1.xml_test_model') # OLS05078
         self.env.ref('module_1.xml_test_model', raise_if_not_found=False)
         self.env.ref('base.group_user') # Ok, base is always a dependency
+        self.env.ref('module_for_diagnostics.constraint_bikes_bike_name_uniq') # Ok, the registry generates it for an SQL constraint
+        self.env.ref('__import__.imported_record') # Ok, the XML ids of imported records
+        self.env.ref('__export__.exported_record') # Ok, the XML ids of exported records

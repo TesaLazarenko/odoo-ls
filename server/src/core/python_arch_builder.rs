@@ -673,6 +673,13 @@ impl PythonArchBuilder {
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
                     let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
+                    if name_expr.id.as_str() == "_name"
+                        && matches!(self.sym_stack.last(), Some(SymbolKey::Class(_)))
+                        && let Some(Expr::FString(fstring)) = assign.value.as_ref()
+                        && let Some(prefix) = fstring_literal_prefix(fstring)
+                    {
+                        session.st_mut().dynamic_model_prefixes.insert(oyarn!("{}", prefix));
+                    }
                     let variable = &session.st()[variable_key];
                     if self.file_mode && variable.name == "__all__"
                         && let Some(value) = &assign.value
@@ -1270,4 +1277,25 @@ impl PythonArchBuilder {
             Some(SectionIndex::OR(stmt_sections))
         );
     }
+}
+
+/// The literal text of an f-string before its first interpolation (`'export.'` for `f'export.{name}'`), if any.
+fn fstring_literal_prefix(fstring: &ruff_python_ast::ExprFString) -> Option<String> {
+    let mut prefix = String::new();
+    for part in fstring.value.iter() {
+        match part {
+            FStringPartRef::Literal(literal) => prefix.push_str(&literal.value),
+            FStringPartRef::FString(fstr) => {
+                for element in fstr.elements.iter() {
+                    match element {
+                        ruff_python_ast::InterpolatedStringElement::Literal(literal) => prefix.push_str(&literal.value),
+                        ruff_python_ast::InterpolatedStringElement::Interpolation(_) => {
+                            return (!prefix.is_empty()).then_some(prefix);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None // no interpolation: the server evaluates it
 }
