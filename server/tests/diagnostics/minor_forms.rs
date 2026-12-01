@@ -1,7 +1,8 @@
 use super::case_failures;
 
 /// Domains as tuples, `*other_domain` in a domain, the fields of a record of another model in a compute method,
-/// and the code behind a check of `records._name`. The errors of the same forms are still reported.
+/// the code behind a check of `records._name`, and the code of exception handlers. The errors of the same forms are
+/// still reported.
 #[test]
 fn test_minor_forms() {
     let cases: &[(&str, Option<(&str, &str)>)] = &[
@@ -21,6 +22,9 @@ fn test_minor_forms() {
         ("records.write({'label': 'b'})", None),
         ("return records.search([('name', '=', 'a')])", None),
         ("return records._name in ('minor_forms.line',) and records.search([('label', '=', 'c')])", None),
+        // the code of `except`, `else` and `finally` is checked too; `del x[k]` does not evaluate `x[k]`
+        ("self.search([('unknown_in_handler', '=', 1)])", Some(("OLS03011", "'unknown_in_handler'"))),
+        ("del self.env.registry['minor_forms.added']", None),
     ];
     let failures = case_failures("minor_forms.py", cases);
     assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));

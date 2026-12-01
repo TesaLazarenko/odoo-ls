@@ -42,3 +42,11 @@ class MinorFormsLine(models.Model):
         if records._name != 'minor_forms.line':
             return records.search([('name', '=', 'a')])
         return records._name in ('minor_forms.line',) and records.search([('label', '=', 'c')])
+
+    def handlers(self):
+        try:
+            self.env.registry['minor_forms.added'] = type(self)
+        except ValueError:
+            self.search([('unknown_in_handler', '=', 1)])
+        finally:
+            del self.env.registry['minor_forms.added']

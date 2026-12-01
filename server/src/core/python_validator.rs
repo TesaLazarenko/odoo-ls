@@ -1,4 +1,4 @@
-use ruff_python_ast::{Alias, AnyRootNodeRef, Expr, Identifier, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
+use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, Identifier, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use tracing::{trace, warn};
 use std::path::Path;
@@ -252,7 +252,15 @@ impl PythonValidator {
                 Stmt::Continue(_) => {},
                 Stmt::Delete(d) => {
                     for target in d.targets.iter() {
-                        self.validate_expr(session, target, &target.start());
+                        match target {
+                            // `del x[k]` calls `x.__delitem__(k)`, `x[k]` is not evaluated (`del registry['m']`
+                            // of a model the code added)
+                            Expr::Subscript(subscript) => {
+                                self.validate_expr(session, &subscript.value, &subscript.value.start());
+                                self.validate_expr(session, &subscript.slice, &subscript.slice.start());
+                            },
+                            _ => self.validate_expr(session, target, &target.start()),
+                        }
                     }
                 },
                 Stmt::For(f) => {
@@ -305,6 +313,22 @@ impl PythonValidator {
         self.safe_imports.push(safe_import);
         self.validate_body(session, &node.body);
         self.safe_imports.pop();
+        for handler in node.handlers.iter().flat_map(ExceptHandler::as_except_handler) {
+            if let Some(type_expr) = handler.type_.as_ref() {
+                self.validate_expr(session, type_expr, &type_expr.start());
+            }
+            // the fallback import of `except ImportError:` is as safe as the one it replaces
+            let fallback = crate::features::ast_utils::AstUtils::catches_import_error(handler.type_.as_deref());
+            if fallback {
+                self.safe_imports.push(true);
+            }
+            self.validate_body(session, &handler.body);
+            if fallback {
+                self.safe_imports.pop();
+            }
+        }
+        self.validate_body(session, &node.orelse);
+        self.validate_body(session, &node.finalbody);
     }
 
     fn resolve_import(&mut self, session: &mut SessionInfo, from_stmt: Option<&Identifier>, name_aliases: &[Alias], _level: Option<u32>, _range: &TextRange) {

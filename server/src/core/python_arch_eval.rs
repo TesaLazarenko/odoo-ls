@@ -298,7 +298,8 @@ impl PythonArchEval {
                 self.visit_expr(session, &expr_yield_from.value);
             },
             Expr::Compare(expr_compare) => {
-                expr_compare.comparators().iter().for_each(|comp_expr| self.visit_expr(session, comp_expr));
+                // the left operand too: `(m := f()) is not None` binds `m`
+                expr_compare.operands.iter().for_each(|operand| self.visit_expr(session, operand));
             },
             Expr::Call(expr_call) => {
                 self.visit_expr(session, &expr_call.func);
@@ -1379,11 +1380,50 @@ impl PythonArchEval {
             if let Some(test_clause) = except_handler.type_.as_ref() {
                 self.visit_expr(session, test_clause)
             }
+            if !try_stmt.is_star {
+                self.eval_except_name(session, except_handler);
+            }
             self.visit_sub_stmts(session, &except_handler.body);
             if added_safe_import {
                 self.safe_import.pop();
             }
         }
+    }
+
+    /// The name of `except E as e` is an instance of `E`, of one of the classes of `except (A, B) as e`. When one of
+    /// them is not known to be a class, nothing is known of it.
+    fn eval_except_name(&mut self, session: &mut SessionInfo, handler: &ruff_python_ast::ExceptHandlerExceptHandler) {
+        let (Some(name), Some(type_expr)) = (handler.name.as_ref(), handler.type_.as_ref()) else {
+            return;
+        };
+        let scope = *self.sym_stack.last().unwrap();
+        let Some(SymbolKey::Variable(variable)) = session.st().get_positioned_symbol(scope, &name.id, &name.range) else {
+            return;
+        };
+        let classes: Vec<&Expr> = match type_expr.as_ref() {
+            Expr::Tuple(tuple) => tuple.elts.iter().collect(),
+            other => vec![other],
+        };
+        let mut deps = vec![vec![], vec![]];
+        if !self.file_mode {
+            deps.push(vec![]);
+        }
+        let mut evaluations = vec![];
+        for class in classes {
+            let (class_evals, _) = Evaluation::eval_from_ast(session, class, scope, &handler.range.start(), true, &mut deps);
+            for eval in class_evals {
+                let symbol = eval.symbol.get_symbol_as_weak(session, None, &mut vec![], None);
+                let is_class_instance = symbol.instance == Some(true)
+                    && matches!(symbol.weak.upgrade(session.st()), Some(SymbolKey::Class(_)));
+                if !is_class_instance {
+                    session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+                    return;
+                }
+                evaluations.push(eval);
+            }
+        }
+        session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+        session.st_mut()[variable].evaluations = evaluations;
     }
 
     fn _visit_return(&mut self, session: &mut SessionInfo, return_stmt: &StmtReturn) {

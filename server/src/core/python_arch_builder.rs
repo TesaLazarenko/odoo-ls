@@ -532,7 +532,8 @@ impl PythonArchBuilder {
                 self.visit_expr(session, &expr_yield_from.value);
             },
             Expr::Compare(expr_compare) => {
-                expr_compare.comparators().iter().for_each(|comp_expr| self.visit_expr(session, comp_expr));
+                // the left operand too: `(m := f()) is not None` binds `m`
+                expr_compare.operands.iter().for_each(|operand| self.visit_expr(session, operand));
             },
             Expr::Call(expr_call) => {
                 self.visit_expr(session, &expr_call.func);
@@ -1270,6 +1271,10 @@ impl PythonArchBuilder {
                             h.body[0].range().start(),
                             Some(previous_section.clone())
                         );
+                        if let Some(name) = h.name.as_ref() {
+                            // `except E as e`: a name of the handler (its section), not of the code before it
+                            session.st_mut().add_new_variable_at(scope, &name.id, name.range, h.body[0].range().start());
+                        }
                         self.visit_node(session, &h.body);
                         stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
                     }

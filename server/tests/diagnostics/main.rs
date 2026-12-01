@@ -15,6 +15,7 @@ pub mod loop_models;
 pub mod instance_functions;
 pub mod self_assignment;
 pub mod comprehension_scope;
+pub mod flow_names;
 pub mod ols01000;
 pub mod ols01001;
 pub mod ols01002;
@@ -60,6 +61,7 @@ use crate::{
     instance_functions::test_instance_functions,
     self_assignment::test_self_assignment,
     comprehension_scope::test_comprehension_scope,
+    flow_names::test_flow_names,
     ols01004::test_ols01004,
     ols01005::test_ols01005,
     ols01006::test_ols01006,
@@ -126,6 +128,7 @@ fn test_diagnostics_no_odoo() {
         &test_instance_functions,
         &test_self_assignment,
         &test_comprehension_scope,
+        &test_flow_names,
         &test_ols01004,
         &test_ols01005,
         &test_ols01006,
