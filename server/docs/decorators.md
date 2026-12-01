@@ -43,7 +43,8 @@ annotated or has a default (`def hook(func: Callable[..., Any]): return func`).
 | the function itself | `def d(f: T) -> T`, `return f`, `api.model`, `ormcache` (Odoo 18 and 20) | checked against `f`, result of `f` | of `f` |
 | a callable type with the parameters of `f` (`Callable[P, R]`) | `contextlib.contextmanager` | checked against `f`, result of the callable type | of `f` |
 | a callable type with as many positional parameters as `f` | `api.model_create_multi` (Odoo 19/20) | as for `f` itself | of `f` |
-| a wrapper made with `functools.wraps`, or passing everything through (`def wrapper(*args, **kwargs)`, as pyright reads it) | `http.route` | checked against `f`, result of `f` | of `f` |
+| a wrapper passing its parameters and `*args` on unchanged: made with `functools.wraps` (`def wrapper(self, *args, **kwargs)`), or with no parameter of its own (`def wrapper(*args, **kwargs)`, as pyright reads it) | `http.route` | checked against `f`, result of `f` | of `f` |
+| such a wrapper passing on other arguments than it is given (`f(cr, *args, **kwargs)`, `f(*args[1:])`) | `with_cr` | not checked | of the values |
 | another function with parameters of its own, the only possible one | `def wrapper(a, b)` | checked against it (with the `staticmethod`/`classmethod` flags of `f`, reported under the name of `f`), its result when it says something, else that of `f` | of `f` |
 | several possible wrappers | `return first if cond else second` | as for `f` itself | of `f` |
 | an object whose `__call__` passes everything through (`(self, *args, **kwargs)`) | `functools.cache`, `functools.singledispatch` | checked against `f`; result of the object, else of `f` | of the object (`f.cache_clear()`) |
@@ -52,6 +53,8 @@ annotated or has a default (`def hook(func: Callable[..., Any]): return func`).
 A candidate whose call is not checked takes no part in the comparison of the candidates
 (OLS01009). When several values give different result types, the result is unknown (as for
 the overloads of a generic call, `generics::merge_alternatives`).
+
+`functools.update_wrapper(w, f)` and `functools.wraps(f)(w)` give back the wrapper `w` itself, read as above.
 
 A wrapper that keeps the signature of its argument (`functools.wraps`, `(*args, **kwargs)`)
 keeps the meaning of that argument when it is not the function itself: `@logged
@@ -96,7 +99,7 @@ come after both, and `no_typeshed_stubs` removes both built-in directories, so t
 ## Not supported
 
 Checking the arguments of a callable type; `P.args`/`P.kwargs` and `Concatenate`;
-`functools.update_wrapper`; descriptors with `__get__` other than the flags above; decorators
+the parameters a wrapper adds or removes (its calls are not checked); descriptors with `__get__` other than the flags above; decorators
 in libraries without stubs (their bodies are not evaluated).
 
 A pass-through wrapper that adds or drops arguments (`return f(cr, *args, **kwargs)`) is
