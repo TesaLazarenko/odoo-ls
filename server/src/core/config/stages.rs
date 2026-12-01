@@ -223,6 +223,15 @@ pub(super) fn canon_stdlib(
     canonicalize_scalar(profile, key, ctx, |p: &str| Path::new(p).is_dir())
 }
 
+/// A path setting naming a file (e.g. `js_lint_config`).
+pub(super) fn canon_file_path(
+    profile: &mut Profile,
+    key: ConfigKey,
+    ctx: &PipelineCtx,
+) -> Result<(), String> {
+    canonicalize_scalar(profile, key, ctx, |p: &str| Path::new(p).is_file())
+}
+
 /// `path_mappings`: each `container_path=host_path` entry keeps its container part as
 /// is and resolves its host part like any path setting (templates, relative to the
 /// config file, must be a directory).

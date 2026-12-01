@@ -29,6 +29,7 @@ use std::thread::JoinHandle;
 use ruff_source_file::PositionEncoding;
 
 use crate::constants::DEBUG_PRE_PARSER;
+use crate::core::js_lint::JsLint;
 use crate::core::file_mgr::{Ast, JS_PARSE_STACK_SIZE, PreloadedFile, hash_text_document, parse_js_inner, parse_python, python_source_type};
 use crate::core::symbols::ModuleSymbol;
 use crate::core::symbols::symbol_keys::ModuleKey;
@@ -181,6 +182,7 @@ struct WorkerCtx {
     encoding: PositionEncoding,
     test_mode: bool,
     javascript_disabled: bool,
+    js_lint: Arc<JsLint>,
 }
 
 /// Owns the worker pool and the job queue. Dropping it joins the workers.
@@ -200,6 +202,7 @@ impl PreParser {
             encoding: session.sync_odoo.encoding,
             test_mode: session.sync_odoo.test_mode,
             javascript_disabled: session.sync_odoo.config.is_javascript_disabled(),
+            js_lint: session.sync_odoo.js_lint.clone(),
         };
         let job_queue = Arc::new(Mutex::new(Self::create_job_queue(session, sorted_modules)));
         let n_workers = n_workers();
@@ -353,7 +356,7 @@ fn pre_parse_js(ctx: &WorkerCtx, module_idx: usize, path: &Path) {
     // Matches `FileMgr::update`: build-time files carry version -1.
     let text_document = TextDocument::new(contents, -1);
     let text_hash = hash_text_document(&text_document);
-    let parsed = parse_js_inner(text_document.contents(), &path_str);
+    let parsed = parse_js_inner(text_document.contents(), &path_str, &ctx.js_lint);
     ctx.cache.insert(module_idx, path_str, PreloadedFile::Js {
         text_hash,
         text_document,

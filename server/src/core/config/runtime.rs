@@ -259,6 +259,9 @@ impl ConfigEntry {
     pub fn ts_check(&self) -> bool {
         self.as_bool(ConfigKey::TsCheck)
     }
+    pub fn js_lint_config(&self) -> Option<String> {
+        self.opt_str(ConfigKey::JsLintConfig).map(str::to_string)
+    }
     pub fn is_semantic_tokens_python_disabled(&self) -> bool {
         self.as_bool(ConfigKey::DisableSemanticTokensPython)
     }

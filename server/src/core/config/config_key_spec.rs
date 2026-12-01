@@ -38,6 +38,7 @@ pub enum ConfigKey {
     TsServerCommand,
     DisableJavascript,
     TsCheck,
+    JsLintConfig,
     DisableSemanticTokensPython,
     DisableSemanticTokensJavascript,
     DisableSemanticTokensXml,
@@ -135,6 +136,12 @@ pub(super) fn specs() -> Vec<FieldSpec> {
         FieldSpec::new(TsCheck, "ts_check", Bool)
             .triggers_restart()
             .default(ConfigValue::bool(false)),
+        // The lint config of every JS file: an `.oxlintrc.json` (name containing `oxlintrc`), or an
+        // ESLint config in JSON, e.g. Odoo's `addons/web/tooling/_eslintrc.json`. Unset: the project's
+        // nearest `.oxlintrc.json` / `.eslintrc.json`, else Odoo's profile (see `core::js_lint`).
+        FieldSpec::new(JsLintConfig, "js_lint_config", Str)
+            .triggers_restart()
+            .stage(ResolvePaths, stages::canon_file_path),
         FieldSpec::new(DisableSemanticTokensPython, "disable_semantic_tokens_python", Bool)
             .default(ConfigValue::bool(false)),
         FieldSpec::new(DisableSemanticTokensJavascript, "disable_semantic_tokens_javascript", Bool)

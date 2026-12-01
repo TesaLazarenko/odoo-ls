@@ -1,6 +1,6 @@
 use oxc::{allocator::Allocator, parser::Parser, span::SourceType};
 
-use odoo_ls_server::{core::file_mgr::parse_js, core::js_arch_builder::{ComponentDescriptor, JsImportKind, SuperClassRef, visit_file}, utils::HashMap};
+use odoo_ls_server::{core::file_mgr::parse_js, core::js_lint::JsLint, core::js_arch_builder::{ComponentDescriptor, JsImportKind, SuperClassRef, visit_file}, utils::HashMap};
 
 /// Parse `source` as a `.js` file and run the OWL arch-builder visitor on it,
 /// mirroring what `FileInfo::build_js_ast` does before semantic analysis.
@@ -93,7 +93,7 @@ fn test_multiple_components_in_one_file() {
 /// or `{class} -> default from {specifier}`, in source order. Goes through the real parse, so
 /// the import bindings come from OXC's module record, not from a hand-written map.
 fn super_refs(source: &str) -> Vec<String> {
-    let parsed = parse_js(source, "owl_component.js");
+    let parsed = parse_js(source, "owl_component.js", &JsLint::default());
     assert!(parsed.syntax_diagnostics.is_empty(), "unexpected parse errors: {:?}", parsed.syntax_diagnostics);
     parsed.component_descriptors
         .iter()
@@ -159,7 +159,7 @@ fn test_nested_anonymous_class_template_does_not_leak_outward() {
 #[test]
 fn test_copy_of_a_live_collection_is_not_useless() {
     let source = "/** @odoo-module **/\nexport function move(from, to, list) {\n    for (const node of [...from.childNodes]) {\n        to.append(node);\n    }\n    for (const cls of [...from.classList]) {\n        from.classList.remove(cls);\n    }\n    for (const item of [...list]) {\n        to.append(item);\n    }\n    for (const item of [...list]) {\n        list.splice(0, 1);\n    }\n    for (const element of [...elements]) {\n        to.append(element);\n    }\n}\nconst elements = [];\n";
-    let parsed = parse_js(source, "/mod/static/src/move.js");
+    let parsed = parse_js(source, "/mod/static/src/move.js", &JsLint::default());
     let lines: Vec<usize> = parsed.lint_diagnostics.iter()
         .filter(|d| d.code.number.as_deref() == Some("no-useless-spread"))
         .filter_map(|d| d.labels.first().map(|l| source[..l.offset() as usize].matches('\n').count()))
@@ -172,7 +172,7 @@ fn test_copy_of_a_live_collection_is_not_useless() {
 #[test]
 fn test_derived_constructor_returning_an_object_needs_no_super() {
     let source = "/** @odoo-module **/\nexport class Deferred extends Promise {\n    constructor() {\n        let resolve;\n        const prom = new Promise((res) => {\n            resolve = res;\n        });\n        return Object.assign(prom, { resolve });\n    }\n}\nexport class Broken extends Promise {\n    constructor() {\n        this.x = 1;\n    }\n}\n";
-    let parsed = parse_js(source, "/mod/static/src/deferred.js");
+    let parsed = parse_js(source, "/mod/static/src/deferred.js", &JsLint::default());
     let lines: Vec<usize> = parsed.lint_diagnostics.iter()
         .filter(|d| d.code.number.as_deref() == Some("constructor-super"))
         .filter_map(|d| d.labels.first().map(|l| source[..l.offset() as usize].matches('\n').count()))

@@ -5,6 +5,7 @@ use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
 use crate::core::file_mgr::{AstKind, FileInfo, PreloadedFile};
 use crate::core::js_module_scope;
+use crate::core::js_lint::{self, JsLint};
 use crate::core::module_load_order::sort_by_load_order;
 use crate::core::pre_parser::{PreParseCache, PreParser};
 use crate::core::symbols::ModuleSymbol;
@@ -225,6 +226,8 @@ pub struct SyncOdoo {
     pub tsserver_bridge: Option<TsServerBridge>,
     pub js_templates: HashMap<String, WeakSet<XmlTemplateKey>>,
     pub component_mgr: ComponentMgr,
+    /// The lint configs of the JS files (`js_lint_config`, the project's, Odoo's profile).
+    pub js_lint: Arc<JsLint>,
     /// Persistent index of all the modules of the addons paths (`modules_scope =
     /// "dependencies"` only): knows the modules that are not loaded.
     pub module_index: Option<crate::core::module_index::ModuleIndex>,
@@ -302,6 +305,7 @@ impl Clone for SyncOdoo {
             tsserver_bridge: None,
             js_templates: self.js_templates.clone(),
             component_mgr: self.component_mgr.clone(),
+            js_lint: self.js_lint.clone(),
             module_index: self.module_index.clone(),
             modules_added_at_runtime: self.modules_added_at_runtime,
             module_index_cache_dir: self.module_index_cache_dir.clone(),
@@ -432,6 +436,7 @@ impl SyncOdoo {
             tsserver_bridge: None,
             js_templates: HashMap::default(),
             component_mgr: ComponentMgr::default(),
+            js_lint: Arc::default(),
             module_index: None,
             modules_added_at_runtime: false,
             module_index_cache_dir: crate::core::module_index::default_cache_dir(),
@@ -513,6 +518,10 @@ impl SyncOdoo {
         session.sync_odoo.state_init = InitState::NOT_READY;
         session.send_notification(OdooNotification::LoadingStatusUpdate, "start");
         session.sync_odoo.config = config;
+        session.sync_odoo.js_lint = Arc::new(JsLint::new(
+            session.sync_odoo.config.js_lint_config().map(PathBuf::from),
+            session.sync_odoo.config.odoo_path().map(PathBuf::from),
+        ));
         if session.sync_odoo.config.no_typeshed_stubs() {
             session.sync_odoo.stubs_dirs.clear();
         }
@@ -2366,6 +2375,11 @@ impl Odoo {
                         glob_pattern: GlobPattern::String("**/*.{py,pyi,xml,csv,js,ts}".to_string()),
                         kind: Some(WatchKind::Change | WatchKind::Create | WatchKind::Delete),
                     },
+                    // JS lint configs (see `js_lint`)
+                    FileSystemWatcher {
+                        glob_pattern: GlobPattern::String("**/{.oxlintrc.json,.eslintrc,.eslintrc.json,_eslintrc.json}".to_string()),
+                        kind: Some(WatchKind::Change | WatchKind::Create | WatchKind::Delete),
+                    },
                 ],
             };
             registrations.push(Registration {
@@ -2804,6 +2818,13 @@ impl Odoo {
     }
 
     pub fn handle_did_change_watched_files(session: &mut SessionInfo, params: DidChangeWatchedFilesParams) {
+        // A lint config changed: the next parse of each JS file reads the configs again.
+        let is_lint_config = |event: &lsp_types::FileEvent| event.uri.to_file_path().is_ok_and(|path| js_lint::is_lint_config_file(&path));
+        if params.changes.iter().any(is_lint_config) {
+            session.sync_odoo.js_lint.clear();
+        }
+        let mut params = params;
+        params.changes.retain(|event| !is_lint_config(event));
         let mut to_create = vec![];
         let mut to_delete = vec![];
         let mut to_change = vec![];

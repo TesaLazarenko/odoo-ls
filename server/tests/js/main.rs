@@ -4,6 +4,7 @@ mod js_owl_helpers;
 
 mod test_js_arch_builder;
 mod test_js_lifecycle;
+mod test_js_lint_config;
 mod test_js_module_scope;
 mod test_js_owl_features;
 mod test_owl_templates;
@@ -34,5 +35,6 @@ fn test_js_without_tsserver() {
         &|s| test_only_importable_files_are_roots(&s),
         &|s| test_importable_prefixes_cover_the_same_closure(&s),
         &|mut s| test_out_of_scope_import_is_flagged(&mut s),
+        &|s| test_js_lint_config::test_session_lints_with_odoo_profile(&s),
     ]);
 }
