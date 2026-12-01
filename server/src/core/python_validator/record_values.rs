@@ -103,4 +103,6 @@ pub(crate) fn guarded_field(
         .map(|module| session.st()[module].dir_name.to_string())
         .collect();
     modules.iter().any(|module| crate::core::test_guards::is_guarded(session, file, from_module, offset, module, name, crate::core::test_guards::Failure::ValueError))
+        // a field no module declares, behind a check of a module or a model the server knows nowhere (Enterprise)
+        || (modules.is_empty() && crate::core::test_guards::is_guarded_by_unknown(session, file, from_module, offset, name, crate::core::test_guards::Failure::ValueError))
 }

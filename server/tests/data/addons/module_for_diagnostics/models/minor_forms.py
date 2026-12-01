@@ -1,6 +1,7 @@
 # Forms Odoo accepts, asserted by tests/diagnostics/minor_forms.rs: one case per line, which must stay unique
 # and ASCII-only.
 from odoo import api, fields, models
+from odoo.tools.convert import convert_file
 
 
 class MinorForms(models.Model):
@@ -100,3 +101,14 @@ class MinorFormsLambda(models.Model):
         for index, rec in enumerate(self):
             rec.write({'unknown_enumerated': index})
         sorted(self)[0].write({'name': 'x'})
+
+    def load_scenario(self):
+        convert_file(self.env, 'module_for_diagnostics', 'data/scenarios/loaded.xml', None, mode='init', kind='data')
+        self.env.ref('module_for_diagnostics.scenario_partner')
+        self.env.ref('module_for_diagnostics.scenario_not_loaded')
+
+    def enterprise_checks(self):
+        if 'enterprise_only.model' in self.env:
+            self.env['enterprise_only.model'].search([])
+            self.write({'enterprise_only_field': 1})
+        self.env['enterprise_other.model'].search([])

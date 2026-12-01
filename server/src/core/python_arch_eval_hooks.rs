@@ -1082,8 +1082,14 @@ impl PythonArchEvalHooks {
               return res
             };
             // Model Unknown, unless declared by a module that is not loaded: loaded, then validated again
-            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file_symbol, BuildSteps::ARCH_EVAL) && !crate::core::odoo::is_unlisted_model(session, s) {
-                let range = context.get(ContextKey::Range).unwrap().as_text_range();
+            let range = context.get(ContextKey::Range).unwrap().as_text_range();
+            // behind a check of a module or a model the server knows nowhere (Enterprise)
+            let from_module = match context.get(ContextKey::Module) {
+                Some(ContextValue::MODULE(m)) => m.upgrade(session.st()),
+                _ => None,
+            };
+            let behind_unknown = from_module.is_some_and(|from_module| crate::core::test_guards::is_guarded_by_unknown(session, file_symbol, from_module, range.start(), s, crate::core::test_guards::Failure::KeyError));
+            if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(s), file_symbol, BuildSteps::ARCH_EVAL) && !crate::core::odoo::is_unlisted_model(session, s) && !behind_unknown {
                 let models: Vec<String> = session.model_mgr().iter_models().map(|(name, _)| name.to_string()).collect();
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range).map(|d| d.with_suggestions(s, models)));
             }
@@ -1507,7 +1513,12 @@ impl PythonArchEvalHooks {
         let module = session.sync_odoo.modules.get(module_name);
         if module.is_none() {
             // a module of the addons paths that is not loaded: loaded, then this file validated again
-            if report && !crate::core::odoo::is_data_pseudo_module(module_name) && !scope.and_then(|scope| session.st().get_file(scope))
+            let behind_unknown = match (context.get(ContextKey::Module), scope.and_then(|scope| session.st().get_file(scope))) {
+                (Some(ContextValue::MODULE(m)), Some(file)) => m.upgrade(session.st()).is_some_and(|from_module|
+                    crate::core::test_guards::is_guarded_by_unknown(session, file, from_module, xml_id_expr.range().start(), xml_id_str, crate::core::test_guards::Failure::ValueError)),
+                _ => false,
+            };
+            if report && !behind_unknown && !crate::core::odoo::is_data_pseudo_module(module_name) && !scope.and_then(|scope| session.st().get_file(scope))
                 .is_some_and(|file| SyncOdoo::defer_to_unloaded(session, Unloaded::Module(module_name), file, BuildSteps::ARCH_EVAL)) {
                 if xml_id.is_empty() {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05002, &[], xml_id_expr.range()));

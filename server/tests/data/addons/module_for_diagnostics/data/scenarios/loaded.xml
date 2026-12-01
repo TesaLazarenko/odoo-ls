@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="scenario_partner" model="res.partner">
+        <field name="name">Loaded by convert_file</field>
+    </record>
+</odoo>

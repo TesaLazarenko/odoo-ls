@@ -41,6 +41,13 @@ fn test_minor_forms() {
         // records are `Iterable` of records: `enumerate`, `sorted` give them
         ("rec.write({'unknown_enumerated': index})", Some(("OLS03014", "'unknown_enumerated'"))),
         ("sorted(self)[0].write({'name': 'x'})", None),
+        // the XML ids of a file the module loads itself with `convert_file`
+        ("self.env.ref('module_for_diagnostics.scenario_partner')", None),
+        ("self.env.ref('module_for_diagnostics.scenario_not_loaded')", Some(("OLS05001", "'module_for_diagnostics.scenario_not_loaded'"))),
+        // a check of a model known nowhere (Enterprise) guards what is unknown too, only behind it
+        ("self.env['enterprise_only.model'].search([])", None),
+        ("self.write({'enterprise_only_field': 1})", None),
+        ("self.env['enterprise_other.model'].search([])", Some(("OLS03002", "'enterprise_other.model'"))),
     ];
     let failures = case_failures("minor_forms.py", cases);
     assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));

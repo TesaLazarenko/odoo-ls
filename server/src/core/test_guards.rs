@@ -120,9 +120,35 @@ pub fn is_guarded(
     };
     let session: &SessionInfo = session;
     let own = session.st()[from_module].dir_name.to_string();
-    let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()) };
+    let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()), unknown: false };
     let guards = Guards { proof: &proof, in_tests, failure, assigned: RefCell::new(vec![]) };
     // the operands before the code are read with the variables assigned before its statement
+    guards.guarded_in(ast.get_stmts(), offset, false).unwrap_or(false) || guards.guarded_by_operands(ast.get_stmts(), offset)
+}
+
+/// Whether the code at `offset` of `file` only runs behind a check of a module or a model the server knows nowhere,
+/// neither loaded nor in the module index (Enterprise, outside the addons paths): `ensure_installed('x')`,
+/// `env['ir.module.module']._get('x').state == 'installed'`, `'x.y' in self.env`. Such a check guards only what is
+/// unknown too (`subject`: a model, a field, an XML id the server finds nowhere); without a module index, nothing.
+pub fn is_guarded_by_unknown(session: &mut SessionInfo, file: SourceFileKey, from_module: ModuleKey, offset: TextSize, subject: &str, failure: Failure) -> bool {
+    if session.sync_odoo.module_index.is_none() {
+        return false;
+    }
+    let path = session.st().path(file).to_string();
+    let in_tests = Path::new(&path)
+        .strip_prefix(&session.st()[from_module].path)
+        .is_ok_and(|relative| relative.starts_with("tests"));
+    let Some(file_info) = session.file_mgr().get_file_info(&path) else {
+        return false;
+    };
+    FileMgr::ensure_ast(session, file_info);
+    let Some(ast) = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned() else {
+        return false;
+    };
+    let session: &SessionInfo = session;
+    let own = session.st()[from_module].dir_name.to_string();
+    let proof = Proof { session, own: &own, optional: "", subject, cache: RefCell::new(HashMap::default()), unknown: true };
+    let guards = Guards { proof: &proof, in_tests, failure, assigned: RefCell::new(vec![]) };
     guards.guarded_in(ast.get_stmts(), offset, false).unwrap_or(false) || guards.guarded_by_operands(ast.get_stmts(), offset)
 }
 
@@ -134,6 +160,9 @@ struct Proof<'s, 'a> {
     optional: &'s str,
     subject: &'s str,
     cache: RefCell<HashMap<String, bool>>,
+    /// A check of what the server knows nowhere (a module or a model of Enterprise, outside the addons paths):
+    /// see `is_guarded_by_unknown`.
+    unknown: bool,
 }
 
 impl Proof<'_, '_> {
@@ -159,6 +188,18 @@ impl Proof<'_, '_> {
         };
         self.cache.borrow_mut().insert(module.to_string(), installs);
         installs
+    }
+
+    /// A name of module the server knows nowhere (not loaded, not in the module index).
+    fn unknown_module(&self, name: &str) -> bool {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !self.is_module(name)
+    }
+
+    /// A name of model no module declares, loaded or in the module index (`google.drive.config`).
+    fn unknown_model(&self, name: &str) -> bool {
+        name.contains('.')
+            && name.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+            && self.modules_of_model(name).is_empty()
     }
 
     fn is_module(&self, name: &str) -> bool {
@@ -198,6 +239,10 @@ impl Proof<'_, '_> {
     fn proves(&self, text: &str, with_state: bool) -> bool {
         if MODULE_STATES.contains(&text) {
             return false;
+        }
+        // a module known nowhere, looked up with its state (`_get('x').state == 'installed'`)
+        if self.unknown {
+            return with_state && self.unknown_module(text);
         }
         if text == self.subject || text == self.optional {
             return true;
@@ -435,7 +480,8 @@ impl Guards<'_, '_, '_> {
                 Expr::Call(call) => match &*call.func {
                     Expr::Attribute(a) if a.attr.id == "skipTest" => true,
                     Expr::Attribute(a) if a.attr.id == "ensure_installed" => {
-                        call.arguments.args.iter().any(|arg| matches!(arg, Expr::StringLiteral(s) if self.proof.proves(s.value.to_str(), false)))
+                        call.arguments.args.iter().any(|arg| matches!(arg, Expr::StringLiteral(s) if
+                            if self.proof.unknown { self.proof.unknown_module(s.value.to_str()) } else { self.proof.proves(s.value.to_str(), false) }))
                     },
                     _ => false,
                 },
@@ -582,6 +628,12 @@ impl Guards<'_, '_, '_> {
             Expr::UnaryOp(u) if u.op == UnaryOp::Not => self.implies_at(&u.operand, !holds, depth),
             Expr::Named(n) => self.implies_at(&n.value, holds, depth),
             Expr::Name(n) => self.assigned_value(n.id.as_str()).is_some_and(|value| self.implies_at(&value, holds, depth + 1)),
+            // `'x.y' in self.env` of a model known nowhere
+            Expr::Compare(c) if self.proof.unknown && c.ops.len() == 1 && matches!(c.ops[0], CmpOp::In | CmpOp::NotIn)
+                && is_env(&c.comparators()[0])
+                && matches!(c.first_operand(), Expr::StringLiteral(model) if self.proof.unknown_model(model.value.to_str())) => {
+                holds != matches!(c.ops[0], CmpOp::NotIn)
+            },
             Expr::Compare(c) if c.ops.len() == 1 => {
                 let mut negated = matches!(c.ops[0], CmpOp::NotIn | CmpOp::NotEq | CmpOp::IsNot);
                 let operands = [c.first_operand(), &c.comparators()[0]];

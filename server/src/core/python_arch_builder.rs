@@ -146,6 +146,7 @@ impl PythonArchBuilder {
             };
             if self.file_mode {
                 PythonArchBuilder::collect_created_xml_ids(session, self.file, ast);
+                PythonArchBuilder::collect_converted_xml_ids(session, self.file, ast);
             }
             let old_stack_noqa = session.noqas_stack.clone();
             session.noqas_stack.clear();
@@ -223,6 +224,101 @@ impl PythonArchBuilder {
         }
         for id in ids.1 {
             session.st_mut().dynamic_xml_ids.insert(oyarn!("{}", id));
+        }
+    }
+
+    /// A file loading an XML file of a module itself (`convert_file(env, 'hr', 'data/scenarios/hr_scenario.xml', ...)`,
+    /// as `hr_skills` does for its demo scenario): the XML ids of that file exist once the code ran, without being in
+    /// the data of the module. The module must be a literal; the path a literal, `file_path('<module>/<path>')`, or a
+    /// parameter of the enclosing function given as a literal by its calls in the same file
+    /// (`def _load(self, module, filepath): convert_file(..., filename=filepath)`, `self._load('mail', 'tests/x.xml')`).
+    fn collect_converted_xml_ids(session: &mut SessionInfo, file: SourceFileKey, stmts: &[Stmt]) {
+        use ruff_python_ast::visitor::{self, Visitor};
+        let path = session.st().path(file).to_string();
+        let converts = session.file_mgr().get_file_info(&path)
+            .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().contains("convert_file")))
+            .unwrap_or(false);
+        if !converts {
+            return;
+        }
+        enum Filename { Path(String), Param(String, usize, String) }
+        #[derive(Default)]
+        struct Calls<'a> {
+            found: Vec<(String, Filename)>,
+            function: Vec<&'a ruff_python_ast::StmtFunctionDef>,
+            calls: Vec<&'a ruff_python_ast::ExprCall>,
+        }
+        impl<'a> Visitor<'a> for Calls<'a> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                if let Stmt::FunctionDef(function) = stmt {
+                    self.function.push(function);
+                    visitor::walk_stmt(self, stmt);
+                    self.function.pop();
+                } else {
+                    visitor::walk_stmt(self, stmt);
+                }
+            }
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::Call(call) = expr {
+                    self.calls.push(call);
+                    if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "convert_file")
+                        || matches!(call.func.as_ref(), Expr::Attribute(a) if a.attr.as_str() == "convert_file") {
+                        let module = call.arguments.find_argument_value("module", 1).and_then(|arg| arg.as_string_literal_expr()).map(|s| s.value.to_str().to_string());
+                        let filename = match call.arguments.find_argument_value("filename", 2) {
+                            Some(Expr::StringLiteral(s)) => Some(Filename::Path(s.value.to_str().to_string())),
+                            // `file_path('base/tests/asset_tag.xml')`: from the root of the addons
+                            Some(Expr::Call(inner)) if matches!(inner.func.as_ref(), Expr::Name(n) if n.id.as_str() == "file_path") =>
+                                inner.arguments.args.first().and_then(|arg| arg.as_string_literal_expr()).map(|s| Filename::Path(s.value.to_str().to_string())),
+                            Some(Expr::Name(name)) => self.function.last().and_then(|function| {
+                                let params: Vec<&str> = function.parameters.posonlyargs.iter().chain(function.parameters.args.iter()).map(|p| p.parameter.name.id.as_str()).collect();
+                                params.iter().position(|p| *p == name.id.as_str()).map(|index| Filename::Param(function.name.id.to_string(), index, name.id.to_string()))
+                            }),
+                            _ => None,
+                        };
+                        if let (Some(module), Some(filename)) = (module, filename) {
+                            self.found.push((module, filename));
+                        }
+                    }
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut calls = Calls::default();
+        for stmt in stmts {
+            calls.visit_stmt(stmt);
+        }
+        let mut loaded: Vec<(String, String)> = vec![];
+        for (module, filename) in calls.found.iter() {
+            match filename {
+                Filename::Path(path) => loaded.push((module.clone(), path.strip_prefix(&format!("{module}/")).unwrap_or(path).to_string())),
+                Filename::Param(function, index, name) => {
+                    // the calls of the function in the file, `self.f(...)` (without `self`) or `f(...)`
+                    for call in calls.calls.iter() {
+                        let shift = match call.func.as_ref() {
+                            Expr::Attribute(a) if a.attr.as_str() == function => 1,
+                            Expr::Name(n) if n.id.as_str() == function => 0,
+                            _ => continue,
+                        };
+                        let argument = index.checked_sub(shift).and_then(|position| call.arguments.find_argument_value(name, position));
+                        if let Some(Expr::StringLiteral(s)) = argument {
+                            loaded.push((module.clone(), s.value.to_str().to_string()));
+                        }
+                    }
+                },
+            }
+        }
+        for (module_name, filename) in loaded {
+            let module = session.sync_odoo.modules.get(module_name.as_str()).and_then(|module| module.upgrade(session.st()));
+            let Some(module) = module else { continue };
+            let xml_path = std::path::Path::new(session.st()[module].path.as_str()).join(&filename);
+            let Ok(content) = std::fs::read_to_string(&xml_path) else { continue };
+            let Ok(document) = roxmltree::Document::parse(&content) else { continue };
+            for node in document.descendants().filter(|node| matches!(node.tag_name().name(), "record" | "template" | "menuitem" | "report" | "act_window" | "asset")) {
+                if let Some(id) = node.attribute("id") {
+                    let qualified = if id.contains('.') { id.to_string() } else { format!("{module_name}.{id}") };
+                    session.st_mut().dynamic_xml_ids.insert(oyarn!("{}", qualified));
+                }
+            }
         }
     }
 
