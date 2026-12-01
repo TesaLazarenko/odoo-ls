@@ -1029,12 +1029,20 @@ impl SymbolTable {
                         if matches!(sym_key, SymbolKey::Function(f) if self[f].is_property_accessor) {
                             continue;
                         }
-                        let start = self.range(sym_key).start().to_u32();
+                        let range = self.range(sym_key);
+                        let start = range.start().to_u32();
                         // the narrowing of a body (`if isinstance(x, A):`) is declared at its first
                         // statement, which it covers too
                         let narrowing_here = start == position
                             && matches!(sym_key, SymbolKey::Variable(v) if self[v].narrowing_check_range.is_some());
-                        if start < position || narrowing_here {
+                        // a name bound by an assignment: on the name itself, then after the assignment, not in its
+                        // value (`d = Bar() if d is None else d` sees the previous `d`)
+                        let visible = match sym_key {
+                            SymbolKey::Variable(v) if let Some(bound_at) = self[v].bound_at =>
+                                (start < position && position <= range.end().to_u32()) || position > bound_at.to_u32(),
+                            _ => start < position,
+                        };
+                        if visible || narrowing_here {
                             res.symbols.push(sym_key);
                             break;
                         }
@@ -2083,8 +2091,13 @@ impl SymbolTable {
             while let SymbolKey::Class(c) = parent {
                 parent = symbol_table[c].parent().into();
             }
-            // A function can reference another name from the full outer scope so no position is needed
-            Self::infer_name(odoo, parent, name, None)
+            // A function can reference another name from the full outer scope so no position is needed; a
+            // comprehension runs where it stands: the names of the outer scope are those at its position
+            let position = match on_symbol {
+                SymbolKey::Function(f) if symbol_table[f].name == crate::constants::COMPREHENSION_NAME => Some(symbol_table[f].range.start().to_u32()),
+                _ => None,
+            };
+            Self::infer_name(odoo, parent, name, position)
         } else if symbol_table.name(on_symbol) != "builtins" || on_symbol_type != SymType::FILE {
             let builtins = odoo.get_symbol("", (&["builtins"], &[]), u32::MAX)[0];
             Self::infer_name(odoo, builtins, name, None)

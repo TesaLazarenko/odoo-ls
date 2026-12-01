@@ -9,7 +9,7 @@ use tracing::{debug, trace, warn};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
 use crate::core::symbols::symbol_table_impl::MemberCache;
-use crate::core::symbols::{ModuleSymbol, SymbolMgr};
+use crate::core::symbols::{ClassSymbol, ModuleSymbol, SymbolMgr};
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, ModuleKey, PythonBuildableSymbolKey, SourceFileKey, SymbolKey, VariableKey, Wk};
 use crate::core::{decorators, generics};
@@ -278,16 +278,15 @@ impl PythonArchEval {
                 );
             },
             Expr::ListComp(expr_list_comp) => {
-                self.visit_expr(session, &expr_list_comp.elt);
+                self.visit_in_comprehension(session, expr_list_comp.range, &[&expr_list_comp.elt]);
             },
             Expr::SetComp(expr_set_comp) => {
-                self.visit_expr(session, &expr_set_comp.elt);
+                self.visit_in_comprehension(session, expr_set_comp.range, &[&expr_set_comp.elt]);
             },
             Expr::DictComp(expr_dict_comp) => {
-                if let Some(key) = &expr_dict_comp.key {
-                    self.visit_expr(session, key);
-                }
-                self.visit_expr(session, &expr_dict_comp.value);
+                let mut elements: Vec<&Expr> = expr_dict_comp.key.iter().map(|key| key.as_ref()).collect();
+                elements.push(&expr_dict_comp.value);
+                self.visit_in_comprehension(session, expr_dict_comp.range, &elements);
             },
             Expr::Await(expr_await) => {
                 self.visit_expr(session, &expr_await.value);
@@ -356,11 +355,8 @@ impl PythonArchEval {
                     session.st_mut().set_build_status(BuildableSymbolKey::Function(function_key), BuildSteps::ARCH_EVAL, BuildStatus::DONE);
                 }
             },
-            Expr::Generator(_todo_expr_generator) => {
-                // generators are lazily evaluated,
-                // thus named expression are only invoked when the generator is iterated
-                // which modifies the variable in it in a custom scope
-                // No method to handle that now, and it is a very niche use that is safe to not handle
+            Expr::Generator(generator_expr) => {
+                self.visit_in_comprehension(session, generator_expr.range, &[&generator_expr.elt]);
             },
             Expr::StringLiteral(_expr_string_literal) => {},
             Expr::BytesLiteral(_expr_bytes_literal) => {},
@@ -476,6 +472,21 @@ impl PythonArchEval {
         }
     }
 
+    /// The elements of a comprehension, in its scope (see `PythonArchBuilder::visit_comprehension`).
+    fn visit_in_comprehension(&mut self, session: &mut SessionInfo, range: TextRange, elements: &[&Expr]) {
+        let scope = *self.sym_stack.last().unwrap();
+        let comprehension = session.st().get_positioned_symbol(scope, crate::constants::COMPREHENSION_NAME, &range);
+        if let Some(comprehension) = comprehension {
+            self.sym_stack.push(comprehension);
+        }
+        for element in elements {
+            self.visit_expr(session, element);
+        }
+        if comprehension.is_some() {
+            self.sym_stack.pop();
+        }
+    }
+
     fn handle_assigns(&mut self, session: &mut SessionInfo, assigns: Vec<Assign>, range: &TextRange){
         let mut visited_values = HashSet::default();
         for assign in assigns.iter() {
@@ -485,7 +496,9 @@ impl PythonArchEval {
                 }
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
-                    let variable = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &name_expr.id, &name_expr.range);
+                    // a `:=` in a comprehension binds in the enclosing scope (PEP 572)
+                    let scope = crate::core::python_arch_builder::comprehension_free_scope(session, &self.sym_stack);
+                    let variable = session.st().get_positioned_symbol(scope, &name_expr.id, &name_expr.range);
                     if let Some(SymbolKey::Variable(variable_key)) = variable {
                         let parent = session.st()[variable_key].parent();
                         if assign.annotation.is_none() && assign.value.is_none() {
@@ -1152,6 +1165,21 @@ impl PythonArchEval {
         let range = narrowing_range(body_start);
         let Some(variable_key) = session.st().get_narrowed_variable(scope, check.target_name, &range, check.target_range) else { return };
         let parent = session.st()[variable_key].parent();
+        // the classes the name had before the check (a recordset of `res.partner`, a `Sub`)
+        let mut shadowed_classes: Vec<ClassKey> = vec![];
+        for shadowed in session.st()[variable_key].narrowed_from.clone() {
+            let Some(SymbolKey::Variable(shadowed)) = shadowed.upgrade(session.st()) else { continue };
+            for evaluation in session.st()[shadowed].evaluations.clone() {
+                let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+                for followed in SymbolTable::follow_ref(&symbol, session, None, false, false, None, None) {
+                    if followed.has_weak() && followed.get_weak().instance == Some(true)
+                        && let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st())
+                        && !shadowed_classes.contains(&class) {
+                            shadowed_classes.push(class);
+                        }
+                }
+            }
+        }
         let mut evaluations = vec![];
         for type_expr in &check.type_exprs {
             let mut deps = vec![vec![], vec![]];
@@ -1166,7 +1194,20 @@ impl PythonArchEval {
                 let ref_syms = SymbolTable::follow_ref(&eval_symbol, session, None, false, true, None, None);
                 for ref_sym in ref_syms {
                     if let Some(sym_key) = ref_sym.upgrade_weak(session.st()) {
-                        evaluations.push(Evaluation::eval_from_symbol(session.st(), sym_key, Some(true)));
+                        // a known type that is already a subclass of the checked one is kept (typing spec, pyright)
+                        let kept: Vec<ClassKey> = match sym_key {
+                            SymbolKey::Class(checked) => shadowed_classes.iter().copied()
+                                .filter(|&known| known == checked || ClassSymbol::inherits(session, known, checked, &mut None))
+                                .collect(),
+                            _ => vec![],
+                        };
+                        if kept.is_empty() {
+                            evaluations.push(Evaluation::eval_from_symbol(session.st(), sym_key, Some(true)));
+                        } else {
+                            for known in kept {
+                                evaluations.push(Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(known), Some(true)));
+                            }
+                        }
                     }
                 }
             }

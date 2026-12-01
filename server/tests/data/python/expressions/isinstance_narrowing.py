@@ -497,3 +497,68 @@ def elif_else_inherits_negations(animal: Animal, other: Animal):
     else:
         animal
         other
+
+
+def subclass_kept(dog: Dog):
+    if isinstance(dog, Animal):
+        dog
+
+
+def continue_guard(items):
+    for item in items:
+        if not isinstance(item, Dog):
+            continue
+        item
+
+
+def exit_guard(animal: Animal):
+    import sys
+    if not isinstance(animal, Dog):
+        sys.exit(1)
+    animal
+
+
+def nested_exits_guard(animal: Animal, flag: bool):
+    if not isinstance(animal, Dog):
+        if flag:
+            raise ValueError()
+        else:
+            return
+    animal
+
+
+def continue_keeps_value(items):
+    for item in items:
+        value = Dog()
+        if item:
+            value = Cat()
+            continue
+        value
+    value
+
+
+def while_true_exits_by_break():
+    value = Cat()
+    while True:
+        value = Dog()
+        break
+    value
+
+
+def for_else_exits(animal: Animal, items):
+    if not isinstance(animal, Dog):
+        for item in items:
+            print(item)
+        else:
+            return
+    animal
+
+
+def break_else_exits(items):
+    value = Cat()
+    for item in items:
+        value = Dog()
+        break
+    else:
+        return
+    value

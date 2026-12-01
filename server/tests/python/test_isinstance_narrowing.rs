@@ -186,6 +186,23 @@ fn test_isinstance_narrowing() {
             // through the chain, not just the last.
             ("elif_else_inherits_negations: 1st test", (497, 8), vec![dog]),
             ("elif_else_inherits_negations: 2nd test", (498, 8), vec![cat]),
+            // A known type that is already a subclass of the checked one is kept (typing spec, pyright).
+            ("subclass_kept", (503, 8), vec![dog]),
+            // A branch that leaves (`continue`, a call that never returns, nested branches that all leave) does not
+            // reach the code after the `if`: the guard narrows it.
+            ("continue_guard", (510, 8), vec![dog]),
+            ("exit_guard", (517, 4), vec![dog]),
+            ("nested_exits_guard", (526, 4), vec![dog]),
+            // What a branch that continues bound reaches the next iteration and the exit of the loop, not the rest
+            // of the body.
+            ("continue_keeps_value: body", (535, 8), vec![dog]),
+            ("continue_keeps_value: after the loop", (536, 4), vec![cat, dog]),
+            // `while True:` ends only with a `break`.
+            ("while_true_exits_by_break", (544, 4), vec![dog]),
+            // A loop without `break` whose `else` leaves.
+            ("for_else_exits", (553, 4), vec![dog]),
+            // With a `break` and an `else` that leaves, only the `break` reaches the code after the loop.
+            ("break_else_exits", (563, 4), vec![dog]),
             // A loop's `else` runs after zero or more iterations, so it must see what the body
             // bound. Without this it fell through to the module-level `found` decoy.
             ("while_else_sees_body_binding: `found`", (313, 8), vec![animal]),

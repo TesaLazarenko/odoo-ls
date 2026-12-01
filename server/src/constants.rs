@@ -199,6 +199,8 @@ pub fn install_debug_ptr(table: &SymbolTable) {
 }
 
 pub const LAMBDA_NAME: &str = "<lambda>";
+/// The scope of a comprehension (`[x for x in xs]`): its `for` targets, not those of the enclosing scope.
+pub const COMPREHENSION_NAME: &str = "<comprehension>";
 
 /// tsserver diags to drop: the oxc rule named next to each already catches it
 pub const TSSERVER_DIAGS_COVERED_BY_OXC: &[&str] = &[

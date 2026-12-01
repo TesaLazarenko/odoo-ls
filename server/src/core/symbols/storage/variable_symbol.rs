@@ -36,6 +36,9 @@ pub struct VariableSymbol {
     /// Assigned through an instance (`self.f = _plain`, `obj.f = lambda: 0`) with plain functions: Python stores them
     /// in the `__dict__` of the instance, so they are not bound to it when called.
     pub is_instance_attribute: bool,
+    /// The end of the assignment that binds the name: the name is visible after it only, its value sees the
+    /// previous binding (`d = Bar() if d is None else d`).
+    pub bound_at: Option<ruff_text_size::TextSize>,
 
     // parent symbol (no children)
     parent: FileContentParent,
@@ -58,6 +61,7 @@ impl VariableSymbol {
             narrowed_from: vec![],
             narrowing_check_range: None,
             is_instance_attribute: false,
+            bound_at: None,
         }
     }
 

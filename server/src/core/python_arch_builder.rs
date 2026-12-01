@@ -9,7 +9,7 @@ use std::vec;
 use tracing::{trace, warn};
 
 use crate::constants::{
-    BuildStatus, BuildSteps, DEBUG_STEPS, DEBUG_STEPS_ONLY_INTERNAL, DiagnosticSource, LAMBDA_NAME, OYarn, SymType
+    BuildStatus, BuildSteps, COMPREHENSION_NAME, DEBUG_STEPS, DEBUG_STEPS_ONLY_INTERNAL, DiagnosticSource, LAMBDA_NAME, OYarn, SymType
 };
 use crate::core::build_scheduler::BuildScheduler;
 use crate::core::entry_point::EntryPointKey;
@@ -50,6 +50,9 @@ pub struct PythonArchBuilder {
     file_info: FileInfoKey,
     /// Per enclosing loop, its scope and the sections a `break` leaves it from
     break_sections: Vec<(SymbolKey, Vec<SectionIndex>)>,
+    /// The sections a `continue` leaves from, for each loop being built: they reach the next iteration, and so the
+    /// normal exit of the loop, as its last section does.
+    continue_sections: Vec<(SymbolKey, Vec<SectionIndex>)>,
 }
 
 impl PythonArchBuilder {
@@ -68,6 +71,7 @@ impl PythonArchBuilder {
             // It always gets set during the load_arch call
             file_info: FileInfoKey::null(),
             break_sections: vec![],
+            continue_sections: vec![],
         })
     }
 
@@ -404,7 +408,14 @@ impl PythonArchBuilder {
                             breaks.push(section);
                         }
                 },
-                Stmt::Continue(_) => {},
+                Stmt::Continue(_) => {
+                    let scope = *self.sym_stack.last().unwrap();
+                    let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+                    if let Some((loop_scope, continues)) = self.continue_sections.last_mut()
+                        && *loop_scope == scope {
+                            continues.push(section);
+                        }
+                },
                 Stmt::Pass(_) => {},
                 Stmt::IpyEscapeCommand(_) => {},
             }
@@ -501,16 +512,15 @@ impl PythonArchBuilder {
                 );
             },
             Expr::ListComp(expr_list_comp) => {
-                self.visit_expr(session, &expr_list_comp.elt);
+                self.visit_comprehension(session, expr_list_comp.range, &expr_list_comp.generators, &[&expr_list_comp.elt]);
             },
             Expr::SetComp(expr_set_comp) => {
-                self.visit_expr(session, &expr_set_comp.elt);
+                self.visit_comprehension(session, expr_set_comp.range, &expr_set_comp.generators, &[&expr_set_comp.elt]);
             },
             Expr::DictComp(expr_dict_comp) => {
-                if let Some(key) = &expr_dict_comp.key {
-                    self.visit_expr(session, key);
-                }
-                self.visit_expr(session, &expr_dict_comp.value);
+                let mut elements: Vec<&Expr> = expr_dict_comp.key.iter().map(|key| key.as_ref()).collect();
+                elements.push(&expr_dict_comp.value);
+                self.visit_comprehension(session, expr_dict_comp.range, &expr_dict_comp.generators, &elements);
             },
             Expr::Await(expr_await) => {
                 self.visit_expr(session, &expr_await.value);
@@ -574,11 +584,9 @@ impl PythonArchBuilder {
                 self.visit_expr(session, &lambda_expr.body);
                 self.sym_stack.pop();
             },
-            Expr::Generator(_todo_expr_generator) => {
-                // generators are lazily evaluated,
-                // thus named expression are only invoked when the generator is iterated
-                // which modifies the variable in it in a custom scope
-                // No method to handle that now, and it is a very niche use that is safe to not handle
+            Expr::Generator(generator_expr) => {
+                // lazily evaluated, but its targets are its own names as in the other comprehensions
+                self.visit_comprehension(session, generator_expr.range, &generator_expr.generators, &[&generator_expr.elt]);
             },
             Expr::StringLiteral(_expr_string_literal) => {},
             Expr::BytesLiteral(_expr_bytes_literal) => {},
@@ -655,7 +663,8 @@ impl PythonArchBuilder {
             }
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
-                    session.sync_odoo.symbol_table.add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
+                    let variable_key = session.sync_odoo.symbol_table.add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
+                    session.st_mut()[variable_key].bound_at = Some(ann_assign_stmt.range.end());
                 },
                 AssignTargetType::Attribute(ref _attr_expr) => {
                 }
@@ -674,6 +683,8 @@ impl PythonArchBuilder {
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
                     let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
+                    // the value is evaluated before the name is bound (`d = Bar() if d is None else d`)
+                    session.st_mut()[variable_key].bound_at = Some(assign_stmt.range.end());
                     if name_expr.id.as_str() == "_name"
                         && matches!(self.sym_stack.last(), Some(SymbolKey::Class(_)))
                         && let Some(Expr::FString(fstring)) = assign.value.as_ref()
@@ -715,8 +726,41 @@ impl PythonArchBuilder {
     fn visit_named_expr(&mut self, session: &mut SessionInfo, named_expr: &ExprNamed) {
         self.visit_expr(session, &named_expr.value);
         if let Some(name_expr) = named_expr.target.as_name_expr() { // Only handle valid named expressions
-            session.sync_odoo.symbol_table.add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, named_expr.target.range());
+            // PEP 572: a `:=` in a comprehension binds in the enclosing scope
+            let scope = comprehension_free_scope(session, &self.sym_stack);
+            session.sync_odoo.symbol_table.add_new_variable(scope, &name_expr.id, named_expr.target.range());
         }
+    }
+
+    /// The scope of a comprehension (or a generator expression): a function `<comprehension>` holding the names of
+    /// its `for` targets, in which its elements are built.
+    fn visit_comprehension(&mut self, session: &mut SessionInfo, range: TextRange, generators: &[ruff_python_ast::Comprehension], elements: &[&Expr]) {
+        let comprehension = session.st_mut().add_new_function(*self.sym_stack.last().unwrap(), COMPREHENSION_NAME, range, range.start());
+        // nothing to build of its own: its names are evaluated by the evaluation of the comprehension
+        for step in [BuildSteps::ARCH, BuildSteps::ARCH_EVAL, BuildSteps::VALIDATION] {
+            session.st_mut().set_build_status(comprehension.into(), step, BuildStatus::DONE);
+        }
+        fn targets<'e>(expr: &'e Expr, names: &mut Vec<&'e ruff_python_ast::ExprName>) {
+            match expr {
+                Expr::Name(name) => names.push(name),
+                Expr::Tuple(tuple) => tuple.elts.iter().for_each(|elt| targets(elt, names)),
+                Expr::List(list) => list.elts.iter().for_each(|elt| targets(elt, names)),
+                Expr::Starred(starred) => targets(&starred.value, names),
+                _ => {}
+            }
+        }
+        let mut names = vec![];
+        for generator in generators.iter() {
+            targets(&generator.target, &mut names);
+        }
+        for name in names {
+            session.st_mut().add_new_variable(SymbolKey::Function(comprehension), &name.id, name.range);
+        }
+        self.sym_stack.push(comprehension.into());
+        for element in elements {
+            self.visit_expr(session, element);
+        }
+        self.sym_stack.pop();
     }
 
     /// PEP 695 type parameters (`class C[T]`, `def f[T]`): type variables of the class or
@@ -942,17 +986,78 @@ impl PythonArchBuilder {
     }
 
     /// Collects the sections any `break` in `body` leaves from, so the code after the loop can
-    /// continue from them as well as from the normal exit.
-    fn visit_loop_body(&mut self, session: &mut SessionInfo, body: &[Stmt]) -> Vec<SectionIndex> {
-        self.break_sections.push((*self.sym_stack.last().unwrap(), vec![]));
+    /// continue from them as well as from the normal exit, and the sections any `continue` leaves
+    /// from, which reach the normal exit too.
+    fn visit_loop_body(&mut self, session: &mut SessionInfo, body: &[Stmt]) -> (Vec<SectionIndex>, Vec<SectionIndex>) {
+        let scope = *self.sym_stack.last().unwrap();
+        self.break_sections.push((scope, vec![]));
+        self.continue_sections.push((scope, vec![]));
         self.visit_node(session, body);
-        self.break_sections.pop().unwrap().1
+        (self.break_sections.pop().unwrap().1, self.continue_sections.pop().unwrap().1)
     }
 
-    /// Whether `body` always ends the enclosing *function*. Not exhaustive. `break`/`continue`
-    /// don't count: they only leave the loop, and what they assigned still matters after it.
+    /// Whether `body` never reaches the statement after it: it returns, raises, leaves the loop
+    /// (`break`, `continue`: their sections are merged where the loop goes on), calls what never
+    /// returns (`sys.exit()`, `self.skipTest()`, `NoReturn` in typeshed), or ends with a statement
+    /// all whose branches do so.
     fn body_always_exits(body: &[Stmt]) -> bool {
-        matches!(body.last(), Some(Stmt::Return(_) | Stmt::Raise(_)))
+        match body.last() {
+            Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_)) => true,
+            Some(Stmt::Expr(e)) => Self::never_returns(&e.value),
+            Some(Stmt::If(i)) => i.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none())
+                && Self::body_always_exits(&i.body)
+                && i.elif_else_clauses.iter().all(|clause| Self::body_always_exits(&clause.body)),
+            Some(Stmt::With(w)) => Self::body_always_exits(&w.body),
+            Some(Stmt::Try(t)) => Self::body_always_exits(&t.finalbody)
+                || ((Self::body_always_exits(&t.body) || Self::body_always_exits(&t.orelse))
+                    && t.handlers.iter().all(|h| h.as_except_handler().is_some_and(|h| Self::body_always_exits(&h.body)))),
+            Some(Stmt::Match(m)) => m.cases.last().is_some_and(|case| case.guard.is_none()
+                && matches!(&case.pattern, Pattern::MatchAs(as_pattern) if as_pattern.pattern.is_none()))
+                && m.cases.iter().all(|case| Self::body_always_exits(&case.body)),
+            Some(Stmt::While(w)) => !Self::breaks_out(&w.body)
+                && (Self::is_always_true(&w.test) || (!w.orelse.is_empty() && Self::body_always_exits(&w.orelse))),
+            // without `break`, the `else` of a loop always runs at its end
+            Some(Stmt::For(f)) => !f.orelse.is_empty() && !Self::breaks_out(&f.body) && Self::body_always_exits(&f.orelse),
+            _ => false,
+        }
+    }
+
+    /// A call that never returns (`NoReturn`/`Never` in typeshed): `sys.exit()`, `os._exit()`, `os.abort()`,
+    /// `exit()`, `quit()`, `assert_never()`, and `self.skipTest()`/`self.fail()` of a test case.
+    fn never_returns(expr: &Expr) -> bool {
+        let Expr::Call(call) = expr else { return false };
+        match call.func.as_ref() {
+            Expr::Name(name) => matches!(name.id.as_str(), "exit" | "quit" | "assert_never"),
+            Expr::Attribute(attribute) => match (attribute.value.as_ref(), attribute.attr.id.as_str()) {
+                (Expr::Name(module), name) => matches!((module.id.as_str(), name),
+                    ("sys", "exit") | ("os", "_exit") | ("os", "abort") | ("typing" | "typing_extensions", "assert_never")
+                    | ("self" | "cls", "skipTest" | "fail")),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `True` or a non-zero number: a `while` on it only ends with a `break`.
+    fn is_always_true(test: &Expr) -> bool {
+        match test {
+            Expr::BooleanLiteral(b) => b.value,
+            Expr::NumberLiteral(n) => matches!(&n.value, ruff_python_ast::Number::Int(i) if *i != ruff_python_ast::Int::ZERO),
+            _ => false,
+        }
+    }
+
+    /// Whether `body` has a `break` of its own loop (not of a nested loop or function).
+    fn breaks_out(body: &[Stmt]) -> bool {
+        body.iter().any(|stmt| match stmt {
+            Stmt::Break(_) => true,
+            Stmt::If(i) => Self::breaks_out(&i.body) || i.elif_else_clauses.iter().any(|clause| Self::breaks_out(&clause.body)),
+            Stmt::With(w) => Self::breaks_out(&w.body),
+            Stmt::Try(t) => Self::breaks_out(&t.body) || Self::breaks_out(&t.orelse) || Self::breaks_out(&t.finalbody)
+                || t.handlers.iter().any(|h| h.as_except_handler().is_some_and(|h| Self::breaks_out(&h.body))),
+            Stmt::Match(m) => m.cases.iter().any(|case| Self::breaks_out(&case.body)),
+            _ => false,
+        })
     }
 
     /// `visit_expr` for a condition, returning the section a body guarded by it should chain
@@ -1111,21 +1216,27 @@ impl PythonArchBuilder {
             );
         }
 
-        let breaks = self.visit_loop_body(session, &for_stmt.body);
+        let (breaks, continues) = self.visit_loop_body(session, &for_stmt.body);
         let body_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
-        // `break` leaves the loop early and skips `else`; every other exit is normal completion (no items left)
+        // `break` leaves the loop early and skips `else`; every other exit is normal completion (no items left),
+        // after the last iteration or a `continue` of it
         let mut stmt_sections = breaks;
+        let mut normal_exit = vec![previous_section.clone(), body_section];
+        normal_exit.extend(continues);
 
         if !for_stmt.orelse.is_empty(){
             // `else` runs on normal completion: empty iterable (zero iterations) or after the last iteration, as in `while`
             session.st_mut().as_mut_symbol_mgr(scope).add_section(
                 for_stmt.orelse[0].range().start(),
-                Some(SectionIndex::OR(vec![previous_section.clone(), body_section]))
+                Some(SectionIndex::OR(normal_exit))
             );
             self.visit_node(session, &for_stmt.orelse);
-            stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            // an `else` that leaves: only a `break` reaches the code after the loop
+            if !Self::body_always_exits(&for_stmt.orelse) || stmt_sections.is_empty() {
+                stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            }
         } else {
-            stmt_sections.push(SectionIndex::OR(vec![previous_section.clone(), body_section]));
+            stmt_sections.push(SectionIndex::OR(normal_exit));
         }
 
         session.st_mut().as_mut_symbol_mgr(scope).add_section(
@@ -1269,15 +1380,25 @@ impl PythonArchBuilder {
                 narrow_section
             );
         }
-        let breaks = self.visit_loop_body(session, &while_stmt.body);
+        let (breaks, continues) = self.visit_loop_body(session, &while_stmt.body);
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let body_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
+        // `while True:` ends only with a `break`: the code after it continues from them alone
+        if Self::is_always_true(&while_stmt.test) && !breaks.is_empty() {
+            session.st_mut().as_mut_symbol_mgr(scope).add_section(
+                while_stmt.range().end() + TextSize::new(1),
+                Some(SectionIndex::OR(breaks))
+            );
+            return;
+        }
         // Only a `break` reaches the code after the loop without the test having failed
         let mut stmt_sections = breaks;
 
-        // The test fails before the first iteration or after some, so the exit continues from
-        // both - otherwise what the body bound is invisible in `orelse`.
-        let exit_prev = SectionIndex::OR(vec![previous_section, body_section]);
+        // The test fails before the first iteration or after some (the last one, or one a `continue` ends), so the
+        // exit continues from all of them - otherwise what the body bound is invisible in `orelse`.
+        let mut normal_exit = vec![previous_section, body_section];
+        normal_exit.extend(continues);
+        let exit_prev = SectionIndex::OR(normal_exit);
         // A normal (non-`break`) exit means the test was false. The narrowing sits between
         // `orelse` and the merge on purpose: it re-declares the checked name, shadowing the
         // body's binding of it, while other names still arrive through the merge.
@@ -1291,7 +1412,10 @@ impl PythonArchBuilder {
                 Some(false_branch_section)
             );
             self.visit_node(session, &while_stmt.orelse);
-            stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            // an `else` that leaves: only a `break` reaches the code after the loop
+            if !Self::body_always_exits(&while_stmt.orelse) || stmt_sections.is_empty() {
+                stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            }
         } else {
             stmt_sections.push(false_branch_section);
         }
@@ -1322,4 +1446,11 @@ fn fstring_literal_prefix(fstring: &ruff_python_ast::ExprFString) -> Option<Stri
         }
     }
     None // no interpolation: the server evaluates it
+}
+
+/// The innermost scope of `sym_stack` that is not a comprehension: where a `:=` binds (PEP 572).
+pub fn comprehension_free_scope(session: &SessionInfo, sym_stack: &[SymbolKey]) -> SymbolKey {
+    *sym_stack.iter().rev()
+        .find(|scope| !matches!(scope, SymbolKey::Function(f) if session.st()[*f].name == COMPREHENSION_NAME))
+        .unwrap_or_else(|| sym_stack.last().unwrap())
 }

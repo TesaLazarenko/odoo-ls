@@ -565,14 +565,26 @@ impl Evaluation {
     */
     /// A comprehension's `for ... in <iter>` and `if <cond>` clauses. Only the element decides
     /// the resulting type, but the clauses are ordinary expressions and still have to be walked.
-    fn eval_comprehension_clauses(session: &mut SessionInfo, generators: &[Comprehension], parent: SymbolKey, max_infer: &TextSize, required_dependencies: &mut Vec<Vec<SourceFileKey>>, diagnostics: &mut Vec<Diag>, is_in_validation: bool) {
-        for generator in generators.iter() {
-            let (_, diags) = Evaluation::eval_from_ast(session, &generator.iter, parent, max_infer, false, required_dependencies);
+    /// The scope the elements of the comprehension at `range` are evaluated in, and where: its own (with its `for`
+    /// targets, see `PythonArchBuilder::visit_comprehension`), at its end so that they are all visible.
+    fn comprehension_scope(session: &SessionInfo, parent: SymbolKey, max_infer: &TextSize, range: TextRange) -> (SymbolKey, TextSize) {
+        match session.st().get_positioned_symbol(parent, COMPREHENSION_NAME, &range) {
+            Some(comprehension) => (comprehension, range.end()),
+            None => (parent, *max_infer),
+        }
+    }
+
+    /// The `for` and `if` clauses of a comprehension: the first iterable in the enclosing scope, the rest in its own.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_comprehension_clauses(session: &mut SessionInfo, generators: &[Comprehension], parent: SymbolKey, max_infer: &TextSize, inner: (SymbolKey, TextSize), required_dependencies: &mut Vec<Vec<SourceFileKey>>, diagnostics: &mut Vec<Diag>, is_in_validation: bool) {
+        for (index, generator) in generators.iter().enumerate() {
+            let (scope, position) = if index == 0 { (parent, *max_infer) } else { inner };
+            let (_, diags) = Evaluation::eval_from_ast(session, &generator.iter, scope, &position, false, required_dependencies);
             if is_in_validation {
                 diagnostics.extend(diags);
             }
             for condition in generator.ifs.iter() {
-                let (_, diags) = Evaluation::eval_from_ast(session, condition, parent, max_infer, false, required_dependencies);
+                let (_, diags) = Evaluation::eval_from_ast(session, condition, inner.0, &inner.1, false, required_dependencies);
                 if is_in_validation {
                     diagnostics.extend(diags);
                 }
@@ -906,7 +918,13 @@ impl Evaluation {
         let module = session.st().find_module(parent);
         let mut found_one_reference = false;
 
-        let parent_file_or_func = session.st().parent_file_or_function(parent).unwrap();
+        let mut parent_file_or_func = session.st().parent_file_or_function(parent).unwrap();
+        // a comprehension is validated with the scope it is in
+        while let SymbolKey::Function(f) = parent_file_or_func
+            && session.st()[f].name == COMPREHENSION_NAME
+            && let Some(outer) = session.st().parent(parent_file_or_func).and_then(|outer| session.st().parent_file_or_function(outer)) {
+                parent_file_or_func = outer;
+            }
         // in validation, or in the ARCH/ARCH_EVAL of a function, for what is evaluated in its file (its decorators).
         // Not its body: it is evaluated again by the function validation, that would report the same diagnostics.
         let is_in_validation = match parent_file_or_func.typ() {
@@ -2056,46 +2074,50 @@ impl Evaluation {
             ExprOrIdent::Expr(Expr::ListComp(list_comp_expr)) => {
                 evals.push(Evaluation::new_list(odoo, None, list_comp_expr.range));
                 if is_in_validation || odoo.evaluation_search.is_some() {
-                    let (_, diags) = Evaluation::eval_from_ast(session, &list_comp_expr.elt, parent, max_infer, false, required_dependencies);
+                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, list_comp_expr.range);
+                    let (_, diags) = Evaluation::eval_from_ast(session, &list_comp_expr.elt, inner.0, &inner.1, false, required_dependencies);
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    Evaluation::eval_comprehension_clauses(session, &list_comp_expr.generators, parent, max_infer, required_dependencies, &mut diagnostics, is_in_validation);
+                    Evaluation::eval_comprehension_clauses(session, &list_comp_expr.generators, parent, max_infer, inner, required_dependencies, &mut diagnostics, is_in_validation);
                 }
             },
             ExprOrIdent::Expr(Expr::SetComp(set_comp_expr)) => {
                 evals.push(Evaluation::new_set(odoo, set_comp_expr.range));
                 if is_in_validation || odoo.evaluation_search.is_some() {
-                    let (_, diags) = Evaluation::eval_from_ast(session, &set_comp_expr.elt, parent, max_infer, false, required_dependencies);
+                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, set_comp_expr.range);
+                    let (_, diags) = Evaluation::eval_from_ast(session, &set_comp_expr.elt, inner.0, &inner.1, false, required_dependencies);
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    Evaluation::eval_comprehension_clauses(session, &set_comp_expr.generators, parent, max_infer, required_dependencies, &mut diagnostics, is_in_validation);
+                    Evaluation::eval_comprehension_clauses(session, &set_comp_expr.generators, parent, max_infer, inner, required_dependencies, &mut diagnostics, is_in_validation);
                 }
             },
             ExprOrIdent::Expr(Expr::Generator(generator_expr)) => {
                 if is_in_validation || odoo.evaluation_search.is_some() {
-                    let (_, diags) = Evaluation::eval_from_ast(session, &generator_expr.elt, parent, max_infer, false, required_dependencies);
+                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, generator_expr.range);
+                    let (_, diags) = Evaluation::eval_from_ast(session, &generator_expr.elt, inner.0, &inner.1, false, required_dependencies);
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    Evaluation::eval_comprehension_clauses(session, &generator_expr.generators, parent, max_infer, required_dependencies, &mut diagnostics, is_in_validation);
+                    Evaluation::eval_comprehension_clauses(session, &generator_expr.generators, parent, max_infer, inner, required_dependencies, &mut diagnostics, is_in_validation);
                 }
             },
             ExprOrIdent::Expr(Expr::DictComp(dict_comp_expr)) => {
                 evals.push(Evaluation::new_dict(odoo, None, dict_comp_expr.range));
                 if is_in_validation || odoo.evaluation_search.is_some() {
+                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, dict_comp_expr.range);
                     if let Some(key) = dict_comp_expr.key.as_ref() {
-                        let (_, diags) = Evaluation::eval_from_ast(session, key, parent, max_infer, false, required_dependencies);
+                        let (_, diags) = Evaluation::eval_from_ast(session, key, inner.0, &inner.1, false, required_dependencies);
                         if is_in_validation {
                             diagnostics.extend(diags);
                         }
                     }
-                    let (_, diags) = Evaluation::eval_from_ast(session, &dict_comp_expr.value, parent, max_infer, false, required_dependencies);
+                    let (_, diags) = Evaluation::eval_from_ast(session, &dict_comp_expr.value, inner.0, &inner.1, false, required_dependencies);
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    Evaluation::eval_comprehension_clauses(session, &dict_comp_expr.generators, parent, max_infer, required_dependencies, &mut diagnostics, is_in_validation);
+                    Evaluation::eval_comprehension_clauses(session, &dict_comp_expr.generators, parent, max_infer, inner, required_dependencies, &mut diagnostics, is_in_validation);
                 }
             },
             // `*x` is no value of its own: what is checked and searched is `x`
