@@ -23,6 +23,8 @@ pub struct ClassSymbol {
     /// A base was taken among several definitions of different classes (`if TYPE_CHECKING: B = Protocol` /
     /// `else: B = object`): which one runs is not known, so `super()` gives nothing to check calls against.
     pub uncertain_bases: bool,
+    /// A `typing.Protocol` (a base `Protocol` or `Protocol[T]`): an `isinstance` check against it is structural.
+    pub is_protocol: bool,
     /// What its decorators made of the name when not a class: an instance, a function (`@to_factory`), see
     /// `decorators::apply_class_decorators`.
     pub decorated_value: Option<Box<[crate::core::evaluation::EvaluationSymbolPtr]>>,
@@ -60,6 +62,7 @@ impl ClassSymbol {
             symbols: HashMap::default(),
             bases: vec![],
             uncertain_bases: false,
+            is_protocol: false,
             decorated_value: None,
             uncertain_decorators: false,
             generics: None,

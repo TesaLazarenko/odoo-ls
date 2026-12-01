@@ -1035,6 +1035,9 @@ impl SymbolTable {
                         if matches!(sym_key, SymbolKey::Function(f) if self[f].is_property_accessor) {
                             continue;
                         }
+                        if matches!(sym_key, SymbolKey::Variable(v) if self[v].noop_narrowing) {
+                            continue;
+                        }
                         let range = self.range(sym_key);
                         let start = range.start().to_u32();
                         // the narrowing of a body (`if isinstance(x, A):`) is declared at its first

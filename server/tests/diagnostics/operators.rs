@@ -1,0 +1,15 @@
+use std::env;
+
+use odoo_ls_server::{threads::SessionInfo, utils::PathSanitizer};
+
+use crate::common::*;
+
+/// `a + b` is the result of `a.__add__(b)` (`Self` is `a`; the methods of `str` and `int` too), and a false
+/// `isinstance(x, B)` removes `B` from the known types of `x`.
+pub fn test_operators(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/operators.py").sanitize();
+    prepare_custom_entry_point(&mut session, &path);
+    let diagnostics = get_diagnostics_for_path(&mut session, &path);
+    let doc_diags = get_diagnostics_test_comments(&mut session, &path);
+    verify_diagnostics_against_doc(&diagnostics, &doc_diags);
+}

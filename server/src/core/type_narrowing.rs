@@ -9,6 +9,9 @@ pub struct IsinstanceCheck<'a> {
     pub target_name: &'a str,
     pub target_range: TextRange,
     pub type_exprs: Vec<&'a Expr>,
+    /// The check is known to be false here (`else` of `isinstance(x, B)`, after `if isinstance(x, B): return`): the
+    /// name is none of `type_exprs`, which are removed from its known types.
+    pub exclude: bool,
 }
 
 /// Empty range for a synthetic narrowed re-declaration, at `pos`.
@@ -32,10 +35,13 @@ pub fn match_narrowing_checks(test: &Expr, want_negated: bool) -> Vec<Isinstance
     collect_narrowing_checks(test, want_negated, &mut checks);
     // Two declarations at one position are indistinguishable to the lookup, so one name keeps
     // only its last check. Leaves `deduped` in reverse source order.
+    // Several false checks of a name (`not (isinstance(x, A) or isinstance(x, B))`) exclude all their types.
     let mut deduped: Vec<IsinstanceCheck<'_>> = Vec::new();
     for check in checks.into_iter().rev() {
-        if !deduped.iter().any(|kept| kept.target_name == check.target_name) {
-            deduped.push(check);
+        match deduped.iter_mut().find(|kept| kept.target_name == check.target_name) {
+            Some(kept) if kept.exclude && check.exclude => kept.type_exprs.extend(check.type_exprs),
+            Some(_) => {},
+            None => deduped.push(check),
         }
     }
     deduped
@@ -53,10 +59,9 @@ fn collect_narrowing_checks<'a>(test: &'a Expr, want_negated: bool, out: &mut Ve
         }
         return;
     }
-    if let Some((negated, check)) = match_isinstance_check(test)
-        && negated == want_negated {
-            out.push(check);
-        }
+    if let Some((negated, check)) = match_isinstance_check(test) {
+        out.push(IsinstanceCheck { exclude: negated != want_negated, ..check });
+    }
 }
 
 /// A true `or` or a false `and` says only that *some* operand decided it. Any of them could
@@ -68,10 +73,11 @@ fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, out
         collect_narrowing_checks(value, want_negated, &mut checks);
         checks
     }).collect();
+    // only the checks known to hold: one that may be false in some operand excludes nothing for sure
     let Some((first, rest)) = per_operand.split_first() else { return };
-    for check in first.iter() {
+    for check in first.iter().filter(|check| !check.exclude) {
         let Some(same_name) = rest.iter()
-            .map(|operand| operand.iter().find(|other| other.target_name == check.target_name))
+            .map(|operand| operand.iter().find(|other| !other.exclude && other.target_name == check.target_name))
             .collect::<Option<Vec<_>>>() else { continue };
         out.push(IsinstanceCheck {
             target_name: check.target_name,
@@ -79,6 +85,7 @@ fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, out
             type_exprs: check.type_exprs.iter()
                 .chain(same_name.iter().flat_map(|other| other.type_exprs.iter()))
                 .copied().collect(),
+            exclude: false,
         });
     }
 }
@@ -110,6 +117,7 @@ fn match_isinstance_call(expr: &Expr) -> Option<IsinstanceCheck<'_>> {
         target_name: target.id.as_str(),
         target_range: target.range(),
         type_exprs,
+        exclude: false,
     })
 }
 

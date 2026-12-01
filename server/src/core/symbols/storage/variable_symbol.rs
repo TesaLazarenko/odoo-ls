@@ -39,6 +39,9 @@ pub struct VariableSymbol {
     /// The end of the assignment that binds the name: the name is visible after it only, its value sees the
     /// previous binding (`d = Bar() if d is None else d`).
     pub bound_at: Option<ruff_text_size::TextSize>,
+    /// A narrowing that changes nothing (`else` of `isinstance(x, Dog)` on an `Animal`): skipped by the name lookup,
+    /// which finds the declarations before it.
+    pub noop_narrowing: bool,
 
     // parent symbol (no children)
     parent: FileContentParent,
@@ -62,6 +65,7 @@ impl VariableSymbol {
             narrowing_check_range: None,
             is_instance_attribute: false,
             bound_at: None,
+            noop_narrowing: false,
         }
     }
 

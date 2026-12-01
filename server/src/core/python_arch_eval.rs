@@ -731,6 +731,27 @@ impl PythonArchEval {
         self.handle_assigns(session, assigns, &named_expr.range);
     }
 
+    /// Whether the base `base` is `typing.Protocol` or `Protocol[...]`.
+    fn names_protocol(&mut self, session: &mut SessionInfo, base: &Expr, position: TextSize) -> bool {
+        let named = match base {
+            Expr::Subscript(sub) => sub.value.as_ref(),
+            other => other,
+        };
+        let is_protocol_name = match named {
+            Expr::Name(name) => name.id.as_str() == "Protocol",
+            Expr::Attribute(attribute) => attribute.attr.as_str() == "Protocol",
+            _ => false,
+        };
+        if !is_protocol_name {
+            return false;
+        }
+        let mut deps = vec![vec![], vec![]];
+        let (evals, _) = Evaluation::eval_from_ast(session, named, *self.sym_stack.last().unwrap(), &position, false, &mut deps);
+        session.st_mut().insert_dependencies(self.file, &deps, BuildSteps::ARCH_EVAL);
+        evals.iter().any(|eval| eval.symbol.get_symbol_ptr().upgrade_weak(session.st())
+            .is_some_and(|symbol| generics::special_form(session, generics::resolve_imports(session, symbol)) == Some(generics::SpecialForm::Protocol)))
+    }
+
     /// The type variables of a `Generic[...]` or `Protocol[...]` base, `None` for another base.
     fn declared_type_params(&mut self, session: &mut SessionInfo, base: &Expr, position: TextSize) -> Option<Vec<Wk<SymbolKey>>> {
         let Expr::Subscript(sub) = base else { return None };
@@ -924,6 +945,7 @@ impl PythonArchEval {
     fn load_base_classes(&mut self, session: &mut SessionInfo, loc_sym: ClassKey, class_stmt: &StmtClassDef) {
         session.st_mut()[loc_sym].bases.clear();
         session.st_mut()[loc_sym].uncertain_bases = false;
+        session.st_mut()[loc_sym].is_protocol = false;
         session.st_mut()[loc_sym].generics = None;
         // `class C[T](Base[T])`: the bases see the type parameters, declared in the class.
         let pep695 = Self::pep695_type_params(session, loc_sym.into(), class_stmt.type_params.as_deref());
@@ -935,6 +957,9 @@ impl PythonArchEval {
         let mut declared_params: Option<Vec<Wk<SymbolKey>>> = pep695.as_ref().map(|(params, _)| params.clone());
         let mut base_args: Vec<(Wk<SymbolKey>, generics::TypeArgs)> = vec![];
         for base in class_stmt.bases() {
+            if self.names_protocol(session, base, base_position) {
+                session.st_mut()[loc_sym].is_protocol = true;
+            }
             // `Generic[T]`, `Protocol[T]`: type parameters, not a base to look members up in.
             if let Some(params) = self.declared_type_params(session, base, base_position) {
                 declared_params.get_or_insert_with(Vec::new).extend(params);
@@ -1171,8 +1196,9 @@ impl PythonArchEval {
         let parent = session.st()[variable_key].parent();
         // the classes the name had before the check (a recordset of `res.partner`, a `Sub`)
         let mut shadowed_classes: Vec<ClassKey> = vec![];
-        for shadowed in session.st()[variable_key].narrowed_from.clone() {
-            let Some(SymbolKey::Variable(shadowed)) = shadowed.upgrade(session.st()) else { continue };
+        let narrowed_from = session.st()[variable_key].narrowed_from.clone();
+        for shadowed in Self::effective_shadowed(session, &narrowed_from) {
+            let SymbolKey::Variable(shadowed) = shadowed else { continue };
             for evaluation in session.st()[shadowed].evaluations.clone() {
                 let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
                 for followed in SymbolTable::follow_ref(&symbol, session, None, false, false, None, None) {
@@ -1183,6 +1209,10 @@ impl PythonArchEval {
                         }
                 }
             }
+        }
+        if check.exclude {
+            self.resolve_exclusion(session, check, variable_key, parent, body_start);
+            return;
         }
         let mut evaluations = vec![];
         for type_expr in &check.type_exprs {
@@ -1219,13 +1249,98 @@ impl PythonArchEval {
         if evaluations.is_empty() {
             // Unresolved checked type (unimported, TYPE_CHECKING-only, a typo): point at the
             // shadowed declarations, so the narrowing is a no-op instead of erasing the type.
-            let narrowed_from = session.st()[variable_key].narrowed_from.clone();
-            evaluations = narrowed_from.iter()
-                .filter_map(|shadowed| shadowed.upgrade(session.st()))
+            evaluations = Self::effective_shadowed(session, &narrowed_from).into_iter()
                 .map(|shadowed| Evaluation::eval_from_symbol(session.st(), shadowed, None))
                 .collect();
         }
         session.st_mut()[variable_key].evaluations = evaluations;
+    }
+
+    /// `narrowed_from` with the narrowings that change nothing replaced by what they shadow, recursively.
+    fn effective_shadowed(session: &SessionInfo, narrowed_from: &[Wk<SymbolKey>]) -> Vec<SymbolKey> {
+        let mut result = vec![];
+        let mut queue: Vec<SymbolKey> = narrowed_from.iter().filter_map(|shadowed| shadowed.upgrade(session.st())).collect();
+        let mut seen = HashSet::default();
+        while let Some(symbol) = queue.pop() {
+            if !seen.insert(symbol) {
+                continue;
+            }
+            match symbol {
+                SymbolKey::Variable(variable) if session.st()[variable].noop_narrowing => {
+                    queue.extend(session.st()[variable].narrowed_from.iter().filter_map(|shadowed| shadowed.upgrade(session.st())));
+                },
+                _ => result.push(symbol),
+            }
+        }
+        result
+    }
+
+    /// A false `isinstance(x, B)`: the values `x` had before, without those of a class that is `B` or a subclass of it.
+    /// When none would remain, or none is removed, the narrowing is a no-op.
+    fn resolve_exclusion(&mut self, session: &mut SessionInfo, check: &IsinstanceCheck, variable_key: VariableKey, parent: impl Into<SymbolKey> + Copy, body_start: TextSize) {
+        let mut checked: Vec<ClassKey> = vec![];
+        for type_expr in &check.type_exprs {
+            let mut deps = vec![vec![], vec![]];
+            if !self.file_mode {
+                deps.push(vec![]);
+            }
+            let (type_evals, _) = Evaluation::eval_from_ast(session, type_expr, parent, &body_start, false, &mut deps);
+            session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+            for type_eval in &type_evals {
+                let eval_symbol = type_eval.symbol.get_symbol(session, None, &mut vec![], None);
+                for ref_sym in SymbolTable::follow_ref(&eval_symbol, session, None, false, true, None, None) {
+                    if let Some(SymbolKey::Class(class)) = ref_sym.upgrade_weak(session.st()) && !checked.contains(&class) {
+                        checked.push(class);
+                    }
+                }
+            }
+        }
+        let narrowed_from = session.st()[variable_key].narrowed_from.clone();
+        let mut kept = vec![];
+        let mut removed = false;
+        let shadowed_symbols = Self::effective_shadowed(session, &narrowed_from);
+        for shadowed in shadowed_symbols {
+            let SymbolKey::Variable(shadowed_variable) = shadowed else {
+                kept.push(Evaluation::eval_from_symbol(session.st(), shadowed, None));
+                continue;
+            };
+            for evaluation in session.st()[shadowed_variable].evaluations.clone() {
+                let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+                let followed = SymbolTable::follow_ref(&symbol, session, None, false, false, None, None);
+                let mut excluded = !followed.is_empty();
+                for value in followed.iter() {
+                    let is_checked = value.has_weak() && value.get_weak().instance == Some(true)
+                        && matches!(value.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
+                            if checked.iter().any(|&b| class == b || ClassSymbol::inherits(session, class, b, &mut None)
+                                || Self::implements_protocol(session, class, b)));
+                    excluded &= is_checked;
+                }
+                if excluded {
+                    removed = true;
+                } else {
+                    kept.push(evaluation);
+                }
+            }
+        }
+        let changed = removed && !kept.is_empty();
+        session.st_mut()[variable_key].noop_narrowing = !changed;
+        session.st_mut()[variable_key].evaluations = if changed { kept } else { vec![] };
+    }
+
+    /// Whether `class` has every method `protocol` declares, when `protocol` is a `typing.Protocol` (`isinstance(x,
+    /// Buffer)` is true for `bytes`, which has `__buffer__`, as for a `runtime_checkable` protocol at run time).
+    fn implements_protocol(session: &mut SessionInfo, class: ClassKey, protocol: ClassKey) -> bool {
+        if !session.st()[protocol].is_protocol {
+            return false;
+        }
+        let names: Vec<String> = session.st()[protocol].symbols().keys().map(|name| name.to_string()).collect();
+        let methods: Vec<String> = names.into_iter()
+            .filter(|name| session.st().get_content_symbol(protocol.into(), name, u32::MAX).symbols.iter().any(|symbol| matches!(symbol, SymbolKey::Function(_))))
+            .collect();
+        !methods.is_empty() && methods.iter().all(|method| {
+            let (members, _) = SymbolTable::get_member_symbol(session, class.into(), method, None, true, false, true, false, false);
+            !members.is_empty()
+        })
     }
 
     /// Counterpart of `declare_narrowing_at`: resolves what it declared at `anchor`.
