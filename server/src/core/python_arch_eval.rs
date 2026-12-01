@@ -1160,7 +1160,12 @@ impl PythonArchEval {
         crate::core::decorators::apply_class_decorators(session, class_stmt, c, self.file, self.current_step, self.file_mode);
         if !session.st().is_external(self.sym_stack[0]) && session.ep_mgr()[session.st().get_entry(self.sym_stack[0])].typ() == EntryPointType::MAIN {
             if session.st().get_in_parents(class_key, &[SymType::FUNCTION], true).is_some() {
-                self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03024, &[], class_stmt.name.range));
+                // only a model is not supported in a function, any other class is
+                let is_model = crate::core::python_arch_eval_hooks::get_base_model_symbol(session.sync_odoo)
+                    .is_some_and(|base_model| matches!(base_model, SymbolKey::Class(base_model) if c == base_model || ClassSymbol::inherits(session, c, base_model, &mut None)));
+                if is_model {
+                    self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03024, &[], class_stmt.name.range));
+                }
             } else {
                 let odoo_builder_diags = PythonOdooBuilder::new(c).load(session);
                 self.diagnostics.extend(odoo_builder_diags);

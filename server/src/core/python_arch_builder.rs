@@ -918,6 +918,10 @@ impl PythonArchBuilder {
         let class_key = session.st_mut().add_new_class(
             parent, class_def.name.id.as_str(), class_def.range, class_def.body.first().unwrap().range().start());
         PythonArchBuilder::add_type_params(session, class_key.into(), class_def.type_params.as_deref());
+        // A class overriding `create` or `write`: the keys of values it may take out of `vals` itself
+        if class_def.body.iter().any(|stmt| matches!(stmt, Stmt::FunctionDef(f) if matches!(f.name.id.as_str(), "create" | "write"))) {
+            session.st_mut()[class_key].values_keys = Some(Box::new(Self::values_keys(class_def)));
+        }
 
         if !class_def.body.is_empty() && class_def.body[0].is_expr_stmt() {
             let expr = class_def.body[0].as_expr_stmt().unwrap();
@@ -1540,6 +1544,61 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
         calls.visit_stmt(stmt);
     }
     calls.changes
+}
+
+/// The keys of values a class overriding `create`/`write` reads itself: in their bodies, `x.pop('k')`, `x.get('k')`,
+/// `x.setdefault('k')`, `x['k']` and `'k' in x` (`account.payment.create`: `vals.pop('write_off_line_vals')`); in its
+/// body, the strings of a list, tuple or set assigned to a name (`ALIAS_WRITEABLE_FIELDS = ['alias_contact', ...]`).
+impl PythonArchBuilder {
+    fn values_keys(class_def: &StmtClassDef) -> crate::utils::HashSet<OYarn> {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct Reads(crate::utils::HashSet<OYarn>);
+        impl Reads {
+            fn add(&mut self, expr: &Expr) {
+                if let Expr::StringLiteral(string) = expr {
+                    self.0.insert(oyarn!("{}", string.value.to_str()));
+                }
+            }
+        }
+        impl<'a> Visitor<'a> for Reads {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(a) if matches!(a.attr.as_str(), "pop" | "get" | "setdefault")) => {
+                        if let Some(first) = call.arguments.args.first() {
+                            self.add(first);
+                        }
+                    },
+                    Expr::Subscript(subscript) => self.add(&subscript.slice),
+                    Expr::Compare(compare) if compare.ops.iter().any(|op| matches!(op, ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn)) => {
+                        self.add(compare.first_operand());
+                    },
+                    _ => {},
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut reads = Reads(crate::utils::HashSet::default());
+        for stmt in class_def.body.iter() {
+            match stmt {
+                Stmt::FunctionDef(function) if matches!(function.name.id.as_str(), "create" | "write") => {
+                    for body_stmt in function.body.iter() {
+                        reads.visit_stmt(body_stmt);
+                    }
+                },
+                Stmt::Assign(assign) => {
+                    let elements = match assign.value.as_ref() {
+                        Expr::List(list) => list.elts.as_slice(),
+                        Expr::Tuple(tuple) => tuple.elts.as_slice(),
+                        Expr::Set(set) => set.elts.as_slice(),
+                        _ => &[],
+                    };
+                    elements.iter().for_each(|element| reads.add(element));
+                },
+                _ => {},
+            }
+        }
+        reads.0
+    }
 }
 
 /// The innermost scope of `sym_stack` that is not a comprehension: where a `:=` binds (PEP 572).

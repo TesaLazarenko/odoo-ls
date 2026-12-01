@@ -53,3 +53,34 @@ class MinorFormsLine(models.Model):
 
     def forward_reference(self, model_name: "no.such.model"):
         return self.env[model_name]
+
+    def init(self, force=False):
+        return super().init()
+
+    def overrides(self):
+        self.init(force=True)
+
+
+class MinorFormsPop(models.Model):
+    _name = 'minor_forms.pop'
+    _description = 'Minor Forms Pop'
+
+    name = fields.Char()
+
+    def write(self, vals):
+        vals.pop('extra_key', None)
+        return super().write(vals)
+
+    def use_keys(self):
+        self.write({'extra_key': 1})
+        self.write({'missing_key': 2})
+
+
+def local_classes():
+    class LocalPlain:
+        pass
+
+    class LocalModel(models.Model):
+        _name = 'minor_forms.local'
+
+    return LocalPlain, LocalModel

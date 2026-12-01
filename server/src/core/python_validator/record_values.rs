@@ -41,6 +41,7 @@ pub(crate) fn validate_record_values_arg(
             .0
             .is_empty();
             if is_empty
+                && !taken_by_override(session, model, from_module, field_name.value.to_str())
                 && !guarded_field(session, model, from_module, file, field_name.value.to_str(), field_name.range().start())
                 && !crate::core::odoo::is_manual_field(session, model.into(), field_name.value.to_str())
                 && let Some(diagnostic) =
@@ -52,6 +53,21 @@ pub(crate) fn validate_record_values_arg(
         }
     }
     diagnostics
+}
+
+/// Whether a class of `model` overriding `create` or `write` names the key `key` (see `ClassSymbol::values_keys`): it
+/// takes it out of the values itself (`account.payment.create`: `vals.pop('write_off_line_vals')`).
+fn taken_by_override(session: &mut SessionInfo<'_>, model: ModelSymbolKey, from_module: Option<ModuleKey>, key: &str) -> bool {
+    for method in ["create", "write"] {
+        let (definitions, _) = SymbolTable::get_member_symbol(session, model.into(), method, from_module, false, false, true, true, false);
+        for definition in definitions {
+            if let Some(crate::core::symbols::symbol_keys::SymbolKey::Class(class)) = session.st().get_in_parents(definition, &[crate::constants::SymType::CLASS], true)
+                && session.st()[class].values_keys.as_ref().is_some_and(|keys| keys.contains(key)) {
+                    return true;
+                }
+        }
+    }
+    false
 }
 
 /// The field `name` of `model` comes from a module outside the dependencies of `from_module`, and

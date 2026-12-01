@@ -3,7 +3,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString};
+use lsp_types::{Diagnostic, NumberOrString};
 use odoo_ls_server::utils::PathSanitizer;
 
 pub mod manual_names;
@@ -194,7 +194,7 @@ pub(crate) fn case_failures(file: &str, cases: &[(&str, Option<(&str, &str)>)]) 
             None => found.is_empty(),
             Some((code, pointed)) => matches!(found.as_slice(), [diagnostic]
                 if matches!(&diagnostic.code, Some(NumberOrString::String(c)) if c == code)
-                && diagnostic.severity == Some(DiagnosticSeverity::ERROR)
+                && diagnostic.severity.is_some()
                 && pointed_text(diagnostic, text) == Some(pointed)),
         };
         if !as_expected {

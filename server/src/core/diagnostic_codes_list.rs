@@ -161,7 +161,7 @@ OLS03018, DiagnosticSetting::Error, "Method does not exist on current model",
 * The compute method is set to modify a certain field(s).
 * Consider marking the modified field with the compute method
 */
-OLS03019, DiagnosticSetting::Error, "Compute method not set to modify this field",
+OLS03019, DiagnosticSetting::Warning, "Compute method not set to modify this field",
 /**
  * _name is set on a class which creates a model, but the name is already used by another model.
  * Hence, this model is shadowing an existing model.

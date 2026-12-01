@@ -1161,6 +1161,7 @@ impl Evaluation {
                 }
 
                 let unfit_candidates = Evaluation::unfit_function_candidates(session, &base_eval_ptrs, expr);
+                let overridden_candidates = Evaluation::overridden_model_methods(session, &base_eval_ptrs);
                 let mut call_argument_diagnostics = Vec::new();
                 for (candidate_index, base_eval_ptr) in base_eval_ptrs.iter().enumerate() {
                     call_argument_diagnostics.push(Vec::new()); //one list per evaluation
@@ -1410,6 +1411,16 @@ impl Evaluation {
                         if matches!(decorated, Some(Decorated::Loose(_))) || through_uncertain_class {
                             // Not checked: it takes no part in the comparison of the candidates (OLS01009).
                             call_argument_diagnostics.pop();
+                        } else if overridden_candidates.contains(&candidate_index) {
+                            // Overridden: its arguments are not those of the method called, it takes no part in the
+                            // comparison (OLS01009); its other checks (values, domains of `BaseModel.write`) stay.
+                            call_argument_diagnostics.pop();
+                            if is_in_validation {
+                                let on_instance = base_sym_weak_eval.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool());
+                                let checks = Evaluation::validate_call_arguments(session, wrapper.unwrap_or(f), f, expr, call_parent, module, on_instance, true, session.st().get_file(parent));
+                                let arity_codes = [DiagnosticCode::OLS01007, DiagnosticCode::OLS01008, DiagnosticCode::OLS01010, DiagnosticCode::OLS01011].map(|code| code.to_string());
+                                diagnostics.extend(checks.into_iter().filter(|diag| !arity_codes.contains(&diag.code().to_string())));
+                            }
                         } else if is_in_validation {
                             let on_instance = base_sym_weak_eval.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool());
                             call_argument_diagnostics.last_mut().unwrap().extend(Evaluation::validate_call_arguments(session,
@@ -2529,6 +2540,52 @@ impl Evaluation {
 
     /// Several functions behind the called value (`a = f if c else g; a(x)`): those the arguments
     /// do not fit, when they fit another one. Their results are not results of the call.
+    /// The candidates of a call of a model method that the method called at run time overrides, by their index: a
+    /// definition on another model (`base`, a mixin, `BaseModel`) when the model of the receiver defines it, and of
+    /// two definitions on the model of the receiver, the one of a module the module of the other depends on. They
+    /// take no part in the comparison of the candidates (OLS01009): `IrConfigParameter.init(self, force=False)`
+    /// overrides `BaseModel.init(self)`.
+    fn overridden_model_methods(session: &mut SessionInfo, candidates: &[EvaluationSymbolPtr]) -> HashSet<usize> {
+        struct Definition {
+            index: usize,
+            model: Option<OYarn>,
+            module: Option<ModuleKey>,
+        }
+        let mut receiver_model: Option<OYarn> = None;
+        let mut definitions = vec![];
+        for (index, candidate) in candidates.iter().enumerate() {
+            let EvaluationSymbolPtr::WEAK(weak) = candidate else { return HashSet::default() };
+            let Some(SymbolKey::Function(f)) = weak.weak.upgrade(session.st()) else { return HashSet::default() };
+            let Some(SymbolKey::Class(class)) = session.st().get_in_parents(f.into(), &[SymType::CLASS], true) else {
+                return HashSet::default();
+            };
+            if let Some(ContextValue::SYMBOL(receiver)) = weak.context.get(ContextKey::BaseAttr)
+                && let Some(SymbolKey::Class(receiver)) = receiver.upgrade(session.st())
+                && let Some(model) = session.st()[receiver]._model.as_ref() {
+                    receiver_model = Some(model.name.clone());
+                }
+            definitions.push(Definition {
+                index,
+                model: session.st()[class]._model.as_ref().map(|model| model.name.clone()),
+                module: session.st().find_module(f),
+            });
+        }
+        let Some(receiver_model) = receiver_model else { return HashSet::default() };
+        let own = |definition: &Definition| definition.model.as_ref() == Some(&receiver_model);
+        let mut overridden = HashSet::default();
+        for definition in definitions.iter() {
+            let is_overridden = definitions.iter().any(|other| other.index != definition.index && own(other) && (
+                !own(definition)
+                || matches!((definition.module, other.module), (Some(module), Some(other_module)) if module != other_module
+                    && crate::core::symbols::ModuleSymbol::is_in_deps(session.st(), other_module, &session.st()[module].dir_name))
+            ));
+            if is_overridden {
+                overridden.insert(definition.index);
+            }
+        }
+        overridden
+    }
+
     fn unfit_function_candidates(session: &mut SessionInfo, candidates: &[EvaluationSymbolPtr], expr_call: &ExprCall) -> HashSet<usize> {
         let functions: Vec<(usize, FunctionKey, FunctionKey, Option<bool>)> = candidates.iter().enumerate().filter_map(|(index, ptr)| {
             let EvaluationSymbolPtr::WEAK(weak) = ptr else { return None };

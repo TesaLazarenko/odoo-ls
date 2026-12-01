@@ -27,6 +27,14 @@ fn test_minor_forms() {
         ("del self.env.registry['minor_forms.added']", None),
         // a string annotation is a type, not the value of a `str`
         ("return self.env[model_name]", None),
+        // the method called is the override of the model, not `BaseModel.init(self)`: no OLS01009
+        ("self.init(force=True)", None),
+        // a key the `write` of the model takes out of the values itself
+        ("self.write({'extra_key': 1})", None),
+        ("self.write({'missing_key': 2})", Some(("OLS03014", "'missing_key'"))),
+        // a model declared in a function is not supported, any other class is
+        ("class LocalPlain:", None),
+        ("class LocalModel(models.Model):", Some(("OLS03024", "LocalModel"))),
     ];
     let failures = case_failures("minor_forms.py", cases);
     assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));
