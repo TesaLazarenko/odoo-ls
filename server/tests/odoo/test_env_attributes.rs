@@ -69,6 +69,16 @@ pub fn test_env_attributes_resolve(mut session: SessionInfo) {
         lang.iter().any(|n| n == "str"),
         "self.env.lang should resolve to str, got: {lang:?}"
     );
+
+    // self.env.cr and self.env.uid: the types the class declares (`cr: BaseCursor`, Odoo 18+), not hidden by the
+    // attributes the server adds for `__new__`
+    if (session.sync_odoo.version.major, session.sync_odoo.version.minor) >= (18, 0) {
+        let cr = resolved_names(&mut session, file_symbol, file_info, 17, 18);
+        // Odoo 20: `BaseCursor = Cursor`
+        assert!(cr.iter().any(|n| n == "BaseCursor" || n == "Cursor"), "self.env.cr should resolve to the cursor class, got: {cr:?}");
+        let uid = resolved_names(&mut session, file_symbol, file_info, 18, 18);
+        assert!(uid.iter().any(|n| n == "int"), "self.env.uid should resolve to int, got: {uid:?}");
+    }
 }
 
 /// A property reached through a variable (`user = self.env.user; user.has_group(...)`) must resolve

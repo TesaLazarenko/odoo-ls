@@ -74,8 +74,8 @@ class, but the methods called through it are not checked.
 `Callable[[A, B], R]`, `Callable[..., R]` and `Callable[P, R]` (from `typing` or
 `collections.abc`) are instances of `builtins.function` with their signature
 (`ContextKey::Signature`). Calling one gives `R`; its arguments are never checked. Hover shows
-`Callable[[A, B], R]`. A forward reference in it (`Callable[[int], "Item"]`) is unknown, as in
-other type arguments.
+`Callable[[A, B], R]`. A forward reference in it (`Callable[[int], "Item"]`) is the type it names,
+as in other type arguments.
 
 Calling an object (`Registry()(f)`, `self.env(su=True)`) gives the result of its `__call__`, with
 the type arguments of the object and the type variables of the method bound from the arguments;

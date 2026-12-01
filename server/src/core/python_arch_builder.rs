@@ -1131,6 +1131,7 @@ impl PythonArchBuilder {
             }
         };
 
+        let body_sections = stmt_sections.len();
         let mut else_clause_exists = false;
 
         for (clause_index, elif_else_clause) in if_stmt.elif_else_clauses.iter().enumerate() {
@@ -1181,6 +1182,14 @@ impl PythonArchBuilder {
             let prev = SectionIndex::INDEX(last_test_section);
             let narrow_section = self.declare_narrowing_at(session, scope, last_test, after_if, Some(prev.clone()), true);
             stmt_sections.push(narrow_section.unwrap_or(prev));
+        }
+        // `if TYPE_CHECKING:` without `elif`/`else`: for the types, the code after it follows the body (PEP 484), so
+        // the names it imports are always defined (`Item | None` keeps `Item`). With an `else`, both branches stay:
+        // the code runs the other one (`super()` of a base of the `else` is not checked against the checked one).
+        if if_stmt.elif_else_clauses.is_empty()
+            && crate::core::static_condition::type_checking_branch(&if_stmt.test) == Some(true)
+            && body_sections > 0 {
+            stmt_sections.truncate(body_sections);
         }
         if stmt_sections.is_empty(){
             // If there are no valid bodies or tests, point to the section before the if-stmt

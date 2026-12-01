@@ -178,18 +178,21 @@ pub fn test_generic_bases_have_no_diagnostics(mut session: SessionInfo) {
 }
 
 /// What the server cannot know is unknown, not a wrong type: a tuple of different types
-/// indexed or iterated, forward references; several types (an annotation, the overloads of a
+/// indexed or iterated, a forward reference naming nothing; several types (an annotation, the overloads of a
 /// substituted call) are a union; keyword arguments select the right overload.
 pub fn test_negative_probes(mut session: SessionInfo) {
     let fixture = load(&mut session);
     let mut failures = vec![];
-    for (probe, expected) in [("either_v", "Item | int"), ("other_default", "Item | bool")] {
+    // a forward reference is the type it names (`list["Item"]`, `Optional["Item"]`, `"Item" | None`), not `str`;
+    // one naming nothing leaves the whole unknown (`"Lator" | None` is not `None`)
+    for (probe, expected) in [("either_v", "Item | int"), ("other_default", "Item | bool"), ("fw_item", "fw_item: Item"),
+        ("fw_got", "fw_got: (Item | None)"), ("fw_opt", "fw_opt: (Item | None)"), ("fw_union", "fw_union: (Item | None)")] {
         let shown = hover(&mut session, &fixture, probe);
         if !shown.contains(expected) {
             failures.push(format!("`{probe}` should be `{expected}`: {shown}"));
         }
     }
-    for probe in ["het", "fw_item", "fw_got", "fw_opt", "fw_union"] {
+    for probe in ["het", "fw_typo"] {
         let shown = hover(&mut session, &fixture, probe);
         if !shown.contains(&format!("{probe}: Any")) {
             failures.push(format!("`{probe}`: {shown}"));

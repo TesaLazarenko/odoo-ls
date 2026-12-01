@@ -16,6 +16,8 @@ pub mod instance_functions;
 pub mod self_assignment;
 pub mod comprehension_scope;
 pub mod flow_names;
+pub mod type_checking_names;
+pub mod forward_refs;
 pub mod ols01000;
 pub mod ols01001;
 pub mod ols01002;
@@ -62,6 +64,8 @@ use crate::{
     self_assignment::test_self_assignment,
     comprehension_scope::test_comprehension_scope,
     flow_names::test_flow_names,
+    type_checking_names::test_type_checking_names,
+    forward_refs::test_forward_refs,
     ols01004::test_ols01004,
     ols01005::test_ols01005,
     ols01006::test_ols01006,
@@ -129,6 +133,8 @@ fn test_diagnostics_no_odoo() {
         &test_self_assignment,
         &test_comprehension_scope,
         &test_flow_names,
+        &test_type_checking_names,
+        &test_forward_refs,
         &test_ols01004,
         &test_ols01005,
         &test_ols01006,

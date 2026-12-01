@@ -69,8 +69,12 @@ Hover shows the type arguments: `dict[str, Item]`, `tuple[int, Item]`.
 - A tuple of different types (`tuple[int, Item]`) gives its items by unpacking or by an
   integer literal index; iterated, or indexed by another expression, it is unknown.
 - `**kwargs` and `*args` given to a call bind nothing.
-- Forward references in type arguments (`list["Item"]`, `Mapping[str, "BaseModel"]`) and in
-  unions (`"Item" | None`) are unknown, not the type `str`; `Optional["Item"]` is unknown.
+- A string in an annotation is a forward reference (`x: "Item"`, `list["Item"]`,
+  `Optional["Item"]`, `"Item" | None`, `"list[Item]"`): the expression it holds, evaluated at the
+  end of the scope of the annotation, then of its module, as `typing.get_type_hints` does late.
+  One that does not parse or names nothing is unknown (`"Lator" | None` is not `None`), never
+  the type `str`; its diagnostics are dropped. Hover, go-to-definition and rename do not see
+  into it.
 
 ## Measurements
 

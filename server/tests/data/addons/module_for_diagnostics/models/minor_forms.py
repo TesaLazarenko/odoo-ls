@@ -50,3 +50,6 @@ class MinorFormsLine(models.Model):
             self.search([('unknown_in_handler', '=', 1)])
         finally:
             del self.env.registry['minor_forms.added']
+
+    def forward_reference(self, model_name: "no.such.model"):
+        return self.env[model_name]

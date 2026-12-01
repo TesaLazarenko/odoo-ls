@@ -252,6 +252,9 @@ from_pairs_value
 def fwd_union() -> "Item" | None: ...
 fw_union = fwd_union()
 fw_union
+def fwd_typo() -> "Lator" | None: ...
+fw_typo = fwd_typo()
+fw_typo
 # Data members and properties of a generic class.
 class Holder(Generic[T]):
     value: T

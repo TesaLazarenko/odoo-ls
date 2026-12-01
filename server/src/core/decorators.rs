@@ -316,6 +316,20 @@ pub fn call_value(session: &mut SessionInfo, callees: &[EvaluationSymbolPtr], ar
     informative
 }
 
+/// `results` with the names they are given through followed (`-> Decimal` after `from decimal import Decimal` is the
+/// imported name, a variable, before it is the class), as `call_value` does before `is_informative`.
+pub fn followed_results(session: &mut SessionInfo, results: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
+    let mut followed = vec![];
+    for result in results {
+        for ptr in SymbolTable::follow_ref(&result, session, None, true, false, None, None) {
+            if !followed.contains(&ptr) {
+                followed.push(ptr);
+            }
+        }
+    }
+    followed
+}
+
 /// The results of calling one decorator, `callee`, with `positional`. `follow_decorated`: for a
 /// decorator that is itself decorated (`@decorator def safe(...)`), what its decorators made of
 /// it is called instead of its body.

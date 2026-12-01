@@ -1,6 +1,7 @@
 import functools
 from collections.abc import Iterator
 from contextlib import contextmanager
+from decimal import Decimal
 from typing import Any, Callable, TypeVar
 
 from decorator import decorator
@@ -446,3 +447,24 @@ def thr1(a, b): ...
 
 thr1(1, 2)
 thr1(1) # OLS01007
+
+
+# The result of a callable type or of `__call__` naming an imported class: the class.
+def c_imported() -> Callable[[int], Decimal]: ...
+
+
+class CallsImported:
+    def __call__(self, x) -> Decimal: ...
+
+
+def to_decimal(f) -> Callable[..., Decimal]: ...
+
+
+@to_decimal
+def dec1(a): ...
+
+
+c_imported()(1).quantize() # OLS01007
+CallsImported()(1).quantize() # OLS01007
+dec1(1).quantize() # OLS01007
+c_imported()(1).quantize(Decimal(1))

@@ -70,19 +70,25 @@ static arch_class_hooks: LazyLock<Vec<PythonArchClassHook>> = LazyLock::new(|| {
             if new_sym.len() == 1 {
                 range = symbol_table.range(new_sym[0]);
             }
-            // ----------- env.cr ------------
-            symbol_table.add_new_variable(class, "cr", range);
-            // ----------- env.uid ------------
-            let uid_sym = symbol_table.add_new_variable(class, "uid", range);
-            symbol_table[uid_sym].doc_string = Some(S!("The current user id (for access rights checks)"));
-            // ----------- env.context ------------
-            let context_sym = symbol_table.add_new_variable(class, "context", range);
-            symbol_table[context_sym].doc_string = Some(S!("The current context"));
-            // ----------- env.su ------------
-            let su_sym = symbol_table.add_new_variable(class, "su", range);
-            symbol_table[su_sym].doc_string = Some(S!("whether in superuser mode"));
-            // ----------- env.registry -----------
-            let _ = symbol_table.add_new_variable(class, "registry", range);
+            // The attributes the instances get in `__new__`; one the class declares (`cr: BaseCursor`, Odoo 18+)
+            // keeps its type, with the doc string.
+            for (name, doc) in [
+                ("cr", None),
+                ("uid", Some("The current user id (for access rights checks)")),
+                ("context", Some("The current context")),
+                ("su", Some("whether in superuser mode")),
+                ("registry", None),
+            ] {
+                let declared = symbol_table.get_content_symbol(class.into(), name, u32::MAX).symbols;
+                let variable = match declared.last() {
+                    Some(SymbolKey::Variable(variable)) => *variable,
+                    Some(_) => continue,
+                    None => symbol_table.add_new_variable(class, name, range),
+                };
+                if let Some(doc) = doc && symbol_table[variable].doc_string.is_none() {
+                    symbol_table[variable].doc_string = Some(S!(doc));
+                }
+            }
         }
     },
     PythonArchClassHook {

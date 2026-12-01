@@ -39,7 +39,7 @@ use crate::{
         test_queue_is_noop_once_step_is_done, test_set_build_status_on_previous_step_to_done_is_noop,
     },
     test_cached_property::test_cached_and_lazy_property_are_properties,
-    test_decorators::{test_callable_forward_reference_is_unknown, test_decorated_call_results, test_decorators_have_no_diagnostics, test_hover_shows_callable_type, test_hover_shows_decorated_value, test_with_on_stub_object_is_unknown},
+    test_decorators::{test_callable_forward_reference, test_decorated_call_results, test_decorators_have_no_diagnostics, test_hover_shows_callable_type, test_hover_shows_decorated_value, test_with_on_stub_object_is_unknown},
     test_completion_trigger_kind::{
         test_comma_position_invoked_still_completes, test_comma_trigger_char_returns_nothing,
         test_dot_trigger_char_still_completes, test_missing_context_behaves_like_invoked,
@@ -119,7 +119,7 @@ fn test_decorators() {
     build_once_run_isolated(odoo, config, &[
         &test_decorated_call_results,
         &test_hover_shows_callable_type,
-        &test_callable_forward_reference_is_unknown,
+        &test_callable_forward_reference,
         &test_hover_shows_decorated_value,
         &test_with_on_stub_object_is_unknown,
         &test_decorators_have_no_diagnostics,

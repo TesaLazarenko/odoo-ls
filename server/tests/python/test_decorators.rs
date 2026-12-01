@@ -108,11 +108,11 @@ pub fn test_with_on_stub_object_is_unknown(mut session: SessionInfo) {
     assert!(shown.contains("opened: Any"), "hover: {shown}");
 }
 
-/// A forward reference in a callable type is unknown, not the type `str`.
-pub fn test_callable_forward_reference_is_unknown(mut session: SessionInfo) {
+/// A forward reference in a callable type is the type it names, not the type `str`.
+pub fn test_callable_forward_reference(mut session: SessionInfo) {
     let fixture = load(&mut session);
     let shown = hover(&mut session, &fixture, "fw");
-    assert!(shown.contains("fw: Any"), "hover: {shown}");
+    assert!(shown.contains("fw: Item"), "hover: {shown}");
 }
 
 /// The fixture is valid code: no diagnostic.

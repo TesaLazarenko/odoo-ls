@@ -15,3 +15,5 @@ class EnvAttrProbe(models.Model):
         user = self.env.user
         user
         user.has_group("base.group_user")
+        self.env.cr
+        self.env.uid

@@ -99,6 +99,18 @@ pub fn reachable_bodies(if_stmt: &StmtIf, target: StaticTarget) -> Vec<bool> {
     reachable
 }
 
+/// Which branch of `if <test>:` a type checker takes: `Some(true)` for `TYPE_CHECKING` (a name or an attribute,
+/// `typing.TYPE_CHECKING`), `Some(false)` for `not TYPE_CHECKING`, `None` for any other test. Both branches are still
+/// built: the code runs the other one.
+pub fn type_checking_branch(test: &Expr) -> Option<bool> {
+    match test {
+        Expr::Name(name) if name.id.as_str() == "TYPE_CHECKING" => Some(true),
+        Expr::Attribute(attribute) if attribute.attr.as_str() == "TYPE_CHECKING" => Some(true),
+        Expr::UnaryOp(unary) if unary.op == ruff_python_ast::UnaryOp::Not => type_checking_branch(&unary.operand).map(|branch| !branch),
+        _ => None,
+    }
+}
+
 fn is_name(expr: &Expr, name: &str) -> bool {
     matches!(expr, Expr::Name(n) if n.id.as_str() == name)
 }
@@ -270,6 +282,11 @@ mod tests {
         assert_eq!(eval("sys.platform == 'linux' or unknown()", v, "linux"), Some(true));
         assert_eq!(eval("not sys.platform == 'win32'", v, "linux"), Some(true));
         assert_eq!(eval("TYPE_CHECKING", v, "linux"), None);
+        let branch = |source: &str| type_checking_branch(&ruff_python_parser::parse_expression(source).unwrap().into_expr());
+        assert_eq!(branch("TYPE_CHECKING"), Some(true));
+        assert_eq!(branch("typing.TYPE_CHECKING"), Some(true));
+        assert_eq!(branch("not TYPE_CHECKING"), Some(false));
+        assert_eq!(branch("TYPE_CHECKING and x"), None);
         let unknown = StaticTarget { version: None, platform: None };
         assert_eq!(evaluate(parse_expression("sys.platform == 'win32'").unwrap().expr(), unknown), None);
     }

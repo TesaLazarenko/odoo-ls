@@ -25,6 +25,8 @@ fn test_minor_forms() {
         // the code of `except`, `else` and `finally` is checked too; `del x[k]` does not evaluate `x[k]`
         ("self.search([('unknown_in_handler', '=', 1)])", Some(("OLS03011", "'unknown_in_handler'"))),
         ("del self.env.registry['minor_forms.added']", None),
+        // a string annotation is a type, not the value of a `str`
+        ("return self.env[model_name]", None),
     ];
     let failures = case_failures("minor_forms.py", cases);
     assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));

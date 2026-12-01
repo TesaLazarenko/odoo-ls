@@ -723,6 +723,30 @@ impl Evaluation {
         generics::optional_union(session, types)
     }
 
+    /// A string in an annotation is a forward reference (PEP 484, PEP 563): the expression it holds, evaluated late
+    /// (`typing.get_type_hints`), so at the end of the scope of the annotation (a class sees its members), else at the
+    /// end of its module. A string that does not parse or names nothing is unknown, never the type `str`. Its
+    /// diagnostics are dropped.
+    pub fn eval_forward_reference(session: &mut SessionInfo, string: &ruff_python_ast::ExprStringLiteral, parent: SymbolKey, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> Vec<Evaluation> {
+        let Ok(parsed) = ruff_python_parser::parse_expression(string.value.to_str()) else {
+            return vec![];
+        };
+        let mut expr = parsed.into_expr();
+        ruff_python_ast::relocate::relocate_expr(&mut expr, string.range);
+        let is_unbound = |eval: &Evaluation| matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::UNBOUND(_));
+        let mut scopes = vec![parent];
+        if let Some(file) = session.st().get_file(parent) && SymbolKey::from(file) != parent {
+            scopes.push(file.into());
+        }
+        for scope in scopes {
+            let (evals, _) = Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), true, required_dependencies);
+            if evals.iter().any(|eval| !is_unbound(eval)) {
+                return evals.into_iter().filter(|eval| !is_unbound(eval)).collect();
+            }
+        }
+        vec![]
+    }
+
     /// The type arguments of a subscript (`[A, B | C]` -> `[[A], [B, C]]`), as instances.
     fn eval_type_args(session: &mut SessionInfo, slice: &Expr, parent: SymbolKey, max_infer: &TextSize, context: &mut Context, required_dependencies: &mut Vec<Vec<SourceFileKey>>, diagnostics: &mut Vec<Diag>) -> generics::TypeArgs {
         let elements: Vec<&Expr> = match slice {
@@ -730,12 +754,14 @@ impl Evaluation {
             other => vec![other],
         };
         elements.into_iter().map(|element| {
-            // A forward reference (`list["Item"]`) is not evaluated: it would be the type `str`.
-            if matches!(element, Expr::StringLiteral(_)) {
-                return vec![];
-            }
-            let (evals, diags) = Evaluation::eval_from_ast(session, element, parent, max_infer, true, required_dependencies);
-            diagnostics.extend(diags);
+            // a forward reference (`list["Item"]`): the expression in the string
+            let evals = if let Expr::StringLiteral(string) = element {
+                Evaluation::eval_forward_reference(session, string, parent, required_dependencies)
+            } else {
+                let (evals, diags) = Evaluation::eval_from_ast(session, element, parent, max_infer, true, required_dependencies);
+                diagnostics.extend(diags);
+                evals
+            };
             evals.iter().map(|eval| eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent))).collect()
         }).collect()
     }
@@ -745,12 +771,14 @@ impl Evaluation {
     #[allow(clippy::too_many_arguments)]
     fn eval_callable_type(session: &mut SessionInfo, slice: &Expr, parent: SymbolKey, max_infer: &TextSize, context: &mut Context, required_dependencies: &mut Vec<Vec<SourceFileKey>>, diagnostics: &mut Vec<Diag>, for_annotation: bool, range: TextRange) -> Vec<Evaluation> {
         let mut eval_type = |session: &mut SessionInfo, expr: &Expr, diagnostics: &mut Vec<Diag>| -> Vec<EvaluationSymbolPtr> {
-            // A forward reference (`Callable[[int], "Item"]`) is unknown, as in `eval_type_args`.
-            if matches!(expr, Expr::StringLiteral(_)) {
-                return vec![];
-            }
-            let (evals, diags) = Evaluation::eval_from_ast(session, expr, parent, max_infer, true, required_dependencies);
-            diagnostics.extend(diags);
+            // a forward reference (`Callable[[int], "Item"]`), as in `eval_type_args`
+            let evals = if let Expr::StringLiteral(string) = expr {
+                Evaluation::eval_forward_reference(session, string, parent, required_dependencies)
+            } else {
+                let (evals, diags) = Evaluation::eval_from_ast(session, expr, parent, max_infer, true, required_dependencies);
+                diagnostics.extend(diags);
+                evals
+            };
             evals.iter().map(|eval| eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent))).collect()
         };
         let (params, returns) = match slice {
@@ -940,6 +968,10 @@ impl Evaluation {
         let odoo = &mut session.sync_odoo;
 
         match ast {
+            ExprOrIdent::Expr(Expr::StringLiteral(expr)) if for_annotation => {
+                // `x: "Item"`: a forward reference, not the type `str`
+                evals.extend(Evaluation::eval_forward_reference(session, expr, parent, required_dependencies));
+            },
             ExprOrIdent::Expr(Expr::StringLiteral(expr)) => {
                 evals.push(Evaluation::new_constant(odoo, ast.expr().clone(), expr.range));
             },
@@ -1131,7 +1163,8 @@ impl Evaluation {
                                 }
                                 positional.push(types);
                             }
-                            for result in decorators::call_callable(session, base_eval_ptr, &positional) {
+                            let results = decorators::call_callable(session, base_eval_ptr, &positional);
+                            for result in decorators::followed_results(session, results) {
                                 if decorators::is_informative(session, &result) {
                                     let mut eval = Evaluation::eval_from_ptr(&result);
                                     eval.range = Some(expr.range());
@@ -1143,7 +1176,8 @@ impl Evaluation {
                             // the result of `__call__`, with the type variables of the class of the object
                             // and those of the method bound from the arguments. The arguments are not checked.
                             let (positional, _) = Evaluation::call_argument_types(session, &expr.arguments, parent, max_infer, context, required_dependencies);
-                            for result in decorators::call_instance(session, base_eval_ptr, &positional) {
+                            let results = decorators::call_instance(session, base_eval_ptr, &positional);
+                            for result in decorators::followed_results(session, results) {
                                 if decorators::is_informative(session, &result) {
                                     let mut eval = Evaluation::eval_from_ptr(&result);
                                     eval.range = Some(expr.range());
@@ -1399,7 +1433,7 @@ impl Evaluation {
                                     } else {
                                         decorators::call_instance(session, value, &positional)
                                     };
-                                    for result in value_results {
+                                    for result in decorators::followed_results(session, value_results) {
                                         if decorators::is_informative(session, &result) && !results.contains(&result) {
                                             results.push(result);
                                         }
@@ -1877,9 +1911,8 @@ impl Evaluation {
                     diagnostics.extend(diags);
                     let (right, diags) = Evaluation::eval_from_ast(session, &operator.right, parent, max_infer, for_annotation, required_dependencies);
                     diagnostics.extend(diags);
-                    // `"Item" | None`: a forward reference is not the type `str`.
-                    let has_forward_reference = matches!(*operator.left, Expr::StringLiteral(_)) || matches!(*operator.right, Expr::StringLiteral(_));
-                    let all_types = !has_forward_reference && left.iter().chain(right.iter()).all(|eval| match eval.symbol.get_symbol_ptr() {
+                    // a side naming nothing (`"Lator" | None`) leaves the whole unknown, not `None`
+                    let all_types = !left.is_empty() && !right.is_empty() && left.iter().chain(right.iter()).all(|eval| match eval.symbol.get_symbol_ptr() {
                         EvaluationSymbolPtr::NONE => true,
                         ptr => ptr.has_weak() && (for_annotation || ptr.get_weak().instance == Some(false)),
                     });
