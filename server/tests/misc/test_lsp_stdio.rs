@@ -103,13 +103,18 @@ impl Client {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        self.request_full(method, params).get("result").cloned().unwrap_or(Value::Null)
+    }
+
+    /// The whole response, with its `error` if any.
+    fn request_full(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         let start = Instant::now();
         loop {
             if let Some(response) = self.responses.lock().unwrap().remove(&id) {
-                return response.get("result").cloned().unwrap_or(Value::Null);
+                return response;
             }
             assert!(start.elapsed() < Duration::from_secs(180), "no answer to {method}");
             std::thread::sleep(Duration::from_millis(10));
@@ -271,6 +276,13 @@ fn test_lsp_over_stdio() {
         let edits = client.request("textDocument/formatting", json!({"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": true}}));
         assert!(edits.as_array().is_some_and(|e| e.iter().any(|e| e["newText"].as_str().unwrap().contains("x = [1, 2]"))), "{edits}");
     }
+
+    // an undeclared request is answered with MethodNotFound, and the server keeps working
+    let pos = json!({"textDocument": {"uri": uri}, "position": {"line": 5, "character": 8}}); // class Greeter, after the import added above
+    let undeclared = client.request_full("textDocument/typeDefinition", pos.clone());
+    assert_eq!(undeclared["error"]["code"], json!(-32601), "{undeclared}");
+    let hover = client.request("textDocument/hover", pos);
+    assert!(hover.to_string().contains("Greeter"), "{hover}");
 
     // closed: pushed again (a file of the workspace)
     client.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}));

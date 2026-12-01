@@ -450,7 +450,14 @@ impl Server {
                         }
                         self.generic_sender_to_main.send(ThreadMessage::LSPMessage(Message::Request(r))).unwrap();
                     },
-                    _ => {panic!("Not handled Request Id: {}", r.method)}
+                    method => {
+                        // An undeclared request (typeDefinition, selectionRange...) is answered, not a crash.
+                        warn!("Not handled Request Id: {}", method);
+                        self.running_request_ids.lock().unwrap().retain(|id| id != &r.id);
+                        let resp = lsp_server::Response::new_err(r.id, lsp_server::ErrorCode::MethodNotFound as i32,
+                            format!("Unhandled method {}", method));
+                        let _ = self.connection.as_ref().unwrap().sender.send(resp.into());
+                    }
                 }
             },
             Message::Response(r) => {
