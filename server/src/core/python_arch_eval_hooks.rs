@@ -1475,7 +1475,8 @@ impl PythonArchEvalHooks {
             let Expr::StringLiteral(expr) = arg else {return diagnostics};
             let field_name = expr.value.to_str();
             let syms = PythonArchEval::get_nested_sub_field(session, field_name, class_key, from_module);
-            if syms.is_empty() && !crate::core::odoo::path_has_manual_field(session, class_key.into(), field_name) {
+            if syms.is_empty() && !crate::core::odoo::path_has_manual_field(session, class_key.into(), field_name)
+                && !crate::core::odoo::is_field_of_inheriting_model(session, class_key.into(), field_name.split('.').next().unwrap_or_default()) {
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[field_name, &model_name], expr.range()));
             }
         }

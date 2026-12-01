@@ -16,9 +16,9 @@ class ModelWithDiagnostics(models.Model):
     test_related_wrong = fields.Integer(related="test_models.diagnostics_id") #OLS03017
 
     test_models = fields.One2many("pygls.tests.base_test_model", "test_int_vdsqcedfc") # OLS03021
-    test_models = fields.One2many("pygls.tests.base_test_model", "test_int") # OLS03022
+    test_models = fields.One2many("pygls.tests.base_test_model", "display_name") # OLS03022
     test_models = fields.One2many("pygls.tests.base_test_model", inverse_name="test_int_vdsqcedfc") # OLS03021
-    test_models = fields.One2many("pygls.tests.base_test_model", inverse_name="test_int") # OLS03022
+    test_models = fields.One2many("pygls.tests.base_test_model", inverse_name="test_int") # Ok, an integer inverse (res_id)
 
     test_models = fields.One2many("pygls.tests.base_test_model", inverse_name="same_name_id") # OLS03023
 

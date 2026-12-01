@@ -348,6 +348,17 @@ pub fn is_manual_field(session: &mut SessionInfo, model: SymbolKey, name: &str) 
         && SymbolTable::get_member_symbol(session, model, name, None, false, true, false, true, false).0.is_empty()
 }
 
+/// A field `name` used on a class of an abstract model (`models.AbstractModel`) that some model declares: the
+/// methods of the abstract model run on the records of the concrete models that inherit it, which add the fields
+/// it uses (`registry._field_triggers` skips abstract models). A name no model declares is still an error.
+pub fn is_field_of_inheriting_model(session: &SessionInfo, class: SymbolKey, name: &str) -> bool {
+    let st = session.st();
+    let abstract_model = matches!(class, SymbolKey::Class(class) if st[class]._model.as_ref().is_some_and(|model| model.is_abstract));
+    abstract_model && st.iter_all_classes()
+        .filter(|other| st[*other]._model.is_some())
+        .any(|other| !st.get_symbol(SymbolKey::Class(other), (&[] as &[&str], &[name]), u32::MAX).is_empty())
+}
+
 /// [`is_manual_field`] on the model named `model_name`.
 pub fn is_manual_field_of(session: &mut SessionInfo, model_name: &str, name: &str) -> bool {
     if !is_manual_name(name) {

@@ -9,4 +9,8 @@ from . import search_domain
 from . import record_values
 from . import properties_domain
 from . import manual_names
+from . import orm_bases
+from . import abstract_fields
+from . import minor_forms
+from . import safe_imports
 from . import loop_models

@@ -7,6 +7,10 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString};
 use odoo_ls_server::utils::PathSanitizer;
 
 pub mod manual_names;
+pub mod orm_bases;
+pub mod abstract_fields;
+pub mod minor_forms;
+pub mod safe_imports;
 pub mod loop_models;
 pub mod ols01000;
 pub mod ols01001;

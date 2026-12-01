@@ -26,7 +26,7 @@ use super::python_arch_eval::PythonArchEval;
 mod order;
 mod record_values;
 pub(crate) use order::validate_order_arg;
-pub(crate) use record_values::validate_record_values_arg;
+pub(crate) use record_values::{guarded_field, validate_record_values_arg};
 
 #[derive(Debug)]
 pub struct PythonValidator {
@@ -298,10 +298,9 @@ impl PythonValidator {
         let mut safe_import = false;
         for handler in node.handlers.iter() {
             let handler = handler.as_except_handler().unwrap();
-            if let Some(type_) = &handler.type_
-                && type_.is_name_expr() && type_.as_name_expr().unwrap().id == "ImportError" {
-                    safe_import = true;
-                }
+            if crate::features::ast_utils::AstUtils::catches_import_error(handler.type_.as_deref()) {
+                safe_import = true;
+            }
         }
         self.safe_imports.push(safe_import);
         self.validate_body(session, &node.body);
@@ -554,6 +553,9 @@ impl PythonValidator {
                                     let ttype = session.st()[rec_key]
                                         .get_field_text(XmlFieldName::Type, session.st())
                                         .unwrap_or_default();
+                                    if ttype == "integer" {
+                                        return true; // the id of a res_model/res_id pair
+                                    }
                                     if !["many2one", "many2one_reference"].contains(&ttype.as_str())
                                     {
                                         return false;
@@ -573,7 +575,8 @@ impl PythonValidator {
                             };
                             self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03021, &[inverse_name, comodel_name], arg_range));
                         }
-                        if symbols.iter().any(|&sym| !SymbolTable::is_specific_field(session, sym, &["Many2one", "Many2oneReference"])) {
+                        // Odoo also reads the lines of an integer inverse (res_model/res_id pairs, `fields.py`)
+                        if symbols.iter().any(|&sym| !SymbolTable::is_specific_field(session, sym, &["Many2one", "Many2oneReference", "Integer"])) {
                             let Some(arg_range) = eval_weak.get_weak().context.get(ContextKey::InverseNameArgRange).map(|ctx_val| ctx_val.as_text_range()) else {
                                 continue;
                             };

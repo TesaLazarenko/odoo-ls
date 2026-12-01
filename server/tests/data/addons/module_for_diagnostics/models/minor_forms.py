@@ -1,0 +1,44 @@
+# Forms Odoo accepts, asserted by tests/diagnostics/minor_forms.rs: one case per line, which must stay unique
+# and ASCII-only.
+from odoo import api, fields, models
+
+
+class MinorForms(models.Model):
+    _name = 'minor_forms.record'
+    _description = 'Minor Forms'
+
+    name = fields.Char()
+    line_id = fields.Many2one('minor_forms.line')
+    total = fields.Integer(compute='_compute_total')
+
+    @api.depends('name')
+    def _compute_total(self):
+        line = self.env['minor_forms.line'].new({'label': 'x'})
+        line.label = 'y'
+        for record in self:
+            record.total = 0
+            record.name = 'z'
+
+    def domains(self, other_domain):
+        self.search(())
+        self.search((('name', '=', 'a'),))
+        self.search(['|', ('name', '=', 'a'), *other_domain])
+        self.search(['|', ('name', '=', 'a')])
+        self.search(('name', '=', 'a'))
+
+
+class MinorFormsLine(models.Model):
+    _name = 'minor_forms.line'
+    _description = 'Minor Forms Line'
+
+    label = fields.Char()
+
+    def name_checks(self, flag):
+        records = self.env['minor_forms.line'] if flag else self.env['minor_forms.record']
+        records.search([('label', '=', 'unchecked')])
+        if records._name == 'minor_forms.line':
+            records.search([('label', '=', 'a')])
+            records.write({'label': 'b'})
+        if records._name != 'minor_forms.line':
+            return records.search([('name', '=', 'a')])
+        return records._name in ('minor_forms.line',) and records.search([('label', '=', 'c')])

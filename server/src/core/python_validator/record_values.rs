@@ -58,7 +58,7 @@ pub(crate) fn validate_record_values_arg(
 /// the code at `offset` of `file` only runs when that module is installed; or a module that is not
 /// loaded may add it (`modules_scope = "dependencies"`): it is loaded and `file` validated again,
 /// so that the answer is that of `"all"`.
-fn guarded_field(
+pub(crate) fn guarded_field(
     session: &mut SessionInfo<'_>,
     model: ModelSymbolKey,
     from_module: Option<ModuleKey>,
@@ -66,10 +66,16 @@ fn guarded_field(
     name: &str,
     offset: ruff_text_size::TextSize,
 ) -> bool {
+    let model_name = model.as_class_key().and_then(|class| session.st()[class]._model.as_ref().map(|m| m.name.clone()));
+    // behind a check that the records are of another model (`if records._name == 'other'`)
+    if let (Some(file), Some(model_name)) = (file, model_name.as_ref())
+        && crate::core::test_guards::excludes_model(session, file, offset, model_name)
+    {
+        return true;
+    }
     let (Some(from_module), Some(file)) = (from_module, file) else {
         return false;
     };
-    let model_name = model.as_class_key().and_then(|class| session.st()[class]._model.as_ref().map(|m| m.name.clone()));
     if let Some(model_name) = model_name
         && crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Member { model: &model_name, name }, file, crate::constants::BuildSteps::ARCH_EVAL)
     {

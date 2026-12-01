@@ -17,6 +17,18 @@ pub struct AstUtils {}
 
 impl AstUtils {
 
+    /// Whether an `except` clause of type `type_` (`None`: a bare `except:`) catches the `ImportError` of a
+    /// missing module: `ImportError`, `ModuleNotFoundError`, `Exception`, `BaseException`, or a tuple of one.
+    pub fn catches_import_error(type_: Option<&Expr>) -> bool {
+        match type_ {
+            None => true,
+            Some(Expr::Name(name)) => matches!(name.id.as_str(), "ImportError" | "ModuleNotFoundError" | "Exception" | "BaseException"),
+            Some(Expr::Tuple(tuple)) => tuple.elts.iter().any(|elt| AstUtils::catches_import_error(Some(elt))),
+            Some(_) => false,
+        }
+    }
+
+
 
     pub fn get_symbols<'a>(session: &mut SessionInfo, py_ast: &'a IndexedModule, file_symbol: SourceFileKey, offset: u32) -> (AnalyzeAstResult, Option<TextRange>, Option<ExprOrIdent<'a>>, Option<StringContext<'a>>) {
         let mut expr: Option<ExprOrIdent<'a>> = None;

@@ -121,9 +121,9 @@ pub fn is_guarded(
     let session: &SessionInfo = session;
     let own = session.st()[from_module].dir_name.to_string();
     let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()) };
-    Guards { proof: &proof, in_tests, failure, assigned: RefCell::new(vec![]) }
-        .guarded_in(ast.get_stmts(), offset, false)
-        .unwrap_or(false)
+    let guards = Guards { proof: &proof, in_tests, failure, assigned: RefCell::new(vec![]) };
+    // the operands before the code are read with the variables assigned before its statement
+    guards.guarded_in(ast.get_stmts(), offset, false).unwrap_or(false) || guards.guarded_by_operands(ast.get_stmts(), offset)
 }
 
 /// What proves that `optional` is installed.
@@ -362,6 +362,56 @@ impl Guards<'_, '_, '_> {
         None
     }
 
+    /// Whether the expression at `offset` only runs when the module is installed through the operands evaluated
+    /// before it: `<check> and <code>`, `<not installed> or <code>`, `<code> if <check> else ...`,
+    /// `... if <not installed> else <code>` (Python evaluates `and`/`or`/`if` lazily).
+    fn guarded_by_operands(&self, stmts: &[Stmt], offset: TextSize) -> bool {
+        struct Operands<'g, 'p, 's, 'a> {
+            guards: &'g Guards<'p, 's, 'a>,
+            offset: TextSize,
+            found: bool,
+        }
+        impl<'x> Visitor<'x> for Operands<'_, '_, '_, '_> {
+            fn visit_stmt(&mut self, stmt: &'x Stmt) {
+                if !self.found && stmt.range().contains_inclusive(self.offset) {
+                    visitor::walk_stmt(self, stmt);
+                }
+            }
+            fn visit_expr(&mut self, expr: &'x Expr) {
+                if self.found || !expr.range().contains_inclusive(self.offset) {
+                    return;
+                }
+                match expr {
+                    Expr::BoolOp(b) => {
+                        let Some(index) = b.values.iter().position(|v| v.range().contains_inclusive(self.offset)) else {
+                            return;
+                        };
+                        // `and` runs an operand when the ones before hold, `or` when they do not
+                        if b.values[..index].iter().any(|before| self.guards.implies(before, b.op == BoolOp::And)) {
+                            self.found = true;
+                        } else {
+                            self.visit_expr(&b.values[index]);
+                        }
+                    },
+                    Expr::If(i) => {
+                        if (i.body.range().contains_inclusive(self.offset) && self.guards.implies(&i.test, true))
+                            || (i.orelse.range().contains_inclusive(self.offset) && self.guards.implies(&i.test, false)) {
+                            self.found = true;
+                        } else {
+                            visitor::walk_expr(self, expr);
+                        }
+                    },
+                    _ => visitor::walk_expr(self, expr),
+                }
+            }
+        }
+        let mut operands = Operands { guards: self, offset, found: false };
+        for stmt in stmts {
+            operands.visit_stmt(stmt);
+        }
+        operands.found
+    }
+
     /// A statement after which the code only runs when the optional module is installed: an `if`
     /// on a check (false) that returns, raises or continues, or that installs the module at once;
     /// in the tests also one that skips, a skip, `ensure_installed` of a module that installs it, a
@@ -403,12 +453,15 @@ impl Guards<'_, '_, '_> {
         }
     }
 
-    /// `<module record>.button_immediate_install()`: the module of the record is installed after it.
+    /// `<module record>.button_immediate_install()`, `<registry>._install_modules(['module'])`: the module is
+    /// installed after it.
     fn installs_at_once(&self, body: &[Stmt]) -> bool {
         body.iter().any(|stmt| match stmt {
             Stmt::Expr(e) => matches!(
                 &*e.value,
                 Expr::Call(call) if matches!(&*call.func, Expr::Attribute(a) if a.attr.id == "button_immediate_install" && self.mentions(&a.value, true, 0))
+                    || matches!(&*call.func, Expr::Attribute(a) if a.attr.id == "_install_modules"
+                        && call.arguments.args.iter().any(|arg| self.mentions(arg, false, 0)))
             ),
             _ => false,
         })
@@ -632,5 +685,158 @@ fn is_skip(stmt: &Stmt) -> bool {
             matches!(callee, Expr::Name(n) if n.id == "SkipTest") || matches!(callee, Expr::Attribute(a) if a.attr.id == "SkipTest")
         }),
         _ => false,
+    }
+}
+
+/// Whether the code at `offset` of `file` only runs when the model of the records is not `model`: under a check
+/// of `<records>._name` (`== 'other'`, `in ('a', 'b')`, `!=`, `not in`) that excludes it, in an `if`, its
+/// `elif`/`else`, after an `if` on it that returns, raises or continues, or in the operands after it
+/// (`and`/`or`). The records checked are not told apart: any `._name` counts.
+pub fn excludes_model(session: &mut SessionInfo, file: SourceFileKey, offset: TextSize, model: &str) -> bool {
+    let path = session.st().path(file).to_string();
+    let Some(file_info) = session.file_mgr().get_file_info(&path) else {
+        return false;
+    };
+    FileMgr::ensure_ast(session, file_info);
+    let Some(ast) = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned() else {
+        return false;
+    };
+    let names = NameChecks { model };
+    names.excluded_in(ast.get_stmts(), offset, false).unwrap_or(false) || names.excluded_by_operands(ast.get_stmts(), offset)
+}
+
+struct NameChecks<'m> {
+    model: &'m str,
+}
+
+impl NameChecks<'_> {
+    /// Whether `test` being `holds` proves the model is not `self.model`.
+    fn excludes(&self, test: &Expr, holds: bool) -> bool {
+        match test {
+            Expr::BoolOp(b) if (b.op == BoolOp::And) == holds => b.values.iter().any(|v| self.excludes(v, holds)),
+            Expr::BoolOp(b) => !b.values.is_empty() && b.values.iter().all(|v| self.excludes(v, holds)),
+            Expr::UnaryOp(u) if u.op == UnaryOp::Not => self.excludes(&u.operand, !holds),
+            Expr::Compare(c) if c.ops.len() == 1 => {
+                let (left, right) = (c.first_operand(), &c.comparators()[0]);
+                if !matches!(left, Expr::Attribute(a) if a.attr.id == "_name") {
+                    return false;
+                }
+                let names: Vec<&str> = match right {
+                    Expr::StringLiteral(s) => vec![s.value.to_str()],
+                    Expr::Tuple(t) => t.elts.iter().filter_map(|e| e.as_string_literal_expr().map(|s| s.value.to_str())).collect(),
+                    Expr::List(l) => l.elts.iter().filter_map(|e| e.as_string_literal_expr().map(|s| s.value.to_str())).collect(),
+                    Expr::Set(s) => s.elts.iter().filter_map(|e| e.as_string_literal_expr().map(|s| s.value.to_str())).collect(),
+                    _ => return false,
+                };
+                let positive = match c.ops[0] {
+                    CmpOp::Eq | CmpOp::In => true,
+                    CmpOp::NotEq | CmpOp::NotIn => false,
+                    _ => return false,
+                };
+                // holds with `==`/`in`: the model is one of `names`; else it is not
+                let among = names.contains(&self.model);
+                if positive == holds { !among } else { among }
+            },
+            _ => false,
+        }
+    }
+
+    fn excluded_in(&self, stmts: &[Stmt], offset: TextSize, mut excluded: bool) -> Option<bool> {
+        for stmt in stmts {
+            if stmt.range().contains_inclusive(offset) {
+                return Some(match stmt {
+                    Stmt::FunctionDef(f) => self.excluded_in(&f.body, offset, excluded)?,
+                    Stmt::ClassDef(c) => self.excluded_in(&c.body, offset, excluded)?,
+                    Stmt::If(i) => {
+                        if i.body.iter().any(|s| s.range().contains_inclusive(offset)) {
+                            self.excluded_in(&i.body, offset, excluded || self.excludes(&i.test, true))?
+                        } else {
+                            let mut before_false = self.excludes(&i.test, false);
+                            let mut result = None;
+                            for clause in i.elif_else_clauses.iter() {
+                                if clause.body.iter().any(|s| s.range().contains_inclusive(offset)) {
+                                    let check = clause.test.as_ref().is_some_and(|t| self.excludes(t, true));
+                                    result = self.excluded_in(&clause.body, offset, excluded || before_false || check);
+                                }
+                                if let Some(test) = clause.test.as_ref() {
+                                    before_false = before_false || self.excludes(test, false);
+                                }
+                            }
+                            result.unwrap_or(excluded)
+                        }
+                    },
+                    Stmt::Try(t) => self.excluded_in(&t.body, offset, excluded)
+                        .or_else(|| {
+                            let handlers: Vec<Stmt> = t.handlers.iter().filter_map(|h| h.as_except_handler()).flat_map(|h| h.body.clone()).collect();
+                            self.excluded_in(&handlers, offset, excluded)
+                        })
+                        .or_else(|| self.excluded_in(&t.orelse, offset, excluded))
+                        .or_else(|| self.excluded_in(&t.finalbody, offset, excluded))
+                        .unwrap_or(excluded),
+                    Stmt::With(w) => self.excluded_in(&w.body, offset, excluded).unwrap_or(excluded),
+                    Stmt::For(f) => self.excluded_in(&f.body, offset, excluded)
+                        .or_else(|| self.excluded_in(&f.orelse, offset, excluded))
+                        .unwrap_or(excluded),
+                    Stmt::While(w) => self.excluded_in(&w.body, offset, excluded || self.excludes(&w.test, true))
+                        .or_else(|| self.excluded_in(&w.orelse, offset, excluded))
+                        .unwrap_or(excluded),
+                    _ => excluded,
+                });
+            }
+            // after `if <check>: return`, the check is false
+            if let Stmt::If(i) = stmt
+                && i.elif_else_clauses.is_empty()
+                && matches!(i.body.last(), Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_)))
+            {
+                excluded |= self.excludes(&i.test, false);
+            }
+        }
+        None
+    }
+
+    fn excluded_by_operands(&self, stmts: &[Stmt], offset: TextSize) -> bool {
+        struct Operands<'c, 'm> {
+            checks: &'c NameChecks<'m>,
+            offset: TextSize,
+            found: bool,
+        }
+        impl<'x> Visitor<'x> for Operands<'_, '_> {
+            fn visit_stmt(&mut self, stmt: &'x Stmt) {
+                if !self.found && stmt.range().contains_inclusive(self.offset) {
+                    visitor::walk_stmt(self, stmt);
+                }
+            }
+            fn visit_expr(&mut self, expr: &'x Expr) {
+                if self.found || !expr.range().contains_inclusive(self.offset) {
+                    return;
+                }
+                match expr {
+                    Expr::BoolOp(b) => {
+                        let Some(index) = b.values.iter().position(|v| v.range().contains_inclusive(self.offset)) else {
+                            return;
+                        };
+                        if b.values[..index].iter().any(|before| self.checks.excludes(before, b.op == BoolOp::And)) {
+                            self.found = true;
+                        } else {
+                            self.visit_expr(&b.values[index]);
+                        }
+                    },
+                    Expr::If(i) => {
+                        if (i.body.range().contains_inclusive(self.offset) && self.checks.excludes(&i.test, true))
+                            || (i.orelse.range().contains_inclusive(self.offset) && self.checks.excludes(&i.test, false)) {
+                            self.found = true;
+                        } else {
+                            visitor::walk_expr(self, expr);
+                        }
+                    },
+                    _ => visitor::walk_expr(self, expr),
+                }
+            }
+        }
+        let mut operands = Operands { checks: self, offset, found: false };
+        for stmt in stmts {
+            operands.visit_stmt(stmt);
+        }
+        operands.found
     }
 }

@@ -588,7 +588,8 @@ impl PythonArchEval {
                     let Some(model_data) = session.st()[c]._model.as_ref() else {
                         continue;
                     };
-                    let Some(model) = session.model_mgr().get_model_key(&model_data.name) else {
+                    let model_name = model_data.name.clone();
+                    let Some(model) = session.model_mgr().get_model_key(&model_name) else {
                         continue;
                     };
                     let fn_name = session.st().name(self.sym_stack[0]).clone();
@@ -611,6 +612,12 @@ impl PythonArchEval {
                                 continue;
                             };
                             if !SymbolTable::is_field(session, sym_key) {
+                                continue;
+                            }
+                            // a field of a record of another model (`line = env['x.line'].new(); line.y = ...`)
+                            let field_model = session.st().get_in_parents(sym_key, &[SymType::CLASS], true)
+                                .and_then(|class| session.st()[class.unwrap_class_key()]._model.as_ref().map(|m| m.name.clone()));
+                            if field_model.is_some_and(|field_model| field_model != model_name) {
                                 continue;
                             }
                             let field_name = session.st().name(sym_key).clone();
@@ -1272,10 +1279,9 @@ impl PythonArchEval {
         let mut safe_import = false;
         for handler in try_stmt.handlers.iter() {
             let handler = handler.as_except_handler().unwrap();
-            if let Some(type_) = &handler.type_
-                && type_.is_name_expr() && type_.as_name_expr().unwrap().id == "ImportError" {
-                    safe_import = true;
-                }
+            if crate::features::ast_utils::AstUtils::catches_import_error(handler.type_.as_deref()) {
+                safe_import = true;
+            }
         }
         self.safe_import.push(safe_import);
         self.visit_sub_stmts(session, &try_stmt.body);
@@ -1289,10 +1295,7 @@ impl PythonArchEval {
         {
             //Prevent import error in catch clause of ImportError too
             let mut added_safe_import = false;
-            if let Some(type_) = &except_handler.type_
-                && type_.is_name_expr()
-                && type_.as_name_expr().unwrap().id == "ImportError"
-            {
+            if crate::features::ast_utils::AstUtils::catches_import_error(except_handler.type_.as_deref()) {
                 added_safe_import = true;
                 self.safe_import.push(true);
             }

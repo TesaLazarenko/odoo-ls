@@ -2172,9 +2172,12 @@ impl Evaluation {
         let mut diagnostics = vec![];
         // A wrapper is reported under the name of the function it decorates.
         let function_name = session.st()[flags_from].name.clone();
+        // The ORM bases themselves (`BaseModel`, `Model`, `AbstractModel`...) have no `_name`: called on
+        // them (`Model.write(record, ...)`, `-> BaseModel`), the model is a record's, unknown here.
         let model = on_object
             .upgrade(session.st())
-            .and_then(|on_object| on_object.as_model_symbol_key());
+            .and_then(|on_object| on_object.as_model_symbol_key())
+            .filter(|model| model.as_class_key().is_none_or(|class| session.st()[class]._model.is_some()));
         //validate pos args first
         let mut arg_index = 0;
         let mut number_pos_arg = 0;
@@ -2437,27 +2440,39 @@ impl Evaluation {
         filtered_diagnostics
     }
 
-    fn validate_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, value: &Expr) -> Vec<Diag> {
+    /// `file`: where the domain is, for the runtime checks of optional modules (`test_guards`).
+    fn validate_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, value: &Expr, file: Option<SourceFileKey>) -> Vec<Diag> {
         let mut diagnostics = vec![];
-        if value.is_literal_expr() || matches!(value, Expr::Tuple(_)) {
+        if value.is_literal_expr() {
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS03006, &[], value.range()));
             return diagnostics;
         }
-        if !matches!(value, Expr::List(_)) {
-            return diagnostics;
-        }
+        // a list or a tuple of domain components (`normalize_domain`, `Domain()`): `()` is the empty domain
+        let elts = match value {
+            Expr::List(list) => &list.elts,
+            // a leaf not wrapped in a list (`('name', '=', 1)`) is not a domain
+            Expr::Tuple(tuple) if tuple.elts.iter().any(|elt| elt.is_literal_expr()
+                && !elt.as_string_literal_expr().is_some_and(|s| matches!(s.value.to_str(), "&" | "|" | "!"))) => {
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03006, &[], value.range()));
+                return diagnostics;
+            }
+            Expr::Tuple(tuple) => &tuple.elts,
+            _ => return diagnostics,
+        };
         /*let from_module = None;
         let model = None;
         let domain = None;*/
         let mut need_tuple = 0;
-        for item in value.as_list_expr().unwrap().elts.iter() {
+        // an item that is not a literal (`*other_domain`, a variable) may give any number of operands
+        let mut operands_known = true;
+        for item in elts.iter() {
             match item {
                 Expr::Tuple(t) => {
                     need_tuple = max(need_tuple - 1, 0);
                     if t.elts.len() != 3 {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS03007, &[], t.range()));
                     } else {
-                        Evaluation::validate_tuple_search_domain(session, model, from_module, &t.elts[0], &t.elts[1], &t.elts[2], &mut diagnostics);
+                        Evaluation::validate_tuple_search_domain(session, model, from_module, file, &t.elts[0], &t.elts[1], &t.elts[2], &mut diagnostics);
                     }
                 },
                 Expr::List(l) => {
@@ -2465,7 +2480,7 @@ impl Evaluation {
                     if l.elts.len() != 3 {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS03007, &[], l.range()));
                     } else {
-                        Evaluation::validate_tuple_search_domain(session, model, from_module, &l.elts[0], &l.elts[1], &l.elts[2], &mut diagnostics);
+                        Evaluation::validate_tuple_search_domain(session, model, from_module, file, &l.elts[0], &l.elts[1], &l.elts[2], &mut diagnostics);
                     }
                 },
                 Expr::StringLiteral(s) => {
@@ -2486,11 +2501,12 @@ impl Evaluation {
                         }
                     }
                 },
-                _ => {//do not handle for now
+                _ => {
+                    operands_known = false;
                 }
             }
         }
-        if need_tuple > 0 {
+        if need_tuple > 0 && operands_known {
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS03010, &[], value.range()));
         }
         diagnostics
@@ -2519,7 +2535,7 @@ impl Evaluation {
         }
     }
 
-    fn validate_tuple_search_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, elt1: &Expr, elt2: &Expr, elt3: &Expr, diagnostics: &mut Vec<Diag>) {
+    fn validate_tuple_search_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, file: Option<SourceFileKey>, elt1: &Expr, elt2: &Expr, elt3: &Expr, diagnostics: &mut Vec<Diag>) {
         //parameter 2
         let mut access_op = false;
         if let Expr::StringLiteral(s) = elt2 {
@@ -2561,7 +2577,11 @@ impl Evaluation {
                 let field_symbols =
                     deep_field_walker.get_model_fields(session, base_symbol, field_name);
                 if field_symbols.is_empty() {
-                    if crate::core::odoo::is_manual_field(session, base_symbol, field_name) {
+                    if crate::core::odoo::is_manual_field(session, base_symbol, field_name)
+                        || crate::core::odoo::is_field_of_inheriting_model(session, base_symbol, field_name)
+                        // a field of an optional module, used behind a runtime check of that module
+                        || base_symbol.as_model_symbol_key().is_some_and(|model|
+                            python_validator::guarded_field(session, model, from_module, file, field_name, s.range().start())) {
                         break;
                     }
                     let fields: Vec<String> = SymbolTable::all_fields(base_symbol, session, from_module).into_keys().map(|f| f.to_string()).collect();
@@ -2631,7 +2651,7 @@ impl Evaluation {
     fn validate_func_arg(session: &mut SessionInfo<'_>, function_key: FunctionKey, function_arg: &Argument, arg: &Expr, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, file: Option<SourceFileKey>) -> Vec<Diag> {
         let param = function_arg.symbol.upgrade(session.st());
         match SpecialArg::classify_call_argument(session, function_key.into(), param, None) {
-            Some(SpecialArg::Domain) => Evaluation::validate_domain(session, model, from_module, arg),
+            Some(SpecialArg::Domain) => Evaluation::validate_domain(session, model, from_module, arg, file),
             Some(SpecialArg::Order) => {
                 python_validator::validate_order_arg(session, model, from_module, arg)
             }

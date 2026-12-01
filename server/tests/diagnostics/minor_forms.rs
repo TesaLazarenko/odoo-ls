@@ -1,0 +1,27 @@
+use super::case_failures;
+
+/// Domains as tuples, `*other_domain` in a domain, the fields of a record of another model in a compute method,
+/// and the code behind a check of `records._name`. The errors of the same forms are still reported.
+#[test]
+fn test_minor_forms() {
+    let cases: &[(&str, Option<(&str, &str)>)] = &[
+        // a field of a record of another model, not one the compute method should set
+        ("line.label = 'y'", None),
+        ("record.name = 'z'", Some(("OLS03019", "record.name"))),
+        // `()` is the empty domain, and a tuple of leaves a domain (`normalize_domain`, `Domain()`)
+        ("self.search(())", None),
+        ("self.search((('name', '=', 'a'),))", None),
+        // `*other_domain` gives any number of operands
+        ("self.search(['|', ('name', '=', 'a'), *other_domain])", None),
+        ("self.search(['|', ('name', '=', 'a')])", Some(("OLS03010", "['|', ('name', '=', 'a')]"))),
+        ("self.search(('name', '=', 'a'))", Some(("OLS03006", "('name', '=', 'a')"))),
+        // `records` is either model: a check of `_name` tells which one the code runs on
+        ("records.search([('label', '=', 'unchecked')])", Some(("OLS03011", "'label'"))),
+        ("records.search([('label', '=', 'a')])", None),
+        ("records.write({'label': 'b'})", None),
+        ("return records.search([('name', '=', 'a')])", None),
+        ("return records._name in ('minor_forms.line',) and records.search([('label', '=', 'c')])", None),
+    ];
+    let failures = case_failures("minor_forms.py", cases);
+    assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));
+}
