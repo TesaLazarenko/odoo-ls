@@ -51,6 +51,26 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
 `--parse` у межах +3 %. Фікстури досліджень 04 і 06 дають
 очікуване: лишились лише рядки пунктів P2/P3.
 
+2026-12-01: усі пункти **P2** виконано на гілці `integration-1.9.0-p2` (від P1; перелік — у [changelog.md](changelog.md),
+«Improvements of the 1.9.0 roadmap»), розділи J (LSP поза Python) та I (JavaScript) зроблені окремими агентами в
+worktree і перенесені в гілку. Регресія `--parse` Odoo 18/19/20 і бота після кожного кроку: кожна нова діагностика
+перевірена кодом Odoo (справжні — нижче, «Справжні помилки Odoo»); зникли хибні OLS01009 на перевизначеннях методів
+моделі (23/8/6), OLS03024 на не-моделях (51/44/69), OLS05001 на XML id з `convert_file` (14/15/12), діагностики під
+перевірками модулів Enterprise (15/14/18), lint вендорних JS-файлів (151/97/103). Тести 469/469 на Odoo 17–20 і з
+`OLS_TEST_AST_CACHE_SIZE=1`, clippy чистий; кожен важкий прогін — під обмеженням пам'яті. Ціна типів, які тепер
+відомі (методи стабів, оператори, `or`/`and`, comprehension-и, lambda): `--parse` Odoo 18 — 13,0 с проти 11,5 с P1
+(+13 %), Odoo 20 — 16,4 с проти 14,4 с (+14 %), пам'ять +3–4 % (виміряно підряд на вільній машині). Відкрите:
+- тип `this.props` з `static props` — лише для експортованих класів з літералом `static props`, без `ts_check` і
+  `@ts-check` (там TypeScript повідомив би TS2415 на підкласах), без власного JSDoc `@extends`; масив і змінна —
+  як раніше;
+- J: список `groups='a.g,b.g'` у Python не шукається в references; `.po` при rename моделі не змінюється (сервер їх не
+  читає); у виразах виглядів не читаються `column_invisible`, вирази пошукових виглядів і ключі `default_<field>`
+  `context`, а успадкований вигляд без `model` нічого не резолвить (P3 «модель з `inherit_id`»);
+- D `convert_file`: модулі, які тест імпортує з zip (`base_import_module`), і id з `ir.model.data.create`;
+- нова OLS03028 у `l10n_my_edi` (20.0) під хелпером, що повертає `'debit_origin_id' in ..._fields`, — клас P3
+  «міжпроцедурні перевірки»;
+- F04(c): рішення користувача — перевірка модуля чи моделі, невідомих серверу ніде, захищає лише невідоме.
+
 ## Порядок робіт
 
 1. **Стабільність і хибні діагностики** (розділи A, C, D — усі P1): найкоротші виправлення з найбільшим ефектом,
@@ -85,15 +105,15 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
   `python_arch_builder::visit_if`): пара `if TYPE_CHECKING: X = A / else: X = B` зараз дає хибну OLS01003 у
   `odoo/sql_db.py:156` (19.0), `:190` і `odoo/tests/test_cursor.py:110` (20.0). Обсяг S. Окремий випадок пункту про
   кілька визначень бази (розділ C). → [01 «1. `if TYPE_CHECKING: … else: …`…»][r01]
-- [ ] **P2** Імена лише під `TYPE_CHECKING` для типів завжди визначені (той самий крок): hover `Registry | Any` на
+- [x] **P2** Імена лише під `TYPE_CHECKING` для типів завжди визначені (той самий крок): hover `Registry | Any` на
   95/701/963 анотаціях Odoo 18/19/20, `X | None` з таким іменем втрачається. → [01 «2. Імена лише під `TYPE_CHECKING`…»][r01]
-- [ ] **P2** Рядкова анотація (`x: "Item"`) — вираз, а не значення `str` (`Evaluation::eval_forward_reference` у
+- [x] **P2** Рядкова анотація (`x: "Item"`) — вираз, а не значення `str` (`Evaluation::eval_forward_reference` у
   `analyze_ast` для анотацій): зараз хибний тип `str` у hover і OLS03002 на `self.env[x]`. Обсяг M.
   → [01 «3. Рядкова анотація цілком…»][r01]
-- [ ] **P2** Рядки в аргументах типу й об'єднаннях (`list["Item"]`, `Optional["Item"]`, `"Item" | None`,
+- [x] **P2** Рядки в аргументах типу й об'єднаннях (`list["Item"]`, `Optional["Item"]`, `"Item" | None`,
   `Callable[..., "Item"]`) — через ту саму функцію; оновити `generics.md`/`decorators.md` і тести
   (`test_negative_probes`, `test_callable_forward_reference_is_unknown`). → [01 «4. Рядки всередині анотації…»][r01]
-- [ ] **P2** `self.env.cr` має тип курсора: хук у `python_arch_builder_hooks.rs` додає `Environment.cr` без значення і
+- [x] **P2** `self.env.cr` має тип курсора: хук у `python_arch_builder_hooks.rs` додає `Environment.cr` без значення і
   затуляє анотацію `cr: BaseCursor` (зараз `Any` в Odoo 18/19/20). Знайдено мимохідь дослідженнями 01 і 03.
   → [01 «Що не підтвердилось»][r01], [03 «Що не підтвердилось»][r03]
 - [ ] **P3** Ліниві анотації (`from __future__ import annotations`, Python ≥ 3.14): ім'я класу, визначеного нижче у
@@ -142,12 +162,12 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
   застарілість), гачок `odoo.tests.common.Form` — лише для 17.0–19.x. → [05 «Модульний `__getattr__`…»][r05]
 - [x] **P1** «Безпечний імпорт» розпізнає `ModuleNotFoundError`, кортежі винятків, `Exception` і голий `except`
   (OLS03003 зараз лише під `ImportError`) — 1/2/2. → [06 «F13»][r06]
-- [ ] **P2** OLS01009 для методів моделі — лише на листових перевизначеннях (перевизначення зі зміненою сигнатурою дає
+- [x] **P2** OLS01009 для методів моделі — лише на листових перевизначеннях (перевизначення зі зміненою сигнатурою дає
   хибне попередження) — 25/11/13. Пріоритет P2: попередження, не помилка. → [06 «F09»][r06]
-- [ ] **P2** OLS03024 — лише на класах, що успадковують `BaseModel` (зараз на будь-якому класі у функції): 55–63/49–56/72–82
+- [x] **P2** OLS03024 — лише на класах, що успадковують `BaseModel` (зараз на будь-якому класі у функції): 55–63/49–56/72–82
   на версію, ~87 % не моделі. Пріоритет P2: severity Information. → [05 «OLS03024 на класах, що не є моделями»][r05],
   [06 «F11»][r06]
-- [ ] **P2** Члени `Enum` — екземпляри класу (`.name`, `.value`, `Color[...]`, ітерація): зараз тип значення, звідси
+- [x] **P2** Члени `Enum` — екземпляри класу (`.name`, `.value`, `Color[...]`, ітерація): зараз тип значення, звідси
   хибна OLS01007 на власному методі з іменем методу `str`/`int`; `Command` Odoo — `IntEnum`. → [05 «Члени `Enum`»][r05]
 
 ## D. Хибні діагностики даних і моделей Odoo
@@ -171,37 +191,37 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
 - [x] **P1** `@api.depends`/домен в `AbstractModel` не перевіряються на самій абстрактній моделі — 5/3/2. «F05»
 - [x] **P1** OLS05053 і валідація CSV — через `xml_id_is_known` (батьківські записи `_inherits`) — 2/2/2. «F16»
 - [x] **P1** Дрібні: OLS03019 лише на записах моделі компуту; `domain=()`; `*list` у домені — 4/1/1. «F06, F17, F20, F21»
-- [ ] **P2** Перевірка модуля чи моделі поза addons path (Enterprise) захищає те, чого сервер не знає ніде — 22/23/27.
+- [x] **P2** Перевірка модуля чи моделі поза addons path (Enterprise) захищає те, чого сервер не знає ніде — 22/23/27.
   Змінює правило «невідомий модуль нічого не доводить» — **потрібне рішення**. «F04»
-- [ ] **P2** XML-файли, завантажені `convert_file`/`_load` з літеральними аргументами, — XML id модуля — 29/32/27. «F08»
-- [ ] **P2** OLS03019 — severity Warning: присвоєння іншого поля в компуті працює (так робить `base`) — 12/16/14. «Спірні»
-- [ ] **P2** Ключі, які `create`/`write` моделі забирають з `vals` (`pop`/`get('<літерал>')`), допустимі — 1/1/2. «F06, F17, F20, F21»
+- [x] **P2** XML-файли, завантажені `convert_file`/`_load` з літеральними аргументами, — XML id модуля — 29/32/27. «F08»
+- [x] **P2** OLS03019 — severity Warning: присвоєння іншого поля в компуті працює (так робить `base`) — 12/16/14. «Спірні»
+- [x] **P2** Ключі, які `create`/`write` моделі забирають з `vals` (`pop`/`get('<літерал>')`), допустимі — 1/1/2. «F06, F17, F20, F21»
 - [ ] **P3** Міжпроцедурні перевірки: хелпер з `ensure_installed`/`skipTest`, усі виклики якого під перевіркою — 11/12/13. «F04»
 - [ ] **P3** Однакові діагностики дедуплікуються перед публікацією — 5/7/9. «Дублікати діагностик»
 - [ ] **P3** Monkeypatch Odoo `werkzeug.urls` — 4/0/0. «F14»
 
 ## E. Типи виразів
 
-- [ ] **P2** Спільна функція «тип елемента ітерації» і зв'язування `Iterable[T]`/`Iterator[T]`/`Reversible[T]` через неї:
+- [x] **P2** Спільна функція «тип елемента ітерації» і зв'язування `Iterable[T]`/`Iterator[T]`/`Reversible[T]` через неї:
   `enumerate`/`zip`/`sorted`/`max`/`list`/`next` над записами (~450 на версію). → [03 «4. …`Iterable[T]`»][r03]
-- [ ] **P2** Тип змінних comprehension-а і елемента `[... for ...]` — з типу елемента ітерації (1,6–1,9 тис. над записами
+- [x] **P2** Тип змінних comprehension-а і елемента `[... for ...]` — з типу елемента ітерації (1,6–1,9 тис. над записами
   на версію); після нього — completion, hover і definition на змінній циклу (TODO `completion.rs:547`).
   → [03 «1»][r03], [08 «11. Comprehension…»][r08]
-- [ ] **P2** Контекстний тип параметрів lambda з `Callable[[A], R]` і хук Odoo 17/18 для `filtered`/`sorted`/`mapped`/
+- [x] **P2** Контекстний тип параметрів lambda з `Callable[[A], R]` і хук Odoo 17/18 для `filtered`/`sorted`/`mapped`/
   `grouped` (~5–6 тис. `filtered(lambda ...)` на версію). → [03 «3. Параметри lambda…»][r03]
-- [ ] **P2** Розпакування `a, b = <не літерал>` (кортежі з аргументами, записи, `list[X]`) і вкладені цілі `for`
+- [x] **P2** Розпакування `a, b = <не літерал>` (кортежі з аргументами, записи, `list[X]`) і вкладені цілі `for`
   (3–4 тис. місць); виправити опис у `generics.md`. → [03 «5. Розпакування…»][r03]
-- [ ] **P2** Бінарні оператори через `__op__` лівого операнда (`rec1 | rec2`, `+`, `-`, `&` на записах — ~200–1400 на
+- [x] **P2** Бінарні оператори через `__op__` лівого операнда (`rec1 | rec2`, `+`, `-`, `&` на записах — ~200–1400 на
   версію; рядкові `+`/`%`), для 17.0 — хук `Self`. → [03 «7. Бінарні оператори…»][r03]
-- [ ] **P2** `a or b` / `a and b` — об'єднання типів операндів (2,3–3,5 тис. присвоєнь). → [03 «8»][r03]
-- [ ] **P2** `Self` в аргументах типу (`list[Self]`, `dict[Any, Self]`, `Iterator[Self]`): `grouped` у 19/20,
+- [x] **P2** `a or b` / `a and b` — об'єднання типів операндів (2,3–3,5 тис. присвоєнь). → [03 «8»][r03]
+- [x] **P2** `Self` в аргументах типу (`list[Self]`, `dict[Any, Self]`, `Iterator[Self]`): `grouped` у 19/20,
   `reversed(records)`. → [03 «9»][r03]
-- [ ] **P2** `LiteralString` = `str` при злитті overload-ів: результати `strip`/`split`/`replace`/… (~5–6 тис. викликів).
+- [x] **P2** `LiteralString` = `str` при злитті overload-ів: результати `strip`/`split`/`replace`/… (~5–6 тис. викликів).
   → [03 «10»][r03]
-- [ ] **P2** Функція з `yield` має тип `Generator[Y, Any, R]`: `with cm() as x` над `@contextmanager` без анотації
+- [x] **P2** Функція з `yield` має тип `Generator[Y, Any, R]`: `with cm() as x` над `@contextmanager` без анотації
   (~110–225 місць Odoo), `for x in gen()`; `return <значення>` генератора не є результатом виклику.
   → [02 «`@contextmanager` над генератором без анотації»][r02]
-- [ ] **P2** Результат виклику callable-типу чи `__call__`, що називає імпортований клас, розгортається (`follow_ref`)
+- [x] **P2** Результат виклику callable-типу чи `__call__`, що називає імпортований клас, розгортається (`follow_ref`)
   перед `is_informative` (`evaluation.rs`). Обсяг S. → [02 «Результат callable-типу або `__call__`…»][r02]
 - [ ] **P3** Літерал кортежу — `tuple[T1, ..., Tn]` (`return a, b`: 1045–1359 місць). → [03 «6»][r03]
 - [ ] **P3** Overload-и: результат і для не-дженеричних функцій, арність, відсікання за `Literal`. → [03 «11»][r03]
@@ -212,13 +232,13 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
 
 ## F. Звуження й потік керування
 
-- [ ] **P2** Walrus у лівій частині порівняння (`(m := f()) is not None`) оголошує `m` (47–110 місць на версію). Обсяг S.
+- [x] **P2** Walrus у лівій частині порівняння (`(m := f()) is not None`) оголошує `m` (47–110 місць на версію). Обсяг S.
   → [04 «Walrus у лівій частині порівняння…»][r04]
-- [ ] **P2** Ім'я `except E as e` — екземпляр `E` (кортеж — альтернативи, `except*` — `ExceptionGroup`): 531–811 місць
+- [x] **P2** Ім'я `except E as e` — екземпляр `E` (кортеж — альтернативи, `except*` — `ExceptionGroup`): 531–811 місць
   без типу. Обсяг S. → [04 «Ім'я `except E as e`…»][r04]
-- [ ] **P2** Від'ємне звуження: `else` при `isinstance(x, B)`, `if isinstance(x, B): return`, `assert not` виключають `B`.
+- [x] **P2** Від'ємне звуження: `else` при `isinstance(x, B)`, `if isinstance(x, B): return`, `assert not` виключають `B`.
   → [04 «Від'ємне звуження»][r04]
-- [ ] **P2** Звуження атрибутів `isinstance(self.x, T)` (73–150 місць; зняти `#[ignore]` з `test_narrows_attribute`).
+- [x] **P2** Звуження атрибутів `isinstance(self.x, T)` (73–150 місць; зняти `#[ignore]` з `test_narrows_attribute`).
   → [04 «Звуження атрибутів…»][r04]
 - [ ] **P3** `type(x) is/== C` і `match`-шаблони класів звужують суб'єкт; `case C() as y` дає `y: C`;
   `TypeGuard`/`TypeIs` і `NoReturn` користувацьких функцій. → [04 «Інші форми…»][r04]
@@ -260,12 +280,12 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
   `args: none`, без unicorn/oxc-правил): 1848/1382/1396 із 2144/1497/1532 lint-діагностик на Odoo 18/19/20
   суперечать стандарту Odoo, з них невикористані параметри — 1340/1042/1136.
   → [07 «Невикористані параметри…»][r07]
-- [ ] **P2** Вендорні файли під `static/**/lib/` і `o_spreadsheet.js` не лінтуються — 507/328/290 діагностик у чужому коді.
+- [x] **P2** Вендорні файли під `static/**/lib/` і `o_spreadsheet.js` не лінтуються — 507/328/290 діагностик у чужому коді.
   → [07 «Lint вендорних і згенерованих файлів…»][r07]
-- [ ] **P2** Голі імена в шаблонах OWL 2 (Odoo 17–19) у віртуальному документі — як `this.<ім'я>`: зараз hover `any` і
+- [x] **P2** Голі імена в шаблонах OWL 2 (Odoo 17–19) у віртуальному документі — як `this.<ім'я>`: зараз hover `any` і
   definition порожній (8901 вираз в Odoo 18). → [07 «Голі імена в шаблонах OWL 2»][r07]
-- [ ] **P2** Типи `@odoo/owl` для Odoo 17–19 і тип `this.props` з `static props`. → [07 «`@odoo/owl` без типів…»][r07]
-- [ ] **P2** Неіснуючі модулі й імена в JS-імпортах повідомляються без `ts_check`.
+- [x] **P2** Типи `@odoo/owl` для Odoo 17–19 і тип `this.props` з `static props`. → [07 «`@odoo/owl` без типів…»][r07]
+- [x] **P2** Неіснуючі модулі й імена в JS-імпортах повідомляються без `ts_check`.
   → [07 «Неіснуючі модулі й імена в JS-імпортах…»][r07]
 - [ ] **P3** Правила Odoo, яких сервер не запускає (`curly`, `prefer-const`, `no-undef` з `globals` і `/* global */`,
   `no-restricted-globals`, `no-duplicate-imports`), — вмикаються з профілем Odoo; definition для `super.x` у `patch()`.
@@ -273,19 +293,19 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
 
 ## J. Можливості LSP поза Python
 
-- [ ] **P2** Автодоповнення в XML даних і виглядів: імена полів, `ref`/`groups`/`parent`/`inherit_id`, `model`, методи
+- [x] **P2** Автодоповнення в XML даних і виглядів: імена полів, `ref`/`groups`/`parent`/`inherit_id`, `model`, методи
   кнопок. → [08 «4. У XML даних і виглядів немає автодоповнення»][r08]
-- [ ] **P2** XML id menuitem і серверних шаблонів у XML (`menuitem parent`/`id`, `template id`/`inherit_id`, `t-call`).
+- [x] **P2** XML id menuitem і серверних шаблонів у XML (`menuitem parent`/`id`, `template id`/`inherit_id`, `t-call`).
   → [08 «5. Посилання на menuitem і серверні шаблони…»][r08]
-- [ ] **P2** `eval="ref('…')"` — у definition, references і rename (2831 в Odoo 18). → [08 «6»][r08]
-- [ ] **P2** `groups=` на будь-якому елементі й списком через кому — definition і references; Python `groups=`/`has_group`
+- [x] **P2** `eval="ref('…')"` — у definition, references і rename (2831 в Odoo 18). → [08 «6»][r08]
+- [x] **P2** `groups=` на будь-якому елементі й списком через кому — definition і references; Python `groups=`/`has_group`
   у references XML id. → [08 «7»][r08]
-- [ ] **P2** Поля в `xpath @name`, `invisible`/`readonly`/`required`, доменах і `context` у XML — definition і references,
+- [x] **P2** Поля в `xpath @name`, `invisible`/`readonly`/`required`, доменах і `context` у XML — definition і references,
   щоб rename не ламав вигляди. → [08 «8»][r08]
-- [ ] **P2** Рядки `mapped/filtered/sorted/grouped` і специфікації `read_group`/`_read_group` — шляхи полів: definition,
+- [x] **P2** Рядки `mapped/filtered/sorted/grouped` і специфікації `read_group`/`_read_group` — шляхи полів: definition,
   completion, references (rename зараз лишає `mapped('qty')`). → [08 «9»][r08]
-- [ ] **P2** Completion у пунктах `with` (TODO `completion.rs:278`; 8091 місце в Odoo 18). → [08 «10»][r08]
-- [ ] **P2** Rename моделі оновлює XML id `model_<x>` (CSV `:id`, `ref=`), `<function model>` і `.po`. → [08 «12»][r08]
+- [x] **P2** Completion у пунктах `with` (TODO `completion.rs:278`; 8091 місце в Odoo 18). → [08 «10»][r08]
+- [x] **P2** Rename моделі оновлює XML id `model_<x>` (CSV `:id`, `ref=`), `<function model>` і `.po`. → [08 «12»][r08]
 - [ ] **P3** CSV: hover (`hover_csv` — заглушка), completion, documentHighlight, documentSymbol. → [08 «13»][r08]
 - [ ] **P3** `__manifest__.py`: completion `depends`, шляхів `data` і назв бандлів. → [08 «14»][r08]
 - [ ] **P3** `.po/.pot`: перехід з коментарів `#: model:` і `#: code:`. → [08 «15»][r08]
@@ -312,6 +332,19 @@ Odoo 18/19/20 × {звичайний, `OLS_TEST_AST_CACHE_SIZE=1`}; clippy `-D w
   оновленням посилань у ROADMAP.md, changelog.md і скриптах.
 
 ## Справжні помилки Odoo, знайдені дорогою
+
+Знайдені регресією P2 (перевірено Python, `TypeError` у рантаймі):
+- `l10n_es_edi_verifactu` (18/19/20): `_logger.error(msg, record_id=..., name=..., error=...)` — `Logger._log` не
+  приймає таких аргументів; `odoo/tools/cache.py:323` (19.0): `_logger.exception()` без повідомлення.
+- `web/models/models.py` (20.0, `_read_group_fill_temporal`): `Date.to_date(fill_from)` дає `date`, а
+  `date.replace(tzinfo=tz)` — `TypeError` при групуванні поля `datetime` з `fill_from` і часовим поясом.
+- JS (18/20): `hr_holidays` імпортує `DropdownItem` з `dropdown.js`, `html_editor` — `isTableCell` з `dom_info`,
+  `mail` (20) — `escape` зі `strings`, `web` (20) — `getImageSrcFromRecordInfo` з `card_renderer`: цих імен модулі не
+  експортують (OLS06003).
+- `account` (`_set_reversed_entry`) і `website_sale_loyalty` (18) читають поля модулів поза своїми залежностями
+  (`sale_line_ids`, `custom_mode`) без перевірки (OLS03028).
+
+Знайдені раніше:
 
 Не задачі сервера: тут сервер правий, а код Odoo падає в рантаймі. Деталі — [06 «Справжні»][r06].
 - `certificate/models/key.py:331` (19/20): `check_valid_signature_algorithm()` оголошено без параметрів
