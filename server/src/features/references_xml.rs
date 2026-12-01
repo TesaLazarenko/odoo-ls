@@ -74,7 +74,7 @@ impl XmlAstReferenceVisitor {
         {
             for attr in node.attributes() {
                 if attr.name() != "name" { continue; }
-                let Some(record_model) = scope.record_model.filter(|m| !m.is_empty()) else { continue; };
+                let Some(record_model) = scope.model_name(session) else { continue; };
                 for &target_fn in targets.iter() {
                     let SymbolKey::Function(target_fn) = target_fn else { continue; };
                     if session.st()[target_fn].name != attr.value() { continue; }
@@ -97,6 +97,7 @@ impl XmlAstReferenceVisitor {
         for attr in node.attributes() {
             if attr.name() == "model" {
                 scope.record_model = Some(attr.value());
+                scope.subview_model = None;
                 match target {
                     ReferenceTarget::String(s) => {
                         if attr.value() == s {
@@ -129,7 +130,7 @@ impl XmlAstReferenceVisitor {
             if attr.name() == "name" {
                 child_scope.field_name = Some(attr.value());
                 let ReferenceTarget::Symbols(targets) = target else {continue;};
-                let Some(model_name) = scope.record_model.filter(|m| !m.is_empty()) else {continue;};
+                let Some(model_name) = scope.model_name(session) else {continue;};
                 for &target in targets.iter() {
                     let SymbolKey::Variable(target) = target else {continue;};
                     if !SymbolTable::is_field(session, target.into()) {continue;}
@@ -155,7 +156,9 @@ impl XmlAstReferenceVisitor {
             && let Some(target) = scope.view_target_model
         {
             child_scope.record_model = Some(target);
+            child_scope.subview_model = None;
         }
+        let child_scope = child_scope.for_field_children(session, node);
         for child in node.children() {
             XmlAstReferenceVisitor::visit_node(session, &child, from_module, child_scope, results, target);
         }

@@ -270,7 +270,7 @@ impl GotoUtils {
             // File can be invalid (not valid UTF-8 and so text_document is empty)
             return vec![];
         };
-        let mut csv_reader = csv::ReaderBuilder::new().quoting(true).from_reader(data.as_bytes());
+        let mut csv_reader = csv::ReaderBuilder::new().quoting(true).flexible(true).from_reader(data.as_bytes());
 
         CsvAstUtils::get_symbols(session, file_symbol.unwrap_csv_file_key(), &mut csv_reader, &model_name, offset, &data)
     }

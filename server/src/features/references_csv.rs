@@ -66,7 +66,8 @@ impl CsvAstReferenceVisitor {
         let mut locations = vec![];
         let module_name = module.map(|m| session.st()[m].name.clone()).unwrap_or_else(|| Sy!(""));
         for (idx, (range, field)) in field_iter.enumerate() {
-            let field_name = headers.get(idx).unwrap().clone();
+            // values past the header are dropped by Odoo
+            let Some(field_name) = headers.get(idx).cloned() else { break };
             if field_name == "id" || field_name.ends_with(":id") {
                 let xml_id = if field.contains(".") {
                     oyarn!("{}", field)

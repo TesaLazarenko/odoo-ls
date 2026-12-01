@@ -43,7 +43,8 @@ impl CsvArchBuilder {
         if DEBUG_STEPS {
             info!("ARCH       - CSV: {}", session.st()[csv_symbol].path);
         }
-        let mut rdr = csv::ReaderBuilder::new().from_reader(content.as_bytes());
+        // Odoo zips the header with each row: a shorter row leaves the other fields empty (flexible)
+        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(content.as_bytes());
         if rdr.has_headers()
             && let Ok(header) = rdr.headers() {
                 let csv = &mut session.st_mut()[csv_symbol];
@@ -63,6 +64,11 @@ impl CsvArchBuilder {
             for (range, result) in CsvRecordIter::new(&mut rdr, content) {
                 match result {
                     Ok(result) => {
+                        let expected_len = session.st()[csv_symbol].headers.len();
+                        if result.len() > expected_len {
+                            // the values past the header are ignored by Odoo
+                            diagnostics.extend(create_diag(session, DiagnosticCode::OLS05069, &[&result.len().to_string(), &expected_len.to_string()], range));
+                        }
                         let record = self.extract_record(session, csv_symbol, model_name.clone(), &result, content);
                         let Some(record_key) = record else { continue };
                         let Some(xml_id) = session.st()[record_key].xml_id.clone() else { continue };
@@ -120,8 +126,8 @@ impl CsvArchBuilder {
         );
         let headers = &session.st()[file_symbol].headers.clone();
         // Iterate in reverse order so that the last occurrence of a field is the one that is stored
-        for (idx, (range, field)) in fields.into_iter().enumerate().rev() {
-            let field_name = headers.get(idx).unwrap();
+        for (idx, (range, field)) in fields.into_iter().enumerate().take(headers.len()).rev() {
+            let field_name = &headers[idx];
             match session.st_mut().add_new_xml_field(record_key.into(),
                 field_name,
                 range,

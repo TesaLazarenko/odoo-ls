@@ -1,12 +1,13 @@
 use crate::{
+    constants::OYarn, oyarn,
     core::{
-        model::ModelClassesWalker,
+        model::{ModelClassesWalker, ModelKey},
         odoo::SyncOdoo,
         symbols::{
             ModuleSymbol,
-            storage::SymbolTable,
+            storage::SymbolTable, VariableSymbol,
             storage::xml::xml_field_symbol::XmlFieldName,
-            symbol_keys::{ModuleKey, SourceFileKey, SymbolKey, XmlId},
+            symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlId},
         },
     },
     threads::SessionInfo, utils::range_to_text_range,
@@ -26,6 +27,39 @@ pub struct XmlScope<'a> {
     /// For an `ir.ui.view` record, the model its arch targets (captured from the
     /// record's `<field name="model">`). Applied to the `<field name="arch">` subtree.
     pub view_target_model: Option<&'a str>,
+    /// Inside the subview of a relational `<field>` (`<field name="line_ids"><list>...`): the comodel of
+    /// that field, which the subview is built on, or `Some(None)` when it is unknown (nothing resolves).
+    pub subview_model: Option<Option<ModelKey>>,
+}
+
+/// Elements that make the children of a `<field>` an embedded view of the field's comodel.
+const SUBVIEW_TAGS: &[&str] = &["list", "tree", "form", "kanban", "graph", "pivot", "calendar", "gantt", "activity", "map", "cohort", "hierarchy", "search"];
+
+impl XmlScope<'_> {
+    /// The model the fields and buttons of this scope belong to.
+    pub fn model_name(&self, session: &SessionInfo) -> Option<OYarn> {
+        match self.subview_model {
+            Some(Some(model)) => Some(session.model_mgr()[model].name().clone()),
+            Some(None) => None,
+            None => self.record_model.filter(|m| !m.is_empty()).map(|m| oyarn!("{}", m)),
+        }
+    }
+
+    /// The scope of the children of `<field>` `node`: when they hold a subview, the comodel of the field
+    /// (Odoo builds the subview on `self.env[field.comodel_name]`, `ir_ui_view.py`).
+    pub fn for_field_children(mut self, session: &mut SessionInfo, node: &Node) -> Self {
+        // the arch of a view record holds the view itself, not a subview
+        if node.attribute("name") == Some("arch") || node.attribute("type") == Some("xml")
+            || !node.children().any(|c| c.is_element() && SUBVIEW_TAGS.contains(&c.tag_name().name())) {
+            return self;
+        }
+        let comodel = match (self.model_name(session), node.attribute("name")) {
+            (Some(model), Some(field)) => XmlAstUtils::field_comodel(session, &model, field),
+            _ => None,
+        };
+        self.subview_model = Some(comodel);
+        self
+    }
 }
 
 pub struct XmlAstUtils {}
@@ -81,9 +115,9 @@ impl XmlAstUtils {
         let attr_at_offset = node.attributes().find(|attr| attr.range_value().start <= offset && attr.range_value().end >= offset);
         if let Some(attr) = attr_at_offset {
             if attr.name() == "name" && !is_action_type
-                && let Some(model_name) = scope.record_model.filter(|m| !m.is_empty())
+                && let Some(model_name) = scope.model_name(session)
             {
-                let found = XmlAstUtils::resolve_member_on_model(session, model_name, attr.value(), from_module, on_dep_only);
+                let found = XmlAstUtils::resolve_member_on_model(session, &model_name, attr.value(), from_module, on_dep_only);
                 if !found.is_empty() {
                     results.0.extend(found);
                     results.1 = Some(attr.range_value());
@@ -105,6 +139,23 @@ impl XmlAstUtils {
     /// model does not have it. Returns the concrete Variable/Function
     /// symbols. Drives goto-def / hover for `<field name="X"/>` and
     /// `<button name="X"/>` resolution.
+    /// The comodel of relational field `field_name` of `model_name`, if known.
+    pub fn field_comodel(session: &mut SessionInfo, model_name: &str, field_name: &str) -> Option<ModelKey> {
+        for symbol in XmlAstUtils::resolve_member_on_model(session, model_name, field_name, None, false) {
+            let SymbolKey::Variable(field) = symbol else { continue };
+            for model_symbol in VariableSymbol::get_relational_model(field, session, None) {
+                let name = match model_symbol {
+                    ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|m| m.name.clone()),
+                    ModelSymbolKey::XmlRecord(_) => None,
+                };
+                if let Some(model) = name.and_then(|name| session.model_mgr().get_model_key(&name)) {
+                    return Some(model);
+                }
+            }
+        }
+        None
+    }
+
     fn resolve_member_on_model(session: &mut SessionInfo, model_name: &str, member_name: &str, from_module: Option<ModuleKey>, on_dep_only: bool) -> Vec<SymbolKey> {
         let mut out = Vec::new();
         let Some(model) = session.model_mgr().get_model_key(model_name) else { return out };
@@ -138,6 +189,7 @@ impl XmlAstUtils {
         for attr in node.attributes() {
             if attr.name() == "model" {
                 scope.record_model = Some(attr.value());
+                scope.subview_model = None;
                 if attr.range_value().start <= offset && attr.range_value().end >= offset
                     && let Some(model) = session.model_mgr().get_model_key(attr.value())
                 {
@@ -171,9 +223,9 @@ impl XmlAstUtils {
             if attr.name() == "name" {
                 child_scope.field_name = Some(attr.value());
                 if attr.range_value().start <= offset && attr.range_value().end >= offset
-                    && let Some(model_name) = scope.record_model.filter(|m| !m.is_empty())
+                    && let Some(model_name) = scope.model_name(session)
                 {
-                    let found = XmlAstUtils::resolve_member_on_model(session, model_name, attr.value(), from_module, on_dep_only);
+                    let found = XmlAstUtils::resolve_member_on_model(session, &model_name, attr.value(), from_module, on_dep_only);
                     if !found.is_empty() {
                         results.0.extend(found);
                         results.1 = Some(attr.range_value());
@@ -192,7 +244,9 @@ impl XmlAstUtils {
             && let Some(target) = scope.view_target_model
         {
             child_scope.record_model = Some(target);
+            child_scope.subview_model = None;
         }
+        let child_scope = child_scope.for_field_children(session, node);
         for child in node.children() {
             XmlAstUtils::visit_node(session, &child, offset, from_module, child_scope, results, on_dep_only);
         }

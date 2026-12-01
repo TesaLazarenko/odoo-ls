@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn find_template_name_attr_maps_extension_t_name_to_inherited_template() {
         // An extension's `t-name` is ignored by Odoo: it stands for the inherited template.
-        let xml = r#"<templates><t t-name="mod.Useless" t-inherit="mod.Base" t-inherit-mode="extend"><div/></t></templates>"#;
+        let xml = r#"<templates><t t-name="mod.Useless" t-inherit="mod.Base" t-inherit-mode="extension"><div/></t></templates>"#;
         let document = roxmltree::Document::parse(xml).unwrap();
         let name_start = xml.find("mod.Useless").unwrap();
         let (attr, name, range) =

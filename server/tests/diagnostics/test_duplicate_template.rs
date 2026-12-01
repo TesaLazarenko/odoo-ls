@@ -26,7 +26,7 @@ fn addons_path() -> PathBuf {
 }
 
 fn extension_xml(t_name: &str, t_inherit: &str) -> String {
-    format!("<templates>\n    <t t-name=\"{t_name}\" t-inherit=\"{t_inherit}\" t-inherit-mode=\"extend\">\n        <div/>\n    </t>\n</templates>\n")
+    format!("<templates>\n    <t t-name=\"{t_name}\" t-inherit=\"{t_inherit}\" t-inherit-mode=\"extension\">\n        <div/>\n    </t>\n</templates>\n")
 }
 
 /// Whether each file was last published with a diagnostic of each code.
@@ -52,10 +52,15 @@ fn test_ols05072_duplicate_template() {
     module.child("static/src/a.xml").write_str(&template_xml(duplicated)).unwrap();
     module.child("static/src/b.xml").write_str(&template_xml(duplicated)).unwrap();
     module.child("static/src/ext.xml").write_str(&extension_xml(duplicated, duplicated)).unwrap();
+    // two extensions of another template with the same t-name: Odoo registers them by their parent
+    module.child("static/src/ext2.xml").write_str(&extension_xml("module_duplicate_templates.Patch", "web.Dialog")).unwrap();
+    module.child("static/src/ext3.xml").write_str(&extension_xml("module_duplicate_templates.Patch", "web.Dialog")).unwrap();
     let paths = [
         module.child("static/src/a.xml").path().sanitize(),
         module.child("static/src/b.xml").path().sanitize(),
         module.child("static/src/ext.xml").path().sanitize(),
+        module.child("static/src/ext2.xml").path().sanitize(),
+        module.child("static/src/ext3.xml").path().sanitize(),
     ];
     let codes = ["OLS05072", "OLS05077"];
     let fixture_path = fixture.path().sanitize();
@@ -68,7 +73,7 @@ fn test_ols05072_duplicate_template() {
 
     assert_eq!(
         has_codes(&mut session, &paths, codes),
-        [[true, false], [true, false], [false, true]],
+        [[true, false], [true, false], [false, true], [false, true], [false, true]],
         "both declarations must be flagged, and the extension's t-name must only be reported as useless",
     );
 

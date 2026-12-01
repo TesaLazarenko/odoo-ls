@@ -661,7 +661,7 @@ fn module_xml_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The template names declared in an XML file: every element with a `t-name` that is not an
-/// extension (`t-inherit-mode="extend"`), dynamic names (`{{ }}`, `#{ }`) aside.
+/// extension (`t-inherit-mode="extension"`), dynamic names (`{{ }}`, `#{ }`) aside.
 fn template_names(source: &str) -> Vec<String> {
     let Ok(doc) = roxmltree::Document::parse(source) else { return vec![] };
     doc.descendants()
@@ -1418,7 +1418,7 @@ mod tests {
         write("views/templates.xml", "<odoo><template id=\"t\" t-name=\"mod_a.Data\"><div/></template></odoo>\n");
         write("static/src/owl.xml", concat!(
             "<templates><t t-name=\"Plain\"><div/></t><t t-name=\"other.Prefixed\"/>",
-            "<t t-name=\"web.X\" t-inherit=\"web.X\" t-inherit-mode=\"extend\"/><t t-name=\"{{ dyn }}\"/></templates>\n",
+            "<t t-name=\"web.X\" t-inherit=\"web.X\" t-inherit-mode=\"extension\"/><t t-name=\"{{ dyn }}\"/></templates>\n",
         ));
         write("static/lib/vendor.xml", "<templates><t t-name=\"Vendor\"/></templates>\n");
         let index = load(&fx);

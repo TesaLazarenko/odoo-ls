@@ -611,10 +611,10 @@ OLS05075, DiagnosticSetting::Warning, "It is discouraged to declare a template a
 */
 OLS05076, DiagnosticSetting::Warning, "Duplicate declaration of field '{0}'. Only the last one is used",
 /**
-* A template with `t-inherit-mode="extend"` modifies the inherited template in place: its
+* A template with `t-inherit-mode="extension"` modifies the inherited template in place: its
 * `t-name` is ignored by Odoo.
 */
-OLS05077, DiagnosticSetting::Warning, "With t-inherit-mode:'extend', t-name is irrelevant and can be removed",
+OLS05077, DiagnosticSetting::Warning, "With t-inherit-mode:'extension', t-name is irrelevant and can be removed",
 /**
 * `env.ref()` names an XML ID of a module that is not the current module nor one of its manifest
 * dependencies: the record only exists when that module happens to be installed too.

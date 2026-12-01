@@ -46,7 +46,7 @@ impl CsvValidator {
         let model_name_pb = Path::new(&path);
         let model_name = crate::utils::csv_model_name(model_name_pb.file_stem().unwrap().to_str().unwrap());
         let csv_module = session.st().find_module(csv_symbol);
-        let mut rdr = csv::ReaderBuilder::new().from_reader(data.as_bytes());
+        let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
         let Some(model_key) = session.model_mgr().get_model_key(model_name) else {
             // declared by a module that is not loaded: loaded, then this file validated again
             if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(model_name), csv_symbol.into(), BuildSteps::VALIDATION) {

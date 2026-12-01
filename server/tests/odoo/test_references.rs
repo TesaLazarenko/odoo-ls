@@ -128,6 +128,29 @@ pub fn test_references(mut session: SessionInfo) {
     assert_in_result(&mut references, "module_for_diagnostics/data/bikes.xml", 11, 21);
     // arch <field name="name"/> resolves via sibling <field name="model">bike_parts.wheel</field>
     assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 10, 29);
+    // the field of the subview of `bikes.bike.wheel_ids` belongs to its comodel
+    assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 23, 37);
+    let mut references = get_references(&mut session, &bike_wheel_py, Position::new(8, 4));
+    assert_in_result(&mut references, "module_for_diagnostics/models/bike_parts_wheel.py", 8, 4);
+    assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 24, 37);
+    // `name` of `bikes.bike`: the field of the form, not the one of the subview
+    let mut references = get_references(&mut session, &bike_wheel_py, Position::new(19, 4));
+    assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 20, 29);
+    assert!(!references.iter().any(|r| r.uri.as_str().ends_with("buttons.xml") && r.range.start.line == 23),
+        "the subview field belongs to bike_parts.wheel");
+    // definition from the subview field leads to the field of the comodel
+    let buttons_xml = test_addons_path.join("module_for_diagnostics").join("data").join("buttons.xml").sanitize();
+    let xml_symbol = odoo_ls_server::core::odoo::SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&buttons_xml)).unwrap();
+    let xml_info = session.file_mgr().get_file_info(&buttons_xml).unwrap();
+    let lines: Vec<u32> = crate::common::get_definition_locs(&mut session, xml_symbol, xml_info, 23, 38)
+        .iter().filter(|l| l.target_uri.as_str().ends_with("bike_parts_wheel.py")).map(|l| l.target_range.start.line).collect();
+    assert_eq!(lines, vec![7], "the subview field `name` leads to bike_parts.wheel.name");
+    let lines: Vec<u32> = crate::common::get_definition_locs(&mut session, xml_symbol, xml_info, 24, 38)
+        .iter().filter(|l| l.target_uri.as_str().ends_with("bike_parts_wheel.py")).map(|l| l.target_range.start.line).collect();
+    assert_eq!(lines, vec![8], "the subview field `price` leads to bike_parts.wheel.price");
+    // after the subview, the fields are of the form's model again
+    let mut references = get_references(&mut session, &bike_wheel_py, Position::new(22, 4));
+    assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 28, 29);
 
     //references on a Python method invoked by <button name="..." type="object"/> inside arch
     let mut references = get_references(&mut session, &bike_wheel_py, Position::new(13, 8));
@@ -135,6 +158,8 @@ pub fn test_references(mut session: SessionInfo) {
     assert_in_result(&mut references, "module_for_diagnostics/models/bike_parts_wheel.py", 13, 4);
     // button name="action_set_available" inside the arch
     assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 11, 30);
+    // and inside the subview of a field whose comodel is bike_parts.wheel
+    assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 25, 38);
 
     //references on a relational field whose CSV column has no ":" or "/" sub-field
     let mut references = get_references(&mut session, &bike_wheel_py, Position::new(11, 4));

@@ -13,4 +13,21 @@
             </form>
         </field>
     </record>
+    <record id="bikes_bike_form_view" model="ir.ui.view">
+        <field name="name">bikes.bike.form</field>
+        <field name="model">bikes.bike</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="name"/>
+                <field name="wheel_ids">
+                    <list>
+                        <field name="name"/>
+                        <field name="price"/>
+                        <button name="action_set_available" type="object"/>
+                    </list>
+                </field>
+                <field name="restricted"/>
+            </form>
+        </field>
+    </record>
 </odoo>

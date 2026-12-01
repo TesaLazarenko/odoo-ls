@@ -1219,8 +1219,8 @@ mod tests {
         // An extension modifies the inherited template in place: its expressions belong to
         // the `t-inherit` target, with or without a (useless) `t-name`.
         let xml = r#"<templates>
-            <t t-name="mod.Useless" t-inherit="mod.Base" t-inherit-mode="extend"><div t-if="this.a"/></t>
-            <t t-inherit="mod.Base" t-inherit-mode="extend"><div t-if="this.b"/></t>
+            <t t-name="mod.Useless" t-inherit="mod.Base" t-inherit-mode="extension"><div t-if="this.a"/></t>
+            <t t-inherit="mod.Base" t-inherit-mode="extension"><div t-if="this.b"/></t>
             <t t-name="mod.Child" t-inherit="mod.Base" t-inherit-mode="primary"><div t-if="this.c"/></t>
         </templates>"#;
         let document = roxmltree::Document::parse(xml).unwrap();

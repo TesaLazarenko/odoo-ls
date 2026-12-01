@@ -326,7 +326,7 @@ impl ReferenceFeature {
                             SourceFileKey::CsvFile(csv_file) => {
                                 if SymbolTable::is_field(session, definition_source) {
                                     let data = session.file_mgr()[dep_file_info].text_document()?.contents().to_string();
-                                    let mut csv_reader = csv::ReaderBuilder::new().from_reader(data.as_bytes());
+                                    let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
                                     let model_class = session.st().get_in_parents(definition_source, &[SymType::CLASS], true);
                                     if let Some(SymbolKey::Class(model_class)) = model_class
                                         && let Some(model) = &session.st()[model_class]._model {
@@ -401,7 +401,7 @@ impl ReferenceFeature {
                                 },
                                 SourceFileKey::CsvFile(csv_file) => {
                                     let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
-                                    let mut csv_reader = csv::ReaderBuilder::new().from_reader(data.as_bytes());
+                                    let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
                                     locations.extend(CsvAstReferenceVisitor::search_target(session, csv_file, &mut csv_reader, None, &ReferenceTarget::String(full_xml_id), &data));
                                 },
                                 SourceFileKey::JsFile(_) => {unreachable!("tsserverbridge should have handled js references")}

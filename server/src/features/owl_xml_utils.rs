@@ -3,10 +3,11 @@
 /// Definition dispatch (`definition.rs::find_template_name_attr`).
 pub const TEMPLATE_NAME_ATTRS: &[&str] = &["t-name", "t-call", "t-inherit"];
 
-/// Whether an element is an extension (`t-inherit-mode="extend"`): it modifies the inherited
+/// Whether an element is an extension (`t-inherit-mode="extension"`): it modifies the inherited
 /// template in place, so Odoo ignores its own `t-name`.
 pub fn is_template_extension(node: roxmltree::Node) -> bool {
-    node.attribute("t-inherit-mode") == Some("extend")
+    // `primary` (the default) or `extension`, the only modes of Odoo 17-20 (`assetsbundle.py`)
+    node.attribute("t-inherit-mode") == Some("extension")
 }
 
 /// The template an element's content belongs to: its `t-name`, or for an extension the

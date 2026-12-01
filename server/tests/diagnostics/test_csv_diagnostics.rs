@@ -89,6 +89,10 @@ pub fn test_csv_diagnostics(mut session: SessionInfo) {
     );
 
     test_field_count_mismatch(get_diags_for(&all_diags, &field_mismatch));
+    // the short row is a record like the others: Odoo leaves the missing fields empty
+    let module = session.sync_odoo.modules.get("module_csv").and_then(|m| m.upgrade(session.st())).unwrap();
+    assert!(odoo_ls_server::core::odoo::SyncOdoo::xml_id_is_known(&session, module, "state_mismatch_1"), "the record of the short row is registered");
+    assert!(odoo_ls_server::core::odoo::SyncOdoo::xml_id_is_known(&session, module, "state_mismatch_2"), "the record of the long row is registered");
     test_xml_id_format(get_diags_for(&all_diags, &invalid_xml_id));
     test_duplicate_column(get_diags_for(&all_diags, &duplicate_column));
     test_unknown_model(get_diags_for(&all_diags, &unknown_model), 12);
@@ -99,11 +103,13 @@ pub fn test_csv_diagnostics(mut session: SessionInfo) {
     test_bom_unknown_first_column(get_diags_for(&all_diags, &bom), &bom);
 }
 
-/// OLS05069: header has 4 fields, data row has 3
+/// OLS05069: header has 4 fields, a data row has 5 (Odoo ignores the last one); a row of 3 is fine
 /// File: csv_field_mismatch/res.country.state.csv
 ///   Line 0: id,country_id:id,name,code
 ///   Line 1: state_mismatch_1,base.au,Test State
+///   Line 2: state_mismatch_2,base.au,Test State 2,TS2,EXTRA
 fn test_field_count_mismatch(diagnostics: &[Diagnostic]) {
+    assert!(!diagnostics.iter().any(|d| d.range.start.line == 1), "a shorter row is not reported: {diagnostics:?}");
     // Must have at least one OLS05069
     let mismatch_diags: Vec<_> = diagnostics.iter().filter(|d| has_code(d, "OLS05069")).collect();
     assert!(
@@ -127,9 +133,9 @@ fn test_field_count_mismatch(diagnostics: &[Diagnostic]) {
             "OLS05069 should be a warning"
         );
 
-        // The mismatch is on the data row (line 1, 0-indexed)
+        // The mismatch is on the longer row (line 2, 0-indexed)
         assert!(
-            diag.range.start.line >= 1,
+            diag.range.start.line == 2,
             "Field mismatch diagnostic should be on the data row (line >= 1), got line {}",
             diag.range.start.line
         );
