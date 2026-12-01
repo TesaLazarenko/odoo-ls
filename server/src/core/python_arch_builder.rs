@@ -884,6 +884,7 @@ impl PythonArchBuilder {
                 func_sym.doc_string = Some(s.value.to_string())
             }
         }
+        session.st_mut()[function_key].changes_arguments = changes_arguments(func_def);
         //add params
         PythonArchBuilder::add_type_params(session, function_key.into(), func_def.type_params.as_deref());
         PythonArchBuilder::handle_func_args(function_key, session, &func_def.parameters);
@@ -1446,6 +1447,70 @@ fn fstring_literal_prefix(fstring: &ruff_python_ast::ExprFString) -> Option<Stri
         }
     }
     None // no interpolation: the server evaluates it
+}
+
+/// Whether `func_def` passes its `*args` on with positional arguments added or removed: a call with `*args`
+/// after other positional arguments than its own parameters in order (`f(cr, *args, **kwargs)`; `f(self, *args)`
+/// in `def wrapper(self, *args)` passes them on unchanged), or with a part of them (`f(*args[1:])`). Nested
+/// functions aside.
+fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
+    use ruff_python_ast::visitor::{self, Visitor};
+    let Some(vararg) = func_def.parameters.vararg.as_ref().map(|vararg| vararg.name.id.as_str()) else {
+        return false;
+    };
+    let own: Vec<&str> = func_def.parameters.posonlyargs.iter().chain(func_def.parameters.args.iter())
+        .map(|param| param.parameter.name.id.as_str())
+        .collect();
+    struct Calls<'v> {
+        vararg: &'v str,
+        own: Vec<&'v str>,
+        changes: bool,
+    }
+    impl<'a> Visitor<'a> for Calls<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                visitor::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(call) = expr {
+                let mentions = |e: &Expr| {
+                    let mut names = NameFinder { name: self.vararg, found: false };
+                    names.visit_expr(e);
+                    names.found
+                };
+                let forwards = call.arguments.args.iter().any(|arg| matches!(arg, Expr::Starred(starred) if mentions(&starred.value)));
+                if forwards {
+                    // its own parameters in order, then `*args`, last
+                    let (last, before) = call.arguments.args.split_last().unwrap();
+                    let unchanged = matches!(last, Expr::Starred(starred) if matches!(starred.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.vararg))
+                        && before.len() == self.own.len()
+                        && before.iter().zip(self.own.iter()).all(|(arg, own)| matches!(arg, Expr::Name(n) if n.id.as_str() == *own));
+                    if !unchanged {
+                        self.changes = true;
+                    }
+                }
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    struct NameFinder<'v> {
+        name: &'v str,
+        found: bool,
+    }
+    impl<'a> Visitor<'a> for NameFinder<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if matches!(expr, Expr::Name(n) if n.id.as_str() == self.name) {
+                self.found = true;
+            }
+            visitor::walk_expr(self, expr);
+        }
+    }
+    let mut calls = Calls { vararg, own, changes: false };
+    for stmt in func_def.body.iter() {
+        calls.visit_stmt(stmt);
+    }
+    calls.changes
 }
 
 /// The innermost scope of `sym_stack` that is not a comprehension: where a `:=` binds (PEP 572).

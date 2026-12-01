@@ -341,3 +341,108 @@ u1(1, 2)
 u1(1) # OLS01007
 p1(1, 2)
 p1(1) # OLS01007
+
+
+# A wrapper that passes on other arguments than it is given: calls are not checked.
+def with_cr(f):
+    @functools.wraps(f)
+    def inner(*args, **kwargs):
+        return f(1, *args, **kwargs)
+    return inner
+
+
+@with_cr
+def cr1(cr, a, b): ...
+
+
+cr1(1, 2)
+
+
+# A method wrapper passing on its parameters and `*args` unchanged: the signature of the method.
+def method_wrapper(f):
+    @functools.wraps(f)
+    def wrapper(self, *args, **kwargs):
+        return f(self, *args, **kwargs)
+    return wrapper
+
+
+class Wrapped:
+    @method_wrapper
+    def m(self, a): ...
+
+
+Wrapped().m(1)
+Wrapped().m(1, 2) # OLS01007
+
+
+# `update_wrapper(w, f)` and `wraps(f)` on a wrapper with parameters of its own: the wrapper is called.
+def updated(f):
+    def wrapper(b):
+        return f(1, b)
+    return functools.update_wrapper(wrapper, f)
+
+
+def wraps_own(f):
+    @functools.wraps(f)
+    def wrapper(b):
+        return f(1, b)
+    return wrapper
+
+
+@updated
+def up1(a, b): ...
+
+
+@wraps_own
+def own1(a, b): ...
+
+
+up1(2)
+own1(2)
+own1(2, 3) # OLS01007
+
+
+# A class decorator giving something else than a class: the name is that (`C = d(C)`).
+def to_instance(cls):
+    return cls()
+
+
+def to_factory(cls):
+    def make(x):
+        return cls()
+    return make
+
+
+@to_instance
+class Singleton:
+    def get(self): ...
+
+
+@to_factory
+class Made:
+    def m(self): ...
+
+
+class NotDecorated:
+    def get(self): ...
+
+
+Singleton.get()
+Made(1)
+Made(1, 2) # OLS01007
+NotDecorated.get() # OLS01007
+
+
+# `update_wrapper` on a wrapper passing everything through: the signature of the function.
+def through(f):
+    def wrapper(*args, **kwargs):
+        return f(*args, **kwargs)
+    return functools.update_wrapper(wrapper, f)
+
+
+@through
+def thr1(a, b): ...
+
+
+thr1(1, 2)
+thr1(1) # OLS01007

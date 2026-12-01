@@ -49,6 +49,9 @@ pub struct FunctionSymbol {
     pub is_class_method: bool, //used for @classmethod decorator
     /// Decorated with `functools.wraps(...)`: presents the signature of the function it wraps.
     pub is_wrapper: bool,
+    /// Passes its `*args` on with arguments added or removed (`f(cr, *args, **kwargs)`, `f(*args[1:])`): a wrapper
+    /// that does not present the signature of what it calls.
+    pub changes_arguments: bool,
     /// `@x.setter` / `@x.deleter def x(...)`: a method of the property `x`, which the name
     /// still means (the getter); looked up by position only.
     pub is_property_accessor: bool,
@@ -95,6 +98,7 @@ impl FunctionSymbol {
             is_overloaded: false,
             is_class_method: false,
             is_wrapper: false,
+            changes_arguments: false,
             is_property_accessor: false,
             decorated: None,
             decorated_value: None,

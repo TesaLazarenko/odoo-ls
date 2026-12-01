@@ -1095,6 +1095,18 @@ impl Evaluation {
                     let base_sym_weak_eval_base = base_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, None);
                     SymbolTable::follow_ref(&base_sym_weak_eval_base, session, Some(context), true, false, None, None)
                 }).collect();
+                // `functools.update_wrapper(w, f)` and `functools.wraps(f)(w)` give back the wrapper `w` itself
+                if let Some(wrapper) = expr.arguments.args.first()
+                    && !base_eval_ptrs.is_empty()
+                    && base_eval_ptrs.iter().all(|ptr| crate::core::decorators::returns_wrapper(session, ptr))
+                {
+                    let (wrapper_evals, diags) = Evaluation::eval_from_ast(session, wrapper, parent, max_infer, false, required_dependencies);
+                    if is_in_validation {
+                        diagnostics.extend(diags);
+                    }
+                    evals.extend(wrapper_evals);
+                    return AnalyzeAstResult { evaluations: evals, diagnostics };
+                }
 
                 let unfit_candidates = Evaluation::unfit_function_candidates(session, &base_eval_ptrs, expr);
                 let mut call_argument_diagnostics = Vec::new();
@@ -1337,7 +1349,11 @@ impl Evaluation {
                             },
                             _ => None,
                         };
-                        if matches!(decorated, Some(Decorated::Loose(_))) {
+                        // a method called through a class whose decorators give something unknown
+                        let through_uncertain_class = matches!(call_parent.upgrade(session.st()), Some(SymbolKey::Class(class))
+                            if session.st()[class].uncertain_decorators)
+                            && base_sym_weak_eval.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool()) == Some(false);
+                        if matches!(decorated, Some(Decorated::Loose(_))) || through_uncertain_class {
                             // Not checked: it takes no part in the comparison of the candidates (OLS01009).
                             call_argument_diagnostics.pop();
                         } else if is_in_validation {
@@ -1674,6 +1690,13 @@ impl Evaluation {
                         }
                         _ => None
                     };
+                    // `@to_factory class C`: the name is what the decorators made of the class
+                    if let SymbolKey::Class(class) = inferred_sym
+                        && !for_annotation
+                        && let Some(values) = session.st()[class].decorated_value.clone() {
+                            evals.extend(values.iter().map(Evaluation::eval_from_ptr));
+                            continue;
+                        }
                     evals.push(Evaluation::eval_from_symbol(session.st(), inferred_sym, instance));
                 }
                 if !inferred_syms.always_defined{

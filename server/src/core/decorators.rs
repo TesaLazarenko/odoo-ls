@@ -92,7 +92,7 @@ pub fn apply_decorators(session: &mut SessionInfo, func_stmt: &StmtFunctionDef, 
         // `inject_cursor`.
         let keeps_argument = match result.as_slice() {
             [only] => match only.upgrade_weak(session.st()) {
-                Some(SymbolKey::Function(g)) => session.st()[g].is_wrapper || is_pass_through(&session.st()[g]),
+                Some(SymbolKey::Function(g)) => presents_signature_of_wrapped(&session.st()[g]),
                 _ => false,
             },
             _ => false,
@@ -108,6 +108,61 @@ pub fn apply_decorators(session: &mut SessionInfo, func_stmt: &StmtFunctionDef, 
     func.is_wrapper = is_wrapper;
     func.decorated = decorated.map(Box::new);
     func.decorated_value = changed.then(|| value.into_boxed_slice());
+}
+
+/// Applies the decorators of the class `class_stmt` (`@d class C` is `C = d(C)`): a result that is the class or a
+/// class (`tagged`, `dataclass`, `def register(cls: type[Base]) -> type[Base]`) leaves the class; one that is
+/// something else (an instance, a function) is what the name means (`decorated_value`); one that says nothing makes
+/// the name uncertain (`uncertain_decorators`).
+pub fn apply_class_decorators(session: &mut SessionInfo, class_stmt: &ruff_python_ast::StmtClassDef, class: crate::core::symbols::symbol_keys::ClassKey, file: SourceFileKey, step: BuildSteps, file_mode: bool) {
+    session.st_mut()[class].decorated_value = None;
+    session.st_mut()[class].uncertain_decorators = false;
+    if class_stmt.decorator_list.is_empty() {
+        return;
+    }
+    let parent: SymbolKey = session.st()[class].parent().into();
+    let class_key: SymbolKey = class.into();
+    let mut value: Vec<EvaluationSymbolPtr> = vec![generics::weak(class_key, Some(false))];
+    let mut uncertain = false;
+    for decorator in class_stmt.decorator_list.iter().rev() {
+        let mut deps = if file_mode { vec![vec![], vec![]] } else { vec![vec![], vec![], vec![]] };
+        let (evals, _) = Evaluation::eval_from_ast(session, &decorator.expression, parent, &class_stmt.range.start(), false, &mut deps);
+        session.st_mut().insert_dependencies(file, &deps, step);
+        let mut callees = vec![];
+        for eval in evals.iter() {
+            if eval.symbol.get_symbol_hook.is_some() {
+                continue;
+            }
+            let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
+            callees.extend(SymbolTable::follow_ref(&ptr, session, None, true, false, None, None));
+        }
+        if callees.is_empty() {
+            continue; // an unresolved decorator: nothing is known of it, as for functions
+        }
+        let result = call_value(session, &callees, &value);
+        if result.is_empty() {
+            uncertain = true;
+            continue;
+        }
+        // a class (itself, or `type[Base]`: without narrowing it to its base)
+        if result.iter().any(|ptr| ptr.has_weak() && ptr.get_weak().instance == Some(false)
+            && matches!(ptr.upgrade_weak(session.st()), Some(SymbolKey::Class(_)))) {
+            continue;
+        }
+        value = result;
+        uncertain = false;
+    }
+    let changed = value.iter().any(|ptr| ptr.upgrade_weak(session.st()) != Some(class_key));
+    session.st_mut()[class].decorated_value = changed.then(|| value.into_boxed_slice());
+    session.st_mut()[class].uncertain_decorators = uncertain && !changed;
+}
+
+/// `functools.update_wrapper` or an instance of `functools._Wrapper` (`wraps(f)`): called with the wrapper, they
+/// give it back (`functools.update_wrapper(w, f)` is `w`).
+pub fn returns_wrapper(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    is_functools_wrapper(session, ptr)
+        || ptr.upgrade_weak(session.st()).is_some_and(|sym| matches!(sym, SymbolKey::Function(_))
+            && session.sync_odoo.match_tree_from_any_entry(sym, (&["functools"], &["update_wrapper"])))
 }
 
 /// `functools.wraps(...)`: an instance of `functools._Wrapper`.
@@ -145,8 +200,14 @@ fn classify(session: &mut SessionInfo, f: FunctionKey, value: &[EvaluationSymbol
             SymbolKey::Function(g) => {
                 // `functools.wraps`, or a pass-through wrapper (`def wrapper(*args, **kwargs)`, as
                 // pyright reads it): the signature of `f`.
-                if session.st()[g].is_wrapper || is_pass_through(&session.st()[g]) {
+                if presents_signature_of_wrapped(&session.st()[g]) {
                     return None;
+                }
+                // a wrapper that passes on other arguments than it is given (`f(cr, *args, **kwargs)`): which
+                // ones `f` takes is not known, calls are not checked
+                if session.st()[g].changes_arguments && (is_pass_through(&session.st()[g]) || session.st()[g].is_wrapper) {
+                    loose.push(ptr.clone());
+                    continue;
                 }
                 if !wrappers.contains(&sym) {
                     wrappers.push(sym);
@@ -178,6 +239,10 @@ fn has_pass_through_call(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr) -
         return false;
     }
     let Some(class @ SymbolKey::Class(_)) = ptr.upgrade_weak(session.st()) else { return false };
+    // `functools.update_wrapper(w, f)`, `wraps(f)(w)`: `_Wrapped`, called with the parameters of `w`
+    if session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["_Wrapped"])) {
+        return false;
+    }
     let (members, _) = SymbolTable::get_member_symbol(session, class, "__call__", None, true, false, true, false, false);
     let Some(&SymbolKey::Function(call)) = members.first() else { return false };
     let args = &session.st()[call].args;
@@ -187,6 +252,18 @@ fn has_pass_through_call(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr) -
     };
     rest.iter().any(|arg| arg.arg_type == ArgumentType::VARARG)
         && rest.iter().all(|arg| matches!(arg.arg_type, ArgumentType::VARARG | ArgumentType::KWARG))
+}
+
+/// A wrapper called with the arguments of the function it wraps: one passing them all through
+/// (`def wrapper(*args, **kwargs)` calling `f(*args, **kwargs)`), or a `functools.wraps` one passing on its
+/// parameters and `*args` unchanged (`def wrapper(self, *args, **kwargs)`). A `functools.wraps` wrapper
+/// without `*args` (`def wrapper(b)`) presents its own parameters.
+fn presents_signature_of_wrapped(function: &FunctionSymbol) -> bool {
+    (is_pass_through(function) || (function.is_wrapper && has_vararg(function))) && !function.changes_arguments
+}
+
+fn has_vararg(function: &FunctionSymbol) -> bool {
+    function.args.iter().any(|arg| arg.arg_type == ArgumentType::VARARG)
 }
 
 /// `def wrapper(*args, **kwargs)`: no parameter of its own.

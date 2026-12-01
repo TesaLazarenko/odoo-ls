@@ -57,10 +57,14 @@ A wrapper that keeps the signature of its argument (`functools.wraps`, `(*args, 
 keeps the meaning of that argument when it is not the function itself: `@logged
 @inject_cursor def m(self, cr, x)` is checked against the wrapper of `inject_cursor`.
 
-Class decorators are not applied: the name stays the class. Every class decorator of Odoo
-18/20 and of the addons checked gives back its argument (`tagged`, `dataclass`,
-`freeze_time`, `patch.object`, `total_ordering`...); one annotated with a base class
-(`def register(cls: type[Base]) -> type[Base]`) would narrow the class to its base.
+Class decorators are applied (`decorators::apply_class_decorators`), from the bottom one up:
+a result that is a class leaves the name the class (every class decorator of Odoo 17-20 and of
+the addons checked gives back its argument: `tagged`, `dataclass`, `freeze_time`,
+`patch.object`, `total_ordering`...; one annotated with a base class,
+`def register(cls: type[Base]) -> type[Base]`, does not narrow the class to its base). A result
+that is something else, a function or an instance (`def to_factory(cls): return make`), is what
+the name means. A result that says nothing (`def to_instance(cls): return cls()`) leaves the
+class, but the methods called through it are not checked.
 
 ## Callable types
 

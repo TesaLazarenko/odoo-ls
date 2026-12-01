@@ -23,6 +23,12 @@ pub struct ClassSymbol {
     /// A base was taken among several definitions of different classes (`if TYPE_CHECKING: B = Protocol` /
     /// `else: B = object`): which one runs is not known, so `super()` gives nothing to check calls against.
     pub uncertain_bases: bool,
+    /// What its decorators made of the name when not a class: an instance, a function (`@to_factory`), see
+    /// `decorators::apply_class_decorators`.
+    pub decorated_value: Option<Box<[crate::core::evaluation::EvaluationSymbolPtr]>>,
+    /// A decorator whose result is not known (`def to_instance(cls): return cls()`): the name may be anything, so
+    /// the calls of methods through it are not checked.
+    pub uncertain_decorators: bool,
     /// Type parameters and type arguments given to the bases, for a generic class only.
     pub generics: Option<Box<crate::core::generics::ClassGenerics>>,
     pub range: TextRange,
@@ -54,6 +60,8 @@ impl ClassSymbol {
             symbols: HashMap::default(),
             bases: vec![],
             uncertain_bases: false,
+            decorated_value: None,
+            uncertain_decorators: false,
             generics: None,
             _model: None,
             noqas: NoqaInfo::None,
