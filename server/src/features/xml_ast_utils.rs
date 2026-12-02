@@ -35,10 +35,12 @@ pub struct XmlScope<'a> {
     pub in_qweb_template: bool,
     /// Inside the arch of a view, whose expressions (modifiers, domains, xpaths) name fields.
     pub in_view_arch: bool,
+    /// The module of the file: its XML ids are named without a prefix (`inherit_id`).
+    pub module: Option<ModuleKey>,
 }
 
 /// Elements that make the children of a `<field>` an embedded view of the field's comodel.
-const SUBVIEW_TAGS: &[&str] = &["list", "tree", "form", "kanban", "graph", "pivot", "calendar", "gantt", "activity", "map", "cohort", "hierarchy", "search"];
+pub const SUBVIEW_TAGS: &[&str] = &["list", "tree", "form", "kanban", "graph", "pivot", "calendar", "gantt", "activity", "map", "cohort", "hierarchy", "search"];
 
 impl<'a> XmlScope<'a> {
     /// The model the fields and buttons of this scope belong to.
@@ -78,6 +80,31 @@ impl<'a> XmlScope<'a> {
                 return child_scope.for_field_children(session, node);
             },
             "template" => self.in_qweb_template = true,
+            _ => return self.for_view_children(session, node),
+        }
+        self
+    }
+
+    /// The scope of the children of an element of a view that are on another model than it: what an `<xpath>` puts
+    /// beside or inside the element it selects is on the model of that element (a subview: the comodel of its field),
+    /// and the children of `<groupby name="field">` are on the comodel of the field. A model the server cannot tell
+    /// is unknown: nothing resolves there.
+    pub fn for_view_children(mut self, session: &mut SessionInfo, node: &Node) -> Self {
+        if !self.in_view_arch {
+            return self;
+        }
+        let Some(model) = self.model_name(session) else { return self };
+        match node.tag_name().name() {
+            "xpath" => if let Some(expr) = node.attribute("expr") {
+                let root = XmlAstUtils::view_root_tag(session, node, self.module);
+                let target = crate::features::xml_expressions::walk_xpath(session, expr, None, &model, root.as_deref()).target_model;
+                if target.as_ref() != Some(&model) {
+                    self.subview_model = Some(target.and_then(|target| session.model_mgr().get_model_key(&target)));
+                }
+            },
+            "groupby" => if let Some(field) = node.attribute("name") {
+                self.subview_model = Some(XmlAstUtils::field_comodel(session, &model, field));
+            },
             _ => {},
         }
         self
@@ -108,7 +135,7 @@ impl XmlAstUtils {
         let mut results = (vec![], None);
         let from_module = session.sync_odoo.symbol_table.find_module(file_symbol);
         for node in root.children() {
-            XmlAstUtils::visit_node(session, &node, offset, from_module, XmlScope::default(), &mut results, on_dep_only);
+            XmlAstUtils::visit_node(session, &node, offset, from_module, XmlScope { module: from_module, ..XmlScope::default() }, &mut results, on_dep_only);
         }
         results
     }
@@ -159,8 +186,9 @@ impl XmlAstUtils {
                     }
                 }
                 _ => {
+                    let child_scope = scope.for_view_children(session, node);
                     for child in node.children() {
-                        XmlAstUtils::visit_node(session, &child, offset, from_module, scope, results, on_dep_only);
+                        XmlAstUtils::visit_node(session, &child, offset, from_module, child_scope, results, on_dep_only);
                     }
                 }
             }
@@ -581,6 +609,47 @@ impl XmlAstUtils {
             }
             i += 1;
         }
+    }
+
+    /// The root element of the view the element `node` of an arch is in (`form`, `list`...): of the view itself, or of
+    /// the view it extends (`inherit_id`), looked up in the document, then among the records of the modules. `None`
+    /// when it is not found.
+    pub fn view_root_tag(session: &mut SessionInfo, node: &Node, module: Option<ModuleKey>) -> Option<String> {
+        let arch = node.ancestors().find(|ancestor| ancestor.has_tag_name("field") && ancestor.attribute("name") == Some("arch"))?;
+        XmlAstUtils::record_root_tag(session, &arch.parent()?, module, 0)
+    }
+
+    fn record_root_tag(session: &mut SessionInfo, record: &Node, module: Option<ModuleKey>, depth: u32) -> Option<String> {
+        let field = |name: &str| record.children().find(|child| child.has_tag_name("field") && child.attribute("name") == Some(name));
+        let root = field("arch")?.children().find(|child| child.is_element())?;
+        let Some(inherit) = field("inherit_id").and_then(|field| field.attribute("ref")) else {
+            let tag = root.tag_name().name();
+            return SUBVIEW_TAGS.contains(&tag).then(|| tag.to_string());
+        };
+        if depth > 8 {
+            return None;
+        }
+        let (base_module, id) = match inherit.split_once('.') {
+            Some((name, id)) => (session.sync_odoo.modules.get(name).and_then(|m| m.upgrade(session.st())), id),
+            None => (module, inherit),
+        };
+        if base_module == module
+            && let Some(base) = record.document().descendants().find(|n| n.has_tag_name("record") && n.attribute("id") == Some(id)) {
+                return XmlAstUtils::record_root_tag(session, &base, module, depth + 1);
+            }
+        // the record of another file: read where it is declared
+        let base_module = base_module?;
+        let base = ModuleSymbol::get_xml_id(session.st(), base_module, id)?.iter_valid(session.st()).find_map(|xml_id| match xml_id {
+            XmlId::XmlRecord(record) => Some(record),
+            _ => None,
+        })?;
+        let path = session.st().file_path(session.st().get_file(base.into())?).to_string();
+        let text = session.file_mgr().get_file_info(&path)
+            .and_then(|info| session.file_mgr()[info].text_document().map(|document| document.contents().to_string()))
+            .or_else(|| std::fs::read_to_string(&path).ok())?;
+        let range = session.st()[base].range;
+        let document = roxmltree::Document::parse(text.get(range.start().to_usize()..range.end().to_usize())?).ok()?;
+        XmlAstUtils::record_root_tag(session, &document.root_element(), Some(base_module), depth + 1)
     }
 
     /// For an `ir.ui.view` record, the model its arch targets, read from the

@@ -14,7 +14,7 @@ use ruff_python_ast::{Expr, ExprContext};
 use crate::constants::{OYarn, SymType};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
 use crate::core::symbols::symbol_keys::{ModuleKey, SymbolKey};
-use crate::features::xml_ast_utils::{XmlAstUtils, XmlScope};
+use crate::features::xml_ast_utils::{XmlAstUtils, XmlScope, SUBVIEW_TAGS};
 use crate::oyarn;
 use crate::threads::SessionInfo;
 
@@ -56,7 +56,10 @@ pub fn element_mentions(session: &mut SessionInfo, node: &Node, scope: &XmlScope
         let Some(offsets) = XmlAstUtils::attr_value_offsets(&attr, doc_text) else { continue };
         let value = attr.value();
         match (tag, attr.name()) {
-            ("xpath", "expr") => xpath_mentions(session, value, &offsets, &model, &mut mentions),
+            ("xpath", "expr") => {
+                let root = XmlAstUtils::view_root_tag(session, node, scope.module);
+                mentions.extend(walk_xpath(session, value, Some(&offsets), &model, root.as_deref()).mentions);
+            },
             (_, "invisible" | "readonly" | "required") if !in_search => {
                 if let Some(expr) = parse(value) {
                     name_mentions(&expr, &offsets, &model, &mut mentions);
@@ -303,42 +306,105 @@ fn group_by_mentions(expr: &Expr, value: &str, offsets: &[usize], model: &OYarn,
     }
 }
 
-/// The `field[@name='x']` and `button[@name='x']` steps of an xpath: the first on the model of
-/// the view, a field after a field on its comodel (a subview). Anything less simple (an axis,
-/// `..`) ends the resolution.
-fn xpath_mentions(session: &mut SessionInfo, value: &str, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
-    let mut current = Some(model.clone());
-    let mut index = 0;
-    while let Some(found) = value[index..].find("[@name=") {
-        let step_start = index + found;
-        let after = step_start + "[@name=".len();
-        let tag_start = value[..step_start].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
-        let tag = &value[tag_start..step_start];
-        let between = &value[index..tag_start];
-        if between.contains("..") || between.contains("::") || between.contains('|') || between.contains(" or ") {
-            return;
+/// What the steps of an xpath are on.
+pub struct XpathWalk {
+    pub mentions: Vec<FieldMention>,
+    /// The model of the element the xpath selects, on which what is put beside or inside it is too. `None`: not known.
+    pub target_model: Option<OYarn>,
+}
+
+/// The steps of `value` split at the `/` outside its predicates and strings, each with the offset of its start.
+/// `None` for what is not a plain path (a union).
+fn xpath_steps(value: &str) -> Option<Vec<(usize, &str)>> {
+    let (mut steps, mut depth, mut quote, mut start) = (vec![], 0usize, None, 0);
+    for (index, c) in value.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {},
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '[') => depth += 1,
+            (None, ']') => depth = depth.checked_sub(1)?,
+            (None, '|') if depth == 0 => return None,
+            (None, '/') if depth == 0 => {
+                steps.push((start, &value[start..index]));
+                start = index + 1;
+            },
+            _ => {},
         }
-        let Some(quote) = value[after..].chars().next().filter(|c| *c == '\'' || *c == '"') else { return };
-        let Some(length) = value[after + 1..].find(quote) else { return };
-        let name = &value[after + 1..after + 1 + length];
-        index = after + 1 + length + 1;
-        if !value[index..].starts_with(']') {
-            return;
-        }
-        let is_field = tag == "field";
-        if !(is_field || tag == "button") {
-            continue;
-        }
-        let Some(model_name) = current.clone() else { return };
-        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return;
-        }
-        let Some(range) = file_range(offsets, after + 1..after + 1 + length) else { return };
-        mentions.push(FieldMention { model: model_name.clone(), segments: vec![(name.to_string(), range)], method: !is_field });
-        current = if is_field {
-            XmlAstUtils::field_comodel(session, &model_name, name).map(|comodel| session.model_mgr()[comodel].name().clone())
-        } else {
-            None
-        };
     }
+    steps.push((start, &value[start..]));
+    Some(steps.into_iter().filter(|(_, step)| !step.trim().is_empty()).collect())
+}
+
+/// The name of the only predicate of `predicates` when it is `[@name='x']`, with its range in the predicates.
+fn name_predicate(predicates: &str) -> Option<(&str, Range<usize>)> {
+    let inner = predicates.strip_prefix("[@name=")?.strip_suffix(']')?;
+    let quote = inner.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let name = inner[1..].strip_suffix(quote)?;
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .then(|| (name, "[@name=".len() + 1.."[@name=".len() + 1 + name.len()))
+}
+
+/// The steps of the xpath `value` of a view of `model`: a `field[@name='x']` or `button[@name='x']` step names a field
+/// or a method of the model the step is on. What is under a field is in its subview, on its comodel; a subview element
+/// (`list`, `form`...) that follows no field is the view itself only as the first step, when it is the root of the view
+/// (`root_tag`; of an extension whose base is not known, `form` only). Where the server cannot tell (a field named no
+/// plain way, `*`, an axis, a predicate in a predicate, a subview of no known field), the model is unknown from there
+/// on: nothing is named, rather than a field of another model.
+pub fn walk_xpath(session: &mut SessionInfo, value: &str, offsets: Option<&[usize]>, model: &OYarn, root_tag: Option<&str>) -> XpathWalk {
+    let mut walk = XpathWalk { mentions: vec![], target_model: None };
+    let Some(steps) = xpath_steps(value) else { return walk };
+    let same_view = |a: &str, b: &str| a == b || (matches!(a, "list" | "tree") && matches!(b, "list" | "tree"));
+    let mut current = Some(model.clone());
+    // the comodel of the field of the step before: what its subview is on
+    let mut subview: Option<Option<OYarn>> = None;
+    for (position, (start, step)) in steps.iter().enumerate() {
+        let (tag, predicates) = step.split_at(step.find('[').unwrap_or(step.len()));
+        let tag = tag.trim();
+        let nested = predicates.matches('[').count() > 1 && predicates.split("][").any(|predicate| predicate.trim_start_matches('[').contains('['));
+        if tag.contains("::") || tag.contains('(') || tag.starts_with('@') || tag == "." || tag == ".." || nested {
+            return walk;
+        }
+        if let Some(comodel) = subview.take() {
+            current = comodel;
+        }
+        let named = name_predicate(predicates);
+        let range = |name_range: &Range<usize>| offsets.and_then(|offsets| {
+            let at = start + (step.len() - predicates.len());
+            file_range(offsets, at + name_range.start..at + name_range.end)
+        });
+        match tag {
+            "field" => match (named, current.clone()) {
+                (Some((name, name_range)), Some(on)) => {
+                    if let Some(range) = range(&name_range) {
+                        walk.mentions.push(FieldMention { model: on.clone(), segments: vec![(name.to_string(), range)], method: false });
+                    }
+                    subview = Some(XmlAstUtils::field_comodel(session, &on, name).map(|comodel| session.model_mgr()[comodel].name().clone()));
+                },
+                _ => subview = Some(None),
+            },
+            "button" => {
+                if let (Some((name, name_range)), Some(on)) = (named, current.clone())
+                    && let Some(range) = range(&name_range)
+                {
+                    walk.mentions.push(FieldMention { model: on, segments: vec![(name.to_string(), range)], method: true });
+                }
+            },
+            "*" => subview = Some(None),
+            tag if SUBVIEW_TAGS.contains(&tag) => {
+                // entered through its field above (`subview` taken), or the view itself
+                let under_field = position > 0 && steps[position - 1].1.trim_start().starts_with("field");
+                let is_root = position == 0 && match root_tag {
+                    Some(root) => same_view(root, tag),
+                    None => tag == "form",
+                };
+                if !under_field && !is_root {
+                    current = None;
+                }
+            },
+            _ => {},
+        }
+    }
+    walk.target_model = current;
+    walk
 }

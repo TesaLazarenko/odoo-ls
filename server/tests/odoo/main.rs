@@ -184,6 +184,7 @@ fn test_xml_lsp() {
         &test_xml_lsp::test_recordset_method_strings,
         &test_xml_lsp::test_rename_model_xml_ids,
         &test_xml_lsp::test_rename_positions,
+        &test_xml_lsp::test_rename_in_views,
         &test_xml_lsp::test_xml_completion,
         &test_xml_lsp::test_view_expressions,
     ]);

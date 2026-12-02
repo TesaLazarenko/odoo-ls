@@ -298,6 +298,33 @@ impl ReferenceFeature {
                             }
                         }
                     }
+                    // A view names a model through a subview, an xpath, `res_model` or `<function model>`, a member through
+                    // a mixin or `_inherits`: nothing makes its file a dependent then. The data files of the modules
+                    // that see the model and spell the name are searched too.
+                    if let Some(SymbolKey::Class(class_model)) = class_model_to_check
+                        && let Some(spelled) = session.st()[class_model]._model.as_ref().map(|model| match target_typ {
+                            SymType::CLASS => model.name.to_string(),
+                            _ => session.st().name(definition_source).to_string(),
+                        })
+                        && let Some(declaring) = session.st().find_module(definition_source)
+                    {
+                        let declaring = session.st()[declaring].dir_name.clone();
+                        let modules: Vec<_> = session.sync_odoo.modules.values().filter_map(|module| module.upgrade(session.st())).collect();
+                        for module in modules {
+                            if !ModuleSymbol::is_in_deps(session.st(), module, &declaring) {
+                                continue;
+                            }
+                            let data_files: Vec<SourceFileKey> = session.st()[module].data_file_symbols().values().copied()
+                                .filter(|file| matches!(file, SourceFileKey::XmlFile(_)) && !files_to_check.contains(file)).collect();
+                            for file in data_files {
+                                let spells = session.file_mgr().get_file_info(session.st().file_path(file))
+                                    .is_some_and(|info| session.file_mgr()[info].text_document().is_some_and(|document| document.contents().contains(spelled.as_str())));
+                                if spells {
+                                    files_to_check.insert(file);
+                                }
+                            }
+                        }
+                    }
                     let target_name = session.st().name(definition_source).clone();
                     for &file in files_to_check.iter() {
                         let Some(dep_file_info) = session.file_mgr().get_file_info(session.st().file_path(file)) else {

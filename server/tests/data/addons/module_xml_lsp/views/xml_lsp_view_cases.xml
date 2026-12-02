@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="owner_form" model="ir.ui.view">
+        <field name="name">xml_lsp.owner.form</field>
+        <field name="model">xml_lsp.owner</field>
+        <field name="arch" type="xml">
+            <form>
+                <header>
+                    <button name="mixgo" type="object" string="Mix" invisible="mixf"/>
+                </header>
+                <group>
+                    <field name="name"/>
+                    <field name="mixf"/>
+                    <field name="partner_id"/>
+                </group>
+                <field name="line_ids">
+                    <list>
+                        <field name="name"/>
+                        <field name="lcode" invisible="lcode"/>
+                        <button name="lgo" type="object" string="Go"/>
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="owner_form_inherit" model="ir.ui.view">
+        <field name="name">xml_lsp.owner.form.inherit</field>
+        <field name="model">xml_lsp.owner</field>
+        <field name="inherit_id" ref="owner_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='mixf']" position="attributes">
+                <attribute name="string">Mix</attribute>
+            </xpath>
+            <xpath expr="//list/field[@name='name']" position="attributes">
+                <attribute name="string">A</attribute>
+            </xpath>
+            <xpath expr="//*[@name='line_ids']/list/field[@name='name']" position="attributes">
+                <attribute name="string">B</attribute>
+            </xpath>
+            <xpath expr="//field[@id='line_ids']//field[@name='name']" position="attributes">
+                <attribute name="string">C</attribute>
+            </xpath>
+            <xpath expr="//field[@name='line_ids']/list" position="inside">
+                <field name="name"/>
+            </xpath>
+            <xpath expr="//field[@name='line_ids']/list/field[@name='name']" position="after">
+                <field name="lcode"/>
+            </xpath>
+        </field>
+    </record>
+    <record id="owner_list" model="ir.ui.view">
+        <field name="name">xml_lsp.owner.list</field>
+        <field name="model">xml_lsp.owner</field>
+        <field name="arch" type="xml">
+            <list>
+                <field name="code"/>
+                <groupby name="partner_id">
+                    <field name="name"/>
+                </groupby>
+            </list>
+        </field>
+    </record>
+    <record id="child_form" model="ir.ui.view">
+        <field name="name">xml_lsp.child.form</field>
+        <field name="model">xml_lsp.child</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="code"/>
+            </form>
+        </field>
+    </record>
+</odoo>

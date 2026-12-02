@@ -20,7 +20,7 @@ impl XmlAstReferenceVisitor {
         let mut results = vec![];
         let from_module = session.st().find_module(file_symbol);
         for node in root.children() {
-            XmlAstReferenceVisitor::visit_node(session, &node, from_module, XmlScope::default(), &mut results, target);
+            XmlAstReferenceVisitor::visit_node(session, &node, from_module, XmlScope { module: from_module, ..XmlScope::default() }, &mut results, target);
         }
         let path = session.st()[file_symbol].path.clone();
         let uri = FileMgr::pathname2uri(&path);
@@ -79,8 +79,9 @@ impl XmlAstReferenceVisitor {
                     }
                 }
                 _ => {
+                    let child_scope = scope.for_view_children(session, node);
                     for child in node.children() {
-                        XmlAstReferenceVisitor::visit_node(session, &child, from_module, scope, results, target);
+                        XmlAstReferenceVisitor::visit_node(session, &child, from_module, child_scope, results, target);
                     }
                 }
             }
@@ -89,10 +90,18 @@ impl XmlAstReferenceVisitor {
         }
     }
 
-    /// `<button name="method_x" type="object">` invokes a method on the current
-    /// record's model. When the rename/find-refs target is a method (Function on
-    /// a model class), match the button's `name` value against the method name
-    /// AND verify the surrounding `record_model` matches the method's class model.
+    /// Whether the member `name` of the model `model_name` (a method, else a field) is one of `targets`: what the name
+    /// resolves to on that model, through the models it inherits (a mixin) and `_inherits`, as definition resolves it.
+    fn names_target(session: &mut SessionInfo, model_name: &str, name: &str, targets: &HashSet<SymbolKey>, method: bool) -> bool {
+        if !targets.iter().any(|&target| session.st().name(target).as_str() == name) {
+            return false;
+        }
+        XmlAstUtils::resolve_member_on_model(session, model_name, name, None, false).into_iter()
+            .any(|symbol| targets.contains(&symbol) && (symbol.typ() == SymType::FUNCTION) == method)
+    }
+
+    /// `<button name="method_x" type="object">` invokes a method on the current record's model: the method of that
+    /// name the model has.
     fn visit_button<'a>(session: &mut SessionInfo<'_>, node: &Node<'a, '_>, from_module: Option<ModuleKey>, scope: XmlScope<'a>, results: &mut Vec<Range<usize>>, target: &ReferenceTarget) {
         let is_action_type = node.attribute("type") == Some("action");
         if !is_action_type
@@ -101,16 +110,8 @@ impl XmlAstReferenceVisitor {
             for attr in node.attributes() {
                 if attr.name() != "name" { continue; }
                 let Some(record_model) = scope.model_name(session) else { continue; };
-                for &target_fn in targets.iter() {
-                    let SymbolKey::Function(target_fn) = target_fn else { continue; };
-                    if session.st()[target_fn].name != attr.value() { continue; }
-                    let target_class = session.st().get_in_parents(target_fn.into(), &[SymType::CLASS], true);
-                    let Some(SymbolKey::Class(target_class)) = target_class else { continue; };
-                    let Some(target_model) = session.st()[target_class]._model.as_ref() else { continue; };
-                    if target_model.name == *record_model {
-                        results.push(attr.range_value());
-                        break;
-                    }
+                if XmlAstReferenceVisitor::names_target(session, &record_model, attr.value(), targets, true) {
+                    results.push(attr.range_value());
                 }
             }
         }
@@ -162,18 +163,8 @@ impl XmlAstReferenceVisitor {
                 child_scope.field_name = Some(attr.value());
                 let ReferenceTarget::Symbols(targets) = target else {continue;};
                 let Some(model_name) = scope.model_name(session) else {continue;};
-                for &target in targets.iter() {
-                    let SymbolKey::Variable(target) = target else {continue;};
-                    if !SymbolTable::is_field(session, target.into()) {continue;}
-                    if session.st()[target].name != attr.value() {continue;}
-                    //field name matches, but we still have to check model is the same
-                    let field_model = session.st().get_in_parents(target.into(), &[SymType::CLASS], true);
-                    let Some(SymbolKey::Class(field_model)) = field_model else {continue;};
-                    let Some(model) = session.st()[field_model]._model.as_ref() else {continue;};
-                    if model.name == *model_name {
-                        results.push(attr.range_value());
-                        break;
-                    }
+                if XmlAstReferenceVisitor::names_target(session, &model_name, attr.value(), targets, false) {
+                    results.push(attr.range_value());
                 }
             } else if attr.name() == "ref"
                 && XmlAstReferenceVisitor::test_attr_as_xml_id(session.st(), &attr, from_module, target) {
@@ -231,8 +222,8 @@ impl XmlAstReferenceVisitor {
         names
     }
 
-    /// The segments of `mentions` that name one of `targets`: a field (a method for a button) of
-    /// the same name, of a class of the model the segment is looked up on.
+    /// The segments of `mentions` that name one of `targets`: what the segment resolves to on the model it is looked
+    /// up on (a field, a method for a button), also through a mixin or `_inherits`.
     fn search_mentions(session: &mut SessionInfo, mentions: &[xml_expressions::FieldMention], names: &[String], targets: &HashSet<SymbolKey>, results: &mut Vec<Range<usize>>) {
         for mention in mentions {
             for (index, (name, range)) in mention.segments.iter().enumerate() {
@@ -240,13 +231,8 @@ impl XmlAstReferenceVisitor {
                     continue;
                 }
                 let resolved = xml_expressions::resolve_mention(session, mention, index, None);
-                let Some((model, _)) = resolved.get(index) else { break };
-                let found = targets.iter().any(|&target| {
-                    let kind_matches = if mention.method { target.typ() == SymType::FUNCTION } else { SymbolTable::is_field(session, target) };
-                    kind_matches && session.st().name(target).as_str() == name.as_str()
-                        && matches!(session.st().get_in_parents(target, &[SymType::CLASS], true), Some(SymbolKey::Class(class))
-                            if session.st()[class]._model.as_ref().is_some_and(|m| m.name == *model))
-                });
+                let Some((_, symbols)) = resolved.get(index) else { break };
+                let found = symbols.iter().any(|symbol| targets.contains(symbol));
                 if found {
                     results.push(range.clone());
                 }

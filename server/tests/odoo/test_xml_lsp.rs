@@ -191,6 +191,66 @@ pub fn test_rename_positions(mut session: SessionInfo) {
     assert!(text.contains("chained = self.owner_id.owner_id.code") && text.contains("owner_id = fields.Many2one"), "{text}");
 }
 
+/// A rename of a field or a method in the views: of the model the element is on (a subview, an xpath into one, a
+/// `groupby` are on the comodel), found through a mixin or `_inherits`, in files that name the model no other way.
+pub fn test_rename_in_views(mut session: SessionInfo) {
+    let models = module_file("models/view_cases.py");
+    let content = std::fs::read_to_string(&models).unwrap();
+    let views = std::fs::read_to_string(module_file("views/xml_lsp_view_cases.xml")).unwrap();
+    let mut failures: Vec<String> = vec![];
+    // (what is renamed, the new name, the lines of the views that change: line number and new text)
+    let line = |needle: &str, nth: usize| views.split('\n').enumerate().filter(|(_, l)| l.contains(needle)).nth(nth)
+        .unwrap_or_else(|| panic!("{needle:?} #{nth}")).0;
+    type Case = (&'static str, u32, &'static str, Vec<(usize, String)>);
+    let cases: Vec<Case> = vec![
+        // the field of the owner: not the fields of the lines, in the subview or reached by an xpath, nor of the partner
+        ("name = fields.Char()", 0, "title", vec![(line("<field name=\"name\"/>", 0), "<field name=\"title\"/>".into())]),
+        // the field of the lines
+        ("name = fields.Char()", 1, "label", vec![
+            (line("<field name=\"name\"/>", 1), "<field name=\"label\"/>".into()),
+            (line("<field name=\"name\"/>", 2), "<field name=\"label\"/>".into()),
+            (line("//field[@name='line_ids']/list/field[@name='name']", 0), "<xpath expr=\"//field[@name='line_ids']/list/field[@name='label']\" position=\"after\">".into()),
+        ]),
+        ("lcode = fields", 0, "lref", vec![
+            (line("<field name=\"lcode\" invisible", 0), "<field name=\"lref\" invisible=\"lref\"/>".into()),
+            (line("<field name=\"lcode\"/>", 0), "<field name=\"lref\"/>".into()),
+        ]),
+        ("def lgo", 4, "lrun", vec![(line("<button name=\"lgo\"", 0), "<button name=\"lrun\" type=\"object\" string=\"Go\"/>".into())]),
+        // members of a mixin, on a view of the model that inherits it
+        ("mixf = fields", 0, "mixed", vec![
+            (line("<button name=\"mixgo\"", 0), "<button name=\"mixgo\" type=\"object\" string=\"Mix\" invisible=\"mixed\"/>".into()),
+            (line("<field name=\"mixf\"/>", 0), "<field name=\"mixed\"/>".into()),
+            (line("//field[@name='mixf']", 0), "<xpath expr=\"//field[@name='mixed']\" position=\"attributes\">".into()),
+        ]),
+        ("def mixgo", 4, "mixrun", vec![(line("<button name=\"mixgo\"", 0), "<button name=\"mixrun\" type=\"object\" string=\"Mix\" invisible=\"mixf\"/>".into())]),
+        // a field of the parent of `_inherits`, on a view of the child
+        ("code = fields", 0, "ref_code", vec![
+            (line("<field name=\"code\"/>", 0), "<field name=\"ref_code\"/>".into()),
+            (line("<field name=\"code\"/>", 1), "<field name=\"ref_code\"/>".into()),
+        ]),
+    ];
+    for (needle, delta, new_name, expected) in cases {
+        let texts = renamed_texts(&mut session, &models, position_of(&content, needle, if needle == "name = fields.Char()" && new_name == "label" { 1 } else { 0 }, delta), new_name);
+        let renamed = texts.get("xml_lsp_view_cases.xml").cloned().unwrap_or_else(|| views.clone());
+        let changed: Vec<(usize, String)> = views.split('\n').zip(renamed.split('\n')).enumerate()
+            .filter(|(_, (before, after))| before != after).map(|(n, (_, after))| (n, after.trim().to_string())).collect();
+        if changed != expected {
+            failures.push(format!("{new_name}:\n  expected {expected:?}\n  got      {changed:?}"));
+        }
+        if new_name == "ref_code" && !texts.get("xml_lsp_action_only.xml").is_some_and(|text| text.contains("[('ref_code', '=', 1)]")) {
+            failures.push("ref_code: the domain of the action of a file naming the model by res_model only".to_string());
+        }
+    }
+    // the model itself, in files that name it by `res_model` or `<function model>` only
+    let texts = renamed_texts(&mut session, &models, position_of(&content, "'xml_lsp.owner'", 0, 3), "xml_lsp.holder");
+    for (file, text) in [("xml_lsp_function.xml", "<function model=\"xml_lsp.holder\""), ("xml_lsp_action_only.xml", "<field name=\"res_model\">xml_lsp.holder</field>")] {
+        if !texts.get(file).is_some_and(|renamed| renamed.contains(text)) {
+            failures.push(format!("xml_lsp.holder: {file} is not updated"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `ref('xml_id')` in an `eval` names an XML id: definition, references and rename see it.
 pub fn test_eval_ref(mut session: SessionInfo) {
     let data = module_file("data/xml_lsp_data.xml");

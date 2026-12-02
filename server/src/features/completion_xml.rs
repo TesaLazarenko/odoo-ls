@@ -29,7 +29,7 @@ impl XmlCompletionFeature {
         let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
         let document = roxmltree::Document::parse(&data).ok()?;
         let (node, scope) = document.root_element().children()
-            .find_map(|child| Self::node_at(session, child, offset, XmlScope::default()))?;
+            .find_map(|child| Self::node_at(session, child, offset, XmlScope { module: Some(from_module), ..XmlScope::default() }))?;
         let mut items = vec![];
         if node.is_text() {
             // `<field name="model">res.part|</field>` of a view, `res_model` of an action
