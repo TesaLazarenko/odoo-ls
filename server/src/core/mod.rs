@@ -38,6 +38,7 @@ pub mod test_guards;
 pub mod text_document;
 pub mod tsserver_bridge;
 pub mod tsserver_paths;
+pub mod operators;
 pub mod type_narrowing;
 pub mod xml_arch_builder;
 pub mod xml_arch_builder_rng_validation;

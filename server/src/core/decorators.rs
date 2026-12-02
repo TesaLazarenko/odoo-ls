@@ -449,39 +449,8 @@ pub fn member_results(session: &mut SessionInfo, object: &EvaluationSymbolPtr, n
     method_results(session, object, class, method, &[])
 }
 
-/// The results of the operator method `name` of `object` given the right operand `right` (`a + b` as `a.__add__(b)`):
-/// those of all its overloads, `Self` being the object, merged (`merge_alternatives`). Nothing when the method says
-/// nothing: a method of a stub on an object of a generic class without type arguments, a result with type variables.
-pub fn operator_results(session: &mut SessionInfo, object: &EvaluationSymbolPtr, name: &str, right: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
-    let Some(class) = object.upgrade_weak(session.st()) else { return vec![] };
-    let (members, _) = SymbolTable::get_member_symbol(session, class, name, None, true, false, true, false, false);
-    let Some(&SymbolKey::Function(method)) = members.first() else { return vec![] };
-    let readable = generics::type_args(object).is_some()
-        || SyncOdoo::readable_without_bindings(session, method)
-        || generics::owner_class(session, method.into()).is_some_and(|owner| !generics::has_type_params(session, owner));
-    if !readable {
-        return vec![];
-    }
-    let mut overloads = generics::overload_chain(session, method);
-    if overloads.is_empty() {
-        overloads.push(method);
-    }
-    let positional = [right];
-    let mut results = vec![];
-    for overload in overloads {
-        SyncOdoo::ensure_generic_func_evaluations(session, overload);
-        for result in method_results(session, object, class, overload, &positional) {
-            let result = if matches!(result, EvaluationSymbolPtr::SELF(_)) { object.clone() } else { result };
-            if result.has_weak() && !generics::has_type_vars(session, &result) && !results.contains(&result) {
-                results.push(result);
-            }
-        }
-    }
-    generics::merge_alternatives(session, results)
-}
-
 /// The results of `method` called on `object` of class `class` with `positional`.
-fn method_results(session: &mut SessionInfo, object: &EvaluationSymbolPtr, class: SymbolKey, method: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>]) -> Vec<EvaluationSymbolPtr> {
+pub fn method_results(session: &mut SessionInfo, object: &EvaluationSymbolPtr, class: SymbolKey, method: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>]) -> Vec<EvaluationSymbolPtr> {
     let is_external = session.st().get_file(method.into()).is_some_and(|file| session.st().is_external(file.into()));
     if is_external {
         SyncOdoo::ensure_generic_func_evaluations(session, method);

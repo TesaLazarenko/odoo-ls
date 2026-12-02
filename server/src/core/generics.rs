@@ -318,14 +318,14 @@ pub fn may_bind(session: &SessionInfo, receiver: SymbolKey, owner: SymbolKey, ha
 }
 
 /// Whether `class` is `builtins.tuple`.
-fn is_tuple(session: &SessionInfo, class: SymbolKey) -> bool {
+pub fn is_tuple(session: &SessionInfo, class: SymbolKey) -> bool {
     matches!(class, SymbolKey::Class(_))
         && session.st().name(class) == "tuple"
         && session.sync_odoo.match_tree_from_any_entry(class, (&["builtins"], &["tuple"]))
 }
 
 /// Whether these alternatives are `...` (the second type argument of `tuple[X, ...]`).
-fn is_ellipsis(session: &SessionInfo, alternatives: &[EvaluationSymbolPtr]) -> bool {
+pub fn is_ellipsis(session: &SessionInfo, alternatives: &[EvaluationSymbolPtr]) -> bool {
     !alternatives.is_empty()
         && alternatives.iter().all(|a| {
             a.upgrade_weak(session.st())
@@ -485,6 +485,25 @@ pub fn is_unpacked(ptr: &EvaluationSymbolPtr) -> bool {
 }
 
 /// The class `member` is defined in.
+/// The type parameters of `class`.
+pub fn params_of(session: &SessionInfo, class: SymbolKey) -> Vec<Wk<SymbolKey>> {
+    generics_of(session, class).map(|g| g.params.clone()).unwrap_or_default()
+}
+
+/// The declared types of the parameter `index` of `f` (the first is `self`), as instances, and its annotation.
+pub fn param_types(session: &mut SessionInfo, f: FunctionKey, index: usize) -> Option<(Vec<EvaluationSymbolPtr>, Option<Box<ruff_python_ast::Expr>>)> {
+    let func = &session.st()[f];
+    let arg = func.args.iter().filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG)).nth(index)?;
+    let (variable, annotation, position) = (arg.symbol.upgrade(session.st())?, arg.annotation.clone(), func.body_range.start());
+    let Some(expression) = annotation.as_deref() else { return Some((vec![], None)) };
+    if session.st()[variable].evaluations.is_empty() {
+        let (evals, _) = Evaluation::eval_from_ast(session, expression, f, &position, true, &mut vec![vec![], vec![]]);
+        session.st_mut()[variable].evaluations = evals;
+    }
+    let types = session.st()[variable].evaluations.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+    Some((types, annotation))
+}
+
 pub fn owner_class(session: &SessionInfo, member: SymbolKey) -> Option<SymbolKey> {
     session.st().get_in_parents(member, &[SymType::CLASS], true)
 }

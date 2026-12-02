@@ -7,6 +7,7 @@ use crate::core::decorators::{self, Decorated};
 use crate::core::odoo::{SyncOdoo, Unloaded};
 use crate::core::python_odoo_builder::ACCESS_OPERATOR_OPTIONS;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
+use crate::core::operators;
 use crate::core::symbols::ClassSymbol;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, KeyValidator, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, VariableKey, Wk};
 use crate::core::symbols::storage::SymbolTable;
@@ -608,33 +609,13 @@ impl Evaluation {
                     if matches!(constant.as_ref(), Expr::BooleanLiteral(literal) if !literal.value)) {
                     continue;
                 }
-                let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
-                if Evaluation::may_be_any(session, &ptr, 0) {
-                    return vec![];
-                }
-                for followed in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
-                    match &followed {
-                        EvaluationSymbolPtr::NONE if only_when_true => continue,
-                        EvaluationSymbolPtr::NONE => {},
-                        EvaluationSymbolPtr::WEAK(_) | EvaluationSymbolPtr::SELF(_) => match followed.upgrade_weak(session.st()) {
-                            // a name or an attribute with no known value, a field of an unknown comodel
-                            None | Some(SymbolKey::Variable(_)) => return vec![],
-                            Some(symbol) if generics::is_any(session, &followed)
-                                || (followed.get_weak().instance == Some(true) && SymbolTable::is_field_class(session, symbol)) => return vec![],
-                            _ => {},
-                        },
-                        _ => return vec![],
+                let Some(known) = Evaluation::known_types(session, &eval, parent, context) else { return vec![] };
+                for ptr in known {
+                    if only_when_true && matches!(ptr, EvaluationSymbolPtr::NONE) {
+                        continue;
                     }
-                    // how an object was reached tells nothing of it: the record of a field is that of `browse`
-                    let mut followed = followed;
-                    if let EvaluationSymbolPtr::WEAK(weak) = &mut followed
-                        && weak.instance == Some(true) && matches!(weak.weak.upgrade(session.st()), Some(SymbolKey::Class(_))) {
-                            for key in [ContextKey::BaseAttr, ContextKey::BaseIsSelf, ContextKey::IsAttrOfInstance, ContextKey::ParentInstance] {
-                                weak.context.remove(key);
-                            }
-                        }
-                    if !types.contains(&followed) {
-                        types.push(followed);
+                    if !types.contains(&ptr) {
+                        types.push(ptr);
                     }
                 }
                 if !values.contains(&eval.value) {
@@ -654,6 +635,52 @@ impl Evaluation {
             eval.range = Some(range);
             eval
         }).collect()
+    }
+
+    /// The types of the value of `eval`: objects, classes, functions, `None`. `None` when one is not known.
+    fn known_types(session: &mut SessionInfo, eval: &Evaluation, parent: SymbolKey, context: &Context) -> Option<Vec<EvaluationSymbolPtr>> {
+        let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
+        if Evaluation::may_be_any(session, &ptr, 0) {
+            return None;
+        }
+        let mut types = vec![];
+        for mut followed in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
+            match &followed {
+                EvaluationSymbolPtr::NONE => {},
+                EvaluationSymbolPtr::WEAK(_) | EvaluationSymbolPtr::SELF(_) => match followed.upgrade_weak(session.st()) {
+                    // a name or an attribute with no known value, a field of an unknown comodel
+                    None | Some(SymbolKey::Variable(_)) => return None,
+                    Some(symbol) if generics::is_any(session, &followed)
+                        || (followed.get_weak().instance == Some(true) && SymbolTable::is_field_class(session, symbol)) => return None,
+                    _ => {},
+                },
+                _ => return None,
+            }
+            // how an object was reached tells nothing of it: the record of a field is that of `browse`
+            if let EvaluationSymbolPtr::WEAK(weak) = &mut followed
+                && weak.instance == Some(true) && matches!(weak.weak.upgrade(session.st()), Some(SymbolKey::Class(_))) {
+                    for key in [ContextKey::BaseAttr, ContextKey::BaseIsSelf, ContextKey::IsAttrOfInstance, ContextKey::ParentInstance] {
+                        weak.context.remove(key);
+                    }
+                }
+            if !types.contains(&followed) {
+                types.push(followed);
+            }
+        }
+        Some(types)
+    }
+
+    /// The types of all the values of `evals`, when they are all known.
+    fn all_known_types(session: &mut SessionInfo, evals: &[Evaluation], parent: SymbolKey, context: &Context) -> Option<Vec<EvaluationSymbolPtr>> {
+        let mut types = vec![];
+        for eval in evals {
+            for ptr in Evaluation::known_types(session, eval, parent, context)? {
+                if !types.contains(&ptr) {
+                    types.push(ptr);
+                }
+            }
+        }
+        (!types.is_empty()).then_some(types)
     }
 
     /// Whether the value of `ptr` may be of any type, though one is known: a parameter known by its default, through
@@ -979,26 +1006,6 @@ impl Evaluation {
                     !followed.is_empty() && followed.iter().all(|value| value.upgrade_weak(session.st()) == int)
                 })
             },
-        }
-    }
-
-    /// The method of a binary operator: `__add__` for `+` (`__radd__` of the right operand is not tried).
-    fn operator_method(op: ruff_python_ast::Operator) -> &'static str {
-        use ruff_python_ast::Operator;
-        match op {
-            Operator::Add => "__add__",
-            Operator::Sub => "__sub__",
-            Operator::Mult => "__mul__",
-            Operator::MatMult => "__matmul__",
-            Operator::Div => "__truediv__",
-            Operator::Mod => "__mod__",
-            Operator::Pow => "__pow__",
-            Operator::LShift => "__lshift__",
-            Operator::RShift => "__rshift__",
-            Operator::BitOr => "__or__",
-            Operator::BitXor => "__xor__",
-            Operator::BitAnd => "__and__",
-            Operator::FloorDiv => "__floordiv__",
         }
     }
 
@@ -2236,9 +2243,12 @@ impl Evaluation {
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    // the right operand only binds type variables (`list[T].__add__(list[S])`): evaluated for the
-                    // checks, as before, not for the type (that would evaluate `"%s" % (...)` and every chain twice)
-                    let right = if is_in_validation || odoo_search {
+                    let left_types = Evaluation::all_known_types(session, &left, parent, context);
+                    // the operators of a recordset and `"%s" % x` give their type whatever the right operand; with an
+                    // unknown left one, it tells nothing: evaluated for the checks and the searches only
+                    let alone: Option<Vec<EvaluationSymbolPtr>> = left_types.as_ref().and_then(|types| types.iter()
+                        .map(|object| operators::result_without_operand(session, object, operator.op)).collect());
+                    let right = if is_in_validation || odoo_search || (left_types.is_some() && alone.is_none()) {
                         let (right, diags) = Evaluation::eval_from_ast(session, &operator.right, parent, max_infer, false, required_dependencies);
                         if is_in_validation {
                             diagnostics.extend(diags);
@@ -2247,29 +2257,23 @@ impl Evaluation {
                     } else {
                         vec![]
                     };
-                    let follow = |session: &mut SessionInfo, evals: &[Evaluation]| -> Vec<EvaluationSymbolPtr> {
-                        let mut ptrs = vec![];
-                        for eval in evals {
-                            let ptr = eval.symbol.get_symbol(session, None, &mut vec![], Some(parent));
-                            for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
-                                if !ptrs.contains(&followed) {
-                                    ptrs.push(followed);
+                    let results = match (left_types, alone) {
+                        (_, Some(results)) => results,
+                        (Some(left_types), None) => match Evaluation::all_known_types(session, &right, parent, context) {
+                            Some(right_types) => {
+                                if let Some(file) = session.st().get_file(parent) {
+                                    for object in left_types.iter().chain(right_types.iter()) {
+                                        if object.has_weak() && let Some(SymbolKey::Class(class)) = object.upgrade_weak(session.st()) {
+                                            ClassSymbol::ensure_bases(session, class, file, required_dependencies);
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        ptrs
+                                operators::results(session, &left_types, operator.op, &right_types).unwrap_or_default()
+                            },
+                            None => vec![],
+                        },
+                        (None, None) => vec![],
                     };
-                    let objects = follow(session, &left);
-                    let right_types = follow(session, &right);
-                    let method = Evaluation::operator_method(operator.op);
-                    let mut results = vec![];
-                    for object in objects.iter().filter(|object| object.has_weak() && object.get_weak().instance == Some(true)) {
-                        for result in decorators::operator_results(session, object, method, right_types.clone()) {
-                            if !results.contains(&result) {
-                                results.push(result);
-                            }
-                        }
-                    }
                     for result in generics::merge_alternatives(session, results) {
                         let mut eval = Evaluation::eval_from_ptr(&result);
                         eval.range = Some(operator.range());

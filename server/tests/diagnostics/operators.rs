@@ -22,3 +22,12 @@ pub fn test_attribute_narrowing(mut session: SessionInfo) {
     let doc_diags = get_diagnostics_test_comments(&mut session, &path);
     verify_diagnostics_against_doc(&diagnostics, &doc_diags);
 }
+
+/// The method that runs: that of the left operand when it accepts the right one, else the reflected one of the right.
+pub fn test_operators_dispatch(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/operators_dispatch.py").sanitize();
+    prepare_custom_entry_point(&mut session, &path);
+    let diagnostics = get_diagnostics_for_path(&mut session, &path);
+    let doc_diags = get_diagnostics_test_comments(&mut session, &path);
+    verify_diagnostics_against_doc(&diagnostics, &doc_diags);
+}
