@@ -112,3 +112,47 @@ class MinorFormsLambda(models.Model):
             self.env['enterprise_only.model'].search([])
             self.write({'enterprise_only_field': 1})
         self.env['enterprise_other.model'].search([])
+
+    def unknown_module_checks(self, module):
+        if self.env['ir.module.module']._get('ent_one').state == 'installed':
+            self.env['ent_get.model'].search([])
+        if self.env['ir.module.module'].sudo().search([('name', '=', 'ent_one'), ('state', '=', 'installed')]):
+            self.env['ent_search.model'].search([])
+        if self.env.ref('base.module_ent_one').sudo().state in ('installed', 'to upgrade'):
+            self.env['ent_ref.model'].search([])
+        ent_modules = self.env['ir.module.module'].sudo()
+        ent_domain = [('state', '=', 'installed'), ('name', 'in', ['ent_one', 'ent_two'])]
+        if ent_modules.search_count(ent_domain) > 0:
+            self.env['ent_domain.model'].search([])
+
+    def known_module_checks(self, module):
+        if self.env['ir.module.module'].search([('name', '=', 'base'), ('state', '=', 'installed')]):
+            self.env['ent_known_search.model'].search([])
+            self.write({'ent_known_search_field': 1})
+        if self.env['ir.module.module']._get('base').state == 'installed':
+            self.env['ent_known_get.model'].search([])
+        if self.env['ir.module.module'].search([('name', 'in', ['ent_one', 'base']), ('state', '=', 'installed')]):
+            self.env['ent_one_known.model'].search([])
+        if self.env['ir.module.module'].search(['|', ('name', '=', 'ent_one'), ('state', '=', 'installed')]):
+            self.env['ent_or.model'].search([])
+        if self.env['ir.module.module'].search([('name', '=', 'ent_one')]):
+            self.env['ent_no_state.model'].search([])
+
+    def other_checks(self, module):
+        if self.env.context.get('device_state') == 'installed':
+            self.env['ent_context.model'].search([])
+        if self.mapped('label') == ['installed']:
+            self.env['ent_mapped.model'].search([])
+        if module.state == 'installed':
+            self.env['ent_parameter.model'].search([])
+        if self.env.context.get('device_state') != 'installed':
+            self.env['ir.module.module']._get('base').button_immediate_install()
+        self.env['ent_installed_known.model'].search([])
+
+    def constraint_ids(self):
+        self.env.ref('module_for_diagnostics.constraint_shift').write({'label': 'a'})
+        self.env.ref('module_for_diagnostics.constraint_bikes_bike_declared').write({'label': 'b'})
+        self.env.ref('module_for_diagnostics.constraint_shift').write({'ent_label': 'c'})
+        self.env.ref('module_for_diagnostics.constraint_bikes_bike_uniq').write({'name': 'd'})
+        self.env.ref('module_for_diagnostics.constraint_typo')
+        self.env.ref('module_for_diagnostics.constraint_bikes_bike')

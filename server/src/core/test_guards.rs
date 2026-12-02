@@ -237,12 +237,9 @@ impl Proof<'_, '_> {
     /// Whether a string of a check proves that `optional` is installed; `base.module_<name>` only
     /// with the state of the module (`with_state`).
     fn proves(&self, text: &str, with_state: bool) -> bool {
-        if MODULE_STATES.contains(&text) {
+        // any word could name a module known nowhere: only the operand of a lookup does (`checks_unknown_module`)
+        if self.unknown || MODULE_STATES.contains(&text) {
             return false;
-        }
-        // a module known nowhere, looked up with its state (`_get('x').state == 'installed'`)
-        if self.unknown {
-            return with_state && self.unknown_module(text);
         }
         if text == self.subject || text == self.optional {
             return true;
@@ -507,7 +504,11 @@ impl Guards<'_, '_, '_> {
                 &*e.value,
                 Expr::Call(call) if matches!(&*call.func, Expr::Attribute(a) if a.attr.id == "button_immediate_install" && self.mentions(&a.value, true, 0))
                     || matches!(&*call.func, Expr::Attribute(a) if a.attr.id == "_install_modules"
-                        && call.arguments.args.iter().any(|arg| self.mentions(arg, false, 0)))
+                        && call.arguments.args.iter().any(|arg| if self.proof.unknown {
+                            self.strings(arg, 0).iter().any(|module| self.proof.unknown_module(module))
+                        } else {
+                            self.mentions(arg, false, 0)
+                        }))
             ),
             _ => false,
         })
@@ -685,6 +686,13 @@ impl Guards<'_, '_, '_> {
             with_state: bool,
             depth: u32,
         }
+        if self.proof.unknown {
+            return match expr {
+                Expr::Compare(c) => self.checks_unknown_module(c.first_operand(), with_state, depth)
+                    || c.comparators().iter().any(|operand| self.checks_unknown_module(operand, with_state, depth)),
+                _ => self.checks_unknown_module(expr, with_state, depth),
+            };
+        }
         impl<'x> Visitor<'x> for Check<'_, '_, '_, '_> {
             fn visit_expr(&mut self, expr: &'x Expr) {
                 if self.found {
@@ -723,6 +731,129 @@ impl Guards<'_, '_, '_> {
         check.visit_expr(expr);
         check.found
     }
+
+    /// Whether `expr` is the record of a module known nowhere, with its state (compared with it, or in the domain), or
+    /// what is read from it: `env['ir.module.module']._get('x')`, `.search([('name', '=', 'x'), ...])`,
+    /// `env.ref('base.module_x')`, through `sudo()` and the like and the variables assigned before. Only the operand
+    /// that names the module counts, no other string of the check.
+    fn checks_unknown_module(&self, expr: &Expr, with_state: bool, depth: u32) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        match expr {
+            Expr::Name(name) => self.assigned_value(name.id.as_str())
+                .is_some_and(|value| self.checks_unknown_module(&value, with_state, depth + 1)),
+            Expr::Named(named) => self.checks_unknown_module(&named.value, with_state, depth),
+            Expr::Attribute(attribute) => self.checks_unknown_module(&attribute.value, with_state, depth),
+            Expr::Subscript(subscript) => self.checks_unknown_module(&subscript.value, with_state, depth),
+            Expr::Call(call) => match call.func.as_ref() {
+                Expr::Name(function) if matches!(function.id.as_str(), "bool" | "len") =>
+                    call.arguments.args.first().is_some_and(|arg| self.checks_unknown_module(arg, with_state, depth)),
+                Expr::Attribute(attribute) => {
+                    let name = attribute.attr.id.as_str();
+                    let first = call.arguments.args.first();
+                    let modules = match name {
+                        "_get" if self.is_module_model(&attribute.value, depth) => first.map(|arg| self.strings(arg, depth)),
+                        "search" | "search_count" | "search_read" if self.is_module_model(&attribute.value, depth) => {
+                            let domain = first.or_else(|| call.arguments.find_keyword("domain").map(|keyword| &keyword.value));
+                            let Some((modules, installed)) = domain.and_then(|domain| self.module_domain(domain, depth)) else {
+                                return false;
+                            };
+                            return (with_state || installed) && self.all_unknown(&modules);
+                        },
+                        "ref" if is_env(&attribute.value) => first.map(|arg| self.strings(arg, depth).iter()
+                            .map(|id| id.strip_prefix("base.module_").unwrap_or_default().to_string()).collect()),
+                        _ if keeps_records(name) => return self.checks_unknown_module(&attribute.value, with_state, depth),
+                        _ => None,
+                    };
+                    with_state && modules.is_some_and(|modules| self.all_unknown(&modules))
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn all_unknown(&self, modules: &[String]) -> bool {
+        !modules.is_empty() && modules.iter().all(|module| self.proof.unknown_module(module))
+    }
+
+    /// `env['ir.module.module']`, through `sudo()` and the like and the variables assigned before.
+    fn is_module_model(&self, expr: &Expr, depth: u32) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        match expr {
+            Expr::Subscript(s) => is_env(&s.value) && matches!(&*s.slice, Expr::StringLiteral(m) if m.value.to_str() == "ir.module.module"),
+            Expr::Name(name) => self.assigned_value(name.id.as_str()).is_some_and(|value| self.is_module_model(&value, depth + 1)),
+            Expr::Call(call) => matches!(call.func.as_ref(), Expr::Attribute(a) if keeps_records(a.attr.id.as_str()) && self.is_module_model(&a.value, depth)),
+            _ => false,
+        }
+    }
+
+    /// The modules a domain on `ir.module.module` names, and whether it asks for an installed state. `None` when its
+    /// conditions are not all needed (`|`, `!`) or not read.
+    fn module_domain(&self, domain: &Expr, depth: u32) -> Option<(Vec<String>, bool)> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let leaves = match domain {
+            Expr::Name(name) => return self.module_domain(&self.assigned_value(name.id.as_str())?, depth + 1),
+            Expr::List(list) => &list.elts,
+            Expr::Tuple(tuple) => &tuple.elts,
+            _ => return None,
+        };
+        let mut modules = vec![];
+        let mut states = vec![];
+        for leaf in leaves {
+            let parts = match leaf {
+                Expr::StringLiteral(operator) if operator.value.to_str() == "&" => continue,
+                Expr::Tuple(tuple) => &tuple.elts,
+                Expr::List(list) => &list.elts,
+                _ => return None,
+            };
+            let [Expr::StringLiteral(field), Expr::StringLiteral(operator), value] = parts.as_slice() else { return None };
+            if !matches!(operator.value.to_str(), "=" | "in") {
+                continue;
+            }
+            match field.value.to_str() {
+                "name" => modules.extend(self.strings(value, depth)),
+                "state" => states.extend(self.strings(value, depth)),
+                _ => {},
+            }
+        }
+        let installed = !states.is_empty() && installed_states(&states) == Some(true);
+        Some((modules, installed))
+    }
+
+    /// The strings `expr` is (a string, a list of them, or a variable assigned one before).
+    fn strings(&self, expr: &Expr, depth: u32) -> Vec<String> {
+        if depth > MAX_DEPTH {
+            return vec![];
+        }
+        let elements = match expr {
+            Expr::StringLiteral(string) => return vec![string.value.to_str().to_string()],
+            Expr::Name(name) => return self.assigned_value(name.id.as_str()).map(|value| self.strings(&value, depth + 1)).unwrap_or_default(),
+            Expr::List(list) => &list.elts,
+            Expr::Tuple(tuple) => &tuple.elts,
+            Expr::Set(set) => &set.elts,
+            _ => return vec![],
+        };
+        let mut strings = vec![];
+        for element in elements {
+            let values = self.strings(element, depth + 1);
+            if values.is_empty() {
+                return vec![];
+            }
+            strings.extend(values);
+        }
+        strings
+    }
+}
+
+/// A method giving the same records.
+fn keeps_records(method: &str) -> bool {
+    matches!(method, "sudo" | "with_context" | "with_company" | "with_env" | "with_user" | "exists")
 }
 
 /// `skipTest(...)` or `raise SkipTest(...)`.

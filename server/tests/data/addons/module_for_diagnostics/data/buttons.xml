@@ -30,4 +30,10 @@
             </form>
         </field>
     </record>
+    <record id="constraint_shift" model="minor_forms.line">
+        <field name="label">a declared record, though named as those of the SQL constraints</field>
+    </record>
+    <record id="constraint_bikes_bike_declared" model="minor_forms.line">
+        <field name="label">the same, after a table</field>
+    </record>
 </odoo>

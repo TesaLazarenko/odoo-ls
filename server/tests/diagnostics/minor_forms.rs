@@ -48,6 +48,30 @@ fn test_minor_forms() {
         ("self.env['enterprise_only.model'].search([])", None),
         ("self.write({'enterprise_only_field': 1})", None),
         ("self.env['enterprise_other.model'].search([])", Some(("OLS03002", "'enterprise_other.model'"))),
+        // a module known nowhere, checked with its state: only the operand that names it counts
+        ("self.env['ent_get.model'].search([])", None),
+        ("self.env['ent_search.model'].search([])", None),
+        ("self.env['ent_ref.model'].search([])", None),
+        ("self.env['ent_domain.model'].search([])", None),
+        // a check of a known module, or of no module: the strings of the check (`name`, `state`) name none
+        ("self.env['ent_known_search.model'].search([])", Some(("OLS03002", "'ent_known_search.model'"))),
+        ("self.env['ent_known_get.model'].search([])", Some(("OLS03002", "'ent_known_get.model'"))),
+        ("self.env['ent_one_known.model'].search([])", Some(("OLS03002", "'ent_one_known.model'"))),
+        ("self.env['ent_or.model'].search([])", Some(("OLS03002", "'ent_or.model'"))),
+        ("self.env['ent_no_state.model'].search([])", Some(("OLS03002", "'ent_no_state.model'"))),
+        ("self.env['ent_context.model'].search([])", Some(("OLS03002", "'ent_context.model'"))),
+        ("self.env['ent_mapped.model'].search([])", Some(("OLS03002", "'ent_mapped.model'"))),
+        ("self.env['ent_parameter.model'].search([])", Some(("OLS03002", "'ent_parameter.model'"))),
+        ("self.env['ent_installed_known.model'].search([])", Some(("OLS03002", "'ent_installed_known.model'"))),
+        ("self.write({'ent_known_search_field': 1})", Some(("OLS03014", "'ent_known_search_field'"))),
+        // a declared record has the model it is declared with, whatever its name
+        ("self.env.ref('module_for_diagnostics.constraint_shift').write({'label': 'a'})", None),
+        ("self.env.ref('module_for_diagnostics.constraint_bikes_bike_declared').write({'label': 'b'})", None),
+        ("self.env.ref('module_for_diagnostics.constraint_shift').write({'ent_label': 'c'})", Some(("OLS03014", "'ent_label'"))),
+        // an SQL constraint is named after the table of a model
+        ("self.env.ref('module_for_diagnostics.constraint_bikes_bike_uniq').write({'name': 'd'})", None),
+        ("self.env.ref('module_for_diagnostics.constraint_typo')", Some(("OLS05001", "'module_for_diagnostics.constraint_typo'"))),
+        ("self.env.ref('module_for_diagnostics.constraint_bikes_bike')", Some(("OLS05001", "'module_for_diagnostics.constraint_bikes_bike'"))),
     ];
     let failures = case_failures("minor_forms.py", cases);
     assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));

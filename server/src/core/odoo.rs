@@ -1972,8 +1972,9 @@ impl SyncOdoo {
 
     /// The model of the records of the `ir.model.data` entries the registry builds at install
     /// time, never declared in the sources: `base.module_<name>` (`ir.module.module`),
-    /// `base.module_category_<name>`, `field_<model>__<field>`, `selection__<model>__...`.
-    pub fn generated_xml_id_model(module_name: &str, xml_id: &str) -> Option<&'static str> {
+    /// `base.module_category_<name>`, `field_<model>__<field>`, `selection__<model>__...`,
+    /// `constraint_<table>_<name>`.
+    pub fn generated_xml_id_model(session: &SessionInfo, module_name: &str, xml_id: &str) -> Option<&'static str> {
         if module_name == "base" && xml_id.starts_with("module_category_") {
             Some("ir.module.category")
         } else if module_name == "base" && xml_id.starts_with("module_") {
@@ -1982,12 +1983,23 @@ impl SyncOdoo {
             Some("ir.model.fields.selection")
         } else if xml_id.strip_prefix("field_").is_some_and(|field| field.contains("__")) {
             Some("ir.model.fields")
-        } else if xml_id.starts_with("constraint_") {
-            // `<module>.constraint_<table>_<name>` of an SQL constraint (`ir.model.constraint._reflect_constraint`)
+        } else if xml_id.strip_prefix("constraint_").is_some_and(|constraint| SyncOdoo::starts_with_table(session, constraint)) {
+            // of an SQL constraint (`ir.model.constraint._reflect_constraint`)
             Some("ir.model.constraint")
         } else {
             None
         }
+    }
+
+    /// Whether `constraint` is `<table>_<name>`, with the table of a known model.
+    fn starts_with_table(session: &SessionInfo, constraint: &str) -> bool {
+        let is_before = |table: &str| !table.is_empty()
+            && constraint.strip_prefix(table).and_then(|rest| rest.strip_prefix('_')).is_some_and(|name| !name.is_empty());
+        session.model_mgr().iter_models().any(|(name, &model)| is_before(&name.replace('.', "_"))
+            || session.model_mgr()[model].get_model_symbols(session.st(), None).any(|symbol| match symbol {
+                crate::core::symbols::symbol_keys::ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().is_some_and(|m| is_before(&m.table)),
+                _ => false,
+            }))
     }
 
     /// Whether the record `xml_id` of `module` exists once the module is installed: declared in
@@ -2007,7 +2019,7 @@ impl SyncOdoo {
         let st = session.st();
         let module_name = st[module].dir_name.clone();
         if ModuleSymbol::get_xml_id(st, module, xml_id).is_some_and(|ids| !ids.is_empty(st))
-            || SyncOdoo::generated_xml_id_model(&module_name, xml_id).is_some()
+            || SyncOdoo::generated_xml_id_model(session, &module_name, xml_id).is_some()
             || xml_id.starts_with("model_")
             || st.dynamic_xml_ids.contains(&crate::oyarn!("{}.{}", module_name, xml_id)) {
             return true;

@@ -1526,8 +1526,6 @@ impl PythonArchEvalHooks {
             return None;
         }
         let module_key = module.unwrap().upgrade(session.st())?;
-        // ir.model.data entries the registry builds at install time, never declared in the sources
-        let generated_model = SyncOdoo::generated_xml_id_model(module_name, &xml_id);
         // `module.xml_id`: other forms have their own diagnostics (OLS05002, OLS05051)
         let well_formed = !xml_id.is_empty() && !xml_id.contains('.');
         let records = if well_formed {
@@ -1567,18 +1565,14 @@ impl PythonArchEvalHooks {
         if !in_deps {
             return None;
         }
-        // the record is an instance of the model the xml_id is declared for
-        let model_name = match generated_model {
-            Some(model_name) => oyarn!("{}", model_name),
-            None => {
-                let mut model_names = records.iter().flat_map(|xml_ids| xml_ids.iter_valid(session.st()))
-                    .filter_map(|xml_id| PythonArchEvalHooks::xml_id_model(session.st(), xml_id));
-                let model_name = model_names.next()?;
-                if model_names.any(|other| other != model_name) {
-                    return None; // not one model: unknown
-                }
-                model_name
-            },
+        // the record is an instance of the model the xml_id is declared for, else of the model of the ir.model.data
+        // entries the registry builds at install time (`constraint_<table>_<name>`...)
+        let mut model_names = records.iter().flat_map(|xml_ids| xml_ids.iter_valid(session.st()))
+            .filter_map(|xml_id| PythonArchEvalHooks::xml_id_model(session.st(), xml_id));
+        let model_name = match model_names.next() {
+            Some(model_name) if model_names.any(|other| other != model_name) => return None, // not one model: unknown
+            Some(model_name) => model_name,
+            None => oyarn!("{}", SyncOdoo::generated_xml_id_model(session, module_name, &xml_id)?),
         };
         match PythonArchEvalHooks::eval_env_model(session, &model_name, Some(context), scope) {
             Some(EvaluationSymbolPtr::WEAK(weak)) if weak.weak.upgrade(session.st()).is_some() => Some(EvaluationSymbolPtr::WEAK(weak)),
