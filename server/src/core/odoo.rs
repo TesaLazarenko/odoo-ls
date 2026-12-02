@@ -5,7 +5,8 @@ use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
 use crate::core::file_mgr::{AstKind, FileInfo, PreloadedFile};
 use crate::core::js_module_scope;
-use crate::core::js_lint::{self, JsLint};
+use crate::core::dynamic_xml_ids::DynamicXmlIds;
+use crate::core::js_lint::JsLint;
 use crate::core::module_load_order::sort_by_load_order;
 use crate::core::pre_parser::{PreParseCache, PreParser};
 use crate::core::symbols::{ClassSymbol, ModuleSymbol};
@@ -223,6 +224,10 @@ pub struct SyncOdoo {
     language_dependents: WeakSet<SymbolKey>,
     /// The JS files with an import diagnostic (OLS06002, OLS06003), validated again when a JS file changes.
     js_import_dependents: WeakSet<SymbolKey>,
+    /// For each JS file an import of which was checked: what it exports (hashed), and the files that import it.
+    js_import_targets: HashMap<String, (u64, WeakSet<SymbolKey>)>,
+    /// What the JS files on disk define besides their paths, see `js_validator`.
+    pub(crate) js_defined: crate::core::js_validator::DefinedOnDisk,
     pre_parse_cache: Option<Arc<PreParseCache>>, // used by `build_modules`
 
     pub test_mode: bool,
@@ -305,6 +310,8 @@ impl Clone for SyncOdoo {
             languages_by_source: self.languages_by_source.clone(),
             language_dependents: self.language_dependents.clone(),
             js_import_dependents: self.js_import_dependents.clone(),
+            js_import_targets: self.js_import_targets.clone(),
+            js_defined: self.js_defined.clone(),
             pre_parse_cache: None,
             test_mode: self.test_mode,
             tsserver_bridge: None,
@@ -460,6 +467,8 @@ impl SyncOdoo {
             languages_by_source: WeakMap::new(),
             language_dependents: WeakSet::new(),
             js_import_dependents: WeakSet::new(),
+            js_import_targets: HashMap::default(),
+            js_defined: Default::default(),
             functions_in_build: vec![],
             member_cache: None,
             pre_parse_cache: None,
@@ -498,6 +507,8 @@ impl SyncOdoo {
         session.sync_odoo.languages_by_source = WeakMap::new();
         session.sync_odoo.language_dependents = WeakSet::new();
         session.sync_odoo.js_import_dependents = WeakSet::new();
+        session.sync_odoo.js_import_targets = HashMap::default();
+        session.sync_odoo.js_defined = Default::default();
         session.sync_odoo.tsserver_bridge = None;
         //drop all entries, except entries of opened files
         session.sync_odoo.entry_point_mgr.reset_entry_points(&mut session.sync_odoo.symbol_table, false);
@@ -1069,6 +1080,7 @@ impl SyncOdoo {
         info!("{message}");
         session.log_message(MessageType::INFO, message);
         session.sync_odoo.state_init = InitState::ODOO_READY;
+        SyncOdoo::watch_lint_configs(session);
     }
 
     /// The files of Odoo itself are built before the addons paths are added to `odoo.addons`: what they import from
@@ -2081,7 +2093,7 @@ impl SyncOdoo {
         if ModuleSymbol::get_xml_id(st, module, xml_id).is_some_and(|ids| !ids.is_empty(st))
             || SyncOdoo::generated_xml_id_model(session, &module_name, xml_id).is_some()
             || xml_id.strip_prefix("model_").is_some_and(|model| SyncOdoo::is_model_xml_id(session, model))
-            || st.dynamic_xml_ids.contains(&crate::oyarn!("{}.{}", module_name, xml_id)) {
+            || st.dynamic_xml_ids.contains(&format!("{module_name}.{xml_id}")) {
             return true;
         }
         // `<id>_<parent>`: a record of a model with `_inherits = {'parent.model': ...}`
@@ -2272,6 +2284,75 @@ impl SyncOdoo {
     /// Register a JS file with an import diagnostic, see [`Self::revalidate_js_import_dependents`].
     pub fn add_js_import_dependent(&mut self, js_file: SymbolKey) {
         self.js_import_dependents.insert(js_file);
+    }
+
+    /// Ask the client to watch the lint configs of a name it does not watch yet (the `js_lint_config` file, an
+    /// `extends`). Not while something is built: it waits for the answer.
+    pub(crate) fn watch_lint_configs(session: &mut SessionInfo) {
+        let dynamic = session.sync_odoo.capabilities.workspace.as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .is_some_and(|watched| watched.dynamic_registration == Some(true));
+        if !dynamic {
+            return;
+        }
+        let files: Vec<String> = session.sync_odoo.js_lint.take_unwatched().iter().map(|file| file.sanitize()).collect();
+        if files.is_empty() {
+            return;
+        }
+        let options = DidChangeWatchedFilesRegistrationOptions {
+            watchers: files.iter().map(|file| FileSystemWatcher { glob_pattern: GlobPattern::String(file.clone()), kind: None }).collect(),
+        };
+        let registration = Registration {
+            id: format!("workspace/didChangeWatchedFiles/{}", files[0]),
+            method: "workspace/didChangeWatchedFiles".to_string(),
+            register_options: serde_json::to_value(options).ok(),
+        };
+        let _ = session.send_request::<RegistrationParams, ()>(RegisterCapability::METHOD, RegistrationParams { registrations: vec![registration] });
+    }
+
+    /// The JS file `importer` imports names of the file `target`, which exports `exports` (hashed).
+    pub(crate) fn add_js_import_target(&mut self, target: &str, exports: u64, importer: SymbolKey) {
+        let entry = self.js_import_targets.entry(target.to_string()).or_insert_with(|| (exports, WeakSet::new()));
+        entry.1.insert(importer);
+    }
+
+    /// The exports of the JS file `path` are `exports` (hashed): the files that import it are validated again when
+    /// they changed.
+    pub(crate) fn update_js_exports(session: &mut SessionInfo, path: &str, exports: u64) {
+        let Some((known, _)) = session.sync_odoo.js_import_targets.get_mut(path) else { return };
+        if std::mem::replace(known, exports) != exports {
+            SyncOdoo::revalidate_js_importers(session, |target| target == path);
+        }
+    }
+
+    /// The files that import a JS file `matches` tells are validated again.
+    fn revalidate_js_importers(session: &mut SessionInfo, matches: impl Fn(&str) -> bool) {
+        let importers: Vec<SymbolKey> = session.sync_odoo.js_import_targets.iter()
+            .filter(|(target, _)| matches(target))
+            .flat_map(|(_, (_, importers))| importers.iter_valid(&session.sync_odoo.symbol_table).collect::<Vec<_>>())
+            .collect();
+        for importer in importers.into_iter().filter_map(|importer| importer.as_source_file_key()) {
+            SymbolTable::invalidate(session, importer, BuildSteps::VALIDATION);
+        }
+    }
+
+    /// The files or directories `paths` appeared or went away: the JS files with an import diagnostic, and those that
+    /// import what went away, are validated again; the XML ids of the files the code loads itself are read again.
+    fn revalidate_uses_of_paths(session: &mut SessionInfo, paths: &[String]) {
+        for path in paths.iter().filter(|path| !Path::new(path).exists()) {
+            session.st_mut().dynamic_xml_ids.forget(path);
+        }
+        for path in paths.iter().filter(|path| path.ends_with(".xml")) {
+            DynamicXmlIds::loaded_file_changed(session, path);
+        }
+        // a directory, of any content
+        if !paths.iter().any(|path| matches!(Path::new(path).extension().and_then(|ext| ext.to_str()), Some("js" | "ts") | None)) {
+            return;
+        }
+        session.sync_odoo.js_defined = Default::default();
+        SyncOdoo::revalidate_js_importers(session, |target| paths.iter().any(|path| target.strip_prefix(path.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))));
+        SyncOdoo::revalidate_js_import_dependents(session);
     }
 
     /// A JS file changed, appeared or went away: the files with an import diagnostic are
@@ -2478,7 +2559,7 @@ impl Odoo {
                     },
                     // JS lint configs (see `js_lint`)
                     FileSystemWatcher {
-                        glob_pattern: GlobPattern::String("**/{.oxlintrc.json,.eslintrc,.eslintrc.json,_eslintrc.json}".to_string()),
+                        glob_pattern: GlobPattern::String("**/{.oxlintrc.json,.eslintrc,.eslintrc.json,.eslintrc.cjs,.eslintrc.yaml,.eslintrc.yml,eslint.config.mjs,eslint.config.cjs,_eslintrc.json}".to_string()),
                         kind: Some(WatchKind::Change | WatchKind::Create | WatchKind::Delete),
                     },
                 ],
@@ -2923,13 +3004,26 @@ impl Odoo {
     }
 
     pub fn handle_did_change_watched_files(session: &mut SessionInfo, params: DidChangeWatchedFilesParams) {
-        // A lint config changed: the next parse of each JS file reads the configs again.
-        let is_lint_config = |event: &lsp_types::FileEvent| event.uri.to_file_path().is_ok_and(|path| js_lint::is_lint_config_file(&path));
-        if params.changes.iter().any(is_lint_config) {
-            session.sync_odoo.js_lint.clear();
-        }
+        // A lint config changed: the next parse of each JS file reads the configs again, the open ones are linted now.
+        let js_lint = session.sync_odoo.js_lint.clone();
+        let is_lint_config = |event: &lsp_types::FileEvent| event.uri.to_file_path().is_ok_and(|path| js_lint.is_config(&path));
+        let lint_config_changed = params.changes.iter().any(is_lint_config);
         let mut params = params;
         params.changes.retain(|event| !is_lint_config(event));
+        if lint_config_changed {
+            js_lint.clear();
+            for path in session.sync_odoo.opened_files.clone() {
+                if let Some(info) = session.file_mgr().get_file_info(&path) {
+                    FileInfo::relint(session, info);
+                }
+            }
+            if session.sync_odoo.state_init != InitState::NOT_READY {
+                BuildScheduler::process_rebuilds(session, false);
+            }
+        }
+        if params.changes.iter().any(|event| event.uri.as_str().ends_with(".js")) {
+            session.sync_odoo.js_defined = Default::default();
+        }
         let mut to_create = vec![];
         let mut to_delete = vec![];
         let mut to_change = vec![];
@@ -2982,6 +3076,9 @@ impl Odoo {
             SyncOdoo::refresh_unloaded_module_of_path(session, &path);
             let file_extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             let (valid, updated) = Odoo::update_file_cache(session, &path.sanitize_cow(), file_extension, None, -100);
+            if updated && file_extension == "xml" {
+                DynamicXmlIds::loaded_file_changed(session, &path.sanitize());
+            }
             if valid && updated {
                 Odoo::update_file_index(session, &path, file_extension, false, true);
             }
@@ -3147,6 +3244,7 @@ impl Odoo {
         if (path.ends_with(".js") || path.ends_with(".ts"))
             && let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
                 bridge.close_file(&path);
+                crate::features::owl_props::close_props_doc(session, &path);
             }
         let file_mgr = session.file_mgr_mut();
         let file_info = file_mgr.get_file_info(&path);
@@ -3273,6 +3371,7 @@ impl Odoo {
             let new_path_buf = Path::new(&new_path);
             let new_path_updated = new_path_buf.to_tree_path().sanitize();
             Odoo::on_new_path(session, &new_path_updated);
+            SyncOdoo::revalidate_uses_of_paths(session, &[old_path, new_path]);
             BuildScheduler::process_rebuilds(session, false);
         }
     }
@@ -3287,6 +3386,8 @@ impl Odoo {
             session.log_message(MessageType::INFO, format!("Creating {}", path.clone()));
             Odoo::on_new_path(session, &path_updated);
         }
+        let paths: Vec<String> = params.files.iter().map(|f| FileMgr::uri2pathname(&f.uri)).collect();
+        SyncOdoo::revalidate_uses_of_paths(session, &paths);
         BuildScheduler::process_rebuilds(session, false);
     }
 
@@ -3306,6 +3407,8 @@ impl Odoo {
                 session.sync_odoo.entry_point_mgr.remove_entries_with_path(&mut session.sync_odoo.symbol_table, &Path::new(&path).to_tree_path().sanitize_cow());
             }
         }
+        let paths: Vec<String> = params.files.iter().map(|f| FileMgr::uri2pathname(&f.uri)).collect();
+        SyncOdoo::revalidate_uses_of_paths(session, &paths);
         BuildScheduler::process_rebuilds(session, false);
     }
 
@@ -3338,6 +3441,9 @@ impl Odoo {
             _ => return,
         };
         let (valid, updated) = Odoo::update_file_cache(session, &path, file_extension, Some(&params.content_changes), params.text_document.version);
+        if updated && file_extension == "xml" {
+            DynamicXmlIds::loaded_file_changed(session, &path);
+        }
         if session.sync_odoo.state_init != InitState::NOT_READY && valid && updated {
             Odoo::update_file_index(session, path_buf, file_extension, false, false);
             if ["js", "ts"].contains(&file_extension)

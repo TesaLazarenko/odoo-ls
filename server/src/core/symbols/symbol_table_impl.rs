@@ -993,7 +993,8 @@ impl SymbolTable {
 
         for (name, section_map) in target_sym_mgr.symbols().iter() {
             // the narrowing of an attribute (`self.x`) is no name
-            if !name.starts_with(name_prefix) || name.contains('.') {
+            // (nor are the scopes of the lambdas and comprehensions)
+            if !name.starts_with(name_prefix) || name.contains('.') || name == LAMBDA_NAME || name == crate::constants::COMPREHENSION_NAME {
                 continue;
             }
             let mut seen = HashSet::default();
@@ -2016,7 +2017,7 @@ impl SymbolTable {
         acc.insert(symbol_key);
         let mut append_result = |name: OYarn, symbol: SymbolKey| {
             // lambda functions are not real call members
-            if name == LAMBDA_NAME { return; }
+            if name == LAMBDA_NAME || name == crate::constants::COMPREHENSION_NAME { return; }
             if let Some(vec) = result.get_mut(&name) {
                 vec.push(symbol);
             } else {
@@ -2131,7 +2132,9 @@ impl SymbolTable {
                             true => function.range.start().to_u32(),
                             false => function.body_range.start().to_u32(),
                         };
-                        if range <= offset && function.body_range.end().to_u32() > offset {
+                        // the first iterable of a comprehension is of the enclosing scope
+                        let enclosing = function.enclosing_range.is_some_and(|range| range.start().to_u32() <= offset && offset < range.end().to_u32());
+                        if range <= offset && function.body_range.end().to_u32() > offset && !enclosing {
                             result = self.get_scope_symbol(key, offset, is_param);
                         }
                     }
@@ -2166,9 +2169,32 @@ impl SymbolTable {
         results
     }
 
+    /// The variables `name` that a `:=` of `comprehension` binds in `scope` (PEP 572), with whether they replace the
+    /// name of before it at `position`: bound by a clause, which runs before the elements, or earlier in the text.
+    /// Elsewhere the name of before is seen by the first item.
+    fn bound_in_comprehension(table: &SymbolTable, comprehension: FunctionKey, scope: SymbolKey, name: &str, position: Option<u32>) -> Option<(Vec<SymbolKey>, bool)> {
+        let range = table[comprehension].range;
+        let clauses = table[comprehension].enclosing_range?.start();
+        let mut bound: Vec<(SymbolKey, TextRange)> = table.try_as_symbol_mgr(scope)?.symbols().get(name)?.values().flatten()
+            .filter(|&&symbol| matches!(symbol, SymbolKey::Variable(v) if !table[v].narrowing_reset) && !table.is_narrowing_symbol(symbol))
+            .map(|&symbol| (symbol, table.range(symbol)))
+            .filter(|(_, bound_at)| range.contains_range(*bound_at))
+            .collect();
+        bound.sort_by_key(|(_, bound_at)| bound_at.start());
+        // what the first iterable binds is bound before
+        bound.retain(|(_, bound_at)| !table[comprehension].enclosing_range.is_some_and(|first| first.contains_range(*bound_at)));
+        if bound.is_empty() {
+            return None;
+        }
+        let shadows = bound.iter().any(|(_, bound_at)| bound_at.start() > clauses
+            || position.is_some_and(|position| bound_at.start().to_u32() < position));
+        Some((bound.into_iter().map(|(symbol, _)| symbol).collect(), shadows))
+    }
+
     //infer a name, given a position
     pub fn infer_name(odoo: &SyncOdoo, on_symbol: SymbolKey, name: &str, position: Option<u32>) -> ContentSymbols {
         let symbol_table = &odoo.symbol_table;
+        let asked_at = position;
         let mut results = symbol_table.get_content_symbol(on_symbol, name, position.unwrap_or(u32::MAX));
         // A function that binds the name only in branches that leave (`break`, `sys.exit()`): what is defined there
         // (a lambda) sees it, never the one of an outer scope.
@@ -2198,7 +2224,17 @@ impl SymbolTable {
                 SymbolKey::Function(f) if symbol_table[f].name == crate::constants::COMPREHENSION_NAME => Some(symbol_table[f].range.start().to_u32()),
                 _ => None,
             };
-            Self::infer_name(odoo, parent, name, position)
+            let mut outer = Self::infer_name(odoo, parent, name, position);
+            if let (SymbolKey::Function(comprehension), Some(_)) = (on_symbol, position)
+                && let Some((bound, shadows)) = Self::bound_in_comprehension(symbol_table, comprehension, parent, name, asked_at) {
+                    // a `:=` in the comprehension binds the name in the enclosing scope
+                    if shadows {
+                        outer.symbols.clear();
+                    }
+                    outer.symbols.extend(bound.into_iter().filter(|symbol| !outer.symbols.contains(symbol)).collect::<Vec<_>>());
+                    outer.always_defined |= shadows;
+                }
+            outer
         } else if symbol_table.name(on_symbol) != "builtins" || on_symbol_type != SymType::FILE {
             let builtins = odoo.get_symbol("", (&["builtins"], &[]), u32::MAX)[0];
             Self::infer_name(odoo, builtins, name, None)

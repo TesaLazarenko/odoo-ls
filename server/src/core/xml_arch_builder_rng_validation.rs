@@ -503,9 +503,8 @@ impl XmlArchBuilder {
             let evals = node.attribute("eval").into_iter()
                 .chain(node.children().filter(|c| c.is_element() && c.tag_name().name() == "value").filter_map(|c| c.attribute("eval")));
             for eval in evals {
-                for xml_id in Self::update_xmlids_ids(eval) {
-                    session.st_mut().dynamic_xml_ids.insert(oyarn!("{}", xml_id));
-                }
+                let path = session.st()[self.xml_symbol].path.clone();
+                crate::core::dynamic_xml_ids::DynamicXmlIds::add(session, &path, Self::update_xmlids_ids(eval).into_iter().map(|xml_id| oyarn!("{}", xml_id)));
             }
         }
         let mut has_eval = false;

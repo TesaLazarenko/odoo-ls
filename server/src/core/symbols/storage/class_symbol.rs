@@ -10,7 +10,8 @@ use crate::constants::BuildSteps;
 use crate::core::build_scheduler::BuildScheduler;
 use crate::core::model::ModelData;
 use crate::oyarn;
-use crate::core::symbols::symbol_keys::{ClassKey, SourceFileKey, Wk};
+use crate::core::symbols::storage::{FunctionSymbol, SymbolTable};
+use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SourceFileKey, SymbolKey, Wk};
 use crate::threads::SessionInfo;
 
 use super::symbol_mgr::{SectionRange, SymbolMgr};
@@ -25,6 +26,8 @@ pub struct ClassSymbol {
     /// A base was taken among several definitions of different classes (`if TYPE_CHECKING: B = Protocol` /
     /// `else: B = object`): which one runs is not known, so `super()` gives nothing to check calls against.
     pub uncertain_bases: bool,
+    /// The classes the bases may be at run time instead of those taken.
+    pub other_bases: Vec<Wk<SymbolKey>>,
     /// A `typing.Protocol` (a base `Protocol` or `Protocol[T]`): an `isinstance` check against it is structural.
     pub is_protocol: bool,
     /// For a class overriding `create` or `write`: the keys of values it takes out of them itself.
@@ -66,6 +69,7 @@ impl ClassSymbol {
             symbols: HashMap::default(),
             bases: vec![],
             uncertain_bases: false,
+            other_bases: vec![],
             is_protocol: false,
             values_keys: None,
             decorated_value: None,
@@ -97,6 +101,43 @@ impl ClassSymbol {
             }
             queue.extend(session.st()[class].bases.iter().filter_map(|base| base.upgrade(session.st())));
         }
+    }
+
+    /// The other classes a base may be at run time (`other_bases`), on the way from `class` to its ancestor `owner`.
+    fn other_bases_towards(session: &SessionInfo, class: ClassKey, owner: ClassKey) -> Vec<SymbolKey> {
+        let mut visited = HashSet::default();
+        let mut to_visit: Vec<(ClassKey, Vec<SymbolKey>)> = vec![(class, vec![])];
+        while let Some((current, mut others)) = to_visit.pop() {
+            if current == owner {
+                return others;
+            }
+            if !visited.insert(current) {
+                continue;
+            }
+            let symbol = &session.st()[current];
+            others.extend(symbol.other_bases.iter().filter_map(|base| base.upgrade(session.st())));
+            to_visit.extend(symbol.bases.iter().rev().filter_map(|base| base.upgrade(session.st())).map(|base| (base, others.clone())));
+        }
+        vec![]
+    }
+
+    /// Whether `function`, found on `class`, may be another member at run time, with other parameters: a base on the
+    /// way to it is one of several classes, and another of them has the name too.
+    pub fn may_be_another_member(session: &mut SessionInfo, class: ClassKey, function: FunctionKey) -> bool {
+        let Some(SymbolKey::Class(owner)) = session.st().parent(SymbolKey::Function(function)) else { return false };
+        let name = session.st()[function].name.to_string();
+        for other in ClassSymbol::other_bases_towards(session, class, owner) {
+            if !matches!(other, SymbolKey::Class(_)) {
+                return true; // compiled
+            }
+            let (members, _) = SymbolTable::get_member_symbol(session, other, &name, None, true, false, false, false, false);
+            let same = |member: &SymbolKey| matches!(member, SymbolKey::Function(member)
+                if FunctionSymbol::has_same_parameters(session.st(), *member, function));
+            if !members.iter().all(same) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn inherits(session: &mut SessionInfo, class_key: ClassKey, base: ClassKey, checked: &mut Option<HashSet<ClassKey>>) -> bool {

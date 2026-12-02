@@ -53,6 +53,7 @@ impl JsValidator {
         let js_imports = js_ast.js_imports.clone();
         let inline_templates = js_ast.inline_templates.clone();
         let interface = js_ast.interface.clone();
+        crate::core::odoo::SyncOdoo::update_js_exports(session, &session.file_mgr()[file_info].uri.clone(), exports_hash(&interface));
         let importer = session.file_mgr()[file_info].uri.clone();
         self.validate_import_scope(session, &js_imports, &mut diagnostics);
         self.validate_import_targets(session, &importer, &js_imports, &interface, &mut diagnostics);
@@ -99,13 +100,11 @@ impl JsValidator {
             return;
         }
         let mut targets: HashMap<&str, ImportTarget> = HashMap::default();
-        let mut defined: Option<HashSet<String>> = None;
         let count = diagnostics.len();
         for import in imports {
             let target = targets.entry(import.specifier.as_str()).or_insert_with(|| resolve_import_target(session, &import.specifier, importer));
             if matches!(target, ImportTarget::Missing) {
-                let defined = defined.get_or_insert_with(|| defined_module_names(session));
-                if defined.contains(&import.specifier) || defined_in_module_files(session, &import.specifier) {
+                if is_defined_name(session, &import.specifier) || defined_in_module_files(session, &import.specifier) {
                     *target = ImportTarget::Unknown;
                     continue;
                 }
@@ -121,7 +120,8 @@ impl JsValidator {
                 FileInfo::prepare_ast(session, target_info);
             }
             let Ast::JsAst(target) = &session.file_mgr()[target_info].file_info_ast.ast else { continue };
-            let target = &target.interface;
+            let target = target.interface.clone();
+            session.sync_odoo.add_js_import_target(path, exports_hash(&target), self.js_symbol.into());
             if target.ignored || target.syntax_error || target.has_star_export || !target.defined_names.is_empty() || target.export_names.is_empty()
                 || target.export_names.contains(&named.name) {
                 continue;
@@ -198,22 +198,52 @@ fn resolve_import_target(session: &SessionInfo, specifier: &str, importer: &str)
         .map_or(ImportTarget::Missing, ImportTarget::File)
 }
 
-/// The module names the JS files of the session define besides their paths (`alias=`,
-/// `odoo.define`), and the aliases of the `static/lib` files of the loaded modules.
-fn defined_module_names(session: &SessionInfo) -> HashSet<String> {
+/// What tells whether an import of a name from a file is right, hashed.
+fn exports_hash(interface: &JsModuleInterface) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut names: Vec<&String> = interface.export_names.iter().collect();
+    names.sort();
+    let mut hasher = DefaultHasher::new();
+    (names, interface.ignored, interface.syntax_error, interface.has_star_export, interface.defined_names.is_empty()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// What is defined by files read from disk, kept until a JS file appears, changes on disk or goes away.
+#[derive(Debug, Clone, Default)]
+pub struct DefinedOnDisk {
+    /// For a number of loaded modules: the aliases of their `static/lib` files and the names of the JS files not
+    /// parsed yet.
+    names: Option<(usize, HashSet<String>)>,
+    /// For a specifier, see [`defined_in_module_files`].
+    in_module_files: HashMap<String, bool>,
+}
+
+/// Whether a JS file of the session defines the module name `specifier` besides its path (`alias=`, `odoo.define`),
+/// or it is an alias of a `static/lib` file of a loaded module.
+fn is_defined_name(session: &mut SessionInfo, specifier: &str) -> bool {
+    let file_mgr = session.file_mgr();
+    let parsed = file_mgr.iter_file_keys().any(|key| matches!(&file_mgr[*key].file_info_ast.ast,
+        Ast::JsAst(js_ast) if js_ast.interface.defined_names.iter().any(|name| name == specifier)));
+    if parsed {
+        return true;
+    }
+    let modules = session.sync_odoo.modules.len();
+    if session.sync_odoo.js_defined.names.as_ref().is_none_or(|(count, _)| *count != modules) {
+        let names = names_on_disk(session);
+        session.sync_odoo.js_defined.names = Some((modules, names));
+    }
+    session.sync_odoo.js_defined.names.as_ref().is_some_and(|(_, names)| names.contains(specifier))
+}
+
+fn names_on_disk(session: &SessionInfo) -> HashSet<String> {
     let file_mgr = session.file_mgr();
     let mut names: HashSet<String> = HashSet::default();
     for key in file_mgr.iter_file_keys() {
         let file = &file_mgr[*key];
-        match &file.file_info_ast.ast {
-            Ast::JsAst(js_ast) => names.extend(js_ast.interface.defined_names.iter().cloned()),
-            // not parsed yet: read from disk
-            Ast::Pending if file.uri.ends_with(".js") => {
-                let mut interface = JsModuleInterface::default();
-                interface.read_header(&std::fs::read_to_string(&file.uri).unwrap_or_default());
-                names.extend(interface.defined_names);
-            }
-            _ => {}
+        if matches!(file.file_info_ast.ast, Ast::Pending) && file.uri.ends_with(".js") {
+            let mut interface = JsModuleInterface::default();
+            interface.read_header(&std::fs::read_to_string(&file.uri).unwrap_or_default());
+            names.extend(interface.defined_names);
         }
     }
     for module in session.sync_odoo.modules.values().filter_map(|module| module.upgrade(session.st())) {
@@ -224,7 +254,16 @@ fn defined_module_names(session: &SessionInfo) -> HashSet<String> {
 
 /// Whether a JS file of the module `specifier` names (`@module/...`) defines it with
 /// `odoo.define`, read from disk: a file outside the bundles the server knows.
-fn defined_in_module_files(session: &SessionInfo, specifier: &str) -> bool {
+fn defined_in_module_files(session: &mut SessionInfo, specifier: &str) -> bool {
+    if let Some(&defined) = session.sync_odoo.js_defined.in_module_files.get(specifier) {
+        return defined;
+    }
+    let defined = is_in_module_files(session, specifier);
+    session.sync_odoo.js_defined.in_module_files.insert(specifier.to_string(), defined);
+    defined
+}
+
+fn is_in_module_files(session: &SessionInfo, specifier: &str) -> bool {
     let Some((name, _)) = specifier.strip_prefix('@').and_then(|rest| rest.split_once('/')) else { return false };
     let Some(module) = session.sync_odoo.modules.get(name).and_then(|module| module.upgrade(session.st())) else { return false };
     let quoted = [format!("\"{specifier}\""), format!("'{specifier}'")];

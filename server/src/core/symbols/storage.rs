@@ -67,8 +67,8 @@ pub struct SymbolTable {
     pub(crate) manifests_generation: u64,
     /// `ModuleSymbol::installed_with` of each module, with the generation it was computed at.
     pub(crate) installed_with_cache: std::cell::RefCell<crate::utils::HashMap<OYarn, InstalledWith>>,
-    /// XML ids that data files create through `ir.model.data._update_xmlids` (`module.id`).
-    pub(crate) dynamic_xml_ids: crate::utils::HashSet<OYarn>,
+    /// The XML ids (`module.id`) that exist without being declared in the data of a module.
+    pub(crate) dynamic_xml_ids: crate::core::dynamic_xml_ids::DynamicXmlIds,
     /// The classes with an f-string `_name` (`_name = f'export.{name}'` in a loop), with its literal prefix: the models
     /// they declare exist, under names the server does not evaluate. A class that is gone declares none.
     pub(crate) dynamic_model_prefixes: Vec<(Wk<ClassKey>, OYarn)>,
@@ -112,7 +112,7 @@ impl SymbolTable {
             module_depends: crate::utils::HashMap::default(),
             manifests_generation: 0,
             installed_with_cache: Default::default(),
-            dynamic_xml_ids: crate::utils::HashSet::default(),
+            dynamic_xml_ids: Default::default(),
             dynamic_model_prefixes: vec![],
         }
     }

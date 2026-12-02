@@ -109,17 +109,7 @@ impl SymbolTable {
         parent.add_child(self, name, variable_key.into(), range.start().to_u32());
         variable_key
     }
-    /// A variable declared at `range` that belongs to the section at `position` (the name of `except E as e`, before
-    /// the body of the handler it belongs to).
-    pub fn add_new_variable_at(&mut self, parent: impl Into<SymbolKey>, name: &str, range: TextRange, position: TextSize) -> VariableKey {
-        let parent = parent.into();
-        let is_external = self.is_external(parent);
-        let parent = FileContentParent::try_from(parent).expect("parent should be FileContentParent");
-        let variable_symbol = VariableSymbol::new(name, parent, range, is_external);
-        let variable_key = self.variables.insert(variable_symbol);
-        parent.add_child(self, name, variable_key.into(), position.to_u32());
-        variable_key
-    }
+
     pub fn add_new_function(&mut self, parent: SymbolKey, name: &str, range: TextRange, body_start: TextSize) -> FunctionKey {
         let is_external = self.is_external(parent);
         let parent = FileContentParent::try_from(parent).expect("parent should be FileContentParent");

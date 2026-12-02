@@ -12,7 +12,7 @@ use crate::core::entry_point::EntryPointType;
 use crate::core::file_mgr::{offset_to_position_with_line_index, position_to_offset_with_line_index, FileMgr};
 use ruff_source_file::{LineIndex, PositionEncoding};
 use crate::core::symbols::ModuleSymbol;
-use crate::core::symbols::symbol_keys::SymbolKey;
+use crate::core::symbols::symbol_keys::{SourceFileKey, SymbolKey};
 use crate::features::goto_utils::GotoSourceType;
 use crate::features::lsp_requests::opened_file;
 use crate::features::references::ReferenceFeature;
@@ -126,22 +126,43 @@ impl RenameFeature {
         let start = text[..offset.min(text.len())].char_indices().rev().take_while(|(_, c)| is_name(*c)).last().map_or(offset, |(i, _)| i);
         let end = offset + text[offset.min(text.len())..].chars().take_while(|c| is_name(*c)).map(char::len_utf8).sum::<usize>();
         let identifier = text.get(start..end)?.to_string();
-        // a model name: the whole string around the cursor
+        // a model name: the whole string around the cursor, in a data file also the whole text
         let model_names: Vec<String> = symbols.iter().filter_map(|&symbol| match symbol {
             SymbolKey::Class(class) if symbol.typ() == SymType::CLASS => session.st()[class]._model.as_ref().map(|m| m.name.to_string()),
+            SymbolKey::XmlRecord(record) => session.st().get_declared_model(record).map(|name| name.to_string()),
             _ => None,
         }).collect();
-        let quoted = Self::quoted_around(&text, offset);
-        let (name, start, end, model) = match quoted {
-            Some((q_start, q_end)) if model_names.iter().any(|m| text.get(q_start..q_end) == Some(m.as_str())) => (text[q_start..q_end].to_string(), q_start, q_end, true),
-            _ if !identifier.is_empty() => (identifier, start, end, false),
-            _ => return None,
+        let is_python = matches!(file_symbol, SourceFileKey::File(_) | SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_));
+        let model_range = Self::quoted_around(&text, offset).into_iter().chain((!is_python).then(|| Self::dotted_around(&text, offset)))
+            .find(|&(from, to)| model_names.iter().any(|model| text.get(from..to) == Some(model.as_str())));
+        let (name, start, end, model) = match model_range {
+            Some((from, to)) => (text[from..to].to_string(), from, to, true),
+            None if !identifier.is_empty() => (identifier, start, end, false),
+            None => return None,
         };
+        // Only the name of the symbol is renamed, not another word of what leads to it: the module of an XML id, a part
+        // of the name of a model, `CDATA`. (In Python a name may be another one: `import a as b`.)
+        if !model {
+            let names = ReferenceFeature::spelled_names_of(session, &symbols);
+            let is_xml_id = symbols.iter().any(|symbol| symbol.as_xml_data_key().is_some());
+            if (!is_python || is_xml_id) && !names.contains(&name) {
+                return None;
+            }
+        }
         let range = session.file_mgr()[file.info].text_range_to_range(
             ruff_text_size::TextRange::new(ruff_text_size::TextSize::new(start as u32), ruff_text_size::TextSize::new(end as u32)),
             session.sync_odoo.encoding,
         );
         Some(Target { name, range, model })
+    }
+
+    /// The dotted name around `offset`.
+    fn dotted_around(text: &str, offset: usize) -> (usize, usize) {
+        let offset = offset.min(text.len());
+        let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        let start = text[..offset].char_indices().rev().take_while(|(_, c)| is_part(*c)).last().map_or(offset, |(i, _)| i);
+        let end = offset + text[offset..].chars().take_while(|c| is_part(*c)).map(char::len_utf8).sum::<usize>();
+        (start, end)
     }
 
     /// The content of the string literal around `offset`, on its line.
@@ -184,6 +205,11 @@ impl RenameFeature {
         if inner == name {
             return Some(at(quote));
         }
+        // the text of a field, `<![CDATA[res.partner]]>`
+        if let Some(text) = slice.strip_prefix("<![CDATA[").and_then(|text| text.strip_suffix("]]>"))
+            && text.trim() == name {
+                return Some(at("<![CDATA[".len() + text.len() - text.trim_start().len()));
+            }
         if !model {
             // `obj.name` (an attribute expression), `'partner_id.name'` (a field path): the last
             // whole-word occurrence

@@ -467,6 +467,110 @@ pub fn test_view_expressions(mut session: SessionInfo) {
     }
 }
 
+/// The rename at `position` is refused, by the preparation too.
+fn assert_not_renamed(session: &mut SessionInfo, path: &str, position: Position, what: &str) {
+    use odoo_ls_server::features::rename::RenameFeature;
+    let at = lsp_types::TextDocumentPositionParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },
+        position,
+    };
+    let prepared = RenameFeature::prepare(session, at.clone());
+    assert!(prepared.is_none(), "prepare rename of {what}: {prepared:?}");
+    let edit = RenameFeature::rename(session, lsp_types::RenameParams { text_document_position: at, new_name: "zzz".to_string(), work_done_progress_params: Default::default() });
+    assert!(edit.is_none(), "rename of {what}: {edit:?}");
+}
+
+/// Only the name of a symbol is renamed, not another word of the text that leads to it: the module of an XML id, the id
+/// `model_<name>`, `CDATA`, a part of the name of a model.
+pub fn test_rename_of_the_name_only(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_expressions.xml");
+    let content = std::fs::read_to_string(&views).unwrap();
+    for (needle, delta) in [("groups=\"module_xml_lsp.group_expr_base", 10), ("ref('module_xml_lsp.group_expr_base", 7), ("ref=\"model_xml_lsp_lambda", 8), ("<![CDATA[xml_lsp.lambda", 4)] {
+        assert_not_renamed(&mut session, &views, position_of(&content, needle, 0, delta), needle);
+    }
+    // the id itself, in each place
+    for needle in ["groups=\"module_xml_lsp.group_expr_base", "ref('module_xml_lsp.group_expr_base", "<record id=\"group_expr_base"] {
+        let position = position_of(&content, needle, 0, needle.len() as u32 - 2);
+        let renamed = &renamed_texts(&mut session, &views, position, "group_new")["xml_lsp_expressions.xml"];
+        for expected in ["groups=\"module_xml_lsp.group_new\"", "ref('module_xml_lsp.group_new')", "<record id=\"group_new\""] {
+            assert!(renamed.contains(expected), "rename from {needle}: {expected} in {renamed}");
+        }
+    }
+    // the model, from the text of a field: the whole name, with the ids Odoo makes of it
+    for (needle, delta) in [("<![CDATA[xml_lsp.lambda", 10), ("<![CDATA[xml_lsp.lambda", 19), ("<field name=\"res_model\">xml_lsp.lambda", 34)] {
+        let renamed = &renamed_texts(&mut session, &views, position_of(&content, needle, 0, delta), "xml_lsp.other")["xml_lsp_expressions.xml"];
+        for expected in ["<![CDATA[xml_lsp.other]]>", "<field name=\"res_model\">xml_lsp.other</field>", "ref=\"model_xml_lsp_other\""] {
+            assert!(renamed.contains(expected), "rename of the model from {needle}: {expected} in {renamed}");
+        }
+    }
+}
+
+/// Expressions that start with a blank or span lines, and those of `<attribute name="invisible">`.
+pub fn test_expressions_of_attributes(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_expressions.xml");
+    let content = std::fs::read_to_string(&views).unwrap();
+    let models = module_file("models/lambda_cases.py");
+    let python = std::fs::read_to_string(&models).unwrap();
+    let title = vec![("lambda_cases.py".to_string(), line_of(&python, "    title = fields"))];
+    for (needle, delta) in [("                    title\n", 21), ("\">not title", 7), ("[('title', '=', title", 4), ("[('title', '=', title", 17), ("title == 'title'", 1), ("[('title', '=', 1", 4)] {
+        assert_eq!(definition_targets(&mut session, &views, position_of(&content, needle, 0, delta)), title, "definition of {needle} +{delta}");
+    }
+    let renamed = &renamed_texts(&mut session, &models, position_of(&python, "    title = fields", 0, 4), "label")["xml_lsp_expressions.xml"];
+    let expected = content.replace("                    title\n", "                    label\n").replace("\">not title<", "\">not label<")
+        .replace("[('title', '=', title)]", "[('label', '=', label)]").replace("title == 'title'", "label == 'title'")
+        .replace("[('title', '=', 1)]", "[('label', '=', 1)]").replace("<field name=\"title\"", "<field name=\"label\"")
+        .replace("/list/field[@name='title']", "/list/field[@name='label']");
+    assert_eq!(renamed, &expected);
+}
+
+/// The lambdas of a receiver, of what is indexed or iterated are searched; the body of a lambda is no field path; the
+/// scope of a comprehension is no symbol of the code; the name of a handler is its own.
+pub fn test_lambdas_and_comprehensions(mut session: SessionInfo) {
+    let path = module_file("models/lambda_cases.py");
+    let content = std::fs::read_to_string(&path).unwrap();
+    let renamed = renamed_texts(&mut session, &path, position_of(&content, "    code = fields", 0, 4), "ref_code")["lambda_cases.py"].clone();
+    // `sorted` gives records of a known type from 18.0 (`-> Self`)
+    let first = if session.sync_odoo.version.major < 18 { "self.sorted(lambda r: r.ref_code)[0]" } else { "self.sorted(lambda r: r.ref_code)[0].ref_code" };
+    for expected in ["self.filtered(lambda r: r.ref_code).mapped(lambda t: t.ref_code)", first, "{r.ref_code: r for r in self.filtered(lambda r: r.ref_code)}"] {
+        assert!(renamed.contains(expected), "{expected} in {renamed}");
+    }
+    // completion
+    let labels = completion_labels(&mut session, &path, position_after(&content, "lambda r: (r.titl"));
+    assert!(labels.contains(&"title".to_string()) && !labels.iter().any(|l| l.starts_with('<')), "the fields of the record: {labels:?}");
+    let labels = completion_labels(&mut session, &path, position_after(&content, "r.title == 'cod"));
+    assert!(!labels.contains(&"code".to_string()), "a compared string is no field: {labels:?}");
+    let labels = completion_labels(&mut session, &path, position_after(&content, "self.mapped('cod"));
+    assert!(labels.contains(&"code".to_string()), "a string of `mapped` is a field path: {labels:?}");
+    let labels = completion_labels(&mut session, &path, position_after(&content, "        self.mapped"));
+    assert!(!labels.iter().any(|l| l.starts_with('<')), "no scope of a lambda or a comprehension: {labels:?}");
+    // the first iterable is evaluated in the enclosing scope
+    let targets = definition_targets(&mut session, &path, position_of(&content, "for line in line.child_ids", 0, 13));
+    assert!(targets.contains(&("lambda_cases.py".to_string(), line_of(&content, "        line = self"))), "{targets:?}");
+    // the target of a comprehension, where it is used before its `for`
+    let targets = definition_targets(&mut session, &path, position_of(&content, "[line.title", 0, 2));
+    assert_eq!(targets, vec![("lambda_cases.py".to_string(), line_of(&content, "[line.title"))]);
+    // `except KeyError as e`: the name and its uses, not the `e` before
+    for (needle, delta) in [("except KeyError as e", 19), ("print(e)", 6)] {
+        let renamed = renamed_texts(&mut session, &path, position_of(&content, needle, 0, delta), "error")["lambda_cases.py"].clone();
+        assert!(renamed.contains("except KeyError as error:") && renamed.contains("print(error)") && renamed.contains("        e = self\n") && renamed.contains("e.target_method()\n"), "from {needle}: {renamed}");
+    }
+    // the caller of a method called in a comprehension is the function
+    use odoo_ls_server::features::hierarchy::HierarchyFeature;
+    let item = HierarchyFeature::prepare_call_hierarchy(&mut session, lsp_types::CallHierarchyPrepareParams {
+        text_document_position_params: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(&path) },
+            position: position_of(&content, "def target_method", 0, 6),
+        },
+        work_done_progress_params: Default::default(),
+    }).and_then(|items| items.into_iter().next()).expect("an item");
+    let incoming = HierarchyFeature::incoming_calls(&mut session, lsp_types::CallHierarchyIncomingCallsParams {
+        item, work_done_progress_params: Default::default(), partial_result_params: Default::default(),
+    }).unwrap_or_default();
+    let mut callers: Vec<String> = incoming.iter().map(|call| call.from.name.clone()).collect();
+    callers.sort();
+    assert_eq!(callers, ["handler", "in_comprehension"]);
+}
+
 /// The labels the XML completion offers at `position` (through the LSP handler).
 fn xml_completion_labels(session: &mut SessionInfo, path: &str, position: Position) -> Vec<String> {
     let params = lsp_types::CompletionParams {

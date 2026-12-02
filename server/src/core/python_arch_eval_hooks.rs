@@ -1538,6 +1538,15 @@ impl PythonArchEvalHooks {
             let ids: Vec<String> = session.st()[module_key].xml_ids.keys().map(|id| id.to_string()).collect();
             diagnostics.push(diagnostic.with_suggestions(&xml_id, ids));
         }
+        // validated again when the id appears
+        if is_unknown && let Some(file) = scope.and_then(|scope| session.st().get_file(scope)) {
+            let missing = MissingDataSource::XML_ID(oyarn!("{}.{}", module_name, xml_id));
+            if let Some(not_found) = session.st_mut().not_found_data_ids_mut(file) {
+                not_found.insert(missing, BuildSteps::VALIDATION);
+                let main_entry = session.sync_odoo.get_main_entry();
+                session.ep_mgr_mut()[main_entry].not_found_data_ids.insert(file);
+            }
+        }
         if let Some(scope) = scope && let Some(file) = session.st_mut().get_file(scope)
             && file != module_key.into() {
                 session.st_mut().add_dependency(file, module_key.into(), BuildSteps::VALIDATION, BuildSteps::ARCH);

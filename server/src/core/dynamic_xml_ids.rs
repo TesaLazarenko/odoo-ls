@@ -1,0 +1,125 @@
+//! The XML ids that exist without being declared in the data of a module: those a data file or a Python file creates
+//! through `ir.model.data._update_xmlids`, and those of the XML files the code of a module loads itself
+//! (`convert_file`). Each is kept for the file that gives it, and goes with it.
+
+use std::path::Path;
+
+use crate::constants::{MissingDataSource, OYarn};
+use crate::core::entry_point::EntryPoint;
+use crate::oyarn;
+use crate::threads::SessionInfo;
+use crate::utils::{HashMap, HashSet, PathSanitizer};
+
+/// What one file gives.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DynamicSource {
+    /// The ids it creates itself.
+    pub own: HashSet<OYarn>,
+    /// The XML files it loads, each with the module that names their ids.
+    pub files: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DynamicXmlIds {
+    sources: HashMap<String, (DynamicSource, HashSet<OYarn>)>,
+    /// How many sources give each id.
+    count: HashMap<OYarn, u32>,
+}
+
+impl DynamicXmlIds {
+    /// Whether the qualified XML id is given by a file.
+    pub fn contains(&self, xml_id: &str) -> bool {
+        self.count.contains_key(xml_id)
+    }
+
+    /// `path` gives `ids`, and nothing else. The ids no file gave before.
+    fn replace(&mut self, path: &str, source: DynamicSource, ids: HashSet<OYarn>) -> Vec<OYarn> {
+        let before = match self.sources.remove(path) {
+            Some((_, before)) => before,
+            None => HashSet::default(),
+        };
+        let mut added = vec![];
+        for id in ids.difference(&before) {
+            let count = self.count.entry(id.clone()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                added.push(id.clone());
+            }
+        }
+        for id in before.difference(&ids) {
+            if let Some(count) = self.count.get_mut(id) {
+                *count -= 1;
+                if *count == 0 {
+                    self.count.remove(id);
+                }
+            }
+        }
+        if source != DynamicSource::default() {
+            self.sources.insert(path.to_string(), (source, ids));
+        }
+        added
+    }
+
+    /// The file or directory `path` is gone, or read again.
+    pub fn forget(&mut self, path: &str) {
+        let gone: Vec<String> = self.sources.keys()
+            .filter(|source| source.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+            .cloned().collect();
+        for source in gone {
+            self.replace(&source, DynamicSource::default(), HashSet::default());
+        }
+    }
+
+    /// The file `path` gives `source`: the files that wait for one of its ids are validated again.
+    pub fn set(session: &mut SessionInfo, path: &str, source: DynamicSource) {
+        if source == DynamicSource::default() && !session.st().dynamic_xml_ids.sources.contains_key(path) {
+            return;
+        }
+        let mut ids = source.own.clone();
+        for (module, file) in source.files.iter() {
+            ids.extend(DynamicXmlIds::ids_of_file(session, module, file));
+        }
+        let added = session.st_mut().dynamic_xml_ids.replace(path, source, ids);
+        let Some(main_entry) = session.ep_mgr().main_entry_point() else { return };
+        for id in added {
+            EntryPoint::search_rebuild_for_data_id(session, main_entry, MissingDataSource::XML_ID(id));
+        }
+    }
+
+    /// The XML file `path` creates `ids` itself, besides those it gives already.
+    pub fn add(session: &mut SessionInfo, path: &str, ids: impl IntoIterator<Item = OYarn>) {
+        let mut source = session.st().dynamic_xml_ids.sources.get(path).map(|(source, _)| source.clone()).unwrap_or_default();
+        source.own.extend(ids);
+        DynamicXmlIds::set(session, path, source);
+    }
+
+    /// The content of `path` changed, or it appeared or went away: the files that load it give its ids as they are now.
+    pub fn loaded_file_changed(session: &mut SessionInfo, path: &str) {
+        let loaders: Vec<(String, DynamicSource)> = session.st().dynamic_xml_ids.sources.iter()
+            .filter(|(_, (source, _))| source.files.iter().any(|(_, file)| file == path))
+            .map(|(loader, (source, _))| (loader.clone(), source.clone()))
+            .collect();
+        for (loader, source) in loaders {
+            DynamicXmlIds::set(session, &loader, source);
+        }
+    }
+
+    /// The XML ids of `file`, read as the client has it, else from disk.
+    fn ids_of_file(session: &SessionInfo, module: &str, file: &str) -> HashSet<OYarn> {
+        let opened = session.file_mgr().get_file_info(file)
+            .filter(|&info| session.file_mgr()[info].opened)
+            .and_then(|info| session.file_mgr()[info].text_document().map(|document| document.contents().to_string()));
+        let Some(content) = opened.or_else(|| std::fs::read_to_string(Path::new(file)).ok()) else { return HashSet::default() };
+        let Ok(document) = roxmltree::Document::parse(&content) else { return HashSet::default() };
+        document.descendants()
+            .filter(|node| matches!(node.tag_name().name(), "record" | "template" | "menuitem" | "report" | "act_window" | "asset"))
+            .filter_map(|node| node.attribute("id"))
+            .map(|id| if id.contains('.') { oyarn!("{}", id) } else { oyarn!("{}.{}", module, id) })
+            .collect()
+    }
+
+    /// The path of `filename` in the directory `module_path`, as the sources name the files they load.
+    pub fn file_of_module(module_path: &str, filename: &str) -> String {
+        Path::new(module_path).join(filename).sanitize()
+    }
+}

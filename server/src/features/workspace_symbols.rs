@@ -4,7 +4,7 @@ use lsp_types::{Location, Position, Range, SymbolKind, WorkspaceLocation, Worksp
 use crate::core::odoo::SyncOdoo;
 use ruff_text_size::{TextRange, TextSize};
 
-use crate::{S, constants::SymType, core::{entry_point::EntryPointType, file_mgr::{Ast, FileMgr}, symbols::{storage::{SymbolTable, XmlDataParent}, symbol_keys::{SourceFileKey, SymbolKey, XmlTemplateKey}}}, threads::SessionInfo, utils::{HashSet, string_fuzzy_contains}};
+use crate::{S, constants::{COMPREHENSION_NAME, LAMBDA_NAME, SymType}, core::{entry_point::EntryPointType, file_mgr::{Ast, FileMgr}, symbols::{storage::{SymbolTable, XmlDataParent}, symbol_keys::{SourceFileKey, SymbolKey, XmlTemplateKey}}}, threads::SessionInfo, utils::{HashSet, string_fuzzy_contains}};
 
 /// The prefix OWL template names are offered under, mirroring the `xmlid.` one already used for
 /// XML ids. It keeps a template distinguishable from the component class of the same name, and
@@ -154,6 +154,10 @@ impl WorkspaceSymbolFeature {
      */
     fn browse_symbol(session: &mut SessionInfo, symbol: SymbolKey, query: &str, parent: Option<String>, parent_path: Option<&String>, can_resolve_location_range: bool, results: &mut Vec<WorkspaceSymbol>) -> bool {
         if symbol.typ() == SymType::VARIABLE {
+            return false;
+        }
+        // the scopes of the lambdas and comprehensions are no symbols of the code
+        if matches!(symbol, SymbolKey::Function(_)) && matches!(session.st().name(symbol).as_str(), LAMBDA_NAME | COMPREHENSION_NAME) {
             return false;
         }
         if symbol.typ() == SymType::FILE { //to avoid too many locks

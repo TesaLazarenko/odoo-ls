@@ -66,6 +66,8 @@ pub struct TsServerBridge {
     props_docs: HashMap<String, (String, Option<String>)>,
     project_open: bool,
     ts_check: bool,
+    /// The open files under `// @ts-check`: they report the types given to others (see `owl_props`).
+    ts_check_files: HashSet<String>,
     version: Option<String>,
 }
 
@@ -184,6 +186,7 @@ impl TsServerBridge {
             project_open: false,
             props_docs: HashMap::default(),
             ts_check,
+            ts_check_files: HashSet::default(),
             version: None,
         };
 
@@ -431,6 +434,23 @@ impl TsServerBridge {
         if let Some(entry) = self.props_docs.get_mut(js_path) {
             entry.1 = Some(content.to_string());
         }
+    }
+
+    /// Whether a file under `// @ts-check` is open.
+    pub fn has_ts_check_files(&self) -> bool {
+        !self.ts_check_files.is_empty()
+    }
+
+    /// Whether the open file `js_path` is under `// @ts-check`. Gives the open files whose props docs are to be sent
+    /// again, when the answer of [`Self::has_ts_check_files`] changes.
+    pub fn set_ts_check(&mut self, js_path: &str, is_checked: bool) -> Vec<String> {
+        let before = self.has_ts_check_files();
+        if is_checked {
+            self.ts_check_files.insert(js_path.to_string());
+        } else {
+            self.ts_check_files.remove(js_path);
+        }
+        if before == self.has_ts_check_files() { vec![] } else { self.props_docs.keys().cloned().collect() }
     }
 
     /// Whether the open file `js_path` has a props doc, see [`Self::set_props_doc`].

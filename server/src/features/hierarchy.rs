@@ -24,7 +24,7 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::constants::SymType;
+use crate::constants::{COMPREHENSION_NAME, SymType};
 use crate::core::evaluation::Evaluation;
 use crate::core::file_mgr::FileMgr;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, SymbolKey};
@@ -242,7 +242,12 @@ impl HierarchyFeature {
             let Some(reference_file) = opened_file(session, &reference.uri) else { continue };
             let Some(file_symbol) = reference_file.symbol else { continue };
             let offset = session.file_mgr()[reference_file.info].position_to_offset(reference.range.start.line, reference.range.start.character, session.sync_odoo.encoding);
-            let scope = session.st().get_scope_symbol(file_symbol, offset as u32, false);
+            let mut scope = session.st().get_scope_symbol(file_symbol, offset as u32, false);
+            // a comprehension is run by the function it is in
+            while let SymbolKey::Function(function) = scope && session.st()[function].name == COMPREHENSION_NAME
+                && let Some(parent) = session.st().parent(scope) {
+                    scope = parent;
+                }
             let caller = match scope {
                 SymbolKey::Function(caller) => caller,
                 other => match session.st().get_in_parents(other, &[SymType::FUNCTION], true) {

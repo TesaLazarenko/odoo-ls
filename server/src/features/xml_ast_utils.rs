@@ -348,7 +348,7 @@ impl XmlAstUtils {
                 XmlAstUtils::add_model_result(session, node, from_module, results, on_dep_only);
             }
             // the domain of an action
-            let mentions = xml_expressions::text_mentions(node, &scope, None);
+            let mentions = xml_expressions::text_mentions(session, node, &scope, None);
             XmlAstUtils::add_mention_result(session, &mentions, offset, from_module, results, on_dep_only);
         }
     }
@@ -478,7 +478,7 @@ impl XmlAstUtils {
             return;
         }
         let Some(offsets) = XmlAstUtils::attr_value_offsets(&attr, node.document().input_text()) else { return };
-        let Ok(parsed) = ruff_python_parser::parse_expression(value) else { return };
+        let Some(xml_expressions::Parsed { expr, value, offsets }) = xml_expressions::parse(value, &offsets) else { return };
         struct Refs(Vec<Range<usize>>);
         impl<'a> Visitor<'a> for Refs {
             fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
@@ -491,7 +491,7 @@ impl XmlAstUtils {
             }
         }
         let mut refs = Refs(vec![]);
-        refs.visit_expr(parsed.expr());
+        refs.visit_expr(&expr);
         for literal in refs.0 {
             // a plain one-part string: `'id'` or `"id"`, the id without quote nor escape
             let Some(text) = value.get(literal.clone()) else { continue };

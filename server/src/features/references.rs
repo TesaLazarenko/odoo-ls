@@ -173,9 +173,21 @@ impl ReferenceFeature {
     /// The names a reference to one of `definitions` spells: the name of the symbol, also the
     /// model of a class (`env['model']`), the directory of a module, the XML id (unqualified).
     fn spelled_names(session: &SessionInfo, definitions: &[crate::features::goto_utils::GotoSource]) -> Vec<String> {
+        let symbols: Vec<SymbolKey> = definitions.iter().filter_map(|definition| match definition.source {
+            GotoSourceType::SymbolKey(symbol) => Some(symbol),
+            _ => None,
+        })
+            // a local of a function is referenced in its file only
+            .filter(|&symbol| !matches!(symbol.typ(), SymType::FUNCTION | SymType::VARIABLE)
+                || session.st().parent(symbol).is_none_or(|parent| parent.typ() != SymType::FUNCTION))
+            .collect();
+        ReferenceFeature::spelled_names_of(session, &symbols)
+    }
+
+    /// The names a reference to one of `symbols` spells, see [`Self::spelled_names`].
+    pub(crate) fn spelled_names_of(session: &SessionInfo, symbols: &[SymbolKey]) -> Vec<String> {
         let mut names = vec![];
-        for definition in definitions {
-            let GotoSourceType::SymbolKey(symbol) = definition.source else { continue };
+        for &symbol in symbols {
             match symbol.typ() {
                 SymType::CLASS => {
                     names.push(session.st().name(symbol).to_string());
@@ -183,8 +195,6 @@ impl ReferenceFeature {
                         names.push(model.name.to_string());
                     }
                 },
-                // a local of a function is referenced in its file only
-                SymType::FUNCTION | SymType::VARIABLE if session.st().parent(symbol).is_some_and(|p| p.typ() == SymType::FUNCTION) => {},
                 SymType::FUNCTION | SymType::VARIABLE | SymType::FILE => names.push(session.st().name(symbol).to_string()),
                 SymType::PACKAGE(PackageType::MODULE) => names.push(session.st()[symbol.unwrap_module_key()].dir_name.to_string()),
                 SymType::XML_ASSET | SymType::XML_DELETE | SymType::XML_RECORD | SymType::XML_MENUITEM | SymType::XML_TEMPLATE => {

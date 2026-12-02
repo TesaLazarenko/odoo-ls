@@ -60,63 +60,101 @@ pub fn element_mentions(session: &mut SessionInfo, node: &Node, scope: &XmlScope
                 let root = XmlAstUtils::view_root_tag(session, node, scope.module);
                 mentions.extend(walk_xpath(session, value, Some(&offsets), &model, root.as_deref()).mentions);
             },
-            (_, "invisible" | "readonly" | "required") if !in_search => {
-                if let Some(expr) = parse(value) {
-                    name_mentions(&expr, &offsets, &model, &mut mentions);
-                }
-            },
-            ("field", "domain") => {
-                let Some(expr) = parse(value) else { continue };
-                let comodel = node.attribute("name")
-                    .and_then(|field| XmlAstUtils::field_comodel(session, &model, field))
-                    .map(|comodel| session.model_mgr()[comodel].name().clone());
-                if let Some(comodel) = comodel {
-                    leaf_mentions(&expr, value, &offsets, &comodel, &mut mentions);
-                }
-                if !in_search {
-                    name_mentions(&expr, &offsets, &model, &mut mentions);
-                }
-            },
-            ("filter", "domain") | ("field", "filter_domain") => {
-                if let Some(expr) = parse(value) {
-                    leaf_mentions(&expr, value, &offsets, &model, &mut mentions);
-                }
-            },
-            ("field" | "button" | "filter", "context") => {
-                let Some(expr) = parse(value) else { continue };
-                if tag == "filter" {
-                    group_by_mentions(&expr, value, &offsets, &model, &mut mentions);
-                }
-                if !in_search {
-                    name_mentions(&expr, &offsets, &model, &mut mentions);
-                }
-            },
-            _ => {},
+            (tag, name) => expression_mentions(session, (tag, node.attribute("name")), name, in_search, value, &offsets, &model, &mut mentions),
         }
     }
     mentions
 }
 
-/// The mentions of the text of `<field name="domain">` of an action (`ir.actions.act_window`):
-/// the paths of its leaves, on its `res_model`.
-pub fn text_mentions(node: &Node, scope: &XmlScope, name_hint: Option<&[String]>) -> Vec<FieldMention> {
-    let mut mentions = vec![];
-    if scope.record_model != Some("ir.actions.act_window") || scope.field_name != Some("domain") {
-        return mentions;
+/// The mentions of the expression `value` of the attribute `attr` of an element (its tag and its `name`).
+#[allow(clippy::too_many_arguments)]
+fn expression_mentions(session: &mut SessionInfo, (tag, name): (&str, Option<&str>), attr: &str, in_search: bool, value: &str, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
+    let read = match (tag, attr) {
+        (_, "invisible" | "readonly" | "required") => !in_search,
+        ("field" | "filter", "domain") | ("field", "filter_domain") | ("field" | "button" | "filter", "context") => true,
+        _ => false,
+    };
+    if !read {
+        return;
     }
-    let (Some(text), Some(field)) = (node.text(), node.parent_element()) else { return mentions };
+    let Some(Parsed { expr, value, offsets }) = parse(value, offsets) else { return };
+    match (tag, attr) {
+        ("field", "domain") => {
+            let comodel = name.and_then(|field| XmlAstUtils::field_comodel(session, model, field))
+                .map(|comodel| session.model_mgr()[comodel].name().clone());
+            if let Some(comodel) = comodel {
+                leaf_mentions(&expr, &value, &offsets, &comodel, mentions);
+            }
+            if !in_search {
+                name_mentions(&expr, &offsets, model, mentions);
+            }
+        },
+        (_, "domain" | "filter_domain") => leaf_mentions(&expr, &value, &offsets, model, mentions),
+        (_, "context") => {
+            if tag == "filter" {
+                group_by_mentions(&expr, &value, &offsets, model, mentions);
+            }
+            if !in_search {
+                name_mentions(&expr, &offsets, model, mentions);
+            }
+        },
+        _ => name_mentions(&expr, &offsets, model, mentions),
+    }
+}
+
+/// The mentions of a text: the domain of an action, the new value of an attribute in a view that extends another.
+pub fn text_mentions(session: &mut SessionInfo, node: &Node, scope: &XmlScope, name_hint: Option<&[String]>) -> Vec<FieldMention> {
+    let Some(text) = node.text() else { return vec![] };
     if name_hint.is_some_and(|names| !names.iter().any(|name| text.contains(name.as_str()))) {
-        return mentions;
+        return vec![];
     }
+    let Some(parent) = node.parent_element() else { return vec![] };
+    if scope.in_view_arch && parent.has_tag_name("attribute") {
+        return attribute_mentions(session, node, &parent, scope, text);
+    }
+    if scope.record_model == Some("ir.actions.act_window") && scope.field_name == Some("domain") {
+        return action_domain_mentions(node, &parent, text);
+    }
+    vec![]
+}
+
+/// The text of `<field name="domain">` of an action (`ir.actions.act_window`): the paths of its leaves, on its
+/// `res_model`.
+fn action_domain_mentions(node: &Node, field: &Node, text: &str) -> Vec<FieldMention> {
+    let mut mentions = vec![];
     let Some(res_model) = field.parent_element().and_then(|record| record.children()
         .find(|child| child.has_tag_name("field") && child.attribute("name") == Some("res_model"))
         .and_then(|child| child.text())
         .map(str::trim)
         .filter(|model| !model.is_empty())) else { return mentions };
-    let raw = node.range();
-    let Some(offsets) = text_offsets(node.document().input_text(), raw, text) else { return mentions };
-    if let Some(expr) = parse(text) {
-        leaf_mentions(&expr, text, &offsets, &oyarn!("{}", res_model), &mut mentions);
+    let Some(offsets) = text_offsets(node.document().input_text(), node.range(), text) else { return mentions };
+    if let Some(Parsed { expr, value, offsets }) = parse(text, &offsets) {
+        leaf_mentions(&expr, &value, &offsets, &oyarn!("{}", res_model), &mut mentions);
+    }
+    mentions
+}
+
+/// The text of `<attribute name="invisible">`: the attribute of the element that is its parent (`<field name="x"
+/// position="attributes">`) or that the parent selects (`<xpath>`), on the model of that element (`scope`).
+fn attribute_mentions(session: &mut SessionInfo, node: &Node, attribute: &Node, scope: &XmlScope, text: &str) -> Vec<FieldMention> {
+    let mut mentions = vec![];
+    let (Some(attr), Some(target)) = (attribute.attribute("name"), attribute.parent_element()) else { return mentions };
+    if scope.view_target_model.is_none() {
+        return mentions;
+    }
+    let Some(model) = scope.model_name(session) else { return mentions };
+    // a search view evaluates its expressions on the context, not on a record
+    let Some(root) = XmlAstUtils::view_root_tag(session, node, scope.module) else { return mentions };
+    let element = if target.has_tag_name("xpath") {
+        let Some(steps) = target.attribute("expr").and_then(xpath_steps) else { return mentions };
+        let Some((_, step)) = steps.last() else { return mentions };
+        let (tag, predicates) = step.split_at(step.find('[').unwrap_or(step.len()));
+        (tag.trim(), name_predicate(predicates).map(|(name, _)| name))
+    } else {
+        (target.tag_name().name(), target.attribute("name"))
+    };
+    if let Some(offsets) = text_offsets(node.document().input_text(), node.range(), text) {
+        expression_mentions(session, element, attr, root == "search", text, &offsets, &model, &mut mentions);
     }
     mentions
 }
@@ -149,8 +187,25 @@ pub fn resolve_mention(session: &mut SessionInfo, mention: &FieldMention, last: 
     resolved
 }
 
-fn parse(value: &str) -> Option<Expr> {
-    ruff_python_parser::parse_expression(value).ok().map(|parsed| parsed.into_expr())
+/// An expression as it is read: between parentheses, so that it may start with blanks and span several lines, as the
+/// web client and Odoo (which strips it) read it. The ranges of `expr` are in `value`, whose bytes are at `offsets`.
+pub struct Parsed {
+    pub expr: Expr,
+    pub value: String,
+    pub offsets: Vec<usize>,
+}
+
+pub fn parse(value: &str, offsets: &[usize]) -> Option<Parsed> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    let wrapped = format!("({value})");
+    let expr = ruff_python_parser::parse_expression(&wrapped).ok()?.into_expr();
+    let mut wrapped_offsets = Vec::with_capacity(offsets.len() + 2);
+    wrapped_offsets.extend(offsets.first());
+    wrapped_offsets.extend(offsets);
+    wrapped_offsets.extend(offsets.last());
+    Some(Parsed { expr, value: wrapped, offsets: wrapped_offsets })
 }
 
 /// The file offsets of the bytes of the decoded `text` of a text node whose raw range is `raw`

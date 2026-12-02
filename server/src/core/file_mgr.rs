@@ -214,9 +214,8 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
         || !parser_module_record.indirect_export_entries.is_empty()
         || !parser_module_record.star_export_entries.is_empty();
 
-    // Semantic analysis and the linter exist only to produce diagnostics, and
-    // a vendored lib's are dropped, so stop here for them.
-    if is_vendored || !syntax_diagnostics.is_empty() {
+    // Semantic analysis and the linter exist only to produce diagnostics: those of a `static/lib` file are dropped
+    if is_lib || !syntax_diagnostics.is_empty() {
         return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
 
@@ -224,7 +223,9 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     let semantic_ret = SemanticBuilder::new_linter().build(program);
     syntax_diagnostics.extend(semantic_ret.diagnostics);
 
-    if !syntax_diagnostics.is_empty() {
+    // Any other `lib/` directory is loaded as a module: the errors that stop it from loading are reported (a
+    // redeclaration, a `break` outside a loop), but it is not linted
+    if is_vendored || !syntax_diagnostics.is_empty() {
         return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
     // Look for semantic errors
@@ -701,6 +702,14 @@ impl FileInfo {
             parse_js(contents, &session.file_mgr()[key].uri, &session.sync_odoo.js_lint)
         };
         FileInfo::apply_parsed_js(session, key, parsed);
+    }
+
+    /// Lint a JS file again (its lint config changed), and publish its diagnostics.
+    pub fn relint(session: &mut SessionInfo, key: FileInfoKey) {
+        if matches!(session.file_mgr()[key].file_info_ast.ast, Ast::JsAst(_)) && session.file_mgr()[key].text_document().is_some() {
+            FileInfo::build_js_ast(session, key, false);
+            FileInfo::publish_diagnostics(session, key);
+        }
     }
 
     /// Store a [`ParsedJs`] on this `FileInfo` and feed the OWL maps with it. This is
@@ -1867,6 +1876,10 @@ export class Counter extends Component {
             assert!(parsed.decls.is_empty(), "{path}");
             assert!(parsed.lint_diagnostics.is_empty(), "{path}");
         }
+        // what stops the module from loading is reported, the lint is not
+        let redeclared = format!("{COMPONENT}\nlet twice = 1;\nlet twice = 2;\ndebugger;\n");
+        let parsed = parse_js_inner(&redeclared, "/mod/static/src/lib/x.js", &JsLint::default());
+        assert_eq!((parsed.syntax_diagnostics.len(), parsed.lint_diagnostics.len()), (1, 0));
         assert!(!parse_js_inner(&unused, "/mod/static/src/library/x.js", &JsLint::default()).lint_diagnostics.is_empty());
     }
 }

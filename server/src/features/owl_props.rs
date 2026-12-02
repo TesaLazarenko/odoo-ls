@@ -23,7 +23,8 @@
 //!
 //! The type is loose on purpose and only given where it cannot add a diagnostic: never with
 //! `ts_check` (checkJs reports a subclass whose props differ from its base's, TS2415), nor in a
-//! file under `// @ts-check`; only to an exported class (the augmentation names the export)
+//! file under `// @ts-check`, nor while such a file is open (it may extend or use a class of another file); only to
+//! an exported class (the augmentation names the export)
 //! that extends something, whose `static props` is an object literal (not the array form, nor
 //! a variable), which declares no `props` of its own, and whose JSDoc has no `@extends` /
 //! `@augments` (the class types its props itself, e.g. `@extends {Component<Props>}`).
@@ -197,10 +198,11 @@ fn props_typing(session: &SessionInfo, js_path: &str) -> bool {
 /// A file the client opens: send its props doc (or track it, if it types nothing yet), before
 /// the file itself, so the project rebuild of its opening carries the doc.
 pub(crate) fn open_props_doc(session: &mut SessionInfo, js_path: &str, source: &str) {
+    set_ts_check(session, js_path, source.contains("@ts-check"));
     if !props_typing(session, js_path) || !uses_owl2(session) {
         return;
     }
-    let doc = props_doc(js_path, source).flatten();
+    let doc = if has_ts_check_files(session) { None } else { props_doc(js_path, source).flatten() };
     if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
         bridge.set_props_doc(js_path, &props_doc_path(js_path), doc.as_deref());
     }
@@ -208,11 +210,40 @@ pub(crate) fn open_props_doc(session: &mut SessionInfo, js_path: &str, source: &
 
 /// An open file changed: refresh its props doc, if it has one (see [`open_props_doc`]).
 pub(crate) fn refresh_props_doc(session: &mut SessionInfo, js_path: &str) {
+    if let Some(source) = read_real_js(session, js_path) {
+        set_ts_check(session, js_path, source.contains("@ts-check"));
+    }
+    send_props_doc(session, js_path);
+}
+
+/// A file the client closes: it is under `// @ts-check` no more (see [`open_props_doc`]).
+pub(crate) fn close_props_doc(session: &mut SessionInfo, js_path: &str) {
+    set_ts_check(session, js_path, false);
+}
+
+fn has_ts_check_files(session: &SessionInfo) -> bool {
+    session.sync_odoo.tsserver_bridge.as_ref().is_some_and(|bridge| bridge.has_ts_check_files())
+}
+
+/// The first file under `// @ts-check` opens, or the last one closes: the props docs of the open files are emptied, or
+/// sent again.
+fn set_ts_check(session: &mut SessionInfo, js_path: &str, is_checked: bool) {
+    let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() else { return };
+    for path in bridge.set_ts_check(js_path, is_checked) {
+        send_props_doc(session, &path);
+    }
+}
+
+/// Send the props doc of an open file as it is now, if it has one (see [`open_props_doc`]).
+fn send_props_doc(session: &mut SessionInfo, js_path: &str) {
     if !session.sync_odoo.tsserver_bridge.as_ref().is_some_and(|bridge| bridge.has_props_doc(js_path)) {
         return;
     }
     let Some(source) = read_real_js(session, js_path) else { return };
-    let Some(doc) = props_doc(js_path, &source) else { return };
+    let doc = if has_ts_check_files(session) { None } else {
+        let Some(doc) = props_doc(js_path, &source) else { return };
+        doc
+    };
     if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
         bridge.set_props_doc(js_path, &props_doc_path(js_path), doc.as_deref());
         bridge.commit_staged_roots();
@@ -222,7 +253,7 @@ pub(crate) fn refresh_props_doc(session: &mut SessionInfo, js_path: &str) {
 /// The props doc of the component file behind a template's virtual doc, `(path, content)`, if
 /// its props are typed (see [`props_typing`]; the caller checked Owl 2); staged with the virtual doc.
 pub(crate) fn props_doc_for_component(session: &SessionInfo, js_path: &str, source: &str) -> Option<(String, String)> {
-    if !props_typing(session, js_path) {
+    if !props_typing(session, js_path) || has_ts_check_files(session) {
         return None;
     }
     Some((props_doc_path(js_path), props_doc(js_path, source).flatten()?))

@@ -12,6 +12,7 @@
         'views/xml_lsp_view_cases.xml',
         'views/xml_lsp_action_only.xml',
         'data/xml_lsp_function.xml',
+        'views/xml_lsp_expressions.xml',
     ],
     'installable': True,
     'license': 'LGPL-3',

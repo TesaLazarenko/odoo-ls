@@ -34,6 +34,8 @@ fn test_js_lifecycle() {
 
     test_asset_events(&mut session, &fixture);
     test_component_index_lifecycle(&mut session, &fixture);
+    test_import_diagnostics_follow_files(&mut session, &fixture);
+    test_open_files_are_linted_again(&mut session, &fixture);
     test_js_file_lifecycle_with_odoo(&mut session);
     test_js_lib_file_no_oxc_diagnostics(&mut session);
 }
@@ -276,6 +278,66 @@ fn test_component_index_lifecycle(session: &mut SessionInfo, fixture: &TempDir) 
     did_delete(session, &path);
     assert!(template_names(session, &path).is_empty(), "a delete must drop the file's entry");
     assert_eq!(components_for_template(session, renamed_template), 0, "a delete must drop the template lookup too");
+}
+
+fn messages(session: &SessionInfo, path: &str) -> Vec<String> {
+    let info = session.file_mgr().get_file_info(path).expect("the file is known");
+    let diagnostics = odoo_ls_server::core::file_mgr::FileInfo::lsp_diagnostics(session, info).map(|(_, diagnostics, _)| diagnostics).unwrap_or_default();
+    let mut messages: Vec<String> = diagnostics.into_iter().map(|d| d.message).collect();
+    messages.sort();
+    messages
+}
+
+/// The diagnostics of an import follow the file it names: missing, created, losing an export, deleted.
+fn test_import_diagnostics_follow_files(session: &mut SessionInfo, fixture: &TempDir) {
+    let module = fixture.child(FIXTURE);
+    let importer = write_asset(&module, "static/src/importer.js", "/** @odoo-module */\nimport { one, two } from \"./target\";\nexport const sum = one + two;\n");
+    did_create(session, &importer);
+    assert_eq!(messages(session, &importer), ["Cannot find module './target'"]);
+    let target = write_asset(&module, "static/src/target.js", "/** @odoo-module */\nexport const one = 1;\nexport const two = 2;\n");
+    did_create(session, &target);
+    assert!(messages(session, &importer).is_empty(), "the file appeared: {:?}", messages(session, &importer));
+    // an edit that removes an export, and one that gives it back
+    let uri = FileMgr::pathname2uri(&target);
+    Odoo::handle_did_open(session, make_js_open_params(uri.clone(), &fs::read_to_string(&target).unwrap()));
+    Odoo::handle_did_change(session, make_js_change_params(uri.clone(), 2, "/** @odoo-module */\nexport const one = 1;\n"));
+    BuildScheduler::process_rebuilds(session, false);
+    assert!(messages(session, &importer).iter().any(|m| m.contains("two")), "an export is gone: {:?}", messages(session, &importer));
+    Odoo::handle_did_change(session, make_js_change_params(uri.clone(), 3, "/** @odoo-module */\nexport const one = 1;\nexport const two = 2;\n"));
+    BuildScheduler::process_rebuilds(session, false);
+    assert!(messages(session, &importer).is_empty(), "the export is back: {:?}", messages(session, &importer));
+    Odoo::handle_did_close(session, make_js_close_params(uri));
+    fs::remove_file(&target).unwrap();
+    did_delete(session, &target);
+    assert_eq!(messages(session, &importer), ["Cannot find module './target'"]);
+    fs::remove_file(&importer).unwrap();
+    did_delete(session, &importer);
+}
+
+/// A change of a lint config lints the open files again.
+fn test_open_files_are_linted_again(session: &mut SessionInfo, fixture: &TempDir) {
+    let module = fixture.child(FIXTURE);
+    let config = write_asset(&module, ".eslintrc.json", r#"{"root": true, "extends": "./lint_base.json"}"#);
+    let base = write_asset(&module, "lint_base.json", r#"{"rules": {"no-debugger": "error"}}"#);
+    let changed = |session: &mut SessionInfo, path: &str| Odoo::handle_did_change_watched_files(session, lsp_types::DidChangeWatchedFilesParams {
+        changes: vec![lsp_types::FileEvent { uri: FileMgr::pathname2uri(path), typ: lsp_types::FileChangeType::CHANGED }],
+    });
+    changed(session, &config);
+    let source = "/** @odoo-module */\nexport function f() { debugger; }\n";
+    let file = write_asset(&module, "static/src/linted.js", source);
+    did_create(session, &file);
+    let uri = FileMgr::pathname2uri(&file);
+    Odoo::handle_did_open(session, make_js_open_params(uri.clone(), source));
+    assert_eq!(messages(session, &file).len(), 1, "{:?}", messages(session, &file));
+    fs::write(&base, r#"{"rules": {"no-debugger": "off"}}"#).unwrap();
+    changed(session, &base);
+    assert!(messages(session, &file).is_empty(), "{:?}", messages(session, &file));
+    Odoo::handle_did_close(session, make_js_close_params(uri));
+    for path in [&file, &base, &config] {
+        fs::remove_file(path).unwrap();
+    }
+    changed(session, &config);
+    did_delete(session, &file);
 }
 
 /// Full JS file lifecycle: open → edit → close → rename → reopen.

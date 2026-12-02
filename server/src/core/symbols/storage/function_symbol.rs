@@ -44,6 +44,8 @@ pub struct FunctionSymbol {
     pub(super) build_status: BuildStatus,
     pub range: TextRange,
     pub body_range: TextRange,
+    /// What stands in a comprehension but is evaluated in the enclosing scope: its first iterable.
+    pub enclosing_range: Option<TextRange>,
     pub args: Vec<Argument>,
     pub is_overloaded: bool, //used for @overload decorator. Only indicates if the decorator is present. Use is_overloaded() to know if this function is overloaded
     pub is_class_method: bool, //used for @classmethod decorator
@@ -84,6 +86,7 @@ impl FunctionSymbol {
             parent,
             range,
             body_range: TextRange::new(body_start, range.end()),
+            enclosing_range: None,
             is_static: false,
             is_property: false,
             diagnostics: HashMap::default(),
@@ -110,6 +113,17 @@ impl FunctionSymbol {
         }
         res._init_symbol_mgr();
         res
+    }
+
+    /// Whether two functions take the same parameters: their names, kinds and whether they have a default.
+    pub fn has_same_parameters(table: &SymbolTable, a: FunctionKey, b: FunctionKey) -> bool {
+        let (a, b) = (&table[a], &table[b]);
+        let name = |argument: &Argument| argument.symbol.upgrade(table).map(|symbol| table[symbol].name.clone());
+        a.is_static == b.is_static && a.is_class_method == b.is_class_method && a.is_property == b.is_property
+            && a.is_overloaded == b.is_overloaded && a.decorated.is_none() && b.decorated.is_none()
+            && a.args.len() == b.args.len()
+            && a.args.iter().zip(&b.args).all(|(a, b)| a.arg_type == b.arg_type
+                && a.default_value.is_some() == b.default_value.is_some() && name(a) == name(b))
     }
 
     pub fn replace_diagnostics(&mut self, step: BuildSteps, diagnostics: Vec<Diag>) {

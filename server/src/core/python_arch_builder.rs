@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::vec;
 use tracing::{trace, warn};
 
+use crate::core::dynamic_xml_ids::{DynamicSource, DynamicXmlIds};
 use crate::constants::{
     BuildStatus, BuildSteps, COMPREHENSION_NAME, DEBUG_STEPS, DEBUG_STEPS_ONLY_INTERNAL, DiagnosticSource, LAMBDA_NAME, OYarn, SymType
 };
@@ -151,8 +152,12 @@ impl PythonArchBuilder {
                 }
             };
             if self.file_mode {
-                PythonArchBuilder::collect_created_xml_ids(session, self.file, ast);
-                PythonArchBuilder::collect_converted_xml_ids(session, self.file, ast);
+                let source = DynamicSource {
+                    own: PythonArchBuilder::created_xml_ids(session, self.file, ast),
+                    files: PythonArchBuilder::converted_files(session, self.file, ast),
+                };
+                let path = session.st().path(self.file).to_string();
+                DynamicXmlIds::set(session, &path, source);
             }
             let old_stack_noqa = session.noqas_stack.clone();
             session.noqas_stack.clear();
@@ -200,16 +205,16 @@ impl PythonArchBuilder {
     /// A file of a module that creates XML ids itself (`ir.model.data._update_xmlids`, as the
     /// demo data of `point_of_sale` does): the XML ids of the module it spells (`'module.id'`)
     /// may exist once the module is installed, without being declared in its data.
-    fn collect_created_xml_ids(session: &mut SessionInfo, file: SourceFileKey, stmts: &[Stmt]) {
+    fn created_xml_ids(session: &SessionInfo, file: SourceFileKey, stmts: &[Stmt]) -> HashSet<OYarn> {
         use ruff_python_ast::visitor::{self, Visitor};
-        let Some(module) = session.st().find_module(SymbolKey::from(file)) else { return };
+        let Some(module) = session.st().find_module(SymbolKey::from(file)) else { return HashSet::default() };
         let prefix = format!("{}.", session.st()[module].dir_name);
         let path = session.st().path(file).to_string();
         let creates = session.file_mgr().get_file_info(&path)
             .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().contains("_update_xmlids")))
             .unwrap_or(false);
         if !creates {
-            return;
+            return HashSet::default();
         }
         struct Ids<'p>(&'p str, Vec<String>);
         impl<'a> Visitor<'a> for Ids<'_> {
@@ -228,9 +233,7 @@ impl PythonArchBuilder {
         for stmt in stmts {
             ids.visit_stmt(stmt);
         }
-        for id in ids.1 {
-            session.st_mut().dynamic_xml_ids.insert(oyarn!("{}", id));
-        }
+        ids.1.iter().map(|id| oyarn!("{}", id)).collect()
     }
 
     /// A file loading an XML file of a module itself (`convert_file(env, 'hr', 'data/scenarios/hr_scenario.xml', ...)`,
@@ -238,14 +241,14 @@ impl PythonArchBuilder {
     /// the data of the module. The module must be a literal; the path a literal, `file_path('<module>/<path>')`, or a
     /// parameter of the enclosing function given as a literal by its calls in the same file
     /// (`def _load(self, module, filepath): convert_file(..., filename=filepath)`, `self._load('mail', 'tests/x.xml')`).
-    fn collect_converted_xml_ids(session: &mut SessionInfo, file: SourceFileKey, stmts: &[Stmt]) {
+    fn converted_files(session: &SessionInfo, file: SourceFileKey, stmts: &[Stmt]) -> Vec<(String, String)> {
         use ruff_python_ast::visitor::{self, Visitor};
         let path = session.st().path(file).to_string();
         let converts = session.file_mgr().get_file_info(&path)
             .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().contains("convert_file")))
             .unwrap_or(false);
         if !converts {
-            return;
+            return vec![];
         }
         enum Filename { Path(String), Param(String, usize, String) }
         #[derive(Default)]
@@ -313,19 +316,11 @@ impl PythonArchBuilder {
                 },
             }
         }
-        for (module_name, filename) in loaded {
-            let module = session.sync_odoo.modules.get(module_name.as_str()).and_then(|module| module.upgrade(session.st()));
-            let Some(module) = module else { continue };
-            let xml_path = std::path::Path::new(session.st()[module].path.as_str()).join(&filename);
-            let Ok(content) = std::fs::read_to_string(&xml_path) else { continue };
-            let Ok(document) = roxmltree::Document::parse(&content) else { continue };
-            for node in document.descendants().filter(|node| matches!(node.tag_name().name(), "record" | "template" | "menuitem" | "report" | "act_window" | "asset")) {
-                if let Some(id) = node.attribute("id") {
-                    let qualified = if id.contains('.') { id.to_string() } else { format!("{module_name}.{id}") };
-                    session.st_mut().dynamic_xml_ids.insert(oyarn!("{}", qualified));
-                }
-            }
-        }
+        loaded.into_iter().filter_map(|(module_name, filename)| {
+            let module = session.sync_odoo.modules.get(module_name.as_str()).and_then(|module| module.upgrade(session.st()))?;
+            let path = DynamicXmlIds::file_of_module(&session.st()[module].path, &filename);
+            Some((module_name, path))
+        }).collect()
     }
 
     fn create_local_symbols_from_import_stmt(&mut self, session: &mut SessionInfo, from_stmt: Option<&Identifier>, name_aliases: &[Alias], level: u32, _range: &TextRange) {
@@ -727,8 +722,9 @@ impl PythonArchBuilder {
                 expr_tuple.elts.iter().for_each(|elt_expr| self.visit_expr(session, elt_expr));
             },
             Expr::Slice(expr_slice) => {
-                if let Some(upper_expr) = expr_slice.upper.as_ref() { self.visit_expr(session, upper_expr) }
-                if let Some(lower_expr) = expr_slice.lower.as_ref() { self.visit_expr(session, lower_expr) }
+                for bound in [&expr_slice.lower, &expr_slice.upper, &expr_slice.step].into_iter().flatten() {
+                    self.visit_expr(session, bound);
+                }
             },
             // Expressions that cannot contained a named expressions are not traversed
             Expr::Lambda(lambda_expr) => {
@@ -755,7 +751,7 @@ impl PythonArchBuilder {
             Expr::BooleanLiteral(_expr_boolean_literal) => {},
             Expr::NoneLiteral(_expr_none_literal) => {},
             Expr::EllipsisLiteral(_expr_ellipsis_literal) => {},
-            Expr::Attribute(_expr_attribute) => {},
+            Expr::Attribute(expr_attribute) => self.visit_expr(session, &expr_attribute.value),
             Expr::Starred(expr_starred) => self.visit_expr(session, &expr_starred.value),
             Expr::IpyEscapeCommand(_expr_ipy_escape_command) => {},
             Expr::Name(_expr_name) => {},
@@ -912,10 +908,24 @@ impl PythonArchBuilder {
             let target = session.st_mut().add_new_variable(SymbolKey::Function(comprehension), &name.id, name.range);
             session.st_mut()[target].visible_before = elements_end;
         }
+        session.st_mut()[comprehension].enclosing_range = generators.first().map(|generator| generator.iter.range());
         self.sym_stack.push(comprehension.into());
         for element in elements {
             self.visit_expr(session, element);
             self.end_narrowings(session, || type_narrowing::expr_endings(element));
+        }
+        for (index, generator) in generators.iter().enumerate() {
+            if index == 0 {
+                // evaluated in the enclosing scope
+                self.sym_stack.pop();
+                self.visit_expr(session, &generator.iter);
+                self.sym_stack.push(comprehension.into());
+            } else {
+                self.visit_expr(session, &generator.iter);
+            }
+            for condition in generator.ifs.iter() {
+                self.visit_expr(session, condition);
+            }
         }
         self.sym_stack.pop();
     }
@@ -1503,13 +1513,16 @@ impl PythonArchBuilder {
                         if h.body.is_empty() {
                             continue;
                         }
+                        if let Some(type_) = h.type_.as_ref() {
+                            self.visit_expr(session, type_);
+                        }
+                        // `except E as e`: a name of the handler, whose section starts at it, not of the code before it
                         session.st_mut().as_mut_symbol_mgr(scope).add_section(
-                            h.body[0].range().start(),
+                            h.name.as_ref().map_or(h.body[0].range().start(), |name| name.range.start()),
                             Some(previous_section.clone())
                         );
                         if let Some(name) = h.name.as_ref() {
-                            // `except E as e`: a name of the handler (its section), not of the code before it
-                            session.st_mut().add_new_variable_at(scope, &name.id, name.range, h.body[0].range().start());
+                            session.st_mut().add_new_variable(scope, &name.id, name.range);
                         }
                         // the body may have left anywhere, before what it checks
                         self.end_narrowings(session, || type_narrowing::any_ending(h.body[0].range().start()));
@@ -1616,6 +1629,7 @@ impl PythonArchBuilder {
         }
 
         let scope = *self.sym_stack.last().unwrap();
+        self.visit_expr(session, &match_stmt.subject);
         let previous_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
         let mut stmt_sections = vec![previous_section.clone()];
         let subject_end = match_stmt.subject.range().end();

@@ -682,7 +682,9 @@ fn complete_call(session: &mut SessionInfo, file: SourceFileKey, expr_call: &ruf
                 RecordsetArg::Order => model.as_class_key().map(ExpectedType::ORDER),
             }
         {
-            return complete_expr(value, session, file, offset, is_param, &[expected]);
+            // a function given in place of the string (`sorted(key=lambda r: ...)`): its body is no path
+            let expected = if matches!(value, Expr::Lambda(_)) { vec![] } else { vec![expected] };
+            return complete_expr(value, session, file, offset, is_param, &expected);
         }
         // If a callable has a special argument (e.g. the base method), use its expected type and ignore the others
         if let Some(special_expected_type) =

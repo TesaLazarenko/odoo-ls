@@ -301,6 +301,7 @@ impl BuildScheduler {
         if std::mem::take(&mut session.sync_odoo.diagnostics_refresh_pending) {
             let _ = session.send_request::<(), ()>(<lsp_types::request::WorkspaceDiagnosticRefresh as lsp_types::request::Request>::METHOD, ());
         }
+        crate::core::odoo::SyncOdoo::watch_lint_configs(session);
         done
     }
 

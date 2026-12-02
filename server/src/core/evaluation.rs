@@ -2017,7 +2017,14 @@ impl Evaluation {
                 let (inferred_syms, name) = match ast {
                     ExprOrIdent::Expr(Expr::Name(expr))  =>  {
                         let name = expr.id.to_string();
-                        (SymbolTable::infer_name(odoo, parent, &name, Some(max_infer.to_u32())), name)
+                        // in a comprehension, what is evaluated at its end is where it stands for a `:=` of another element
+                        let position = match parent {
+                            SymbolKey::Function(f) if odoo.symbol_table[f].name == COMPREHENSION_NAME
+                                && odoo.symbol_table[f].range.end() == *max_infer
+                                && odoo.symbol_table[f].range.contains_range(expr.range) => expr.range.start(),
+                            _ => *max_infer,
+                        };
+                        (SymbolTable::infer_name(odoo, parent, &name, Some(position.to_u32())), name)
                     },
                     ExprOrIdent::Expr(Expr::Named(expr))  => {
                         match *expr.target {
@@ -2650,6 +2657,11 @@ impl Evaluation {
     #[allow(clippy::too_many_arguments)]
     /// `file`: where the call is, for the runtime checks of optional modules (`test_guards`).
     fn validate_call_arguments(session: &mut SessionInfo, function_key: FunctionKey, flags_from: FunctionKey, expr_call: &ExprCall, on_object: Wk<SymbolKey>, from_module: Option<ModuleKey>, object_instance: Option<bool>, special_args: bool, file: Option<SourceFileKey>) -> Vec<Diag> {
+        // found through a base that is one of several classes: another one may be the base at run time
+        if let Some(SymbolKey::Class(receiver)) = on_object.upgrade(session.st())
+            && ClassSymbol::may_be_another_member(session, receiver, flags_from) {
+                return vec![];
+            }
         let (is_static, is_class_method) = (session.st()[flags_from].is_static, session.st()[flags_from].is_class_method);
         let function = &session.st()[function_key];
         if FunctionSymbol::is_func_overloaded(session.st(), function_key) || function.is_property {

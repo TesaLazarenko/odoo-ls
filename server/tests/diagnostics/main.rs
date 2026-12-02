@@ -16,6 +16,7 @@ pub mod loop_models;
 pub mod instance_functions;
 pub mod self_assignment;
 pub mod comprehension_scope;
+pub mod scopes;
 pub mod flow_names;
 pub mod type_checking_names;
 pub mod forward_refs;
@@ -68,6 +69,7 @@ use crate::{
     instance_functions::test_instance_functions,
     self_assignment::test_self_assignment,
     comprehension_scope::test_comprehension_scope,
+    scopes::test_scopes,
     flow_names::test_flow_names,
     type_checking_names::test_type_checking_names,
     forward_refs::test_forward_refs,
@@ -141,6 +143,7 @@ fn test_diagnostics_no_odoo() {
         &test_instance_functions,
         &test_self_assignment,
         &test_comprehension_scope,
+        &test_scopes,
         &test_flow_names,
         &test_type_checking_names,
         &test_forward_refs,

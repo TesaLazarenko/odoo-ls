@@ -341,8 +341,9 @@ impl PythonArchEval {
                 expr_tuple.elts.iter().for_each(|elt_expr| self.visit_expr(session, elt_expr));
             },
             Expr::Slice(expr_slice) => {
-                if let Some(upper_expr) = expr_slice.upper.as_ref() { self.visit_expr(session, upper_expr) }
-                if let Some(lower_expr) = expr_slice.lower.as_ref() { self.visit_expr(session, lower_expr) }
+                for bound in [&expr_slice.lower, &expr_slice.upper, &expr_slice.step].into_iter().flatten() {
+                    self.visit_expr(session, bound);
+                }
             },
             // Expressions that cannot contained a named expressions are not traversed
             Expr::Lambda(lambda_expr) => {
@@ -372,7 +373,7 @@ impl PythonArchEval {
             Expr::BooleanLiteral(_expr_boolean_literal) => {},
             Expr::NoneLiteral(_expr_none_literal) => {},
             Expr::EllipsisLiteral(_expr_ellipsis_literal) => {},
-            Expr::Attribute(_expr_attribute) => {},
+            Expr::Attribute(expr_attribute) => self.visit_expr(session, &expr_attribute.value),
             Expr::Starred(expr_starred) => self.visit_expr(session, &expr_starred.value),
             Expr::IpyEscapeCommand(_expr_ipy_escape_command) => {},
             Expr::Name(_expr_name) => {},
@@ -489,6 +490,10 @@ impl PythonArchEval {
             // evaluated in the enclosing scope, the others in the comprehension)
             for (index, generator) in generators.iter().enumerate() {
                 let (iter_scope, position) = if index == 0 { (scope, range.start()) } else { (comprehension, generator.iter.range().start()) };
+                // what the iterable binds and its own scopes, as in the ARCH phase
+                self.sym_stack.push(iter_scope);
+                self.visit_expr(session, &generator.iter);
+                self.sym_stack.pop();
                 let mut deps = vec![vec![], vec![]];
                 if !self.file_mode {
                     deps.push(vec![]);
@@ -506,6 +511,11 @@ impl PythonArchEval {
                     _ => vec![],
                 };
                 self.assign_items(session, comprehension, &generator.target, &items);
+                self.sym_stack.push(comprehension);
+                for condition in generator.ifs.iter() {
+                    self.visit_expr(session, condition);
+                }
+                self.sym_stack.pop();
             }
             self.sym_stack.push(comprehension);
         }
@@ -553,7 +563,9 @@ impl PythonArchEval {
                         if !self.file_mode {
                             deps.push(vec![]);
                         }
-                        let value_evaluations = assign.value.as_ref().map(|value| Evaluation::eval_from_ast(session, value, parent, &range.start(), false, &mut deps));
+                        // the value of a `:=` is evaluated where it stands, in the comprehension
+                        let value_scope = if scope == *self.sym_stack.last().unwrap() { parent.into() } else { *self.sym_stack.last().unwrap() };
+                        let value_evaluations = assign.value.as_ref().map(|value| Evaluation::eval_from_ast(session, value, value_scope, &range.start(), false, &mut deps));
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                         let mut take_value = false;
                         if let Some((val_eval, _diags)) = &value_evaluations {
@@ -1065,6 +1077,7 @@ impl PythonArchEval {
     fn load_base_classes(&mut self, session: &mut SessionInfo, loc_sym: ClassKey, class_stmt: &StmtClassDef) {
         session.st_mut()[loc_sym].bases.clear();
         session.st_mut()[loc_sym].uncertain_bases = false;
+        session.st_mut()[loc_sym].other_bases.clear();
         session.st_mut()[loc_sym].is_protocol = false;
         session.st_mut()[loc_sym].generics = None;
         // `class C[T](Base[T])`: the bases see the type parameters, declared in the class.
@@ -1110,7 +1123,10 @@ impl PythonArchEval {
                     if matches!(symbol, SymbolKey::Class(_) | SymbolKey::Compiled(_)) {
                         match &chosen {
                             None => chosen = Some((symbol, eval_type_args.clone())),
-                            Some((first, _)) if *first != symbol => session.st_mut()[loc_sym].uncertain_bases = true,
+                            Some((first, _)) if *first != symbol => {
+                                session.st_mut()[loc_sym].uncertain_bases = true;
+                                session.st_mut()[loc_sym].other_bases.push(symbol.into());
+                            },
                             Some(_) => {},
                         }
                     } else {
@@ -1887,6 +1903,7 @@ impl PythonArchEval {
     }
 
     fn _visit_match(&mut self, session: &mut SessionInfo<'_>, match_stmt: &ruff_python_ast::StmtMatch) {
+        self.visit_expr(session, &match_stmt.subject);
         match_stmt.cases.iter().for_each(|case| {
             if let Some(test_clause) = case.guard.as_ref() { self.visit_expr(session, test_clause) }
             self.visit_sub_stmts(session, &case.body)

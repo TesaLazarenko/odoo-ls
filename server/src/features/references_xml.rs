@@ -204,7 +204,7 @@ impl XmlAstReferenceVisitor {
         if let ReferenceTarget::Symbols(targets) = target {
             let names = XmlAstReferenceVisitor::member_names(session, targets);
             if !names.is_empty() {
-                let mentions = xml_expressions::text_mentions(node, &scope, Some(&names));
+                let mentions = xml_expressions::text_mentions(session, node, &scope, Some(&names));
                 XmlAstReferenceVisitor::search_mentions(session, &mentions, &names, targets, results);
             }
         }

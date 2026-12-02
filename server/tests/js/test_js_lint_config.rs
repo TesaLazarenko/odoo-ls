@@ -186,6 +186,64 @@ fn test_js_lint_explicit_config() {
     assert_eq!(lint(&js_lint, &unused, UNUSED_PARAMS), [(12, "no-unused-vars".to_string())]);
 }
 
+/// The patterns of a config reached by `extends` are relative to the config that extends it, as in ESLint.
+#[test]
+fn test_js_lint_patterns_of_extended_config() {
+    let root = TempDir::new().unwrap();
+    root.child("repo/.eslintrc.json").write_str(r#"{"root": true, "extends": "./config/base.json"}"#).unwrap();
+    root.child("repo/config/base.json").write_str(r#"{
+        "rules": {"no-debugger": "error"},
+        "overrides": [{"files": ["static/src/a.js"], "rules": {"no-debugger": "off"}}],
+        "ignorePatterns": ["static/src/ign*.js"]
+    }"#).unwrap();
+    let js_lint = JsLint::new(None, None);
+    let source = "debugger;\n";
+    for (name, expected) in [("a.js", 0), ("ign.js", 0), ("control.js", 1)] {
+        let file = write(&root, &format!("repo/static/src/{name}"), source);
+        assert_eq!(lint(&js_lint, &file, source).len(), expected, "{name}");
+    }
+    // a change of the extended config changes the lint; the client is asked to watch it, once
+    let base = root.child("repo/config/base.json").path().to_path_buf();
+    assert!(js_lint.is_config(&base) && !js_lint.is_config(root.child("repo/config/other.json").path()));
+    assert_eq!(js_lint.take_unwatched(), std::slice::from_ref(&base));
+    assert!(js_lint.take_unwatched().is_empty());
+    root.child("repo/config/base.json").write_str(r#"{"rules": {"no-debugger": "off"}}"#).unwrap();
+    js_lint.clear();
+    let control = root.child("repo/static/src/control.js").path().to_path_buf();
+    assert_eq!(lint(&js_lint, &control, source), []);
+    let explicit = root.child("mylint.json");
+    explicit.write_str(r#"{"rules": {}}"#).unwrap();
+    let js_lint = JsLint::new(Some(explicit.path().to_path_buf()), None);
+    js_lint.setup_for(&control);
+    assert!(js_lint.is_config(explicit.path()));
+}
+
+/// The rules of a config win over the overrides of those before it (its parent directory, what it extends), its own
+/// overrides over its rules; a severity alone keeps the options of the rule.
+#[test]
+fn test_js_lint_order_of_overrides() {
+    let root = TempDir::new().unwrap();
+    root.child("repo/.eslintrc.json").write_str(r#"{
+        "root": true,
+        "rules": {"no-unused-vars": ["error", {"args": "none"}]},
+        "overrides": [{"files": ["**/*.js"], "rules": {"no-debugger": "error", "no-unused-vars": "warn"}}]
+    }"#).unwrap();
+    root.child("repo/static/src/sub/.eslintrc.json").write_str(r#"{
+        "rules": {"no-debugger": "off"},
+        "overrides": [{"files": ["again.js"], "rules": {"no-debugger": "warn"}}]
+    }"#).unwrap();
+    let js_lint = JsLint::new(None, None);
+    let source = "export function f(unusedArg) { debugger; const unused = 1; return 1; }\n";
+    let found = |name: &str| {
+        let file = write(&root, name, source);
+        lint_with_severity(&js_lint, &file, source).into_iter().map(|(_, rule, severity)| (rule, severity)).collect::<Vec<_>>()
+    };
+    let unused = ("no-unused-vars".to_string(), Severity::Warning);
+    assert_eq!(found("repo/static/src/a.js"), [("no-debugger".to_string(), Severity::Error), unused.clone()]);
+    assert_eq!(found("repo/static/src/sub/b.js"), std::slice::from_ref(&unused));
+    assert_eq!(found("repo/static/src/sub/again.js"), [("no-debugger".to_string(), Severity::Warning), unused]);
+}
+
 /// Vendored and generated files are not linted: a `lib/` directory anywhere under `static/` (`static/src/lib/`, a test
 /// helper's `test/lib/`, as `markerclusterer.js` and `mocha.js` in Odoo), and, under Odoo's profile, the generated
 /// `o_spreadsheet.js` that Odoo's `_eslintignore` excludes. The files next to them still are.

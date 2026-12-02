@@ -62,6 +62,7 @@ fn test_js_owl_features() {
             test_owl2_any_prop,
             test_owl2_props_not_a_literal,
             test_owl2_props_in_template,
+            test_owl2_props_with_a_ts_check_file,
 
             // Definition
             test_definition_in_js,
@@ -226,6 +227,24 @@ fn test_owl2_props_in_template(session: &mut SessionInfo, fixtures: &Fixtures) {
 }
 
 /// Definition in the `.js`: imports resolved through the `@web/*` alias map
+/// Owl 2: while a `// @ts-check` file is open, no props are typed: it would report what it extends.
+fn test_owl2_props_with_a_ts_check_file(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { tally_card_js, .. } = fixtures;
+    let checked = std::path::Path::new(&tally_card_js.path).with_file_name("ts_checked.js").to_str().unwrap().to_string();
+    let uri = odoo_ls_server::core::file_mgr::FileMgr::pathname2uri(&checked);
+    odoo_ls_server::core::odoo::Odoo::handle_did_open(session, lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem { uri: uri.clone(), language_id: "javascript".to_string(), version: 1, text: "// @ts-check\nexport const x = 1;\n".to_string() },
+    });
+    let hover_checked = hover(session, tally_card_js, "this.props.|title.toUpperCase()");
+    odoo_ls_server::core::odoo::Odoo::handle_did_close(session, lsp_types::DidCloseTextDocumentParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri },
+    });
+    assert!(!hover_checked.contains("title: string"), "not while it is open: {hover_checked:?}");
+    if session.sync_odoo.version.major < 20 {
+        assert_hover(session, tally_card_js, "this.props.|title.toUpperCase()", "title: string");
+    }
+}
+
 fn test_definition_in_js(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { js, .. } = fixtures;
     assert_definition_in(session, js, "import { |capitalize }", "web/static/src/core/utils/strings.js");

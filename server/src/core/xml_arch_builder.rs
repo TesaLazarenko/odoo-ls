@@ -35,6 +35,8 @@ impl XmlArchBuilder {
             return;
         }
         let mut diagnostics = vec![];
+        let path = session.st()[self.xml_symbol].path.clone();
+        session.st_mut().dynamic_xml_ids.forget(&path);
         session.st_mut()[self.xml_symbol].set_build_status(BuildSteps::ARCH, BuildStatus::IN_PROGRESS);
         if DEBUG_STEPS {
             info!("ARCH       - XML: {}", session.st()[self.xml_symbol].path);

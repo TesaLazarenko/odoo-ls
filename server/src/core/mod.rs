@@ -16,6 +16,7 @@ pub mod flow_checks;
 pub mod import_resolver;
 pub mod js_arch_builder;
 pub mod js_import_graph;
+pub mod dynamic_xml_ids;
 pub mod js_lint;
 pub mod js_module_scope;
 pub mod js_utils;
