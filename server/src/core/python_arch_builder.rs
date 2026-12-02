@@ -844,13 +844,6 @@ impl PythonArchBuilder {
                     let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
                     // the value is evaluated before the name is bound (`d = Bar() if d is None else d`)
                     session.st_mut()[variable_key].bound_at = Some(assign_stmt.range.end());
-                    if name_expr.id.as_str() == "_name"
-                        && matches!(self.sym_stack.last(), Some(SymbolKey::Class(_)))
-                        && let Some(Expr::FString(fstring)) = assign.value.as_ref()
-                        && let Some(prefix) = fstring_literal_prefix(fstring)
-                    {
-                        session.st_mut().dynamic_model_prefixes.insert(oyarn!("{}", prefix));
-                    }
                     let variable = &session.st()[variable_key];
                     if self.file_mode && variable.name == "__all__"
                         && let Some(value) = &assign.value
@@ -1077,9 +1070,9 @@ impl PythonArchBuilder {
         let class_key = session.st_mut().add_new_class(
             parent, class_def.name.id.as_str(), class_def.range, class_def.body.first().unwrap().range().start());
         PythonArchBuilder::add_type_params(session, class_key.into(), class_def.type_params.as_deref());
-        // A class overriding `create` or `write`: the keys of values it may take out of `vals` itself
-        if class_def.body.iter().any(|stmt| matches!(stmt, Stmt::FunctionDef(f) if matches!(f.name.id.as_str(), "create" | "write"))) {
-            session.st_mut()[class_key].values_keys = Some(Box::new(Self::values_keys(class_def)));
+        session.st_mut()[class_key].values_keys = crate::core::values_keys::of_class(class_def).map(Box::new);
+        if let Some(prefix) = dynamic_name_prefix(class_def) {
+            session.st_mut().add_dynamic_model_prefix(class_key, prefix);
         }
 
         if !class_def.body.is_empty() && class_def.body[0].is_expr_stmt() {
@@ -1668,6 +1661,17 @@ impl PythonArchBuilder {
 }
 
 /// The literal text of an f-string before its first interpolation (`'export.'` for `f'export.{name}'`), if any.
+/// The literal prefix of the f-string `_name` of a class with bases (`_name = f'export.{name}'`).
+fn dynamic_name_prefix(class_def: &StmtClassDef) -> Option<OYarn> {
+    class_def.arguments.as_ref().filter(|arguments| !arguments.args.is_empty())?;
+    class_def.body.iter().find_map(|stmt| {
+        let Stmt::Assign(assign) = stmt else { return None };
+        let Expr::FString(fstring) = assign.value.as_ref() else { return None };
+        assign.targets.iter().any(|target| matches!(target, Expr::Name(name) if name.id == "_name"))
+            .then(|| fstring_literal_prefix(fstring)).flatten()
+    }).map(|prefix| oyarn!("{}", prefix))
+}
+
 fn fstring_literal_prefix(fstring: &ruff_python_ast::ExprFString) -> Option<String> {
     let mut prefix = String::new();
     for part in fstring.value.iter() {
@@ -1750,61 +1754,6 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
         calls.visit_stmt(stmt);
     }
     calls.changes
-}
-
-/// The keys of values a class overriding `create`/`write` reads itself: in their bodies, `x.pop('k')`, `x.get('k')`,
-/// `x.setdefault('k')`, `x['k']` and `'k' in x` (`account.payment.create`: `vals.pop('write_off_line_vals')`); in its
-/// body, the strings of a list, tuple or set assigned to a name (`ALIAS_WRITEABLE_FIELDS = ['alias_contact', ...]`).
-impl PythonArchBuilder {
-    fn values_keys(class_def: &StmtClassDef) -> crate::utils::HashSet<OYarn> {
-        use ruff_python_ast::visitor::{self, Visitor};
-        struct Reads(crate::utils::HashSet<OYarn>);
-        impl Reads {
-            fn add(&mut self, expr: &Expr) {
-                if let Expr::StringLiteral(string) = expr {
-                    self.0.insert(oyarn!("{}", string.value.to_str()));
-                }
-            }
-        }
-        impl<'a> Visitor<'a> for Reads {
-            fn visit_expr(&mut self, expr: &'a Expr) {
-                match expr {
-                    Expr::Call(call) if matches!(call.func.as_ref(), Expr::Attribute(a) if matches!(a.attr.as_str(), "pop" | "get" | "setdefault")) => {
-                        if let Some(first) = call.arguments.args.first() {
-                            self.add(first);
-                        }
-                    },
-                    Expr::Subscript(subscript) => self.add(&subscript.slice),
-                    Expr::Compare(compare) if compare.ops.iter().any(|op| matches!(op, ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn)) => {
-                        self.add(compare.first_operand());
-                    },
-                    _ => {},
-                }
-                visitor::walk_expr(self, expr);
-            }
-        }
-        let mut reads = Reads(crate::utils::HashSet::default());
-        for stmt in class_def.body.iter() {
-            match stmt {
-                Stmt::FunctionDef(function) if matches!(function.name.id.as_str(), "create" | "write") => {
-                    for body_stmt in function.body.iter() {
-                        reads.visit_stmt(body_stmt);
-                    }
-                },
-                Stmt::Assign(assign) => {
-                    let elements = match assign.value.as_ref() {
-                        Expr::List(list) => list.elts.as_slice(),
-                        Expr::Tuple(tuple) => tuple.elts.as_slice(),
-                        Expr::Set(set) => set.elts.as_slice(),
-                        _ => &[],
-                    };
-                    elements.iter().for_each(|element| reads.add(element));
-                },
-                _ => {},
-            }
-        }
-        reads.0
-    }
 }
 
 /// The innermost scope of `sym_stack` that is not a comprehension: where a `:=` binds (PEP 572).

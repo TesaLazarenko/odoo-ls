@@ -3,20 +3,32 @@ use crate::core::symbols::SymbolTable;
 use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey};
 use crate::features::features_utils::SpecialArg;
 use crate::threads::SessionInfo;
+use crate::constants::SymType;
+use crate::core::model_names::{self, ModelNames};
+use crate::core::python_arch_eval_hooks::get_base_model_symbol;
+use crate::core::symbols::symbol_keys::SymbolKey;
 use ruff_python_ast::Expr;
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextSize};
+
+/// Where a method of the ORM is called: its file, for the checks before the call, and the records it is called on.
+#[derive(Clone, Copy)]
+pub(crate) struct CallSite<'a> {
+    pub file: Option<SourceFileKey>,
+    pub receiver: Option<&'a Expr>,
+}
 
 /// Validate the field *key/name* given to `create`, `write` or `update` called on `model`.
 /// Each string key of a dict of values must be a field of the model, if the model is known. A
 /// field of a module outside the dependencies is not reported behind a runtime check of that
-/// module (`test_guards`) in `file`.
+/// module (`test_guards`) before the call.
 pub(crate) fn validate_record_values_arg(
     session: &mut SessionInfo<'_>,
     special_arg: SpecialArg,
     model: Option<ModelSymbolKey>,
     from_module: Option<ModuleKey>,
+    method: &str,
     value: &Expr,
-    file: Option<SourceFileKey>,
+    call: CallSite,
 ) -> Vec<Diag> {
     let Some(model) = model else {
         return vec![];
@@ -41,8 +53,8 @@ pub(crate) fn validate_record_values_arg(
             .0
             .is_empty();
             if is_empty
-                && !taken_by_override(session, model, from_module, field_name.value.to_str())
-                && !guarded_field(session, model, from_module, file, field_name.value.to_str(), field_name.range().start())
+                && !taken_by_override(session, model, from_module, method, field_name.value.to_str())
+                && !guarded_field(session, model, from_module, call, Some(method), field_name.value.to_str(), field_name.range().start())
                 && !crate::core::odoo::is_manual_field(session, model.into(), field_name.value.to_str())
                 && let Some(diagnostic) =
                     create_diag(session, DiagnosticCode::OLS03014, &[], field_name.range())
@@ -55,41 +67,86 @@ pub(crate) fn validate_record_values_arg(
     diagnostics
 }
 
-/// Whether a class of `model` overriding `create` or `write` names the key `key` (see `ClassSymbol::values_keys`): it
-/// takes it out of the values itself (`account.payment.create`: `vals.pop('write_off_line_vals')`).
-fn taken_by_override(session: &mut SessionInfo<'_>, model: ModelSymbolKey, from_module: Option<ModuleKey>, key: &str) -> bool {
-    for method in ["create", "write"] {
-        let (definitions, _) = SymbolTable::get_member_symbol(session, model.into(), method, from_module, false, false, true, true, false);
+/// Whether an override of `method` of `model` takes the key `key` out of the values itself (`account.payment.create`:
+/// `vals.pop('write_off_line_vals')`), see `values_keys`.
+fn taken_by_override(session: &mut SessionInfo<'_>, model: ModelSymbolKey, from_module: Option<ModuleKey>, method: &str, key: &str) -> bool {
+    if !matches!(method, "create" | "write") {
+        return false;
+    }
+    let base_model = get_base_model_symbol(session.sync_odoo);
+    for overridden in ["create", "write"] {
+        let (definitions, _) = SymbolTable::get_member_symbol(session, model.into(), overridden, from_module, false, false, true, true, false);
         for definition in definitions {
-            if let Some(crate::core::symbols::symbol_keys::SymbolKey::Class(class)) = session.st().get_in_parents(definition, &[crate::constants::SymType::CLASS], true)
-                && session.st()[class].values_keys.as_ref().is_some_and(|keys| keys.contains(key)) {
-                    return true;
-                }
+            let Some(SymbolKey::Class(class)) = session.st().get_in_parents(definition, &[SymType::CLASS], true) else { continue };
+            // the ORM itself reads the keys of its own data
+            if base_model == Some(class.into()) {
+                continue;
+            }
+            let Some(keys) = session.st()[class].values_keys.as_ref() else { continue };
+            let read = if method == "create" { &keys.create } else { &keys.write };
+            if read.contains(key) || keys.lists.contains(key) {
+                return true;
+            }
         }
     }
     false
 }
 
+/// Where the code at `offset` is behind a check of the model of the records (`if records._name == 'other'`) that
+/// excludes `model`: whether `name` may be a field of a model the check tells, or a key its `method` takes. `None`
+/// when no check excludes `model`.
+fn field_of_checked_model(session: &mut SessionInfo<'_>, model: &str, from_module: Option<ModuleKey>, call: CallSite, method: Option<&str>, name: &str, offset: TextSize) -> Option<bool> {
+    let (file, receiver) = (call.file?, call.receiver?);
+    let names = model_names::names_of(session, file, offset, receiver).filter(|names| names.excludes(model))?;
+    let ModelNames::OneOf(names) = names else {
+        return Some(true);
+    };
+    Some(names.is_empty() || names.iter().any(|checked| {
+        let Some(key) = session.model_mgr().get_model_key(checked) else {
+            return true;
+        };
+        session.model_mgr_mut()[key].add_dependent(file);
+        let Some(symbol) = session.model_mgr()[key].get_main_symbols(session, None).next() else {
+            return true;
+        };
+        !SymbolTable::get_member_symbol(session, symbol.into(), name, None, false, true, false, false, false).0.is_empty()
+            || method.is_some_and(|method| taken_by_override(session, symbol, from_module, method, name))
+            || crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Member { model: checked, name }, file, crate::constants::BuildSteps::ARCH_EVAL)
+    }))
+}
+
+/// Whether the code at `offset` is behind a check that the records are not of `model`.
+pub(crate) fn is_checked_other_model(session: &mut SessionInfo<'_>, model: ModelSymbolKey, call: CallSite, offset: TextSize) -> bool {
+    let Some(name) = model.as_class_key().and_then(|class| session.st()[class]._model.as_ref().map(|m| m.name.clone())) else {
+        return false;
+    };
+    let (Some(file), Some(receiver)) = (call.file, call.receiver) else {
+        return false;
+    };
+    model_names::names_of(session, file, offset, receiver).is_some_and(|names| names.excludes(&name))
+}
+
 /// The field `name` of `model` comes from a module outside the dependencies of `from_module`, and
-/// the code at `offset` of `file` only runs when that module is installed; or a module that is not
-/// loaded may add it (`modules_scope = "dependencies"`): it is loaded and `file` validated again,
-/// so that the answer is that of `"all"`.
+/// the code at `offset` only runs when that module is installed; or a module that is not
+/// loaded may add it (`modules_scope = "dependencies"`): it is loaded and the file validated again,
+/// so that the answer is that of `"all"`; or a check before the call tells that the records are of another model,
+/// which has it.
 pub(crate) fn guarded_field(
     session: &mut SessionInfo<'_>,
     model: ModelSymbolKey,
     from_module: Option<ModuleKey>,
-    file: Option<SourceFileKey>,
+    call: CallSite,
+    method: Option<&str>,
     name: &str,
-    offset: ruff_text_size::TextSize,
+    offset: TextSize,
 ) -> bool {
     let model_name = model.as_class_key().and_then(|class| session.st()[class]._model.as_ref().map(|m| m.name.clone()));
-    // behind a check that the records are of another model (`if records._name == 'other'`)
-    if let (Some(file), Some(model_name)) = (file, model_name.as_ref())
-        && crate::core::test_guards::excludes_model(session, file, offset, model_name)
+    if let Some(model_name) = model_name.as_ref()
+        && field_of_checked_model(session, model_name, from_module, call, method, name, offset) == Some(true)
     {
         return true;
     }
-    let (Some(from_module), Some(file)) = (from_module, file) else {
+    let (Some(from_module), Some(file)) = (from_module, call.file) else {
         return false;
     };
     if let Some(model_name) = model_name

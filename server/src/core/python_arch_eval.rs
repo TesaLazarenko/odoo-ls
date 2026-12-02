@@ -8,6 +8,7 @@ use tracing::{debug, trace, warn};
 
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
+use crate::core::model::ModelKey;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::{ClassSymbol, ModuleSymbol, SymbolMgr};
 use crate::core::symbols::storage::SymbolTable;
@@ -677,7 +678,10 @@ impl PythonArchEval {
                             // a field of a record of another model (`line = env['x.line'].new(); line.y = ...`)
                             let field_model = session.st().get_in_parents(sym_key, &[SymType::CLASS], true)
                                 .and_then(|class| session.st()[class.unwrap_class_key()]._model.as_ref().map(|m| m.name.clone()));
-                            if field_model.is_some_and(|field_model| field_model != model_name) {
+                            if let Some(field_model) = field_model
+                                && field_model != model_name
+                                && !(self.is_inherited_model(session, model, &field_model)
+                                    && self.is_record_of(session, &expr.as_attribute_expr().unwrap().value, &attr_expr.range.start(), &model_name)) {
                                 continue;
                             }
                             let field_name = session.st().name(sym_key).clone();
@@ -1150,6 +1154,23 @@ impl PythonArchEval {
         if !params.is_empty() || !base_args.is_empty() {
             session.st_mut()[loc_sym].generics = Some(Box::new(generics::ClassGenerics { params, base_args }));
         }
+    }
+
+    /// Whether `model` inherits from the model `inherited` (a mixin).
+    fn is_inherited_model(&self, session: &SessionInfo, model: ModelKey, inherited: &str) -> bool {
+        session.model_mgr().get_model_key(inherited)
+            .is_some_and(|inherited| session.model_mgr()[model].inherits_from(session, inherited))
+    }
+
+    /// Whether `expr` is a record of the model `model_name`.
+    fn is_record_of(&self, session: &mut SessionInfo, expr: &Expr, max_infer: &TextSize, model_name: &str) -> bool {
+        let (evaluations, _) = Evaluation::eval_from_ast(session, expr, *self.sym_stack.last().unwrap(), max_infer, false, &mut vec![]);
+        evaluations.into_iter().any(|evaluation| {
+            let ptr = evaluation.symbol.get_symbol_weak_transformed(session, None, &mut vec![], None);
+            SymbolTable::follow_ref(&ptr, session, None, false, false, None, None).into_iter().any(|ptr|
+                matches!(ptr.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
+                    if session.st()[class]._model.as_ref().is_some_and(|model| model.name == model_name)))
+        })
     }
 
     fn visit_sub_stmts(&mut self, session: &mut SessionInfo, stmts: &[Stmt]){

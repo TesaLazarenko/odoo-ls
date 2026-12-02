@@ -26,7 +26,7 @@ use super::python_arch_eval::PythonArchEval;
 mod order;
 mod record_values;
 pub(crate) use order::validate_order_arg;
-pub(crate) use record_values::{guarded_field, validate_record_values_arg};
+pub(crate) use record_values::{guarded_field, is_checked_other_model, validate_record_values_arg, CallSite};
 
 #[derive(Debug)]
 pub struct PythonValidator {

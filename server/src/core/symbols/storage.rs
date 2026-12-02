@@ -21,7 +21,7 @@ mod ext_symbol_store;
 
 use crate::{constants::OYarn, core::{symbols::{
     ClassSymbol, CompiledSymbol, CsvFileSymbol, DiskDirSymbol, FileSymbol, FunctionSymbol, JsFileSymbol, ModuleSymbol, NamespaceSymbol, PythonPackageSymbol, RootSymbol, VariableSymbol, XmlFileSymbol, storage::xml::{xml_asset_symbol::XmlAssetSymbol, xml_delete_symbol::XmlDeleteSymbol, xml_field_symbol::XmlFieldSymbol, xml_menuitem_symbol::XmlMenuItemSymbol, xml_record_symbol::XmlRecordSymbol, xml_template_symbol::XmlTemplateSymbol}, symbol_keys::{
-        ClassKey, CompiledKey, CsvFileKey, DiskDirKey, FileKey, FunctionKey, JsFileKey, KeyValidator, ModuleKey, NamespaceKey, PythonPackageKey, RootKey, VariableKey, XmlAssetKey, XmlDeleteKey, XmlFieldKey, XmlFileKey, XmlMenuItemKey, XmlRecordKey, XmlTemplateKey
+        ClassKey, CompiledKey, CsvFileKey, DiskDirKey, FileKey, FunctionKey, JsFileKey, KeyValidator, ModuleKey, NamespaceKey, PythonPackageKey, RootKey, VariableKey, Wk, XmlAssetKey, XmlDeleteKey, XmlFieldKey, XmlFileKey, XmlMenuItemKey, XmlRecordKey, XmlTemplateKey
     }
 }}};
 use duplicate::duplicate;
@@ -69,9 +69,9 @@ pub struct SymbolTable {
     pub(crate) installed_with_cache: std::cell::RefCell<crate::utils::HashMap<OYarn, InstalledWith>>,
     /// XML ids that data files create through `ir.model.data._update_xmlids` (`module.id`).
     pub(crate) dynamic_xml_ids: crate::utils::HashSet<OYarn>,
-    /// The literal prefixes of the f-string `_name`s of model classes (`_name = f'export.{name}'` in a loop): the
-    /// models they declare exist, under names the server does not evaluate.
-    pub(crate) dynamic_model_prefixes: crate::utils::HashSet<OYarn>,
+    /// The classes with an f-string `_name` (`_name = f'export.{name}'` in a loop), with its literal prefix: the models
+    /// they declare exist, under names the server does not evaluate. A class that is gone declares none.
+    pub(crate) dynamic_model_prefixes: Vec<(Wk<ClassKey>, OYarn)>,
 }
 
 /// What installing a module installs (`ModuleSymbol::installed_with`), with the
@@ -113,8 +113,15 @@ impl SymbolTable {
             manifests_generation: 0,
             installed_with_cache: Default::default(),
             dynamic_xml_ids: crate::utils::HashSet::default(),
-            dynamic_model_prefixes: crate::utils::HashSet::default(),
+            dynamic_model_prefixes: vec![],
         }
+    }
+
+    pub(crate) fn add_dynamic_model_prefix(&mut self, class: ClassKey, prefix: OYarn) {
+        let mut prefixes = std::mem::take(&mut self.dynamic_model_prefixes);
+        prefixes.retain(|(class, _)| !class.is_expired(self));
+        prefixes.push((class.into(), prefix));
+        self.dynamic_model_prefixes = prefixes;
     }
 
     pub fn pre_allocate(&mut self) {

@@ -27,9 +27,8 @@ pub struct ClassSymbol {
     pub uncertain_bases: bool,
     /// A `typing.Protocol` (a base `Protocol` or `Protocol[T]`): an `isinstance` check against it is structural.
     pub is_protocol: bool,
-    /// For a class overriding `create` or `write`: the keys of values it may take out of `vals` itself
-    /// (`PythonArchBuilder::values_keys`).
-    pub values_keys: Option<Box<crate::utils::HashSet<OYarn>>>,
+    /// For a class overriding `create` or `write`: the keys of values it takes out of them itself.
+    pub values_keys: Option<Box<crate::core::values_keys::ValuesKeys>>,
     /// What its decorators made of the name when not a class: an instance, a function (`@to_factory`), see
     /// `decorators::apply_class_decorators`.
     pub decorated_value: Option<Box<[crate::core::evaluation::EvaluationSymbolPtr]>>,

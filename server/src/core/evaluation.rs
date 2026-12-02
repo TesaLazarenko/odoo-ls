@@ -12,7 +12,7 @@ use crate::core::symbols::ClassSymbol;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, KeyValidator, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, VariableKey, Wk};
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::FunctionSymbol;
-use crate::core::python_validator;
+use crate::core::python_validator::{self, CallSite};
 use crate::features::features_utils::SpecialArg;
 use crate::features::references::ReferenceTarget;
 use crate::threads::SessionInfo;
@@ -2619,6 +2619,13 @@ impl Evaluation {
             .upgrade(session.st())
             .and_then(|on_object| on_object.as_model_symbol_key())
             .filter(|model| model.as_class_key().is_none_or(|class| session.st()[class]._model.is_some()));
+        let call = CallSite {
+            file,
+            receiver: match expr_call.func.as_ref() {
+                Expr::Attribute(method) => Some(&method.value),
+                _ => None,
+            },
+        };
         //validate pos args first
         let mut arg_index = 0;
         let mut number_pos_arg = 0;
@@ -2705,7 +2712,7 @@ impl Evaluation {
             }
             if function_arg.unwrap().arg_type != ArgumentType::VARARG && !unknown_count && special_args {
                 //positional or arg
-                diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &function_arg.unwrap().clone(), arg, model, from_module, file));
+                diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &function_arg.unwrap().clone(), arg, model, from_module, call));
             }
             arg_index += 1;
         }
@@ -2727,7 +2734,7 @@ impl Evaluation {
                     let func_arg_name  = session.st().name(func_arg.symbol.upgrade(session.st()).unwrap()).to_string();
                     if func_arg_name == arg_identifier.id {
                         if special_args {
-                            diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &func_arg, &arg.value, model, from_module, file));
+                            diagnostics.extend(Evaluation::validate_func_arg(session, function_key, &func_arg, &arg.value, model, from_module, call));
                         }
                         if func_arg.arg_type == ArgumentType::ARG {
                             found_pos_arg_with_kw += 1;
@@ -2809,16 +2816,19 @@ impl Evaluation {
     /// do not fit, when they fit another one. Their results are not results of the call.
     /// The candidates of a call of a model method that the method called at run time overrides, by their index: a
     /// definition on another model (`base`, a mixin, `BaseModel`) when the model of the receiver defines it, and of
-    /// two definitions on the model of the receiver, the one of a module the module of the other depends on. They
+    /// two definitions on the model of the receiver, the one of a module the module of the other depends on (of each
+    /// receiver apart: `env['a'] if c else env['b']` overrides nothing). They
     /// take no part in the comparison of the candidates (OLS01009): `IrConfigParameter.init(self, force=False)`
     /// overrides `BaseModel.init(self)`.
     fn overridden_model_methods(session: &mut SessionInfo, candidates: &[EvaluationSymbolPtr]) -> HashSet<usize> {
         struct Definition {
             index: usize,
+            /// The model of the receiver it is called on; none for a record of an unknown one (`BaseModel`), which the
+            /// others tell.
+            receiver: Option<OYarn>,
             model: Option<OYarn>,
             module: Option<ModuleKey>,
         }
-        let mut receiver_model: Option<OYarn> = None;
         let mut definitions = vec![];
         for (index, candidate) in candidates.iter().enumerate() {
             let EvaluationSymbolPtr::WEAK(weak) = candidate else { return HashSet::default() };
@@ -2826,22 +2836,25 @@ impl Evaluation {
             let Some(SymbolKey::Class(class)) = session.st().get_in_parents(f.into(), &[SymType::CLASS], true) else {
                 return HashSet::default();
             };
-            if let Some(ContextValue::SYMBOL(receiver)) = weak.context.get(ContextKey::BaseAttr)
-                && let Some(SymbolKey::Class(receiver)) = receiver.upgrade(session.st())
-                && let Some(model) = session.st()[receiver]._model.as_ref() {
-                    receiver_model = Some(model.name.clone());
-                }
+            let receiver = match weak.context.get(ContextKey::BaseAttr) {
+                Some(ContextValue::SYMBOL(receiver)) => match receiver.upgrade(session.st()) {
+                    Some(SymbolKey::Class(receiver)) => session.st()[receiver]._model.as_ref().map(|model| model.name.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
             definitions.push(Definition {
                 index,
+                receiver,
                 model: session.st()[class]._model.as_ref().map(|model| model.name.clone()),
                 module: session.st().find_module(f),
             });
         }
-        let Some(receiver_model) = receiver_model else { return HashSet::default() };
-        let own = |definition: &Definition| definition.model.as_ref() == Some(&receiver_model);
+        let own = |definition: &Definition| definition.receiver.is_some() && definition.model == definition.receiver;
         let mut overridden = HashSet::default();
         for definition in definitions.iter() {
-            let is_overridden = definitions.iter().any(|other| other.index != definition.index && own(other) && (
+            let is_overridden = definitions.iter().any(|other| other.index != definition.index && own(other)
+                && (definition.receiver.is_none() || other.receiver == definition.receiver) && (
                 !own(definition)
                 || matches!((definition.module, other.module), (Some(module), Some(other_module)) if module != other_module
                     && crate::core::symbols::ModuleSymbol::is_in_deps(session.st(), other_module, &session.st()[module].dir_name))
@@ -2927,8 +2940,8 @@ impl Evaluation {
         filtered_diagnostics
     }
 
-    /// `file`: where the domain is, for the runtime checks of optional modules (`test_guards`).
-    fn validate_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, value: &Expr, file: Option<SourceFileKey>) -> Vec<Diag> {
+    /// `call`: where the domain is, for the runtime checks of optional modules and of models (`test_guards`, `model_names`).
+    fn validate_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, value: &Expr, call: CallSite) -> Vec<Diag> {
         let mut diagnostics = vec![];
         if value.is_literal_expr() {
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS03006, &[], value.range()));
@@ -2959,7 +2972,7 @@ impl Evaluation {
                     if t.elts.len() != 3 {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS03007, &[], t.range()));
                     } else {
-                        Evaluation::validate_tuple_search_domain(session, model, from_module, file, &t.elts[0], &t.elts[1], &t.elts[2], &mut diagnostics);
+                        Evaluation::validate_tuple_search_domain(session, model, from_module, call, &t.elts[0], &t.elts[1], &t.elts[2], &mut diagnostics);
                     }
                 },
                 Expr::List(l) => {
@@ -2967,7 +2980,7 @@ impl Evaluation {
                     if l.elts.len() != 3 {
                         diagnostics.extend(create_diag(session, DiagnosticCode::OLS03007, &[], l.range()));
                     } else {
-                        Evaluation::validate_tuple_search_domain(session, model, from_module, file, &l.elts[0], &l.elts[1], &l.elts[2], &mut diagnostics);
+                        Evaluation::validate_tuple_search_domain(session, model, from_module, call, &l.elts[0], &l.elts[1], &l.elts[2], &mut diagnostics);
                     }
                 },
                 Expr::StringLiteral(s) => {
@@ -3022,7 +3035,7 @@ impl Evaluation {
         }
     }
 
-    fn validate_tuple_search_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, file: Option<SourceFileKey>, elt1: &Expr, elt2: &Expr, elt3: &Expr, diagnostics: &mut Vec<Diag>) {
+    fn validate_tuple_search_domain(session: &mut SessionInfo, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, call: CallSite, elt1: &Expr, elt2: &Expr, elt3: &Expr, diagnostics: &mut Vec<Diag>) {
         //parameter 2
         let mut access_op = false;
         if let Expr::StringLiteral(s) = elt2 {
@@ -3065,10 +3078,16 @@ impl Evaluation {
                     deep_field_walker.get_model_fields(session, base_symbol, field_name);
                 if field_symbols.is_empty() {
                     if crate::core::odoo::is_manual_field(session, base_symbol, field_name)
-                        || crate::core::odoo::is_field_of_inheriting_model(session, base_symbol, field_name)
+                        || crate::core::odoo::is_field_of_some_model(session, base_symbol, field_name)
                         // a field of an optional module, used behind a runtime check of that module
-                        || base_symbol.as_model_symbol_key().is_some_and(|model|
-                            python_validator::guarded_field(session, model, from_module, file, field_name, s.range().start())) {
+                        // or the records are of another model, from which the path goes elsewhere
+                        || base_symbol.as_model_symbol_key().is_some_and(|base_model| {
+                            if index > 0 && python_validator::is_checked_other_model(session, model, call, s.range().start()) {
+                                return true;
+                            }
+                            let call = CallSite { receiver: call.receiver.filter(|_| index == 0), ..call };
+                            python_validator::guarded_field(session, base_model, from_module, call, None, field_name, s.range().start())
+                        }) {
                         break;
                     }
                     let fields: Vec<String> = SymbolTable::all_fields(base_symbol, session, from_module).into_keys().map(|f| f.to_string()).collect();
@@ -3135,15 +3154,16 @@ impl Evaluation {
     }
 
     /// Diagnostics of the argument `arg` given to `function_arg` of `function_key`, when called on `model`.
-    fn validate_func_arg(session: &mut SessionInfo<'_>, function_key: FunctionKey, function_arg: &Argument, arg: &Expr, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, file: Option<SourceFileKey>) -> Vec<Diag> {
+    fn validate_func_arg(session: &mut SessionInfo<'_>, function_key: FunctionKey, function_arg: &Argument, arg: &Expr, model: Option<ModelSymbolKey>, from_module: Option<ModuleKey>, call: CallSite) -> Vec<Diag> {
         let param = function_arg.symbol.upgrade(session.st());
         match SpecialArg::classify_call_argument(session, function_key.into(), param, None) {
-            Some(SpecialArg::Domain) => Evaluation::validate_domain(session, model, from_module, arg, file),
+            Some(SpecialArg::Domain) => Evaluation::validate_domain(session, model, from_module, arg, call),
             Some(SpecialArg::Order) => {
                 python_validator::validate_order_arg(session, model, from_module, arg)
             }
             Some(special_arg @ (SpecialArg::RecordValuesList | SpecialArg::RecordValues)) => {
-                python_validator::validate_record_values_arg(session, special_arg, model, from_module, arg, file)
+                let method = session.st()[function_key].name.clone();
+                python_validator::validate_record_values_arg(session, special_arg, model, from_module, &method, arg, call)
             }
             // Field class parameters are not validated here
             Some(SpecialArg::Field(_)) | None => vec![],

@@ -25,6 +25,7 @@ mod test_shadowed_modules;
 mod test_auto_install_deps;
 mod test_operand_guards;
 mod test_init_file_models;
+mod test_model_prefix_edit;
 mod test_narrowing_edit;
 mod test_late_xml_ids;
 mod test_js_templates;

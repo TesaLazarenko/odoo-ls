@@ -8,10 +8,10 @@ use crate::core::js_module_scope;
 use crate::core::js_lint::{self, JsLint};
 use crate::core::module_load_order::sort_by_load_order;
 use crate::core::pre_parser::{PreParseCache, PreParser};
-use crate::core::symbols::ModuleSymbol;
+use crate::core::symbols::{ClassSymbol, ModuleSymbol};
 use crate::core::symbols::storage::{FileSystemSymbolParent, JsFileParent, SymbolTable};
 use crate::core::symbols::storage::metrics::{log_slotmap_capacities, log_symbol_counts, log_memory_usage};
-use crate::core::symbols::symbol_keys::{BuildableSymbolKey, FileSystemSymbolKey, FunctionKey, ModuleKey, NamespaceKey, SourceFileKey, SymbolKey, Wk, XmlId, XmlTemplateKey};
+use crate::core::symbols::symbol_keys::{BuildableSymbolKey, ClassKey, FileSystemSymbolKey, FunctionKey, ModuleKey, NamespaceKey, SourceFileKey, SymbolKey, Wk, XmlId, XmlTemplateKey};
 use crate::core::symbols::symbol_table_impl::{CreateError, MemberCache};
 use crate::core::tsserver_bridge::{TsDiagnostic, TsServerBridge};
 use crate::core::tsserver_paths::generate_paths_map;
@@ -343,9 +343,28 @@ pub fn is_manual_name(name: &str) -> bool {
 
 /// A model that no module declares under its name but that may exist: a manual model ([`is_manual_name`]), or one
 /// declared with an f-string `_name` of the same literal prefix (`f'export.{name}'` in a loop).
-pub fn is_unlisted_model(session: &SessionInfo, name: &str) -> bool {
-    is_manual_name(name)
-        || session.st().dynamic_model_prefixes.iter().any(|prefix| name.len() > prefix.len() && name.starts_with(prefix.as_str()))
+pub fn is_unlisted_model(session: &mut SessionInfo, name: &str) -> bool {
+    if is_manual_name(name) {
+        return true;
+    }
+    let st = session.st();
+    let classes: Vec<ClassKey> = st.dynamic_model_prefixes.iter()
+        .filter(|(_, prefix)| name.len() > prefix.len() && name.starts_with(prefix.as_str()))
+        .filter_map(|(class, _)| class.upgrade(st))
+        .collect();
+    classes.into_iter().any(|class| may_be_model(session, class))
+}
+
+/// Whether a class may be a model: it inherits from `BaseModel`, or its bases are not known.
+fn may_be_model(session: &mut SessionInfo, class: ClassKey) -> bool {
+    if let Some(file) = session.st().get_file(class.into()) {
+        BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
+        ClassSymbol::ensure_bases(session, class, file, &mut []);
+    }
+    let Some(SymbolKey::Class(base_model)) = crate::core::python_arch_eval_hooks::get_base_model_symbol(session.sync_odoo) else {
+        return true;
+    };
+    session.st()[class].bases.is_empty() || ClassSymbol::inherits(session, class, base_model, &mut None)
 }
 
 /// A field `x_...` that no module declares on the model of class `model`: the database may add it. Only on a model
@@ -356,15 +375,22 @@ pub fn is_manual_field(session: &mut SessionInfo, model: SymbolKey, name: &str) 
         && SymbolTable::get_member_symbol(session, model, name, None, false, true, false, true, false).0.is_empty()
 }
 
-/// A field `name` used on a class of an abstract model (`models.AbstractModel`) that some model declares: the
+/// A name used as a field on a class of an abstract model (`models.AbstractModel`) that is a field of some model: the
 /// methods of the abstract model run on the records of the concrete models that inherit it, which add the fields
-/// it uses (`registry._field_triggers` skips abstract models). A name no model declares is still an error.
-pub fn is_field_of_inheriting_model(session: &SessionInfo, class: SymbolKey, name: &str) -> bool {
+/// it uses (`registry._field_triggers` skips abstract models). Any model counts, inheriting it or not. A name no model
+/// has as a field is still an error.
+pub fn is_field_of_some_model(session: &mut SessionInfo, class: SymbolKey, name: &str) -> bool {
     let st = session.st();
-    let abstract_model = matches!(class, SymbolKey::Class(class) if st[class]._model.as_ref().is_some_and(|model| model.is_abstract));
-    abstract_model && st.iter_all_classes()
+    if !matches!(class, SymbolKey::Class(class) if st[class]._model.as_ref().is_some_and(|model| model.is_abstract)) {
+        return false;
+    }
+    let members: Vec<SymbolKey> = st.iter_all_classes()
         .filter(|other| st[*other]._model.is_some())
-        .any(|other| !st.get_symbol(SymbolKey::Class(other), (&[] as &[&str], &[name]), u32::MAX).is_empty())
+        .flat_map(|other| st.get_symbol(SymbolKey::Class(other), (&[] as &[&str], &[name]), u32::MAX))
+        .collect();
+    // a variable not evaluated yet may be a field
+    members.into_iter().any(|member| SymbolTable::is_field(session, member)
+        || matches!(member, SymbolKey::Variable(variable) if session.st()[variable].evaluations.is_empty()))
 }
 
 /// [`is_manual_field`] on the model named `model_name`.
