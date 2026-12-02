@@ -21,6 +21,7 @@ mod test_ls;
 mod test_module_lifecycle;
 mod test_references;
 mod test_semantic_tokens;
+mod test_core_imports;
 mod test_shadowed_modules;
 mod test_auto_install_deps;
 mod test_operand_guards;

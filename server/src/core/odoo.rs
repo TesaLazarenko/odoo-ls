@@ -1042,6 +1042,8 @@ impl SyncOdoo {
         session.sync_odoo.pre_parse_cache = None;
         drop(pre_parser);
 
+        SyncOdoo::retry_imports_of_core(session, main_entry, addons_symbol);
+
         // Run the held invalidations of sub functions
         BuildScheduler::hold_sub_functions_invalidations(session, false);
         SymbolTable::apply_pending_invalidations(session);
@@ -1067,6 +1069,26 @@ impl SyncOdoo {
         info!("{message}");
         session.log_message(MessageType::INFO, message);
         session.sync_odoo.state_init = InitState::ODOO_READY;
+    }
+
+    /// The files of Odoo itself are built before the addons paths are added to `odoo.addons`: what they import from
+    /// a module there (`odoo/tests/common.py` and `odoo.addons.bus.websocket`) was not found. The files that import
+    /// from a module now loaded are built again; no module is loaded for them.
+    fn retry_imports_of_core(session: &mut SessionInfo, main_entry: EntryPointKey, addons: NamespaceKey) {
+        let waiting: Vec<SourceFileKey> = session.ep_mgr()[main_entry].not_found_symbols.iter_valid(session.st()).collect();
+        for file in waiting {
+            if session.st().find_module(file).is_some() {
+                continue;
+            }
+            let found = |path: &[OYarn]| matches!(path, [odoo, namespace, module, ..]
+                if odoo == "odoo" && namespace == "addons" && SyncOdoo::is_module_loaded(session, addons, module));
+            let Some(step) = session.st().not_found_paths(file).iter().filter(|(_, path)| found(path)).map(|(step, _)| *step).min() else {
+                continue;
+            };
+            let others: Vec<_> = session.st().not_found_paths(file).iter().filter(|(_, path)| !found(path)).cloned().collect();
+            *session.st_mut().not_found_paths_mut(file) = others;
+            SymbolTable::invalidate(session, file, step);
+        }
     }
 
     /// With `modules_scope = "dependencies"`, the names of the modules to load: what Odoo
