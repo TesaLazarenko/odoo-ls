@@ -102,6 +102,8 @@ class MinorFormsLambda(models.Model):
         for index, rec in enumerate(self):
             rec.write({'unknown_enumerated': index})
         sorted(self)[0].write({'name': 'x'})
+        for position in range(3):
+            self[position].write({'unknown_position': 1})
 
     def load_scenario(self):
         convert_file(self.env, 'module_for_diagnostics', 'data/scenarios/loaded.xml', None, mode='init', kind='data')

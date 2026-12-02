@@ -41,6 +41,8 @@ fn test_minor_forms() {
         // records are `Iterable` of records: `enumerate`, `sorted` give them
         ("rec.write({'unknown_enumerated': index})", Some(("OLS03014", "'unknown_enumerated'"))),
         ("sorted(self)[0].write({'name': 'x'})", None),
+        // an index from a `range` is an `int`: a record
+        ("self[position].write({'unknown_position': 1})", Some(("OLS03014", "'unknown_position'"))),
         // the XML ids of a file the module loads itself with `convert_file`
         ("self.env.ref('module_for_diagnostics.scenario_partner')", None),
         ("self.env.ref('module_for_diagnostics.scenario_not_loaded')", Some(("OLS05001", "'module_for_diagnostics.scenario_not_loaded'"))),

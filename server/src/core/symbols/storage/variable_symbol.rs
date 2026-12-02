@@ -46,6 +46,10 @@ pub struct VariableSymbol {
     /// The end of the assignment that binds the name: the name is visible after it only, its value sees the
     /// previous binding (`d = Bar() if d is None else d`).
     pub bound_at: Option<ruff_text_size::TextSize>,
+    /// The target of a `for` of a comprehension: visible in its elements too, which stand before this position.
+    pub visible_before: Option<ruff_text_size::TextSize>,
+    /// A member of an `Enum`: its name in the body of the class is still the value.
+    pub is_enum_member: bool,
     /// A parameter known by its default only (`def f(rec=None)`): what it is given may be of any type.
     pub is_default_only: bool,
     /// A narrowing that changes nothing (`else` of `isinstance(x, Dog)` on an `Animal`): skipped by the name lookup,
@@ -79,6 +83,8 @@ impl VariableSymbol {
             narrowing_check_range: None,
             is_instance_attribute: false,
             bound_at: None,
+            visible_before: None,
+            is_enum_member: false,
             noop_narrowing: false,
             narrowing_reset: false,
             is_default_only: false,

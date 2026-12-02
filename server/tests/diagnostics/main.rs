@@ -21,6 +21,7 @@ pub mod type_checking_names;
 pub mod forward_refs;
 pub mod bool_ops;
 pub mod operators;
+pub mod sure_types;
 pub mod iteration;
 pub mod ols01000;
 pub mod ols01001;
@@ -73,6 +74,7 @@ use crate::{
     bool_ops::test_bool_ops,
     operators::{test_operators, test_operators_dispatch, test_attribute_narrowing},
     iteration::test_iteration,
+    sure_types::test_sure_types,
     ols01004::test_ols01004,
     ols01005::test_ols01005,
     ols01006::test_ols01006,
@@ -146,6 +148,7 @@ fn test_diagnostics_no_odoo() {
         &test_operators,
         &test_attribute_narrowing,
         &test_operators_dispatch,
+        &test_sure_types,
         &test_iteration,
         &test_ols01004,
         &test_ols01005,

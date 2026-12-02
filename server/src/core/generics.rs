@@ -696,6 +696,15 @@ fn push_binding(bindings: &mut Bindings, var: Wk<SymbolKey>, value: EvaluationSy
     }
 }
 
+/// Whether the `__iter__` of `protocol` gives items of its type variable `param` (`Iterator[T]`).
+fn iterates_over(session: &mut SessionInfo, protocol: SymbolKey, param: &Wk<SymbolKey>) -> bool {
+    let (iters, _) = SymbolTable::get_member_symbol(session, protocol, "__iter__", None, true, false, true, false, false);
+    let Some(&SymbolKey::Function(iter)) = iters.first() else { return false };
+    SyncOdoo::ensure_generic_func_evaluations(session, iter);
+    session.st()[iter].evaluations.iter().any(|eval| type_args(eval.symbol.get_symbol_ptr())
+        .is_some_and(|args| args.iter().flatten().any(|arg| type_var_of(session, arg).as_ref() == Some(param))))
+}
+
 /// Members whose return type can tie a protocol's type variable to a class structurally
 /// (`SupportsNext[T].__next__ -> T`).
 const STRUCTURAL_MEMBERS: [&str; 5] = ["__next__", "__iter__", "__getitem__", "__enter__", "__call__"];
@@ -724,7 +733,8 @@ fn structural_bindings(session: &mut SessionInfo, class: SymbolKey, args: Option
     // `Iterable[T]`, `Iterator[T]`, `Reversible[T]`: `T` is an item of iterating over the object, as a `for` gives it
     // (records of Odoo, through their `__iter__`; `__iter__ -> Iterator[X]` gives `X`, not the type variable).
     if let [param] = params.as_slice()
-        && methods.iter().any(|method| method == "__iter__") {
+        && methods.iter().any(|method| method == "__iter__")
+        && iterates_over(session, protocol, param) {
             let object = match args {
                 Some(args) => with_type_args(weak(class, Some(true)), args.clone()),
                 None => weak(class, Some(true)),

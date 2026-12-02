@@ -21,6 +21,8 @@ use crate::core::import_resolver::resolve_import_stmt;
 use crate::core::python_arch_builder_hooks::PythonArchBuilderHooks;
 use crate::core::python_utils;
 use crate::core::static_condition::StaticTarget;
+use crate::core::symbols::ClassSymbol;
+use crate::core::symbols::symbol_keys::ClassKey;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::utils::{HashMap, HashSet};
 use crate::core::type_narrowing::{self, loop_exit_anchor, match_narrowing_checks, narrowing_anchor_after, narrowing_range, Ending, IsinstanceCheck};
@@ -905,8 +907,10 @@ impl PythonArchBuilder {
         for generator in generators.iter() {
             targets(&generator.target, &mut names);
         }
+        let elements_end = generators.first().map(|generator| generator.target.range().start());
         for name in names {
-            session.st_mut().add_new_variable(SymbolKey::Function(comprehension), &name.id, name.range);
+            let target = session.st_mut().add_new_variable(SymbolKey::Function(comprehension), &name.id, name.range);
+            session.st_mut()[target].visible_before = elements_end;
         }
         self.sym_stack.push(comprehension.into());
         for element in elements {
@@ -1168,42 +1172,68 @@ impl PythonArchBuilder {
     /// (`break`, `continue`: their sections are merged where the loop goes on), calls what never
     /// returns (`sys.exit()`, `self.skipTest()`, `NoReturn` in typeshed), or ends with a statement
     /// all whose branches do so.
-    fn body_always_exits(body: &[Stmt]) -> bool {
+    fn body_always_exits(&self, session: &mut SessionInfo, body: &[Stmt]) -> bool {
+        self.exits(session, body, true)
+    }
+
+    /// `raising`: an exception leaves too. Not in a `with`, which may stop it (`contextlib.suppress`, `assertRaises`,
+    /// `subTest`).
+    fn exits(&self, session: &mut SessionInfo, body: &[Stmt], raising: bool) -> bool {
         match body.last() {
-            Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_)) => true,
-            Some(Stmt::Expr(e)) => Self::never_returns(&e.value),
+            Some(Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_)) => true,
+            Some(Stmt::Raise(_)) => raising,
+            Some(Stmt::Expr(e)) => raising && self.never_returns(session, &e.value),
             Some(Stmt::If(i)) => i.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none())
-                && Self::body_always_exits(&i.body)
-                && i.elif_else_clauses.iter().all(|clause| Self::body_always_exits(&clause.body)),
-            Some(Stmt::With(w)) => Self::body_always_exits(&w.body),
-            Some(Stmt::Try(t)) => Self::body_always_exits(&t.finalbody)
-                || ((Self::body_always_exits(&t.body) || Self::body_always_exits(&t.orelse))
-                    && t.handlers.iter().all(|h| h.as_except_handler().is_some_and(|h| Self::body_always_exits(&h.body)))),
+                && self.exits(session, &i.body, raising)
+                && i.elif_else_clauses.iter().all(|clause| self.exits(session, &clause.body, raising)),
+            Some(Stmt::With(w)) => self.exits(session, &w.body, false),
+            Some(Stmt::Try(t)) => self.exits(session, &t.finalbody, raising)
+                || ((self.exits(session, &t.body, raising) || self.exits(session, &t.orelse, raising))
+                    && t.handlers.iter().all(|h| h.as_except_handler().is_some_and(|h| self.exits(session, &h.body, raising)))),
             Some(Stmt::Match(m)) => m.cases.last().is_some_and(|case| case.guard.is_none()
                 && matches!(&case.pattern, Pattern::MatchAs(as_pattern) if as_pattern.pattern.is_none()))
-                && m.cases.iter().all(|case| Self::body_always_exits(&case.body)),
+                && m.cases.iter().all(|case| self.exits(session, &case.body, raising)),
             Some(Stmt::While(w)) => !Self::breaks_out(&w.body)
-                && (Self::is_always_true(&w.test) || (!w.orelse.is_empty() && Self::body_always_exits(&w.orelse))),
+                && (Self::is_always_true(&w.test) || (!w.orelse.is_empty() && self.exits(session, &w.orelse, raising))),
             // without `break`, the `else` of a loop always runs at its end
-            Some(Stmt::For(f)) => !f.orelse.is_empty() && !Self::breaks_out(&f.body) && Self::body_always_exits(&f.orelse),
+            Some(Stmt::For(f)) => !f.orelse.is_empty() && !Self::breaks_out(&f.body) && self.exits(session, &f.orelse, raising),
             _ => false,
         }
     }
 
     /// A call that never returns (`NoReturn`/`Never` in typeshed): `sys.exit()`, `os._exit()`, `os.abort()`,
     /// `exit()`, `quit()`, `assert_never()`, and `self.skipTest()`/`self.fail()` of a test case.
-    fn never_returns(expr: &Expr) -> bool {
+    fn never_returns(&self, session: &mut SessionInfo, expr: &Expr) -> bool {
         let Expr::Call(call) = expr else { return false };
         match call.func.as_ref() {
             Expr::Name(name) => matches!(name.id.as_str(), "exit" | "quit" | "assert_never"),
             Expr::Attribute(attribute) => match (attribute.value.as_ref(), attribute.attr.id.as_str()) {
+                (Expr::Name(object), "skipTest" | "fail") if matches!(object.id.as_str(), "self" | "cls") => self.is_in_test_case(session),
                 (Expr::Name(module), name) => matches!((module.id.as_str(), name),
-                    ("sys", "exit") | ("os", "_exit") | ("os", "abort") | ("typing" | "typing_extensions", "assert_never")
-                    | ("self" | "cls", "skipTest" | "fail")),
+                    ("sys", "exit") | ("os", "_exit") | ("os", "abort") | ("typing" | "typing_extensions", "assert_never")),
                 _ => false,
             },
             _ => false,
         }
+    }
+
+    /// Whether the code is in a method of a `unittest.TestCase`.
+    fn is_in_test_case(&self, session: &mut SessionInfo) -> bool {
+        let Some(SymbolKey::Class(class)) = session.st().get_in_parents(*self.sym_stack.last().unwrap(), &[SymType::CLASS], true) else {
+            return false;
+        };
+        ClassSymbol::ensure_bases(session, class, self.file, &mut []);
+        let mut queue = vec![class];
+        let mut seen: HashSet<ClassKey> = HashSet::default();
+        while let Some(class) = queue.pop() {
+            if session.st()[class].name == "TestCase" {
+                return true;
+            }
+            if seen.insert(class) {
+                queue.extend(session.st()[class].bases.iter().filter_map(|base| base.upgrade(session.st())));
+            }
+        }
+        false
     }
 
     /// `True` or a non-zero number: a `while` on it only ends with a `break`.
@@ -1215,7 +1245,7 @@ impl PythonArchBuilder {
         }
     }
 
-    /// Whether `body` has a `break` of its own loop (not of a nested loop or function).
+    /// Whether `body` has a `break` of its own loop (not of a nested loop, but in its `else`, nor of a function).
     fn breaks_out(body: &[Stmt]) -> bool {
         body.iter().any(|stmt| match stmt {
             Stmt::Break(_) => true,
@@ -1224,6 +1254,8 @@ impl PythonArchBuilder {
             Stmt::Try(t) => Self::breaks_out(&t.body) || Self::breaks_out(&t.orelse) || Self::breaks_out(&t.finalbody)
                 || t.handlers.iter().any(|h| h.as_except_handler().is_some_and(|h| Self::breaks_out(&h.body))),
             Stmt::Match(m) => m.cases.iter().any(|case| Self::breaks_out(&case.body)),
+            Stmt::For(f) => Self::breaks_out(&f.orelse),
+            Stmt::While(w) => Self::breaks_out(&w.orelse),
             _ => false,
         })
     }
@@ -1290,7 +1322,7 @@ impl PythonArchBuilder {
             self.end_narrowings_of_tests(session, &tests, false, if_stmt.body[0].range().start());
             if reachable[0] {
                 self.visit_node(session, &if_stmt.body);
-                if Self::body_always_exits(&if_stmt.body) {
+                if self.body_always_exits(session, &if_stmt.body) {
                     vec![]
                 } else {
                     vec![ SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index())]
@@ -1343,7 +1375,7 @@ impl PythonArchBuilder {
                 continue;
             }
             self.visit_node(session, &elif_else_clause.body);
-            if !Self::body_always_exits(&elif_else_clause.body) {
+            if !self.body_always_exits(session, &elif_else_clause.body) {
                 stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
             }
         }
@@ -1437,7 +1469,7 @@ impl PythonArchBuilder {
             );
             self.visit_node(session, &for_stmt.orelse);
             // an `else` that leaves: only a `break` reaches the code after the loop
-            if !Self::body_always_exits(&for_stmt.orelse) || stmt_sections.is_empty() {
+            if !self.body_always_exits(session, &for_stmt.orelse) || stmt_sections.is_empty() {
                 stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
             }
         } else {
@@ -1455,6 +1487,7 @@ impl PythonArchBuilder {
         // try block is always executed, so it has the same section as the one preceding it.
         // Finally is always executed if it exists, so it belongs to the lower section
         let scope = *self.sym_stack.last().unwrap();
+        let leaving = [&self.break_sections, &self.continue_sections].map(|sections| sections.last().map_or(0, |(_, sections)| sections.len()));
         self.visit_node(session, &try_stmt.body);
         if !try_stmt.handlers.is_empty(){
             // Branching around except _T, except, and else act similar to if-elif-else
@@ -1503,10 +1536,29 @@ impl PythonArchBuilder {
                 Some(SectionIndex::OR(stmt_sections))
             );
         }
-        if let Some(first) = try_stmt.finalbody.first() {
-            self.end_narrowings(session, || type_narrowing::any_ending(first.range().start()));
+        let Some(first) = try_stmt.finalbody.first() else { return };
+        // a `break` or a `continue` of the `try` runs the `finally` first
+        let mut left: Vec<SectionIndex> = vec![];
+        for (sections, before) in [&self.break_sections, &self.continue_sections].into_iter().zip(leaving) {
+            if let Some((loop_scope, sections)) = sections.last() && *loop_scope == scope {
+                left.extend(sections.iter().skip(before).cloned());
+            }
         }
+        let binds = !left.is_empty() && type_narrowing::binds_names(&try_stmt.finalbody);
+        if binds {
+            left.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            session.st_mut().as_mut_symbol_mgr(scope).add_section(first.range().start(), Some(SectionIndex::OR(left)));
+        }
+        self.end_narrowings(session, || type_narrowing::any_ending(first.range().start()));
         self.visit_node(session, &try_stmt.finalbody);
+        if binds {
+            let end = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+            for (sections, before) in [&mut self.break_sections, &mut self.continue_sections].into_iter().zip(leaving) {
+                if let Some((loop_scope, sections)) = sections.last_mut() && *loop_scope == scope {
+                    sections.iter_mut().skip(before).for_each(|section| *section = end.clone());
+                }
+            }
+        }
     }
 
     fn visit_with(&mut self, session: &mut SessionInfo, with_stmt: &StmtWith) {
@@ -1642,7 +1694,7 @@ impl PythonArchBuilder {
             self.end_narrowings_of_tests(session, &[&while_stmt.test], true, while_stmt.orelse[0].range().start());
             self.visit_node(session, &while_stmt.orelse);
             // an `else` that leaves: only a `break` reaches the code after the loop
-            if !Self::body_always_exits(&while_stmt.orelse) || stmt_sections.is_empty() {
+            if !self.body_always_exits(session, &while_stmt.orelse) || stmt_sections.is_empty() {
                 stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
             }
         } else {
@@ -1660,7 +1712,6 @@ impl PythonArchBuilder {
     }
 }
 
-/// The literal text of an f-string before its first interpolation (`'export.'` for `f'export.{name}'`), if any.
 /// The literal prefix of the f-string `_name` of a class with bases (`_name = f'export.{name}'`).
 fn dynamic_name_prefix(class_def: &StmtClassDef) -> Option<OYarn> {
     class_def.arguments.as_ref().filter(|arguments| !arguments.args.is_empty())?;
@@ -1672,6 +1723,7 @@ fn dynamic_name_prefix(class_def: &StmtClassDef) -> Option<OYarn> {
     }).map(|prefix| oyarn!("{}", prefix))
 }
 
+/// The literal text of an f-string before its first interpolation (`'export.'` for `f'export.{name}'`), if any.
 fn fstring_literal_prefix(fstring: &ruff_python_ast::ExprFString) -> Option<String> {
     let mut prefix = String::new();
     for part in fstring.value.iter() {

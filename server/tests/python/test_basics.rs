@@ -183,11 +183,15 @@ pub fn test_assigns(mut session: SessionInfo) {
     let y3 = session.sync_odoo.get_symbol(path.as_str(), (&[], &["y3"]), u32::MAX);
     assert!(y3.len() == 1);
     assert!(st.name(y3[0]) == "y3");
-    assert!(st.evaluations(y3[0]).as_ref().unwrap().is_empty());
+    // an item of a string is a string
+    let eval = st.evaluations(y3[0]).as_ref().unwrap()[0].symbol.get_symbol_ptr().upgrade_weak(&session.sync_odoo.symbol_table);
+    assert!(eval.is_some_and(|eval| st.name(eval) == "str"));
     let z3 = session.sync_odoo.get_symbol(path.as_str(), (&[], &["z3"]), u32::MAX);
     assert!(z3.len() == 1);
     assert!(st.name(z3[0]) == "z3");
-    assert!(st.evaluations(z3[0]).as_ref().unwrap().is_empty());
+    // an item of a string is a string
+    let eval = st.evaluations(z3[0]).as_ref().unwrap()[0].symbol.get_symbol_ptr().upgrade_weak(&session.sync_odoo.symbol_table);
+    assert!(eval.is_some_and(|eval| st.name(eval) == "str"));
 
     let x4 = session.sync_odoo.get_symbol(path.as_str(), (&[], &["x4"]), u32::MAX);
     assert!(x4.len() == 1);

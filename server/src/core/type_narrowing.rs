@@ -280,6 +280,11 @@ pub fn pattern_endings(pattern: &Pattern) -> Vec<Ending<'_>> {
     endings.0
 }
 
+/// Whether `stmts` bind a name.
+pub fn binds_names(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| stmt_endings(stmt).iter().any(|ending| matches!(ending.effect, Effect::Name(_))))
+}
+
 /// Any code may run at `at`.
 pub fn any_ending(at: TextSize) -> Vec<Ending<'static>> {
     vec![Ending { at, effect: Effect::Any }]

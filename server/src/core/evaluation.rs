@@ -671,7 +671,7 @@ impl Evaluation {
     }
 
     /// The types of all the values of `evals`, when they are all known.
-    fn all_known_types(session: &mut SessionInfo, evals: &[Evaluation], parent: SymbolKey, context: &Context) -> Option<Vec<EvaluationSymbolPtr>> {
+    pub(crate) fn all_known_types(session: &mut SessionInfo, evals: &[Evaluation], parent: SymbolKey, context: &Context) -> Option<Vec<EvaluationSymbolPtr>> {
         let mut types = vec![];
         for eval in evals {
             for ptr in Evaluation::known_types(session, eval, parent, context)? {
@@ -983,6 +983,21 @@ impl Evaluation {
             }
         }
         vec![]
+    }
+
+    /// A subclass of `enum.Enum`.
+    fn is_enum(session: &mut SessionInfo, class: ClassKey) -> bool {
+        let Some(&SymbolKey::Class(enum_class)) = session.sync_odoo.get_symbol("", (&["enum"], &["Enum"]), u32::MAX).last() else {
+            return false;
+        };
+        ClassSymbol::inherits(session, class, enum_class, &mut None)
+    }
+
+    /// The name of a member of an `Enum` in the body of the class: the value assigned, not a member yet.
+    fn is_enum_value(session: &SessionInfo, ptr: &EvaluationSymbolPtr, scope: SymbolKey) -> bool {
+        matches!(scope, SymbolKey::Class(_))
+            && matches!(ptr.upgrade_weak(session.st()), Some(SymbolKey::Variable(variable))
+                if session.st()[variable].is_enum_member && SymbolKey::from(session.st()[variable].parent()) == scope)
     }
 
     /// Whether `records[index]` is records again: for a model, an integer or a slice (`records[0]`, `records[1:]`); a
@@ -1870,7 +1885,7 @@ impl Evaluation {
                 }
                 for base_eval in base_evals.iter() {
                     let base_ref = base_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent));
-                    if base_ref.is_expired_if_weak(session.st()) {
+                    if base_ref.is_expired_if_weak(session.st()) || Evaluation::is_enum_value(session, &base_ref, parent) {
                         return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                     }
                     let bases = SymbolTable::follow_ref(&base_ref, session, Some(context), false, false, None, None);
@@ -2070,7 +2085,7 @@ impl Evaluation {
                     return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                 }
                 let base = &eval_left[0].symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent));
-                if base.is_expired_if_weak(session.st()) {
+                if base.is_expired_if_weak(session.st()) || Evaluation::is_enum_value(session, base, parent) {
                     return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                 }
                 // `Optional[X]`, `List[X]`, `type[X]`...
@@ -2107,7 +2122,12 @@ impl Evaluation {
                 for base in bases.iter() {
                     match base {
                         EvaluationSymbolPtr::WEAK(base_sym_weak_eval) if base_sym_weak_eval.instance == Some(false) => {
-                            if let Some(SymbolKey::Class(_)) = base.upgrade_weak(session.st()) {
+                            if let Some(SymbolKey::Class(class)) = base.upgrade_weak(session.st()) {
+                                // `Color["RED"]`: a member
+                                if !for_annotation && Evaluation::is_enum(session, class) {
+                                    evals.push(Evaluation::eval_from_ptr(&generics::weak(SymbolKey::Class(class), Some(true))));
+                                    continue;
+                                }
                                 // A parameterized class (`list[Item]`, `Field[int]`): the class with its type arguments.
                                 let args = type_args.get_or_insert_with(|| Evaluation::eval_type_args(session, &sub.slice, parent, max_infer, context, required_dependencies, &mut diagnostics)).clone();
                                 let mut new_base = base.clone();

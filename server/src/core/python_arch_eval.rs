@@ -9,6 +9,7 @@ use tracing::{debug, trace, warn};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
 use crate::core::model::ModelKey;
+use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::{ClassSymbol, ModuleSymbol, SymbolMgr};
 use crate::core::symbols::storage::SymbolTable;
@@ -583,7 +584,9 @@ impl PythonArchEval {
                             (Some(_), None) => vec![],
                         };
                         // `RED = 1` in the body of an `Enum`: a member, an instance of the class (not the value)
-                        let eval = match Self::enum_member_of(session, scope, &name_expr.id, assign.value.as_ref(), &eval) {
+                        let enum_class = Self::enum_member_of(session, scope, &name_expr.id, assign.value.as_ref(), &eval);
+                        session.st_mut()[variable_key].is_enum_member = enum_class.is_some();
+                        let eval = match enum_class {
                             Some(class) => vec![Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(class), Some(true))],
                             None => eval,
                         };
@@ -925,8 +928,10 @@ impl PythonArchEval {
             .filter(|&owner| generics::may_bind(session, symbol_type, owner, iterable_args.is_some()))
             .map(|owner| generics::bindings_for(session, symbol_type, iterable_args.as_ref(), owner))
             .unwrap_or_default();
-        // A method of a stub without type arguments says nothing (see `ensure_evaluations_for_use`).
-        if !SyncOdoo::ensure_evaluations_for_use(session, iter, !iter_bindings.is_empty()) {
+        // A method of a stub without type arguments says nothing (see `ensure_evaluations_for_use`), but that of a class
+        // without type parameters does (`range.__iter__ -> Iterator[int]`).
+        let is_plain = generics::owner_class(session, iter.into()).is_some_and(|owner| !generics::has_type_params(session, owner));
+        if !SyncOdoo::ensure_evaluations_for_use(session, iter, !iter_bindings.is_empty() || is_plain) {
             return None;
         }
         let [eval_iter] = session.st()[iter].evaluations.clone().try_into().ok()?;
@@ -1407,16 +1412,21 @@ impl PythonArchEval {
     }
 
     /// The class of which `name = value` in the body of `scope` declares a member: `scope` is a class inheriting
-    /// `enum.Enum`, the name is not `_private`, `_sunder_` or `__dunder__`, the value is no function, lambda, class,
+    /// `enum.Enum`, the name is not `__private`, `_sunder_` or `__dunder__`, the value is no function, lambda, class,
     /// descriptor or `nonmember(...)` (the enum HOWTO).
     fn enum_member_of(session: &mut SessionInfo, scope: SymbolKey, name: &str, value: Option<&Expr>, evaluations: &[Evaluation]) -> Option<ClassKey> {
         let SymbolKey::Class(class) = scope else { return None };
         let value = value?;
-        if name.starts_with('_') || matches!(value, Expr::Lambda(_)) {
+        let is_special = name.starts_with("__") || (name.len() > 2 && name.starts_with('_') && name.ends_with('_'));
+        if is_special || matches!(value, Expr::Lambda(_)) {
             return None;
         }
         if let Expr::Call(call) = value
-            && matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "nonmember") {
+            && match call.func.as_ref() {
+                Expr::Name(n) => n.id.as_str() == "nonmember",
+                Expr::Attribute(a) => a.attr.as_str() == "nonmember",
+                _ => false,
+            } {
                 return None;
             }
         let enum_class = session.sync_odoo.get_symbol("", (&["enum"], &["Enum"]), u32::MAX).last().copied();
@@ -1570,19 +1580,43 @@ impl PythonArchEval {
         session.st_mut()[variable_key].evaluations = if changed { kept } else { vec![] };
     }
 
-    /// Whether `class` has every method `protocol` declares, when `protocol` is a `typing.Protocol` (`isinstance(x,
-    /// Buffer)` is true for `bytes`, which has `__buffer__`, as for a `runtime_checkable` protocol at run time).
+    /// Whether `class` has every member `protocol` and the protocols it inherits declare, when `protocol` is a
+    /// `typing.Protocol` (`isinstance(x, Buffer)` is true for `bytes`, which has `__buffer__`, as for a
+    /// `runtime_checkable` protocol at run time).
     fn implements_protocol(session: &mut SessionInfo, class: ClassKey, protocol: ClassKey) -> bool {
         if !session.st()[protocol].is_protocol {
             return false;
         }
-        let names: Vec<String> = session.st()[protocol].symbols().keys().map(|name| name.to_string()).collect();
-        let methods: Vec<String> = names.into_iter()
-            .filter(|name| session.st().get_content_symbol(protocol.into(), name, u32::MAX).symbols.iter().any(|symbol| matches!(symbol, SymbolKey::Function(_))))
-            .collect();
-        !methods.is_empty() && methods.iter().all(|method| {
-            let (members, _) = SymbolTable::get_member_symbol(session, class.into(), method, None, true, false, true, false, false);
-            !members.is_empty()
+        // what a protocol class may define without it being a member of the protocol
+        const NO_MEMBERS: [&str; 10] = ["__init__", "__new__", "__slots__", "__doc__", "__module__", "__dict__", "__match_args__", "__class_getitem__", "__init_subclass__", "__subclasshook__"];
+        let mut members: crate::utils::HashMap<OYarn, bool> = Default::default();
+        let mut queue = vec![protocol];
+        let mut seen: HashSet<ClassKey> = HashSet::default();
+        while let Some(protocol) = queue.pop() {
+            if !seen.insert(protocol) || !session.st()[protocol].is_protocol {
+                continue;
+            }
+            if session.st()[protocol].uncertain_bases {
+                return false;
+            }
+            queue.extend(session.st()[protocol].bases.iter().filter_map(|base| base.upgrade(session.st())));
+            let names: Vec<OYarn> = session.st()[protocol].symbols().keys().cloned().collect();
+            for name in names.into_iter().filter(|name| !NO_MEMBERS.contains(&name.as_str())) {
+                let symbols = session.st().get_content_symbol(protocol.into(), &name, u32::MAX).symbols;
+                let is_method = symbols.iter().any(|symbol| matches!(symbol, SymbolKey::Function(_)));
+                let is_data = symbols.iter().any(|symbol| matches!(symbol, SymbolKey::Variable(v) if !session.st()[*v].is_type_param));
+                if is_method || is_data {
+                    members.entry(name).or_insert(is_method);
+                }
+            }
+        }
+        !members.is_empty() && members.into_iter().all(|(name, is_method)| {
+            let (found, _) = SymbolTable::get_member_symbol(session, class.into(), &name, None, true, false, false, false, false);
+            // `__hash__ = None`: not hashable, whatever `object` has
+            let is_none = matches!(found.first(), Some(SymbolKey::Variable(v)) if !session.st()[*v].evaluations.is_empty()
+                && session.st()[*v].evaluations.iter().all(|eval| matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::NONE)));
+            !found.is_empty() && !is_none
+                && (!is_method || !SymbolTable::get_member_symbol(session, class.into(), &name, None, true, false, true, false, false).0.is_empty())
         })
     }
 
@@ -1979,12 +2013,15 @@ impl PythonArchEval {
                 let records = if one_model { values } else { vec![] };
                 (lambda_args.first().copied(), records.iter().map(Evaluation::eval_from_ptr).collect())
             },
-            Expr::Name(name) if matches!(name.id.as_str(), "sorted" | "max" | "min" | "filter" | "map") => {
+            Expr::Name(name) if matches!(name.id.as_str(), "sorted" | "max" | "min" | "filter" | "map")
+                && Self::is_builtin(session, scope, &name.id, position) => {
                 let (lambda, items_arg) = if matches!(name.id.as_str(), "filter" | "map") {
                     (call.arguments.args.first().and_then(|arg| arg.as_lambda_expr()), call.arguments.args.get(1))
                 } else {
-                    (call.arguments.find_keyword("key").and_then(|keyword| keyword.value.as_lambda_expr()), call.arguments.args.first())
+                    // `max(a, b)` compares its arguments, not their items
+                    (call.arguments.find_keyword("key").and_then(|keyword| keyword.value.as_lambda_expr()), call.arguments.args.first().filter(|_| call.arguments.args.len() == 1))
                 };
+                let items_arg = items_arg.filter(|arg| !arg.is_starred_expr());
                 let mut items = vec![];
                 if let Some(items_arg) = items_arg
                     && let [iterable] = followed_values(session, items_arg).as_slice() {
@@ -1997,12 +2034,22 @@ impl PythonArchEval {
         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
         let (Some(lambda), false) = (lambda, types.is_empty()) else { return };
         let Some(SymbolKey::Function(lambda_function)) = session.st().get_positioned_symbol(scope, LAMBDA_NAME, &lambda.range) else { return };
-        let Some(first) = session.st()[lambda_function].args.first().and_then(|arg| arg.symbol.upgrade(session.st())) else { return };
+        // not `lambda *items: ...`
+        let first = session.st()[lambda_function].args.first()
+            .filter(|arg| matches!(arg.arg_type, ArgumentType::ARG | ArgumentType::POS_ONLY))
+            .and_then(|arg| arg.symbol.upgrade(session.st()));
+        let Some(first) = first else { return };
         session.st_mut()[first].evaluations = types;
     }
 
+    /// Whether `name` is that of a builtin there, not of a parameter or a function of the code.
+    fn is_builtin(session: &SessionInfo, scope: SymbolKey, name: &str, position: TextSize) -> bool {
+        let found = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(position.to_u32())).symbols;
+        !found.is_empty() && found.into_iter().all(|symbol| session.sync_odoo.match_tree_from_any_entry(symbol, (&["builtins"], &[name])))
+    }
+
     /// A function with `yield` in its own body (not in nested functions) gives a generator, `Generator[Y, Any, R]`:
-    /// `Y` the values of its `yield` (`None` for a bare one; unknown with `yield from`), `R` those of its `return`.
+    /// `Y` the values of its `yield` (`None` for a bare one; unknown with `yield from`, or when one is), `R` those of its `return`.
     /// `return x` is not the result of a call (PEP 255): `gen().one()` is no method of `x`.
     fn handle_generator(&mut self, session: &mut SessionInfo, func_stmt: &StmtFunctionDef, f: FunctionKey) {
         use ruff_python_ast::visitor::{self, Visitor};
@@ -2048,6 +2095,11 @@ impl PythonArchEval {
                         }
                         let (evals, _) = Evaluation::eval_from_ast(session, value, f, &value.range().start(), false, &mut deps);
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+                        // one of an unknown type: the items may be of any
+                        if Evaluation::all_known_types(session, &evals, f.into(), &Context::default()).is_none() {
+                            yielded.clear();
+                            break;
+                        }
                         for eval in evals {
                             let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
                             if (ptr.has_weak() || matches!(ptr, EvaluationSymbolPtr::NONE)) && !yielded.contains(&ptr) {

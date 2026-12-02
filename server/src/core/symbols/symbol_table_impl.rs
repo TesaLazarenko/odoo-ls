@@ -1061,6 +1061,8 @@ impl SymbolTable {
                         let visible = match sym_key {
                             SymbolKey::Variable(v) if let Some(bound_at) = self[v].bound_at =>
                                 (start < position && position <= range.end().to_u32()) || position > bound_at.to_u32(),
+                            SymbolKey::Variable(v) if let Some(visible_before) = self[v].visible_before =>
+                                start < position || position <= visible_before.to_u32(),
                             _ => start < position,
                         };
                         if visible || narrowing_here {
@@ -1646,8 +1648,18 @@ impl SymbolTable {
 
     /// A data member or a property of a generic class (`value: T`, `@property -> T`) found on a
     /// parameterized object (`ContextKey::TypeBindings`): its type with the values of the type
-    /// variables.
+    /// variables; and `Self` in its type arguments (`children: list[Self]`) the class of the object.
     fn substitute_member_type(session: &SessionInfo, refs: Vec<EvaluationSymbolPtr>, symbol_context: &Context) -> Vec<EvaluationSymbolPtr> {
+        let refs = match symbol_context.get(ContextKey::BaseAttr) {
+            Some(ContextValue::SYMBOL(base)) if let Some(base @ SymbolKey::Class(_)) = base.upgrade(session.st()) => {
+                let mut receiver = crate::core::generics::weak(base, Some(true));
+                if let Some(ContextValue::TypeArgs(args)) = symbol_context.get(ContextKey::ReceiverTypeArgs) {
+                    receiver = crate::core::generics::with_type_args(receiver, args.clone());
+                }
+                refs.into_iter().map(|next| crate::core::generics::replace_self_args(next, &receiver)).collect()
+            },
+            _ => refs,
+        };
         match crate::core::generics::bindings(symbol_context) {
             Some(bindings) => refs.iter().flat_map(|next| crate::core::generics::substitute(session, next, bindings)).collect(),
             None => refs,
@@ -2158,6 +2170,16 @@ impl SymbolTable {
     pub fn infer_name(odoo: &SyncOdoo, on_symbol: SymbolKey, name: &str, position: Option<u32>) -> ContentSymbols {
         let symbol_table = &odoo.symbol_table;
         let mut results = symbol_table.get_content_symbol(on_symbol, name, position.unwrap_or(u32::MAX));
+        // A function that binds the name only in branches that leave (`break`, `sys.exit()`): what is defined there
+        // (a lambda) sees it, never the one of an outer scope.
+        if position.is_none() && results.symbols.is_empty() && let SymbolKey::Function(function) = on_symbol {
+            results.symbols = symbol_table[function].symbols().get(name).into_iter()
+                .flat_map(|sections| sections.values().flatten().copied())
+                .filter(|&symbol| !symbol_table.is_narrowing_symbol(symbol)
+                    && !matches!(symbol, SymbolKey::Variable(v) if symbol_table[v].narrowing_reset))
+                .collect();
+            results.always_defined = !results.symbols.is_empty();
+        }
         // A narrowing symbol re-types a name, it does not bind it, so a path reaching only
         // narrowings has not defined the name here and the outer scope still supplies it.
         if results.symbols.iter().any(|&sym| !symbol_table.is_narrowing_symbol(sym))
