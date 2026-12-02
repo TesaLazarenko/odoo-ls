@@ -1217,6 +1217,21 @@ impl Evaluation {
     }
 
     pub fn analyze_ast(session: &mut SessionInfo, ast: &ExprOrIdent, parent: SymbolKey, max_infer: &TextSize, context: &mut Context, for_annotation: bool, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> AnalyzeAstResult {
+        // an expression nested too deep (`"a" + "b" + ...`, thousands of times) is unknown
+        thread_local! {
+            static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        if DEPTH.get() >= crate::constants::MAX_EVALUATION_DEPTH {
+            return AnalyzeAstResult::from_only_diagnostics(vec![]);
+        }
+        DEPTH.set(DEPTH.get() + 1);
+        let result = Evaluation::analyze_nested_ast(session, ast, parent, max_infer, context, for_annotation, required_dependencies);
+        DEPTH.set(DEPTH.get() - 1);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_nested_ast(session: &mut SessionInfo, ast: &ExprOrIdent, parent: SymbolKey, max_infer: &TextSize, context: &mut Context, for_annotation: bool, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> AnalyzeAstResult {
         let mut evals = vec![];
         let mut diagnostics = vec![];
         let module = session.st().find_module(parent);

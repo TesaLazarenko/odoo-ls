@@ -5,6 +5,12 @@ use core::fmt;
 pub const EXTENSION_NAME: &str = "Odoo";
 pub const EXTENSION_VERSION: &str = "1.6.2";
 
+/// Stack of the threads that build and evaluate the files (reserved, not used until needed): expressions are nested as
+/// deep as their code is (`"a" + "b" + ...`).
+pub const BUILD_STACK_SIZE: usize = 256 * 1024 * 1024;
+/// Evaluations nested deeper are unknown: what the stack above holds for sure.
+pub const MAX_EVALUATION_DEPTH: u32 = 10_000;
+
 pub const MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART: u32 = 10;
 
 pub const DEBUG_ODOO_BUILDER: bool = false;

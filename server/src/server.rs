@@ -10,7 +10,7 @@ use serde_json::json;
 use nix;
 use tracing::{error, info, warn};
 
-use crate::{S, constants::{DEBUG_THREADS, EXTENSION_VERSION}, core::odoo::{OdooNotification, SyncOdoo}, crash_buffer, threads::{DelayedProcessingMessage, ThreadMessage, delayed_changes_process_thread, message_processor_thread_main}};
+use crate::{S, constants::{BUILD_STACK_SIZE, DEBUG_THREADS, EXTENSION_VERSION}, core::odoo::{OdooNotification, SyncOdoo}, crash_buffer, threads::{DelayedProcessingMessage, ThreadMessage, delayed_changes_process_thread, message_processor_thread_main}};
 
 
 /**
@@ -99,9 +99,9 @@ impl Server {
             let sender_to_delayed_process = sender_to_delayed_process.clone();
             let running_request_ids = running_request_ids.clone();
             let generic_sender_to_main = generic_sender_to_main.clone();
-            std::thread::spawn(move || {
+            std::thread::Builder::new().stack_size(BUILD_STACK_SIZE).spawn(move || {
                 message_processor_thread_main(sync_odoo, generic_receiver_to_main, generic_sender_to_main, sender_main_to_s.clone(), response_receiver_to_main.clone(), sender_to_delayed_process, running_request_ids);
-            })
+            }).expect("Unable to start the message thread")
         };
 
         let (_, receiver_s_to_delayed) = crossbeam_channel::unbounded();
@@ -109,9 +109,9 @@ impl Server {
         receivers_w_to_s.push(receiver_delayed_to_s);
         let so = sync_odoo.clone();
         let delayed_process_sender_to_delayed_process = sender_to_delayed_process.clone();
-        let delayed_process_thread = std::thread::spawn(move || {
+        let delayed_process_thread = std::thread::Builder::new().stack_size(BUILD_STACK_SIZE).spawn(move || {
             delayed_changes_process_thread(sender_delayed_to_s, receiver_s_to_delayed, receiver_delayed_process, so, delayed_process_sender_to_delayed_process)
-        });
+        }).expect("Unable to start the delayed process thread");
         Self {
             connection: Some(conn),
             client_process_id: 0,

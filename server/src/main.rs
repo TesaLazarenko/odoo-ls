@@ -107,7 +107,10 @@ fn main() {
     if cli.parse {
         info!("starting server (single parse mode)");
         let backend = CliBackend::new(cli);
-        backend.run();
+        let parsing = std::thread::Builder::new().stack_size(BUILD_STACK_SIZE).spawn(move || backend.run()).expect("Unable to start the parsing thread");
+        if parsing.join().is_err() {
+            process::exit(101);
+        }
     } else {
         odoo_ls_server::memprof::init();
         let mut serv = if use_debug {
