@@ -2,6 +2,7 @@ use std::{ffi::OsStr, path::Path};
 
 use tracing::info;
 
+use crate::core::symbols::storage::SymbolTable;
 use crate::{Sy, constants::{BuildSteps, DEBUG_STEPS, DiagnosticSource}, core::{diagnostics::{DiagnosticCode, create_diag}, file_mgr::FileInfo, symbols::{ModuleSymbol, symbol_keys::ModuleKey}}, threads::SessionInfo, utils::PathSanitizer};
 
 
@@ -33,9 +34,7 @@ impl ModuleSymbol {
                 if !crate::core::odoo::SyncOdoo::defer_to_unloaded(session, crate::core::odoo::Unloaded::Model(&model_name), module_key.into(), BuildSteps::VALIDATION) && !crate::core::odoo::is_unlisted_model(session, &model_name) {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05056, &[&model_name], *data_range));
                 }
-                session.st_mut()[module_key].not_found_models.insert(model_name.clone(), BuildSteps::VALIDATION);
-                let main_entry = session.sync_odoo.get_main_entry();
-                session.ep_mgr_mut()[main_entry].not_found_symbols_for_models.insert(module_key.into());
+                SymbolTable::add_not_found_model(session, module_key.into(), model_name, BuildSteps::VALIDATION);
             }
         }
         let manifest_path = Path::new(&root_path).join("__manifest__.py");

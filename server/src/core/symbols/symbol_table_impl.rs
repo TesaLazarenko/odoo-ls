@@ -714,7 +714,7 @@ impl SymbolTable {
             SourceFileKey::File(f) => Some(&self[f].not_found_models),
             SourceFileKey::XmlFile(f) => Some(&self[f].not_found_models),
             SourceFileKey::Module(m) => Some(&self[m].not_found_models),
-            SourceFileKey::PythonPackage(_) => None,
+            SourceFileKey::PythonPackage(p) => Some(&self[p].not_found_models),
             SourceFileKey::CsvFile(_) => None,
             SourceFileKey::JsFile(_) => None,
         }
@@ -725,10 +725,21 @@ impl SymbolTable {
             SourceFileKey::File(f) => Some(&mut self[f].not_found_models),
             SourceFileKey::XmlFile(f) => Some(&mut self[f].not_found_models),
             SourceFileKey::Module(m) => Some(&mut self[m].not_found_models),
-            SourceFileKey::PythonPackage(_) => None,
+            SourceFileKey::PythonPackage(p) => Some(&mut self[p].not_found_models),
             SourceFileKey::CsvFile(_) => None,
             SourceFileKey::JsFile(_) => None,
         }
+    }
+
+    /// `file` (a module or package is its `__init__.py`) waits for the model: built again from
+    /// `step`, the earliest one given, when the model is declared.
+    pub fn add_not_found_model(session: &mut SessionInfo, file: SourceFileKey, model_name: OYarn, step: BuildSteps) {
+        let Some(not_found_models) = session.st_mut().not_found_models_mut(file) else {
+            return;
+        };
+        not_found_models.entry(model_name).and_modify(|known| *known = step.min(*known)).or_insert(step);
+        let main_entry = session.sync_odoo.get_main_entry();
+        session.ep_mgr_mut()[main_entry].not_found_symbols_for_models.insert(file);
     }
 
     pub fn not_found_data_ids(&self, target: SourceFileKey) -> Option<&HashMap<MissingDataSource, BuildSteps>> {

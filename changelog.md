@@ -42,6 +42,7 @@
 - No OLS06000 on `static template = ""` (an abstract component, its subclasses set the template) nor on a template the file registers at run time (`templates: {...}` given to Odoo's test helpers).
 - Two lint rules of oxc wrong on Odoo's code are not given there: `unicorn/no-useless-spread` on the copy of a live DOM collection (`[...el.childNodes]`, `children`, `classList`, `getElementsBy*()`) or of an array the `for…of` loop changes, a copy that is needed; `constructor-super` on a derived constructor returning an object (no `super()` needed).
 - `from X import *` of a module with a name that has no value at its end (only assigned in branches that raise, as `msg` in numpy's `__init__`) no longer stops the server (`index out of bounds` in `python_arch_builder.rs`): the name is imported without a value.
+- A model that is unknown, or of a module not in the dependencies, in a class of an `__init__.py` (of a module or of a package): a comodel, `_inherits` or `self.env['x']` there no longer stops the server (`Not a FileKey`); it is diagnosed as in any file, and again once the model is declared.
 
 ### Fixes of the 1.9.0 roadmap (P1, see `ROADMAP-1.9.0.md`)
 

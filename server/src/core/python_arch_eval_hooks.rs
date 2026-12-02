@@ -1093,10 +1093,7 @@ impl PythonArchEvalHooks {
                 let models: Vec<String> = session.model_mgr().iter_models().map(|(name, _)| name.to_string()).collect();
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range).map(|d| d.with_suggestions(s, models)));
             }
-            let f = file_symbol.unwrap_file_key();
-            session.st_mut()[f].not_found_models.insert(Sy!(s.clone()), BuildSteps::VALIDATION);
-            let main_entry = session.sync_odoo.get_main_entry();
-            session.ep_mgr_mut()[main_entry].not_found_symbols_for_models.insert(file_symbol);
+            SymbolTable::add_not_found_model(session, file_symbol, Sy!(s.clone()), BuildSteps::VALIDATION);
         } else if in_validation && !matches!(context.get(ContextKey::Module), Some(ContextValue::MODULE(_)))
             && let Some(file_symbol) = scope.and_then(|scope| session.st().get_file(scope)) {
             // a file of no module (a script): "all" resolves the model there too, so its module is

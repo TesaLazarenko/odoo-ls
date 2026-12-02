@@ -494,9 +494,7 @@ impl PythonValidator {
                                 && !crate::core::odoo::is_unlisted_model(session, comodel_field_name) {
                                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03016, &[comodel_field_name], special_arg_range));
                             }
-                            let file_key = file_symbol.unwrap_file_key();
-                            session.st_mut()[file_key].not_found_models.insert(oyarn!("{comodel_field_name}"), BuildSteps::ARCH_EVAL);
-                            { let main_entry = session.sync_odoo.get_main_entry(); session.ep_mgr_mut()[main_entry].not_found_symbols_for_models.insert(file_symbol); }
+                            SymbolTable::add_not_found_model(session, file_symbol, oyarn!("{comodel_field_name}"), BuildSteps::ARCH_EVAL);
                         }
                     }
                     if let Some(groups) = eval_weak.get_weak().context.get(ContextKey::Groups).map(ContextValue::as_str)
@@ -813,12 +811,7 @@ impl PythonValidator {
             if !SyncOdoo::defer_to_unloaded(session, Unloaded::Model(model_name), file, BuildSteps::ARCH_EVAL) && !crate::core::odoo::is_unlisted_model(session, model_name) {
                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03002, &[], range));
             }
-            let Some(file_symbol) = session.st().get_file(class_key.into()) else {
-              return;
-            };
-            let file_key = SymbolKey::from(file_symbol).unwrap_file_key();
-            session.st_mut()[file_key].not_found_models.insert(oyarn!("{}", model_name), BuildSteps::ARCH_EVAL);
-            { let main_entry = session.sync_odoo.get_main_entry(); session.ep_mgr_mut()[main_entry].not_found_symbols_for_models.insert(file_symbol); }
+            SymbolTable::add_not_found_model(session, file, oyarn!("{}", model_name), BuildSteps::ARCH_EVAL);
         }
     }
 

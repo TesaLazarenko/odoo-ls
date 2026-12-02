@@ -24,6 +24,7 @@ mod test_semantic_tokens;
 mod test_shadowed_modules;
 mod test_auto_install_deps;
 mod test_operand_guards;
+mod test_init_file_models;
 mod test_late_xml_ids;
 mod test_js_templates;
 mod test_start_server;
