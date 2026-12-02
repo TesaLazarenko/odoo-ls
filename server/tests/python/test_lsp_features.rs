@@ -109,6 +109,61 @@ pub fn test_rename(mut session: SessionInfo) {
     assert!(invalid.is_none());
 }
 
+/// The lines of the edits of a rename, and the column of each.
+fn renamed(session: &mut SessionInfo, path: &str, position: Position, new_name: &str) -> Vec<(u32, u32)> {
+    let edit = odoo_ls_server::features::rename::RenameFeature::rename(session, lsp_types::RenameParams {
+        text_document_position: document_position(path, position),
+        new_name: new_name.to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    }).expect("an edit");
+    let mut edits: Vec<(u32, u32)> = edit.changes.unwrap().into_values().flatten()
+        .map(|e| (e.range.start.line, e.range.start.character)).collect();
+    edits.sort();
+    edits
+}
+
+/// The narrowing of an attribute (`isinstance(box.content, Dog)`) changes its type only: renames, references and
+/// definition see the attribute and the name it is read from.
+pub fn test_attribute_narrowing(mut session: SessionInfo) {
+    use odoo_ls_server::core::odoo::SyncOdoo;
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/attribute_narrowing_lsp.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    // every use of `needle` from the line `from`, with the column of the part `at` characters after its start
+    let uses = |needle: &str, at: usize, from: usize| -> Vec<(u32, u32)> {
+        content.lines().enumerate().skip(from)
+            .flat_map(|(line, text)| text.match_indices(needle).map(move |(column, _)| (line as u32, (column + at) as u32)).collect::<Vec<_>>())
+            .collect()
+    };
+    // the parameter: its declaration and its uses, those where the attribute is narrowed too
+    let mut expected = uses("box", 0, 18);
+    expected.sort();
+    assert_eq!(renamed(&mut session, &path, position(&content, "box: Box", 0), "crate_"), expected);
+    // the attribute, from its definition and from a narrowed read
+    let mut expected = uses(".content", 1, 8);
+    expected.sort();
+    assert_eq!(renamed(&mut session, &path, position(&content, "self.content = content", 5), "inside"), expected);
+    assert_eq!(renamed(&mut session, &path, position(&content, "box.content.bark()", 4), "inside"), expected);
+    assert_eq!(renamed(&mut session, &path, position(&content, "self.content.bark()", 5), "inside"), expected);
+    // definition, hover
+    for needle in ["box.content.bark()", "return box.content"] {
+        let at = position(&content, needle, needle.find("content").unwrap() as u32 + 1);
+        let locations = common::get_definition_locs(&mut session, file_symbol, file_info, at.line, at.character);
+        assert_eq!(locations.iter().map(|l| l.target_range.start.line).collect::<Vec<_>>(), [9], "definition of {needle}");
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, at.line, at.character).unwrap();
+        assert!(hover.contains("content: Dog") && !hover.contains("box.content"), "{hover}");
+    }
+    // the narrowing is no name
+    let labels: Vec<String> = match odoo_ls_server::features::completion::CompletionFeature::autocomplete(&mut session, file_symbol, file_info, None, 28, 1) {
+        Some(lsp_types::CompletionResponse::Array(items)) => items.into_iter().map(|i| i.label).collect(),
+        Some(lsp_types::CompletionResponse::List(list)) => list.items.into_iter().map(|i| i.label).collect(),
+        None => vec![],
+    };
+    assert!(labels.contains(&"lid".to_string()) && labels.iter().all(|label| !label.contains("lid.")), "{labels:?}");
+}
+
 /// A client that pulls the diagnostics: those of an open file are not pushed (an empty push
 /// clears the ones pushed before it was opened), the request gives them with an id, the same id
 /// gives an unchanged report, and closing a file of the workspace pushes them again (outside the

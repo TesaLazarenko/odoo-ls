@@ -5,6 +5,7 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use slotmap::Key;
+use std::collections::BTreeSet;
 use std::vec;
 use tracing::{trace, warn};
 
@@ -21,8 +22,8 @@ use crate::core::python_arch_builder_hooks::PythonArchBuilderHooks;
 use crate::core::python_utils;
 use crate::core::static_condition::StaticTarget;
 use crate::core::symbols::symbol_table_impl::MemberCache;
-use crate::utils::HashSet;
-use crate::core::type_narrowing::{loop_exit_anchor, match_narrowing_checks, narrowing_anchor_after, narrowing_range, IsinstanceCheck};
+use crate::utils::{HashMap, HashSet};
+use crate::core::type_narrowing::{self, loop_exit_anchor, match_narrowing_checks, narrowing_anchor_after, narrowing_range, Ending, IsinstanceCheck};
 use crate::core::symbols::Buildable;
 use crate::core::symbols::symbol_keys::{FunctionKey, PythonBuildableSymbolKey, SourceFileKey, SymbolKey, Wk};
 use crate::core::symbols::storage::SymbolTable;
@@ -50,6 +51,8 @@ pub struct PythonArchBuilder {
     file_info: FileInfoKey,
     /// Per enclosing loop, its scope and the sections a `break` leaves it from
     break_sections: Vec<(SymbolKey, Vec<SectionIndex>)>,
+    /// The attributes narrowed in each scope so far (`self.x` after `isinstance(self.x, T)`)
+    narrowed_paths: HashMap<SymbolKey, Vec<String>>,
     /// The sections a `continue` leaves from, for each loop being built: they reach the next iteration, and so the
     /// normal exit of the loop, as its last section does.
     continue_sections: Vec<(SymbolKey, Vec<SectionIndex>)>,
@@ -71,6 +74,7 @@ impl PythonArchBuilder {
             // It always gets set during the load_arch call
             file_info: FileInfoKey::null(),
             break_sections: vec![],
+            narrowed_paths: HashMap::default(),
             continue_sections: vec![],
         })
     }
@@ -384,7 +388,7 @@ impl PythonArchBuilder {
                         */
                         let mut import_variables_to_create = vec![];
                         for (name, loc_syms) in session.st().iter_symbols(import_symbol) {
-                            if all_name_allowed || name_filter.contains(name) {
+                            if (all_name_allowed && !name.contains('.')) || name_filter.contains(name) {
                                 let evaluations = Evaluation::from_sections(session.st(), import_symbol, loc_syms);
                                 import_variables_to_create.push((name.clone(), evaluations));
                             }
@@ -475,7 +479,10 @@ impl PythonArchBuilder {
                     self.visit_expr(session, &assert_stmt.test);
                     // `assert isinstance(x, T)` narrows the rest of the current block
                     let scope = *self.sym_stack.last().unwrap();
-                    self.declare_narrowing_at(session, scope, &assert_stmt.test, narrowing_anchor_after(assert_stmt.range().end()), None, false);
+                    let anchor = narrowing_anchor_after(assert_stmt.range().end());
+                    self.end_narrowings(session, || type_narrowing::expr_endings(&assert_stmt.test));
+                    self.declare_narrowing_at(session, scope, &assert_stmt.test, anchor, None, false);
+                    self.end_narrowings_of_tests(session, &[&assert_stmt.test], false, anchor);
                 },
                 Stmt::AugAssign(aug_assign_stmt) => {
                     self.visit_expr(session, &aug_assign_stmt.target);
@@ -515,7 +522,56 @@ impl PythonArchBuilder {
                 Stmt::Pass(_) => {},
                 Stmt::IpyEscapeCommand(_) => {},
             }
+            // the other statements do it where they are visited, part by part
+            if !matches!(stmt, Stmt::If(_) | Stmt::Try(_) | Stmt::For(_) | Stmt::With(_) | Stmt::Match(_) | Stmt::While(_) | Stmt::Assert(_)) {
+                self.end_narrowings(session, || type_narrowing::stmt_endings(stmt));
+            }
         }
+    }
+
+    /// Ends the narrowings of attributes (`self.x`) of the current scope that `endings` end, each at its position.
+    fn end_narrowings<'e>(&self, session: &mut SessionInfo, endings: impl FnOnce() -> Vec<Ending<'e>>) {
+        let scope = *self.sym_stack.last().unwrap();
+        let Some(paths) = self.narrowed_paths.get(&scope) else { return };
+        let endings = endings();
+        for path in paths {
+            let positions: BTreeSet<TextSize> = endings.iter().filter(|ending| ending.ends(path)).map(|ending| ending.at).collect();
+            for at in positions {
+                Self::end_narrowing(session, scope, path, at);
+            }
+        }
+    }
+
+    /// Like `end_narrowings`, all at `anchor`: the start of a loop, the end of a `with`.
+    fn end_narrowings_at<'e>(&self, session: &mut SessionInfo, anchor: TextSize, endings: impl FnOnce() -> Vec<Ending<'e>>) {
+        self.end_narrowings(session, || endings().into_iter().map(|ending| ending.moved_to(anchor)).collect());
+    }
+
+    /// Where a branch of `tests` starts (the last one evaluated to `!want_negated`): the narrowings they end, unless
+    /// the last test checks the attribute after that. Their own sections do not all lead here.
+    fn end_narrowings_of_tests(&self, session: &mut SessionInfo, tests: &[&Expr], want_negated: bool, anchor: TextSize) {
+        let scope = *self.sym_stack.last().unwrap();
+        let Some(paths) = self.narrowed_paths.get(&scope) else { return };
+        let Some(last) = tests.last() else { return };
+        let checks = match_narrowing_checks(last, want_negated);
+        let endings: Vec<Ending> = tests.iter().flat_map(|test| type_narrowing::expr_endings(test)).collect();
+        for path in paths {
+            let mut ends = endings.iter().filter(|ending| ending.ends(path)).peekable();
+            if ends.peek().is_none() {
+                continue;
+            }
+            let checked = checks.iter().find(|check| check.target_name == path.as_str());
+            // the types of several false checks are excluded together
+            if checked.is_some_and(|check| !check.exclude && ends.all(|ending| ending.at <= check.target_range.start())) {
+                continue;
+            }
+            Self::end_narrowing(session, scope, path, anchor);
+        }
+    }
+
+    fn end_narrowing(session: &mut SessionInfo, scope: SymbolKey, path: &str, at: TextSize) {
+        let reset = session.st_mut().add_new_variable(scope, path, narrowing_range(at));
+        session.st_mut()[reset].narrowing_reset = true;
     }
 
     /// One section per operand, since each is a short-circuit boundary, plus a merge for what
@@ -535,6 +591,9 @@ impl PythonArchBuilder {
                 expr.range().start(),
                 Some(narrow_section.unwrap_or(SectionIndex::INDEX(prev_section)))
             );
+            if let Some(prev) = prev_operand {
+                self.end_narrowings_of_tests(session, &[prev], operand_negated, expr.range().start());
+            }
             self.visit_expr(session, expr);
             prev_section = session.st().as_symbol_mgr(scope).get_last_index();
             prev_operand = Some(expr);
@@ -557,6 +616,7 @@ impl PythonArchBuilder {
 
         let narrow_body = self.declare_narrowing_at(session, scope, &if_expr.test, if_expr.body.range().start(), Some(prefix_section.clone()), false);
         session.st_mut().as_mut_symbol_mgr(scope).add_section(if_expr.body.range().start(), narrow_body);
+        self.end_narrowings_of_tests(session, &[&if_expr.test], false, if_expr.body.range().start());
         self.visit_expr(session, &if_expr.body);
         let body_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
 
@@ -565,6 +625,7 @@ impl PythonArchBuilder {
 
         let narrow_orelse = self.declare_narrowing_at(session, scope, &if_expr.test, if_expr.orelse.range().start(), None, true);
         session.st_mut().as_mut_symbol_mgr(scope).add_section(if_expr.orelse.range().start(), narrow_orelse);
+        self.end_narrowings_of_tests(session, &[&if_expr.test], true, if_expr.orelse.range().start());
         self.visit_expr(session, &if_expr.orelse);
         let orelse_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
 
@@ -679,6 +740,7 @@ impl PythonArchBuilder {
                 }
                 self.sym_stack.push(function_key.into());
                 self.visit_expr(session, &lambda_expr.body);
+                self.end_narrowings(session, || type_narrowing::expr_endings(&lambda_expr.body));
                 self.sym_stack.pop();
             },
             Expr::Generator(generator_expr) => {
@@ -763,8 +825,7 @@ impl PythonArchBuilder {
                     let variable_key = session.sync_odoo.symbol_table.add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
                     session.st_mut()[variable_key].bound_at = Some(ann_assign_stmt.range.end());
                 },
-                AssignTargetType::Attribute(ref attr_expr) => {
-                    self.reset_attribute_narrowing(session, attr_expr, ann_assign_stmt.range.end());
+                AssignTargetType::Attribute(ref _attr_expr) => {
                 }
             }
         }
@@ -815,24 +876,10 @@ impl PythonArchBuilder {
                             }
                     }
                 },
-                AssignTargetType::Attribute(ref attr_expr) => {
-                    self.reset_attribute_narrowing(session, attr_expr, assign_stmt.range.end());
+                AssignTargetType::Attribute(ref _attr_expr) => {
                 }
             }
         }
-    }
-
-    /// `self.x = ...` after `isinstance(self.x, T)`: the narrowing of `self.x` ends after the statement.
-    fn reset_attribute_narrowing(&self, session: &mut SessionInfo, attr_expr: &ruff_python_ast::ExprAttribute, statement_end: TextSize) {
-        let Some(base) = crate::core::type_narrowing::attribute_path(&attr_expr.value) else { return };
-        let path = format!("{base}.{}", attr_expr.attr.id);
-        let scope = *self.sym_stack.last().unwrap();
-        let narrowed = SymbolTable::infer_name(session.sync_odoo, scope, &path, Some(statement_end.to_u32()));
-        if narrowed.symbols.is_empty() {
-            return;
-        }
-        let reset = session.st_mut().add_new_variable(scope, &path, narrowing_range(statement_end));
-        session.st_mut()[reset].narrowing_reset = true;
     }
 
     fn visit_named_expr(&mut self, session: &mut SessionInfo, named_expr: &ExprNamed) {
@@ -871,6 +918,7 @@ impl PythonArchBuilder {
         self.sym_stack.push(comprehension.into());
         for element in elements {
             self.visit_expr(session, element);
+            self.end_narrowings(session, || type_narrowing::expr_endings(element));
         }
         self.sym_stack.pop();
     }
@@ -1071,7 +1119,7 @@ impl PythonArchBuilder {
 
     /// Declares what `test` implies when it evaluated to `!want_negated`, in a section of its
     /// own. Returns it to chain what follows from, or `None` when there is nothing to narrow.
-    fn declare_narrowing_at(&self, session: &mut SessionInfo, scope: SymbolKey, test: &Expr, anchor: TextSize, parent: Option<SectionIndex>, want_negated: bool) -> Option<SectionIndex> {
+    fn declare_narrowing_at(&mut self, session: &mut SessionInfo, scope: SymbolKey, test: &Expr, anchor: TextSize, parent: Option<SectionIndex>, want_negated: bool) -> Option<SectionIndex> {
         let test_start = test.range().start();
         let checks: Vec<_> = match_narrowing_checks(test, want_negated).into_iter()
             .filter_map(|check| Self::infer_narrowed_name(session, scope, &check, test_start).map(|shadowed| (check, shadowed)))
@@ -1088,8 +1136,8 @@ impl PythonArchBuilder {
 
     /// What `check.target_name` resolves to at `test_start`, or `None` if it resolves to nothing.
     fn infer_narrowed_name(session: &SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, test_start: TextSize) -> Option<Vec<Wk<SymbolKey>>> {
-        // an attribute (`self.x`) is narrowed from its values where it is checked: nothing to shadow
-        if check.target_name.contains('.') {
+        // an attribute (`self.x`) is narrowed from its values where it is checked, known at ARCH_EVAL
+        if check.is_attribute() {
             return Some(vec![]);
         }
         let shadowed = SymbolTable::infer_name(session.sync_odoo, scope, &check.target_name, Some(test_start.to_u32()));
@@ -1100,10 +1148,16 @@ impl PythonArchBuilder {
     }
 
     /// `narrowed_from` lets go-to-definition and find-references see the real declaration.
-    fn declare_narrowing_for_check(&self, session: &mut SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, shadowed: &[Wk<SymbolKey>], anchor: TextSize) {
+    fn declare_narrowing_for_check(&mut self, session: &mut SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, shadowed: &[Wk<SymbolKey>], anchor: TextSize) {
         let variable_key = session.st_mut().add_new_variable(scope, &check.target_name, narrowing_range(anchor));
         session.st_mut()[variable_key].narrowed_from = shadowed.to_vec();
         session.st_mut()[variable_key].narrowing_check_range = Some(check.target_range);
+        if check.is_attribute() {
+            let paths = self.narrowed_paths.entry(scope).or_default();
+            if !paths.iter().any(|path| check.target_name == path.as_str()) {
+                paths.push(check.target_name.to_string());
+            }
+        }
     }
 
     /// Collects the sections any `break` in `body` leaves from, so the code after the loop can
@@ -1230,6 +1284,8 @@ impl PythonArchBuilder {
         let mut last_test: &Expr = if_stmt.test.as_ref();
 
         let body_prev = self.visit_condition(session, if_stmt.test.as_ref());
+        self.end_narrowings(session, || type_narrowing::expr_endings(&if_stmt.test));
+        let mut tests: Vec<&Expr> = vec![&if_stmt.test];
         let mut stmt_sections = if if_stmt.body.is_empty() {
             vec![]
         } else {
@@ -1238,6 +1294,7 @@ impl PythonArchBuilder {
                 if_stmt.body[0].range().start(),
                 narrow_section.or(body_prev)
             );
+            self.end_narrowings_of_tests(session, &tests, false, if_stmt.body[0].range().start());
             if reachable[0] {
                 self.visit_node(session, &if_stmt.body);
                 if Self::body_always_exits(&if_stmt.body) {
@@ -1266,7 +1323,10 @@ impl PythonArchBuilder {
                         test_clause.range().start(),
                         Some(narrow_section.unwrap_or(prev_section))
                     ).index;
+                    self.end_narrowings_of_tests(session, &tests, true, test_clause.range().start());
                     test_prev = self.visit_condition(session, test_clause);
+                    self.end_narrowings(session, || type_narrowing::expr_endings(test_clause));
+                    tests.push(test_clause);
                     last_test = test_clause;
                 },
                 None => else_clause_exists = true
@@ -1285,6 +1345,7 @@ impl PythonArchBuilder {
                 elif_else_clause.body[0].range().start(),
                 Some(narrow_section.unwrap_or(clause_body_prev))
             );
+            self.end_narrowings_of_tests(session, &tests, elif_else_clause.test.is_none(), body_anchor);
             if !reachable[clause_index + 1] {
                 continue;
             }
@@ -1318,12 +1379,18 @@ impl PythonArchBuilder {
             after_if,
             Some(SectionIndex::OR(stmt_sections))
         );
+        if !else_clause_exists {
+            self.end_narrowings_of_tests(session, &tests, true, after_if);
+        }
     }
 
     fn visit_for(&mut self, session: &mut SessionInfo, for_stmt: &StmtFor) {
         let scope = *self.sym_stack.last().unwrap();
         // the iterable is evaluated before the loop: its lambdas and `:=` targets
         self.visit_expr(session, &for_stmt.iter);
+        self.end_narrowings(session, || type_narrowing::expr_endings(&for_stmt.iter));
+        // what an iteration ends is ended in the next ones, before the body
+        self.end_narrowings_at(session, for_stmt.iter.range().end(), || type_narrowing::for_endings(for_stmt));
         let unpacked = python_utils::unpack_assign(&[*for_stmt.target.clone()], None, None);
         for assign in unpacked {
             if let Some(ref expr) = assign.value {
@@ -1418,6 +1485,8 @@ impl PythonArchBuilder {
                             // `except E as e`: a name of the handler (its section), not of the code before it
                             session.st_mut().add_new_variable_at(scope, &name.id, name.range, h.body[0].range().start());
                         }
+                        // the body may have left anywhere, before what it checks
+                        self.end_narrowings(session, || type_narrowing::any_ending(h.body[0].range().start()));
                         self.visit_node(session, &h.body);
                         stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
                     }
@@ -1441,6 +1510,9 @@ impl PythonArchBuilder {
                 Some(SectionIndex::OR(stmt_sections))
             );
         }
+        if let Some(first) = try_stmt.finalbody.first() {
+            self.end_narrowings(session, || type_narrowing::any_ending(first.range().start()));
+        }
         self.visit_node(session, &try_stmt.finalbody);
     }
 
@@ -1459,7 +1531,11 @@ impl PythonArchBuilder {
                 }
             }
         }
+        if let Some(item) = with_stmt.items.last() {
+            self.end_narrowings(session, || type_narrowing::any_ending(item.range().end()));
+        }
         self.visit_node(session, &with_stmt.body);
+        self.end_narrowings(session, || type_narrowing::any_ending(narrowing_anchor_after(with_stmt.range().end())));
     }
 
     fn visit_match(&mut self, session: &mut SessionInfo, match_stmt: &StmtMatch) {
@@ -1497,6 +1573,11 @@ impl PythonArchBuilder {
         let scope = *self.sym_stack.last().unwrap();
         let previous_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
         let mut stmt_sections = vec![previous_section.clone()];
+        let subject_end = match_stmt.subject.range().end();
+        self.end_narrowings(session, || type_narrowing::expr_endings(&match_stmt.subject));
+        // the guard of a case that does not match runs before the next ones
+        self.end_narrowings_at(session, subject_end, || match_stmt.cases.iter()
+            .filter_map(|case| case.guard.as_deref()).flat_map(type_narrowing::expr_endings).collect());
         for case in match_stmt.cases.iter() {
             if matches!(&case.pattern, ruff_python_ast::Pattern::MatchAs(_)){
                 stmt_sections.remove(0); // When we have a wildcard pattern, previous section is shadowed
@@ -1506,6 +1587,7 @@ impl PythonArchBuilder {
                 Some(previous_section.clone())
             );
             traverse_match(&case.pattern, session.st_mut(), scope);
+            self.end_narrowings(session, || type_narrowing::pattern_endings(&case.pattern));
             if let Some(test_clause) = case.guard.as_ref() { self.visit_expr(session, test_clause) }
             self.visit_node(session, &case.body);
             stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
@@ -1520,14 +1602,18 @@ impl PythonArchBuilder {
         let scope = *self.sym_stack.last().unwrap();
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let previous_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
+        // what an iteration ends is ended in the next ones, before the test
+        self.end_narrowings_at(session, while_stmt.test.range().start(), || type_narrowing::while_endings(while_stmt));
         // The test runs before the body and its sections start earlier, so visit it first
         self.visit_expr(session, &while_stmt.test);
+        self.end_narrowings(session, || type_narrowing::expr_endings(&while_stmt.test));
         if let Some(first_body_stmt) = while_stmt.body.first() {
             let narrow_section = self.declare_narrowing_at(session, scope, &while_stmt.test, first_body_stmt.range().start(), None, false);
             session.st_mut().as_mut_symbol_mgr(scope).add_section(
                 first_body_stmt.range().start(),
                 narrow_section
             );
+            self.end_narrowings_of_tests(session, &[&while_stmt.test], false, first_body_stmt.range().start());
         }
         let (breaks, continues) = self.visit_loop_body(session, &while_stmt.body);
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
@@ -1560,6 +1646,7 @@ impl PythonArchBuilder {
                 while_stmt.orelse[0].range().start(),
                 Some(false_branch_section)
             );
+            self.end_narrowings_of_tests(session, &[&while_stmt.test], true, while_stmt.orelse[0].range().start());
             self.visit_node(session, &while_stmt.orelse);
             // an `else` that leaves: only a `break` reaches the code after the loop
             if !Self::body_always_exits(&while_stmt.orelse) || stmt_sections.is_empty() {
@@ -1569,10 +1656,14 @@ impl PythonArchBuilder {
             stmt_sections.push(false_branch_section);
         }
 
+        let after_while = narrowing_anchor_after(while_stmt.range().end());
         session.st_mut().as_mut_symbol_mgr(scope).add_section(
-            while_stmt.range().end() + TextSize::new(1),
+            after_while,
             Some(SectionIndex::OR(stmt_sections))
         );
+        if while_stmt.orelse.is_empty() {
+            self.end_narrowings_of_tests(session, &[&while_stmt.test], true, after_while);
+        }
     }
 }
 

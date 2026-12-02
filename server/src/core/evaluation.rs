@@ -7,7 +7,8 @@ use crate::core::decorators::{self, Decorated};
 use crate::core::odoo::{SyncOdoo, Unloaded};
 use crate::core::python_odoo_builder::ACCESS_OPERATOR_OPTIONS;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
-use crate::core::symbols::symbol_keys::{FunctionKey, KeyValidator, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, Wk};
+use crate::core::symbols::ClassSymbol;
+use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, KeyValidator, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, VariableKey, Wk};
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::FunctionSymbol;
 use crate::core::python_validator;
@@ -590,6 +591,145 @@ impl Evaluation {
                 }
             }
         }
+    }
+
+    /// The attribute `expr` (`self.x`, evaluated to `evals`) narrowed by `isinstance(self.x, T)`: its narrowings, which
+    /// keep what declares it (`narrowed_from`). They are those where the attribute stands in the text: what may have
+    /// changed it before has ended them there.
+    fn narrowed_attribute(session: &mut SessionInfo, expr: &ruff_python_ast::ExprAttribute, parent: SymbolKey, evals: &[Evaluation], context: &Context, required_dependencies: &mut [Vec<SourceFileKey>]) -> Option<Vec<Evaluation>> {
+        if evals.is_empty() {
+            return None;
+        }
+        let path = crate::core::type_narrowing::dotted_path(expr)?;
+        let narrowings = SymbolTable::attribute_narrowings(session.sync_odoo, parent, &path, expr.range().start())?;
+        let mut symbols = vec![];
+        for eval in evals {
+            let symbol = eval.symbol.sym.has_weak().then(|| eval.symbol.sym.upgrade_weak(session.st())).flatten()?;
+            symbols.push(symbol);
+        }
+        let declared = session.st().declared_symbols(&symbols);
+        // a property may return another value each time
+        if declared.iter().any(|symbol| !matches!(symbol, SymbolKey::Variable(_))) {
+            return None;
+        }
+        let mut values: Vec<EvaluationSymbolPtr> = vec![];
+        for eval in evals {
+            let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
+            for value in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
+                // the bases of its class are read
+                if value.has_weak() && let Some(SymbolKey::Class(class)) = value.upgrade_weak(session.st())
+                    && let Some(file) = session.st().get_file(class.into()) {
+                        BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
+                        if session.st().in_workspace(file.into()) && required_dependencies.len() >= 2 {
+                            required_dependencies.last_mut().unwrap().push(file);
+                        }
+                    }
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+        }
+        let mut seen = vec![];
+        let mut narrowed: Vec<(VariableKey, Vec<EvaluationSymbolPtr>)> = vec![];
+        for narrowing in narrowings {
+            let kept = Evaluation::narrowed_values(session, narrowing, &path, &values, &mut seen);
+            if narrowed.iter().all(|(_, other)| *other != kept) {
+                narrowed.push((narrowing, kept));
+            }
+        }
+        if narrowed.iter().all(|(_, kept)| *kept == values) {
+            return None;
+        }
+        Some(narrowed.into_iter().map(|(narrowing, kept)| {
+            let variable = &mut session.st_mut()[narrowing];
+            variable.evaluations = kept.iter().map(Evaluation::eval_from_ptr).collect();
+            variable.narrowed_from = declared.iter().map(|&symbol| Wk::from(symbol)).collect();
+            let mut eval = Evaluation::eval_from_symbol(session.st(), SymbolKey::Variable(narrowing), None);
+            eval.range = Some(expr.range());
+            eval
+        }).collect())
+    }
+
+    /// `values` of the attribute `path` after `narrowing`, and after those it had where it was checked.
+    fn narrowed_values(session: &mut SessionInfo, narrowing: VariableKey, path: &str, values: &[EvaluationSymbolPtr], seen: &mut Vec<VariableKey>) -> Vec<EvaluationSymbolPtr> {
+        if seen.contains(&narrowing) {
+            return values.to_vec();
+        }
+        seen.push(narrowing);
+        let (scope, check) = (session.st()[narrowing].parent(), session.st()[narrowing].narrowing_check_range.unwrap_or_default());
+        let mut before: Vec<EvaluationSymbolPtr> = vec![];
+        for previous in SymbolTable::attribute_narrowings(session.sync_odoo, scope.into(), path, check.start()).unwrap_or_default() {
+            for value in Evaluation::narrowed_values(session, previous, path, values, seen) {
+                if !before.contains(&value) {
+                    before.push(value);
+                }
+            }
+        }
+        seen.pop();
+        if before.is_empty() {
+            before = values.to_vec();
+        }
+        let Some(types) = session.st()[narrowing].attribute_narrowing.clone() else { return before };
+        let checked: Vec<ClassKey> = types.types.iter().filter_map(|class| class.upgrade(session.st())).collect();
+        let kept = match types.exclude {
+            true => Evaluation::excluded_values(session, &before, &checked),
+            false if checked.len() == types.types.len() => Evaluation::checked_values(session, &before, &checked),
+            false => None,
+        };
+        kept.unwrap_or(before)
+    }
+
+    /// The values of an attribute that is an instance of one of `checked`: those of a subclass of one of them, and
+    /// these in place of a value they are subclasses of, or of an unknown one. `None` when that is not sure: a type is
+    /// related to no value (the value may be of a class inheriting both).
+    fn checked_values(session: &mut SessionInfo, values: &[EvaluationSymbolPtr], checked: &[ClassKey]) -> Option<Vec<EvaluationSymbolPtr>> {
+        let mut kept: Vec<EvaluationSymbolPtr> = vec![];
+        let mut related: Vec<ClassKey> = vec![];
+        let mut add = |value: EvaluationSymbolPtr| if !kept.contains(&value) {
+            kept.push(value);
+        };
+        let instance = |session: &SessionInfo, class: ClassKey| Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(class), Some(true)).symbol.sym;
+        for value in values {
+            let class = match value {
+                EvaluationSymbolPtr::NONE => continue,
+                EvaluationSymbolPtr::WEAK(_) | EvaluationSymbolPtr::SELF(_) => value.upgrade_weak(session.st()),
+                _ => None,
+            };
+            match class {
+                Some(SymbolKey::Class(class)) if value.get_weak().instance == Some(true) => {
+                    let bases: Vec<ClassKey> = checked.iter().copied()
+                        .filter(|&c| c == class || ClassSymbol::inherits(session, class, c, &mut None)).collect();
+                    let subclasses: Vec<ClassKey> = checked.iter().copied()
+                        .filter(|&c| c != class && ClassSymbol::inherits(session, c, class, &mut None)).collect();
+                    if !bases.is_empty() {
+                        add(value.clone());
+                    } else {
+                        subclasses.iter().for_each(|&c| add(instance(session, c)));
+                    }
+                    related.extend(bases.into_iter().chain(subclasses));
+                },
+                // an attribute with no known value
+                None | Some(SymbolKey::Variable(_)) => {
+                    checked.iter().for_each(|&c| add(instance(session, c)));
+                    related.extend(checked.iter().copied());
+                },
+                Some(_) => return None,
+            }
+        }
+        if checked.iter().any(|c| !related.contains(c)) {
+            return None;
+        }
+        (!kept.is_empty()).then_some(kept)
+    }
+
+    /// The values of an attribute that is an instance of none of `checked`.
+    fn excluded_values(session: &mut SessionInfo, values: &[EvaluationSymbolPtr], checked: &[ClassKey]) -> Option<Vec<EvaluationSymbolPtr>> {
+        let kept: Vec<&EvaluationSymbolPtr> = values.iter().filter(|value| !(value.has_weak()
+            && value.get_weak().instance == Some(true)
+            && matches!(value.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
+                if checked.iter().any(|&c| class == c || ClassSymbol::inherits(session, class, c, &mut None)))))
+            .collect();
+        (!kept.is_empty() && kept.len() < values.len()).then(|| kept.into_iter().cloned().collect())
     }
 
     pub fn eval_from_ast(session: &mut SessionInfo, ast: &Expr, parent: impl Into<SymbolKey>, max_infer: &TextSize, for_annotation: bool, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> (Vec<Evaluation>, Vec<Diag>) {
@@ -1629,26 +1769,7 @@ impl Evaluation {
                 }
                 diagnostics.extend(Evaluation::process_argument_diagnostics(session, expr, call_argument_diagnostics, base_eval_ptrs.len()));
             },
-            ExprOrIdent::Expr(Expr::Attribute(expr)) => 'attribute: {
-                // `self.x` narrowed by `isinstance(self.x, T)` on every path to here, without an assignment since
-                if let Some(path) = crate::core::type_narrowing::attribute_path(ast.expr()) {
-                    let found = SymbolTable::infer_name(session.sync_odoo, parent, &path, Some(max_infer.to_u32()));
-                    let narrowed = found.always_defined && !found.symbols.is_empty() && found.symbols.iter().all(|symbol| matches!(symbol,
-                        SymbolKey::Variable(v) if session.st()[*v].narrowing_check_range.is_some() && !session.st()[*v].narrowing_reset));
-                    if narrowed {
-                        for symbol in found.symbols.iter() {
-                            let SymbolKey::Variable(v) = symbol else { continue };
-                            for eval in session.st()[*v].evaluations.clone() {
-                                let mut eval = eval;
-                                eval.range = Some(expr.range());
-                                evals.push(eval);
-                            }
-                        }
-                        if !evals.is_empty() {
-                            break 'attribute;
-                        }
-                    }
-                }
+            ExprOrIdent::Expr(Expr::Attribute(expr)) => {
                 let (base_evals, diags) = Evaluation::eval_from_ast(session, &expr.value, parent, max_infer, false, required_dependencies);
                 diagnostics.extend(diags);
                 if base_evals.is_empty() {
@@ -1773,6 +1894,9 @@ impl Evaluation {
                                 }
                         }
                     }
+                }
+                if !for_annotation && let Some(narrowed) = Evaluation::narrowed_attribute(session, expr, parent, &evals, context, required_dependencies) {
+                    evals = narrowed;
                 }
             },
             ExprOrIdent::Expr(Expr::Name(_)) | ExprOrIdent::Expr(Expr::Named(_)) | ExprOrIdent::Ident(_) | ExprOrIdent::Parameter(_) => {

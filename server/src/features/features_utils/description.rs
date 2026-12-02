@@ -176,6 +176,12 @@ pub fn build_markdown_description(
         }
         let context = &eval_symbol.get_weak().context;
         let evaluation_ptrs = SymbolTable::follow_ref(&eval_symbol, session, Some(context), false, false, None, None);
+        // a narrowed attribute (`isinstance(self.x, T)`) is shown as what declares it, with the type narrowed
+        let symbol = match symbol {
+            SymbolKey::Variable(v) if session.st()[v].attribute_narrowing.is_some() =>
+                session.st()[v].narrowed_from.first().and_then(|declared| declared.upgrade(session.st())).unwrap_or(symbol),
+            _ => symbol,
+        };
         let symbol_type = symbol.typ();
         let symbol_name = session.st().name(symbol).clone();
         let from_module = session.st().find_module(symbol);

@@ -11,6 +11,7 @@ use crate::core::entry_point::{EntryPointKey, EntryPointType};
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::{ClassSymbol, ModuleSymbol, SymbolMgr};
 use crate::core::symbols::storage::SymbolTable;
+use crate::core::symbols::storage::variable_symbol::AttributeNarrowing;
 use crate::core::symbols::symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, ModuleKey, PythonBuildableSymbolKey, SourceFileKey, SymbolKey, VariableKey, Wk};
 use crate::core::{decorators, generics};
 use crate::{constants::*, oyarn};
@@ -1312,7 +1313,7 @@ impl PythonArchEval {
         let range = narrowing_range(body_start);
         let Some(variable_key) = session.st().get_narrowed_variable(scope, &check.target_name, &range, check.target_range) else { return };
         let parent = session.st()[variable_key].parent();
-        if check.target_name.contains('.') {
+        if check.is_attribute() {
             self.resolve_attribute_narrowing(session, check, variable_key, body_start);
             return;
         }
@@ -1419,8 +1420,8 @@ impl PythonArchEval {
         Some(class)
     }
 
-    /// The narrowing of an attribute (`isinstance(self.x, T)`): from the values of `self.x` where it is checked, those
-    /// of a class that is `T` or a subclass of it, else `T` (a false check: the others). When it changes nothing, the
+    /// The types of the narrowing of an attribute (`isinstance(self.x, T)`). It is applied where the attribute is read
+    /// (`Evaluation::narrowed_attribute`), to the values it has there. When it narrows to a type not known for sure, the
     /// lookup skips it.
     fn resolve_attribute_narrowing(&mut self, session: &mut SessionInfo, check: &IsinstanceCheck, variable_key: VariableKey, body_start: TextSize) {
         let scope = *self.sym_stack.last().unwrap();
@@ -1428,51 +1429,47 @@ impl PythonArchEval {
         if !self.file_mode {
             deps.push(vec![]);
         }
-        let (current, _) = Evaluation::eval_from_ast(session, check.target, scope, &check.target_range.start(), false, &mut deps);
-        let mut values: Vec<EvaluationSymbolPtr> = vec![];
-        for eval in current {
-            let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
-            for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
-                if !values.contains(&followed) {
-                    values.push(followed);
-                }
-            }
-        }
-        let mut checked: Vec<ClassKey> = vec![];
+        let mut checked: Vec<Option<ClassKey>> = vec![];
         for type_expr in &check.type_exprs {
             let (type_evals, _) = Evaluation::eval_from_ast(session, type_expr, scope, &body_start, false, &mut deps);
+            let mut classes: Vec<Option<ClassKey>> = vec![];
             for type_eval in &type_evals {
                 let eval_symbol = type_eval.symbol.get_symbol(session, None, &mut vec![], None);
-                for ref_sym in SymbolTable::follow_ref(&eval_symbol, session, None, false, true, None, None) {
-                    if let Some(SymbolKey::Class(class)) = ref_sym.upgrade_weak(session.st()) && !checked.contains(&class) {
-                        checked.push(class);
+                for followed in SymbolTable::follow_ref(&eval_symbol, session, None, false, true, None, None) {
+                    let class = match followed.upgrade_weak(session.st()) {
+                        Some(SymbolKey::Class(class)) if followed.get_weak().instance != Some(true) => Some(class),
+                        _ => None,
+                    };
+                    if !classes.contains(&class) {
+                        classes.push(class);
                     }
+                }
+            }
+            checked.push(match classes[..] {
+                [class] => class,
+                _ => None,
+            });
+        }
+        // an unknown type excludes nothing
+        let known: Vec<ClassKey> = checked.iter().copied().flatten().collect();
+        let sure = !known.is_empty() && (check.exclude || known.len() == checked.len());
+        // their bases are read
+        for &class in known.iter() {
+            if let Some(file) = session.st().get_file(class.into()) && file != self.file {
+                BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
+                if session.st().in_workspace(file.into()) {
+                    deps.last_mut().unwrap().push(file);
                 }
             }
         }
         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
-        let is_checked = |session: &mut SessionInfo, value: &EvaluationSymbolPtr, among: &[ClassKey]| value.has_weak()
-            && value.get_weak().instance == Some(true)
-            && matches!(value.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
-                if among.iter().any(|&b| class == b || ClassSymbol::inherits(session, class, b, &mut None)));
-        let mut evaluations = vec![];
-        if check.exclude {
-            let kept: Vec<EvaluationSymbolPtr> = values.iter().filter(|value| !is_checked(session, value, &checked)).cloned().collect();
-            if !kept.is_empty() && kept.len() < values.len() {
-                evaluations = kept.iter().map(Evaluation::eval_from_ptr).collect();
-            }
-        } else {
-            for &class in checked.iter() {
-                let kept: Vec<EvaluationSymbolPtr> = values.iter().filter(|value| is_checked(session, value, &[class])).cloned().collect();
-                if kept.is_empty() {
-                    evaluations.push(Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(class), Some(true)));
-                } else {
-                    evaluations.extend(kept.iter().map(Evaluation::eval_from_ptr));
-                }
-            }
-        }
-        session.st_mut()[variable_key].noop_narrowing = evaluations.is_empty();
-        session.st_mut()[variable_key].evaluations = evaluations;
+        let types = sure.then(|| Box::new(AttributeNarrowing {
+            types: known.into_iter().map(Wk::from).collect(),
+            exclude: check.exclude,
+        }));
+        let variable = &mut session.st_mut()[variable_key];
+        variable.noop_narrowing = types.is_none();
+        variable.attribute_narrowing = types;
     }
 
     /// `narrowed_from` with the narrowings that change nothing replaced by what they shadow, recursively.

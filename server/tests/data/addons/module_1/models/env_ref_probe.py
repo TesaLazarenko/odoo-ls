@@ -42,3 +42,8 @@ class EnvRefProbe(models.Model):
     def amount_probe(self):
         self.search([("probe_amount", ">", 1)])
         return self.env["module_1.env_ref_probe"].probe_amount
+
+    def narrowed_probe(self):
+        if isinstance(self.probe_amount, int):
+            return self.probe_amount.bit_length()
+        return self.probe_amount

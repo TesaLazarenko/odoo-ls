@@ -280,7 +280,8 @@ pub fn test_rename_field_and_model(mut session: SessionInfo) {
     };
     let field_edits = rename(&mut session, at("probe_amount = fields", 2), "probe_total");
     let files: Vec<&str> = field_edits.iter().map(|(f, _)| f.as_str()).collect();
-    assert_eq!(files.iter().filter(|f| **f == "env_ref_probe.py").count(), 3, "declaration, domain, attribute: {field_edits:?}");
+    assert_eq!(files.iter().filter(|f| **f == "env_ref_probe.py").count(), 6, "declaration, domain, attributes (under isinstance too): {field_edits:?}");
+    assert_eq!(rename(&mut session, at("self.probe_amount.bit_length", 6), "probe_total"), field_edits, "from a narrowed read");
     assert!(files.contains(&"env_ref_probe.xml"), "the XML field: {field_edits:?}");
     let model_edits = rename(&mut session, at("_name = \"module_1.env_ref_probe\"", 10), "module_1.renamed_probe");
     assert!(model_edits.iter().filter(|(f, _)| f == "env_ref_probe.py").count() >= 2, "_name and env[...]: {model_edits:?}");

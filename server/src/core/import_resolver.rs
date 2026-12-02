@@ -685,7 +685,8 @@ fn valid_name_from_disk(path: &str, start_filter: &str) -> HashMap<OYarn, SymTyp
 fn valid_name_from_symbol(symbol_table: &SymbolTable, symbol: SymbolKey, start_filter: &str) -> HashMap<OYarn, SymType> {
     let mut res = HashMap::default();
     for s in symbol_table.iter_symbols(symbol) {
-        if s.0.starts_with(start_filter) {
+        // the narrowing of an attribute (`self.x`) is no name
+        if s.0.starts_with(start_filter) && !s.0.contains('.') {
             let mut typ = SymType::VARIABLE;
             let a_section = s.1.iter().last(); //let's take the last section, anyway we can display only one icon
             if let Some(a_section) = a_section {

@@ -218,10 +218,13 @@ impl GotoUtils {
                     index += 1;
                     continue;
                 };
-                definition_sources.push(GotoSource{
-                    source: GotoSourceType::SymbolKey(symbol),
-                    origin_selection_range: None
-                });
+                // a narrowing (`isinstance(x, T)`) declares nothing
+                for declared in session.st().declared_symbols(&[symbol]) {
+                    definition_sources.push(GotoSource{
+                        source: GotoSourceType::SymbolKey(declared),
+                        origin_selection_range: None
+                    });
+                }
             }
             index += 1;
         }

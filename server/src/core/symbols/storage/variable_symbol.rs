@@ -7,12 +7,19 @@ use crate::{
         evaluation_context::{Context, ContextKey, ContextValue},
         symbols::{
             storage::{SymbolTable, FileContentParent},
-            symbol_keys::{ModelSymbolKey, ModuleKey, SymbolKey, VariableKey, Wk},
+            symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, SymbolKey, VariableKey, Wk},
         },
     },
     oyarn,
     threads::SessionInfo,
 };
+
+#[derive(Debug, Clone)]
+pub struct AttributeNarrowing {
+    pub types: Vec<Wk<ClassKey>>,
+    /// the attribute is none of `types`
+    pub exclude: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct VariableSymbol {
@@ -42,8 +49,11 @@ pub struct VariableSymbol {
     /// A narrowing that changes nothing (`else` of `isinstance(x, Dog)` on an `Animal`): skipped by the name lookup,
     /// which finds the declarations before it.
     pub noop_narrowing: bool,
-    /// `self.x = ...` after a narrowing of the attribute `self.x`: its narrowing ends here.
+    /// What may change the attribute `self.x` after a narrowing of it (`self.x = ...`, a call): it ends here.
     pub narrowing_reset: bool,
+    /// The types of a narrowing of an attribute (`isinstance(self.x, T)`). Its values (`evaluations`) and what declares
+    /// the attribute (`narrowed_from`) are those of the last read of it.
+    pub attribute_narrowing: Option<Box<AttributeNarrowing>>,
 
     // parent symbol (no children)
     parent: FileContentParent,
@@ -69,6 +79,7 @@ impl VariableSymbol {
             bound_at: None,
             noop_narrowing: false,
             narrowing_reset: false,
+            attribute_narrowing: None,
         }
     }
 

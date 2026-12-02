@@ -4,7 +4,7 @@ use std::{
 };
 
 use lsp_types::{DiagnosticTag, SymbolKind};
-use ruff_text_size::TextRange;
+use ruff_text_size::{TextRange, TextSize};
 
 use crate::{
     Sy, constants::{
@@ -992,7 +992,8 @@ impl SymbolTable {
         let current_index = SectionIndex::INDEX(current_section.index);
 
         for (name, section_map) in target_sym_mgr.symbols().iter() {
-            if !name.starts_with(name_prefix) {
+            // the narrowing of an attribute (`self.x`) is no name
+            if !name.starts_with(name_prefix) || name.contains('.') {
                 continue;
             }
             let mut seen = HashSet::default();
@@ -1054,7 +1055,7 @@ impl SymbolTable {
                         // the narrowing of a body (`if isinstance(x, A):`) is declared at its first
                         // statement, which it covers too
                         let narrowing_here = start == position
-                            && matches!(sym_key, SymbolKey::Variable(v) if self[v].narrowing_check_range.is_some());
+                            && matches!(sym_key, SymbolKey::Variable(v) if self[v].narrowing_check_range.is_some() || self[v].narrowing_reset);
                         // a name bound by an assignment: on the name itself, then after the assignment, not in its
                         // value (`d = Bar() if d is None else d` sees the previous `d`)
                         let visible = match sym_key {
@@ -1462,7 +1463,65 @@ impl SymbolTable {
 
     /// Whether `key` is a synthetic type-narrowing re-declaration rather than a real one
     pub fn is_narrowing_symbol(&self, key: SymbolKey) -> bool {
-        matches!(key, SymbolKey::Variable(v) if self[v].narrowing_check_range.is_some())
+        matches!(key, SymbolKey::Variable(v) if self[v].narrowing_check_range.is_some() || self[v].narrowing_reset)
+    }
+
+    /// The declarations among `symbols`, through the narrowings of them.
+    pub fn declared_symbols(&self, symbols: &[SymbolKey]) -> HashSet<SymbolKey> {
+        let mut result = HashSet::default();
+        let mut seen = HashSet::default();
+        let mut queue = symbols.to_vec();
+        while let Some(symbol) = queue.pop() {
+            if !seen.insert(symbol) {
+                continue;
+            }
+            match symbol {
+                SymbolKey::Variable(v) if self[v].narrowing_check_range.is_some() =>
+                    queue.extend(self[v].narrowed_from.iter().filter_map(|shadowed| shadowed.upgrade(self))),
+                _ => { result.insert(symbol); },
+            }
+        }
+        result
+    }
+
+    /// The narrowings (`isinstance(self.x, T)`) of the attribute `path` of `parent` that hold at `position`, on every
+    /// way to there: those of the scope itself (and around its comprehensions), of the object the path starts from
+    /// there.
+    pub fn attribute_narrowings(odoo: &SyncOdoo, parent: SymbolKey, path: &str, position: TextSize) -> Option<Vec<VariableKey>> {
+        let table = &odoo.symbol_table;
+        // a comprehension runs where it stands
+        let around = |scope: SymbolKey| match scope {
+            SymbolKey::Function(f) if table[f].name == crate::constants::COMPREHENSION_NAME =>
+                table.parent(scope).map(|parent| (parent, table[f].range.start().to_u32())),
+            _ => None,
+        };
+        let (mut scope, mut at) = (parent, position.to_u32());
+        let mut found = table.get_content_symbol(scope, path, at);
+        while found.symbols.is_empty() && let Some((outer, start)) = around(scope) {
+            (scope, at) = (outer, start);
+            found = table.get_content_symbol(scope, path, at);
+        }
+        if !found.always_defined || found.symbols.is_empty() {
+            return None;
+        }
+        let mut narrowings = vec![];
+        for symbol in found.symbols {
+            let SymbolKey::Variable(v) = symbol else { return None };
+            table[v].narrowing_check_range?;
+            narrowings.push(v);
+        }
+        let root = crate::core::type_narrowing::path_root(path);
+        let root_at = |scope: SymbolKey, at: u32| {
+            // the targets of a comprehension are after its elements in the text
+            let at = if around(scope).is_some() { u32::MAX } else { at };
+            table.declared_symbols(&Self::infer_name(odoo, scope, root, Some(at)).symbols)
+        };
+        let here = root_at(parent, position.to_u32());
+        let same_root = narrowings.iter().all(|&v| {
+            let check = table[v].narrowing_check_range.unwrap_or_default();
+            root_at(table[v].parent().into(), check.start().to_u32()) == here
+        });
+        (!here.is_empty() && same_root).then_some(narrowings)
     }
 
     /// Like `get_positioned_symbol`, but variables only, with `IsinstanceCheck::target_range` as tie-breaker
