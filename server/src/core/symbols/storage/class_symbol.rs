@@ -6,9 +6,11 @@ use std::cell::RefCell;
 
 use crate::constants::OYarn;
 use crate::core::file_mgr::NoqaInfo;
+use crate::constants::BuildSteps;
+use crate::core::build_scheduler::BuildScheduler;
 use crate::core::model::ModelData;
 use crate::oyarn;
-use crate::core::symbols::symbol_keys::{ClassKey, Wk};
+use crate::core::symbols::symbol_keys::{ClassKey, SourceFileKey, Wk};
 use crate::threads::SessionInfo;
 
 use super::symbol_mgr::{SectionRange, SymbolMgr};
@@ -76,6 +78,26 @@ impl ClassSymbol {
         };
         res._init_symbol_mgr();
         res
+    }
+
+    /// Before `inherits` of `class_key` in the build of `from_file`: the bases of the class are known once the files of
+    /// its classes are evaluated. They are, and those of the workspace are added to `deps` (by build step), to read
+    /// them again after an edit.
+    pub fn ensure_bases(session: &mut SessionInfo, class_key: ClassKey, from_file: SourceFileKey, deps: &mut [Vec<SourceFileKey>]) {
+        let mut seen = HashSet::default();
+        let mut queue = vec![class_key];
+        while let Some(class) = queue.pop() {
+            if !seen.insert(class) {
+                continue;
+            }
+            if let Some(file) = session.st().get_file(class.into()) && file != from_file {
+                BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
+                if session.st().in_workspace(file.into()) && let Some(files) = deps.get_mut(BuildSteps::ARCH_EVAL as usize) {
+                    files.push(file);
+                }
+            }
+            queue.extend(session.st()[class].bases.iter().filter_map(|base| base.upgrade(session.st())));
+        }
     }
 
     pub fn inherits(session: &mut SessionInfo, class_key: ClassKey, base: ClassKey, checked: &mut Option<HashSet<ClassKey>>) -> bool {

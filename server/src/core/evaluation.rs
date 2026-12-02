@@ -616,13 +616,9 @@ impl Evaluation {
         for eval in evals {
             let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
             for value in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
-                // the bases of its class are read
                 if value.has_weak() && let Some(SymbolKey::Class(class)) = value.upgrade_weak(session.st())
-                    && let Some(file) = session.st().get_file(class.into()) {
-                        BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
-                        if session.st().in_workspace(file.into()) && required_dependencies.len() >= 2 {
-                            required_dependencies.last_mut().unwrap().push(file);
-                        }
+                    && let Some(file) = session.st().get_file(parent) {
+                        ClassSymbol::ensure_bases(session, class, file, required_dependencies);
                     }
                 if !values.contains(&value) {
                     values.push(value);

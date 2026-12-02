@@ -1333,6 +1333,11 @@ impl PythonArchEval {
                 }
             }
         }
+        let mut deps = vec![vec![], vec![]];
+        for &class in shadowed_classes.iter() {
+            ClassSymbol::ensure_bases(session, class, self.file, &mut deps);
+        }
+        session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
         if check.exclude {
             self.resolve_exclusion(session, check, variable_key, parent, body_start);
             return;
@@ -1453,14 +1458,8 @@ impl PythonArchEval {
         // an unknown type excludes nothing
         let known: Vec<ClassKey> = checked.iter().copied().flatten().collect();
         let sure = !known.is_empty() && (check.exclude || known.len() == checked.len());
-        // their bases are read
         for &class in known.iter() {
-            if let Some(file) = session.st().get_file(class.into()) && file != self.file {
-                BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
-                if session.st().in_workspace(file.into()) {
-                    deps.last_mut().unwrap().push(file);
-                }
-            }
+            ClassSymbol::ensure_bases(session, class, self.file, &mut deps);
         }
         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
         let types = sure.then(|| Box::new(AttributeNarrowing {
@@ -1511,6 +1510,12 @@ impl PythonArchEval {
                 }
             }
         }
+        // the members of a protocol are read too
+        let mut deps = vec![vec![], vec![]];
+        for &class in checked.iter() {
+            ClassSymbol::ensure_bases(session, class, self.file, &mut deps);
+        }
+        session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
         let narrowed_from = session.st()[variable_key].narrowed_from.clone();
         let mut kept = vec![];
         let mut removed = false;
