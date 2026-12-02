@@ -12,6 +12,7 @@ pub mod entry_point;
 pub mod file_mgr;
 pub mod decorators;
 pub mod generics;
+pub mod flow_checks;
 pub mod import_resolver;
 pub mod js_arch_builder;
 pub mod js_import_graph;

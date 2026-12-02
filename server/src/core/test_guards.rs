@@ -31,6 +31,7 @@ use ruff_python_ast::{BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, I
 use ruff_text_size::{Ranged, TextSize};
 
 use crate::core::file_mgr::FileMgr;
+use crate::core::flow_checks::{fact_at, leaves, test_after, FlowCheck};
 use std::path::Path;
 
 use std::cell::RefCell;
@@ -107,23 +108,7 @@ pub fn is_guarded(
     subject: &str,
     failure: Failure,
 ) -> bool {
-    let path = session.st().path(file).to_string();
-    let in_tests = Path::new(&path)
-        .strip_prefix(&session.st()[from_module].path)
-        .is_ok_and(|relative| relative.starts_with("tests"));
-    let Some(file_info) = session.file_mgr().get_file_info(&path) else {
-        return false;
-    };
-    FileMgr::ensure_ast(session, file_info);
-    let Some(ast) = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned() else {
-        return false;
-    };
-    let session: &SessionInfo = session;
-    let own = session.st()[from_module].dir_name.to_string();
-    let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()), unknown: false };
-    let guards = Guards { proof: &proof, in_tests, failure, assigned: RefCell::new(vec![]) };
-    // the operands before the code are read with the variables assigned before its statement
-    guards.guarded_in(ast.get_stmts(), offset, false).unwrap_or(false) || guards.guarded_by_operands(ast.get_stmts(), offset)
+    guarded(session, file, from_module, offset, optional, subject, failure, false)
 }
 
 /// Whether the code at `offset` of `file` only runs behind a check of a module or a model the server knows nowhere,
@@ -131,9 +116,20 @@ pub fn is_guarded(
 /// `env['ir.module.module']._get('x').state == 'installed'`, `'x.y' in self.env`. Such a check guards only what is
 /// unknown too (`subject`: a model, a field, an XML id the server finds nowhere); without a module index, nothing.
 pub fn is_guarded_by_unknown(session: &mut SessionInfo, file: SourceFileKey, from_module: ModuleKey, offset: TextSize, subject: &str, failure: Failure) -> bool {
-    if session.sync_odoo.module_index.is_none() {
-        return false;
-    }
+    session.sync_odoo.module_index.is_some() && guarded(session, file, from_module, offset, "", subject, failure, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn guarded(
+    session: &mut SessionInfo,
+    file: SourceFileKey,
+    from_module: ModuleKey,
+    offset: TextSize,
+    optional: &str,
+    subject: &str,
+    failure: Failure,
+    unknown: bool,
+) -> bool {
     let path = session.st().path(file).to_string();
     let in_tests = Path::new(&path)
         .strip_prefix(&session.st()[from_module].path)
@@ -147,9 +143,9 @@ pub fn is_guarded_by_unknown(session: &mut SessionInfo, file: SourceFileKey, fro
     };
     let session: &SessionInfo = session;
     let own = session.st()[from_module].dir_name.to_string();
-    let proof = Proof { session, own: &own, optional: "", subject, cache: RefCell::new(HashMap::default()), unknown: true };
+    let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()), unknown };
     let guards = Guards { proof: &proof, in_tests, failure, assigned: RefCell::new(vec![]) };
-    guards.guarded_in(ast.get_stmts(), offset, false).unwrap_or(false) || guards.guarded_by_operands(ast.get_stmts(), offset)
+    fact_at(&guards, ast.get_stmts(), offset, false)
 }
 
 /// What proves that `optional` is installed.
@@ -331,129 +327,44 @@ struct Guards<'p, 's, 'a> {
     assigned: RefCell<Vec<(String, Expr)>>,
 }
 
+/// Whether the module is installed where the code runs.
+impl FlowCheck for Guards<'_, '_, '_> {
+    type Fact = bool;
+
+    fn implies(&self, test: &Expr, holds: bool) -> bool {
+        self.implies_at(test, holds, 0)
+    }
+
+    fn both(&self, one: bool, other: bool) -> bool {
+        one || other
+    }
+
+    fn met(&self, stmt: &Stmt, contains: bool) {
+        if let Stmt::Assign(assign) = stmt
+            && let [Expr::Name(target)] = assign.targets.as_slice()
+            && !contains
+        {
+            self.assigned.borrow_mut().push((target.id.to_string(), (*assign.value).clone()));
+        }
+    }
+
+    fn enters(&self, stmt: &Stmt, offset: TextSize, installed: &mut bool) {
+        *installed |= match stmt {
+            Stmt::FunctionDef(f) => self.skip_decorated(&f.decorator_list),
+            Stmt::ClassDef(c) => self.skip_decorated(&c.decorator_list) || self.skips_in_setup(&c.body),
+            Stmt::Try(t) => self.in_tests
+                && t.handlers.iter().any(|handler| catches(handler, Some(self.failure)))
+                && t.body.iter().any(|stmt| stmt.range().contains_inclusive(offset)),
+            _ => false,
+        };
+    }
+
+    fn after(&self, stmt: &Stmt, installed: &mut bool) {
+        *installed |= self.stops_unless_installed(stmt);
+    }
+}
+
 impl Guards<'_, '_, '_> {
-    fn guarded_in(&self, stmts: &[Stmt], offset: TextSize, mut guarded: bool) -> Option<bool> {
-        for stmt in stmts {
-            if let Stmt::Assign(assign) = stmt
-                && let [Expr::Name(target)] = assign.targets.as_slice()
-                && !assign.range().contains_inclusive(offset)
-            {
-                self.assigned.borrow_mut().push((target.id.to_string(), (*assign.value).clone()));
-            }
-            if stmt.range().contains_inclusive(offset) {
-                return Some(match stmt {
-                    Stmt::FunctionDef(f) => self.guarded_in(&f.body, offset, guarded || self.skip_decorated(&f.decorator_list))?,
-                    Stmt::ClassDef(c) => self.guarded_in(
-                        &c.body,
-                        offset,
-                        guarded || self.skip_decorated(&c.decorator_list) || self.skips_in_setup(&c.body),
-                    )?,
-                    Stmt::If(i) => {
-                        if i.body.iter().any(|s| s.range().contains_inclusive(offset)) {
-                            self.guarded_in(&i.body, offset, guarded || self.implies(&i.test, true))?
-                        } else {
-                            // a clause runs when the tests before it are false
-                            let mut before_false = self.implies(&i.test, false);
-                            let mut result = None;
-                            for clause in i.elif_else_clauses.iter() {
-                                if clause.body.iter().any(|s| s.range().contains_inclusive(offset)) {
-                                    let check = clause.test.as_ref().is_some_and(|t| self.implies(t, true));
-                                    result = self.guarded_in(&clause.body, offset, guarded || before_false || check);
-                                }
-                                if let Some(test) = clause.test.as_ref() {
-                                    before_false = before_false || self.implies(test, false);
-                                }
-                            }
-                            result.unwrap_or(guarded)
-                        }
-                    }
-                    Stmt::Try(t) => {
-                        if self.in_tests
-                            && t.handlers.iter().any(|h| catches(h, Some(self.failure)))
-                            && t.body.iter().any(|s| s.range().contains_inclusive(offset))
-                        {
-                            true
-                        } else {
-                            let handlers: Vec<Stmt> = t
-                                .handlers
-                                .iter()
-                                .filter_map(|h| h.as_except_handler())
-                                .flat_map(|h| h.body.clone())
-                                .collect();
-                            self.guarded_in(&t.body, offset, guarded)
-                                .or_else(|| self.guarded_in(&handlers, offset, guarded))
-                                .or_else(|| self.guarded_in(&t.orelse, offset, guarded))
-                                .or_else(|| self.guarded_in(&t.finalbody, offset, guarded))
-                                .unwrap_or(guarded)
-                        }
-                    }
-                    Stmt::With(w) => self.guarded_in(&w.body, offset, guarded).unwrap_or(guarded),
-                    Stmt::For(f) => self
-                        .guarded_in(&f.body, offset, guarded)
-                        .or_else(|| self.guarded_in(&f.orelse, offset, guarded))
-                        .unwrap_or(guarded),
-                    Stmt::While(w) => self
-                        .guarded_in(&w.body, offset, guarded || self.implies(&w.test, true))
-                        .or_else(|| self.guarded_in(&w.orelse, offset, guarded))
-                        .unwrap_or(guarded),
-                    _ => guarded,
-                });
-            }
-            guarded |= self.stops_unless_installed(stmt);
-        }
-        None
-    }
-
-    /// Whether the expression at `offset` only runs when the module is installed through the operands evaluated
-    /// before it: `<check> and <code>`, `<not installed> or <code>`, `<code> if <check> else ...`,
-    /// `... if <not installed> else <code>` (Python evaluates `and`/`or`/`if` lazily).
-    fn guarded_by_operands(&self, stmts: &[Stmt], offset: TextSize) -> bool {
-        struct Operands<'g, 'p, 's, 'a> {
-            guards: &'g Guards<'p, 's, 'a>,
-            offset: TextSize,
-            found: bool,
-        }
-        impl<'x> Visitor<'x> for Operands<'_, '_, '_, '_> {
-            fn visit_stmt(&mut self, stmt: &'x Stmt) {
-                if !self.found && stmt.range().contains_inclusive(self.offset) {
-                    visitor::walk_stmt(self, stmt);
-                }
-            }
-            fn visit_expr(&mut self, expr: &'x Expr) {
-                if self.found || !expr.range().contains_inclusive(self.offset) {
-                    return;
-                }
-                match expr {
-                    Expr::BoolOp(b) => {
-                        let Some(index) = b.values.iter().position(|v| v.range().contains_inclusive(self.offset)) else {
-                            return;
-                        };
-                        // `and` runs an operand when the ones before hold, `or` when they do not
-                        if b.values[..index].iter().any(|before| self.guards.implies(before, b.op == BoolOp::And)) {
-                            self.found = true;
-                        } else {
-                            self.visit_expr(&b.values[index]);
-                        }
-                    },
-                    Expr::If(i) => {
-                        if (i.body.range().contains_inclusive(self.offset) && self.guards.implies(&i.test, true))
-                            || (i.orelse.range().contains_inclusive(self.offset) && self.guards.implies(&i.test, false)) {
-                            self.found = true;
-                        } else {
-                            visitor::walk_expr(self, expr);
-                        }
-                    },
-                    _ => visitor::walk_expr(self, expr),
-                }
-            }
-        }
-        let mut operands = Operands { guards: self, offset, found: false };
-        for stmt in stmts {
-            operands.visit_stmt(stmt);
-        }
-        operands.found
-    }
-
     /// A statement after which the code only runs when the optional module is installed: an `if`
     /// on a check (false) that returns, raises or continues, or that installs the module at once;
     /// in the tests also one that skips, a skip, `ensure_installed` of a module that installs it, a
@@ -461,17 +372,9 @@ impl Guards<'_, '_, '_> {
     fn stops_unless_installed(&self, stmt: &Stmt) -> bool {
         match stmt {
             Stmt::If(i) => {
-                let stops = |body: &[Stmt]| match body.last() {
-                    Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_)) => true,
-                    Some(last) => self.in_tests && is_skip(last),
-                    None => false,
-                };
-                match i.elif_else_clauses.as_slice() {
-                    [] => (stops(&i.body) || self.installs_at_once(&i.body)) && self.implies(&i.test, false),
-                    // if <check>: ... else: return
-                    [clause] if clause.test.is_none() => stops(&clause.body) && !stops(&i.body) && self.implies(&i.test, true),
-                    _ => false,
-                }
+                let stops = |body: &[Stmt]| leaves(body) || body.last().is_some_and(|last| self.in_tests && is_skip(last))
+                    || (i.elif_else_clauses.is_empty() && self.installs_at_once(body));
+                test_after(i, stops).is_some_and(|holds| self.implies(&i.test, holds))
             },
             Stmt::Expr(e) if self.in_tests => match &*e.value {
                 Expr::Call(call) => match &*call.func {
@@ -609,10 +512,6 @@ impl Guards<'_, '_, '_> {
 
     /// Whether the module is installed when `test` is `holds` (true: the condition holds, false:
     /// it does not).
-    fn implies(&self, test: &Expr, holds: bool) -> bool {
-        self.implies_at(test, holds, 0)
-    }
-
     fn implies_at(&self, test: &Expr, holds: bool, depth: u32) -> bool {
         if depth > MAX_DEPTH {
             return false;
