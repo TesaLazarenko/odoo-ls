@@ -603,7 +603,7 @@ pub fn union_of(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -
 }
 
 /// `typing.Any`
-fn is_any(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+pub fn is_any(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
     ptr.upgrade_weak(session.st()).map(|sym| resolve_imports(session, sym)).is_some_and(|sym| {
         matches!(sym, SymbolKey::Class(_)) && session.st().name(sym) == "Any"
             && TYPING_MODULES.iter().any(|module| session.sync_odoo.match_tree_from_any_entry(sym, (&[module], &["Any"])))

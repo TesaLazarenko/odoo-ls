@@ -46,6 +46,8 @@ pub struct VariableSymbol {
     /// The end of the assignment that binds the name: the name is visible after it only, its value sees the
     /// previous binding (`d = Bar() if d is None else d`).
     pub bound_at: Option<ruff_text_size::TextSize>,
+    /// A parameter known by its default only (`def f(rec=None)`): what it is given may be of any type.
+    pub is_default_only: bool,
     /// A narrowing that changes nothing (`else` of `isinstance(x, Dog)` on an `Animal`): skipped by the name lookup,
     /// which finds the declarations before it.
     pub noop_narrowing: bool,
@@ -79,6 +81,7 @@ impl VariableSymbol {
             bound_at: None,
             noop_narrowing: false,
             narrowing_reset: false,
+            is_default_only: false,
             attribute_narrowing: None,
         }
     }

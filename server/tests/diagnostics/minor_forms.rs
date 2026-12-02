@@ -72,6 +72,23 @@ fn test_minor_forms() {
         ("self.env.ref('module_for_diagnostics.constraint_bikes_bike_uniq').write({'name': 'd'})", None),
         ("self.env.ref('module_for_diagnostics.constraint_typo')", Some(("OLS05001", "'module_for_diagnostics.constraint_typo'"))),
         ("self.env.ref('module_for_diagnostics.constraint_bikes_bike')", Some(("OLS05001", "'module_for_diagnostics.constraint_bikes_bike'"))),
+        // `a and b` is `b` when true
+        ("last.write({'email': 'and_last'})", None),
+        ("last.search([('email', '=', 'and_last')])", None),
+        ("(self.line_id and self.env['res.partner'].browse(1)).write({'email': 'and_inline'})", None),
+        ("last.write({'and_unknown': 1})", Some(("OLS03014", "'and_unknown'"))),
+        // an operand of `or` of an unknown type: the value may be of any
+        ("given.write({'or_default': 1})", None),
+        ("given.search([('or_default', '=', 1)])", None),
+        ("records.write({'or_rebound': 1})", None),
+        ("(self.env.context.get('rec') or self).write({'or_context': 1})", None),
+        ("self.env[self.env.context.get('m') or 'minor_forms.record'].search([('or_model', '=', 1)])", None),
+        ("self.env[name or 'minor_forms.record'].write({'or_named': 1})", None),
+        ("(getattr(self, 'foo', None) or self).write({'or_getattr': 1})", None),
+        ("(self['line_id'] or self).write({'label': 'or_item'})", None),
+        // known ones, reported once
+        ("(self.line_id or self.env['minor_forms.line'].browse(1)).write({'or_known': 1})", Some(("OLS03014", "'or_known'"))),
+        ("(self.search([]) or self).write({'or_same': 1})", Some(("OLS03014", "'or_same'"))),
     ];
     let failures = case_failures("minor_forms.py", cases);
     assert!(failures.is_empty(), "minor forms:\n{}", failures.join("\n"));

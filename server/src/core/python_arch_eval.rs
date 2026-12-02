@@ -1246,6 +1246,7 @@ impl PythonArchEval {
                     let arg_sym = session.st()[f].symbols().get(arg_name).unwrap().get(&0).unwrap()[0];
                     let v = arg_sym.unwrap_variable_key();
                     session.st_mut()[v].evaluations = eval;
+                    session.st_mut()[v].is_default_only = true;
                     self.diagnostics.extend(diags);
                 }
             }

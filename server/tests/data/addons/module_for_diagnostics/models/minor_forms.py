@@ -92,6 +92,7 @@ class MinorFormsLambda(models.Model):
     _description = 'Minor Forms Lambda'
 
     name = fields.Char()
+    line_id = fields.Many2one('minor_forms.line')
 
     def lambdas(self):
         self.filtered(lambda rec: rec.write({'unknown_in_lambda': 1}))
@@ -156,3 +157,23 @@ class MinorFormsLambda(models.Model):
         self.env.ref('module_for_diagnostics.constraint_bikes_bike_uniq').write({'name': 'd'})
         self.env.ref('module_for_diagnostics.constraint_typo')
         self.env.ref('module_for_diagnostics.constraint_bikes_bike')
+
+    def operands(self, records=None, name=None):
+        last = self.line_id and self.env['res.partner'].browse(1)
+        if last:
+            last.write({'email': 'and_last'})
+            last.search([('email', '=', 'and_last')])
+        (self.line_id and self.env['res.partner'].browse(1)).write({'email': 'and_inline'})
+        last.write({'and_unknown': 1})
+        given = records or self
+        given.write({'or_default': 1})
+        given.search([('or_default', '=', 1)])
+        records = records or self
+        records.write({'or_rebound': 1})
+        (self.env.context.get('rec') or self).write({'or_context': 1})
+        self.env[self.env.context.get('m') or 'minor_forms.record'].search([('or_model', '=', 1)])
+        self.env[name or 'minor_forms.record'].write({'or_named': 1})
+        (getattr(self, 'foo', None) or self).write({'or_getattr': 1})
+        (self['line_id'] or self).write({'label': 'or_item'})
+        (self.line_id or self.env['minor_forms.line'].browse(1)).write({'or_known': 1})
+        (self.search([]) or self).write({'or_same': 1})

@@ -593,6 +593,81 @@ impl Evaluation {
         }
     }
 
+    /// The value of `a or b`, from those of the operands, with whether it is the result only when true (`a`). Nothing
+    /// when one is of an unknown type: the value may be of any.
+    fn one_of_operands(session: &mut SessionInfo, operands: Vec<(Vec<Evaluation>, bool)>, parent: SymbolKey, context: &Context, range: TextRange) -> Vec<Evaluation> {
+        let mut types: Vec<EvaluationSymbolPtr> = vec![];
+        // the literals, for a string that names a model (`self.env[name or 'x.y']`): known when it is the only one
+        let mut values: Vec<Option<EvaluationValue>> = vec![];
+        for (evals, only_when_true) in operands {
+            if evals.is_empty() {
+                return vec![];
+            }
+            for eval in evals {
+                if only_when_true && matches!(&eval.value, Some(EvaluationValue::CONSTANT(constant))
+                    if matches!(constant.as_ref(), Expr::BooleanLiteral(literal) if !literal.value)) {
+                    continue;
+                }
+                let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
+                if Evaluation::may_be_any(session, &ptr, 0) {
+                    return vec![];
+                }
+                for followed in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
+                    match &followed {
+                        EvaluationSymbolPtr::NONE if only_when_true => continue,
+                        EvaluationSymbolPtr::NONE => {},
+                        EvaluationSymbolPtr::WEAK(_) | EvaluationSymbolPtr::SELF(_) => match followed.upgrade_weak(session.st()) {
+                            // a name or an attribute with no known value, a field of an unknown comodel
+                            None | Some(SymbolKey::Variable(_)) => return vec![],
+                            Some(symbol) if generics::is_any(session, &followed)
+                                || (followed.get_weak().instance == Some(true) && SymbolTable::is_field_class(session, symbol)) => return vec![],
+                            _ => {},
+                        },
+                        _ => return vec![],
+                    }
+                    // how an object was reached tells nothing of it: the record of a field is that of `browse`
+                    let mut followed = followed;
+                    if let EvaluationSymbolPtr::WEAK(weak) = &mut followed
+                        && weak.instance == Some(true) && matches!(weak.weak.upgrade(session.st()), Some(SymbolKey::Class(_))) {
+                            for key in [ContextKey::BaseAttr, ContextKey::BaseIsSelf, ContextKey::IsAttrOfInstance, ContextKey::ParentInstance] {
+                                weak.context.remove(key);
+                            }
+                        }
+                    if !types.contains(&followed) {
+                        types.push(followed);
+                    }
+                }
+                if !values.contains(&eval.value) {
+                    values.push(eval.value.clone());
+                }
+            }
+        }
+        let value = match values.as_mut_slice() {
+            [value] => value.take(),
+            _ => None,
+        };
+        let types = generics::merge_alternatives(session, types);
+        let single = types.len() == 1;
+        types.iter().map(|ptr| {
+            let mut eval = Evaluation::eval_from_ptr(ptr);
+            eval.value = if single { value.clone() } else { None };
+            eval.range = Some(range);
+            eval
+        }).collect()
+    }
+
+    /// Whether the value of `ptr` may be of any type, though one is known: a parameter known by its default, through
+    /// the variables it is assigned to; a name with no known value.
+    fn may_be_any(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> bool {
+        let EvaluationSymbolPtr::WEAK(weak) = ptr else { return false };
+        let Some(SymbolKey::Variable(variable)) = weak.weak.upgrade(session.st()) else { return false };
+        if depth > 8 || session.st()[variable].is_default_only {
+            return true;
+        }
+        let evaluations = session.st()[variable].evaluations.clone();
+        evaluations.iter().any(|eval| eval.symbol.get_symbol_hook.is_none() && Evaluation::may_be_any(session, &eval.symbol.sym, depth + 1))
+    }
+
     /// The attribute `expr` (`self.x`, evaluated to `evals`) narrowed by `isinstance(self.x, T)`: its narrowings, which
     /// keep what declares it (`narrowed_from`). They are those where the attribute stands in the text: what may have
     /// changed it before has ended them there.
@@ -2315,16 +2390,22 @@ impl Evaluation {
                 }
             },
             ExprOrIdent::Expr(Expr::BoolOp(bool_op_expr)) => {
-                // `a or b`, `a and b`: one of the operands (`self.partner_id or self.env.user.partner_id`). Each is
-                // evaluated where it stands, as the branches of a ternary, so that it sees the narrowing of the
-                // operands before it (`isinstance(x, A) and x`).
-                for value in bool_op_expr.values.iter() {
+                // `a or b`: one of the operands (`self.partner_id or self.env.user.partner_id`); `a and b`: the last one,
+                // the others are only its value when false, as an empty recordset nothing is done on. Each is evaluated
+                // where it stands, as the branches of a ternary, so that it sees the narrowing of the operands before it
+                // (`isinstance(x, A) and x`).
+                let last = bool_op_expr.values.len() - 1;
+                let mut operands = vec![];
+                for (index, value) in bool_op_expr.values.iter().enumerate() {
                     let (value_evals, diags) = Evaluation::eval_from_ast(session, value, parent, &value.range().end(), false, required_dependencies);
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    evals.extend(value_evals);
+                    if index == last || bool_op_expr.op == ruff_python_ast::BoolOp::Or {
+                        operands.push((value_evals, index != last));
+                    }
                 }
+                evals = Evaluation::one_of_operands(session, operands, parent, context, bool_op_expr.range());
             },
             ExprOrIdent::Expr(Expr::Compare(compare_expr)) => {
                 if is_in_validation || odoo.evaluation_search.is_some() {
