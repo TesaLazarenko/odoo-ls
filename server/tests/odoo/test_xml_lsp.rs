@@ -162,14 +162,33 @@ fn renamed_texts(session: &mut SessionInfo, path: &str, position: Position, new_
         edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.character)));
         for edit in edits {
             assert_eq!(edit.range.start.line, edit.range.end.line, "an edit on one line");
+            // the positions are in UTF-16 units, as the protocol counts them by default
             let line = &mut lines[edit.range.start.line as usize];
-            let chars: Vec<char> = line.chars().collect();
+            let units: Vec<u16> = line.encode_utf16().collect();
             let (start, end) = (edit.range.start.character as usize, edit.range.end.character as usize);
-            *line = chars[..start].iter().chain(edit.new_text.chars().collect::<Vec<_>>().iter()).chain(chars[end..].iter()).collect();
+            let new_units: Vec<u16> = units[..start].iter().copied().chain(edit.new_text.encode_utf16()).chain(units[end..].iter().copied()).collect();
+            *line = String::from_utf16(&new_units).expect("an edit between characters");
         }
         texts.insert(file_path.rsplit('/').next().unwrap().to_string(), lines.join("\n"));
     }
     texts
+}
+
+/// A rename edits the name itself wherever it stands: after non-ASCII text (the positions are not counted in
+/// characters), twice in one chain, on another line of its expression.
+pub fn test_rename_positions(mut session: SessionInfo) {
+    let path = module_file("models/rename_cases.py");
+    let content = std::fs::read_to_string(&path).unwrap();
+    let texts = renamed_texts(&mut session, &path, position_of(&content, "code = fields", 0, 1), "ref_code");
+    let text = &texts["rename_cases.py"];
+    for line in ["ref_code = fields.Char()", "cyrillic = 'Сума' + self.ref_code", "emoji = '😀' + self.ref_code",
+                 "chained = self.parent_id.parent_id.ref_code", "                  .ref_code)"] {
+        assert!(text.contains(line), "{line:?} not in:\n{text}");
+    }
+    assert!(!text.contains(".code"), "the old name is left:\n{text}");
+    let texts = renamed_texts(&mut session, &path, position_of(&content, "parent_id = fields", 0, 1), "owner_id");
+    let text = &texts["rename_cases.py"];
+    assert!(text.contains("chained = self.owner_id.owner_id.code") && text.contains("owner_id = fields.Many2one"), "{text}");
 }
 
 /// `ref('xml_id')` in an `eval` names an XML id: definition, references and rename see it.

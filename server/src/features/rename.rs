@@ -9,7 +9,8 @@ use lsp_types::{
 
 use crate::constants::SymType;
 use crate::core::entry_point::EntryPointType;
-use crate::core::file_mgr::FileMgr;
+use crate::core::file_mgr::{offset_to_position_with_line_index, position_to_offset_with_line_index, FileMgr};
+use ruff_source_file::{LineIndex, PositionEncoding};
 use crate::core::symbols::ModuleSymbol;
 use crate::core::symbols::symbol_keys::SymbolKey;
 use crate::features::goto_utils::GotoSourceType;
@@ -51,7 +52,7 @@ impl RenameFeature {
             let path = FileMgr::uri2pathname(location.uri.as_str());
             let text = texts.entry(path.clone()).or_insert_with(|| Self::text_of(session, &path));
             let Some(text) = text.as_deref() else { return };
-            let Some(range) = Self::name_range(text, location.range, name, model) else { return };
+            let Some(range) = Self::name_range(text, location.range, name, model, session.sync_odoo.encoding) else { return };
             let edits = changes.entry(location.uri.clone()).or_default();
             if !edits.iter().any(|edit| edit.range == range) {
                 edits.push(TextEdit { range, new_text: new_name.to_string() });
@@ -164,25 +165,22 @@ impl RenameFeature {
     }
 
     /// The range of `name` in the reference at `range`: the reference itself, the inside of its
-    /// quotes, or the segment of a dotted path (`'partner_id.name'`). `None` when it is not there.
-    fn name_range(text: &str, range: Range, name: &str, model: bool) -> Option<Range> {
-        let line_text = text.lines().nth(range.start.line as usize)?;
-        if range.start.line != range.end.line {
-            return None;
-        }
-        // positions are counted as the client asked them: assume UTF-8/UTF-16 alike for ASCII names
-        let chars: Vec<char> = line_text.chars().collect();
-        let (from, to) = (range.start.character as usize, (range.end.character as usize).min(chars.len()));
-        let slice: String = chars.get(from..to)?.iter().collect();
+    /// quotes, or the segment of a dotted path (`'partner_id.name'`). `None` when it is not there. Positions are
+    /// counted in the units the client asked for (`encoding`), the text searched in bytes.
+    fn name_range(text: &str, range: Range, name: &str, model: bool, encoding: PositionEncoding) -> Option<Range> {
+        let index = LineIndex::from_source_text(text);
+        let offset = |position: lsp_types::Position| position_to_offset_with_line_index(&index, text, position.line, position.character, encoding);
+        let (from, to) = (offset(range.start), offset(range.end).min(text.len()));
+        let slice = text.get(from..to)?;
         let at = |start: usize| Range {
-            start: lsp_types::Position { line: range.start.line, character: (from + start) as u32 },
-            end: lsp_types::Position { line: range.start.line, character: (from + start + name.chars().count()) as u32 },
+            start: offset_to_position_with_line_index(&index, text, from + start, encoding),
+            end: offset_to_position_with_line_index(&index, text, from + start + name.len(), encoding),
         };
         if slice == name {
             return Some(range);
         }
-        let inner = slice.trim_matches(|c| c == '\'' || c == '"');
-        let quote = slice.chars().take_while(|&c| c == '\'' || c == '"').count();
+        let inner = slice.trim_matches(['\'', '"']);
+        let quote = slice.len() - slice.trim_start_matches(['\'', '"']).len();
         if inner == name {
             return Some(at(quote));
         }
@@ -194,7 +192,7 @@ impl RenameFeature {
                 !slice[..*index].chars().next_back().is_some_and(is_name) && !slice[index + name.len()..].chars().next().is_some_and(is_name)
             }).last();
             if let Some((index, _)) = found {
-                return Some(at(slice[..index].chars().count()));
+                return Some(at(index));
             }
         }
         None

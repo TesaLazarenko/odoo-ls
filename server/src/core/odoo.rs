@@ -214,7 +214,8 @@ pub struct SyncOdoo {
     pub opened_files: Vec<String>,
     pub symbol_table: SymbolTable,
     pub evaluation_search: Option<ReferenceTarget>, //If set, any evaluation will be check against this value. If evaluation matches, location is kept in evaluation_locations
-    pub evaluation_locations: Vec<Location>,
+    /// With the start of the expression of an attribute, when the location is that of its name only (`a.b.name`).
+    pub evaluation_locations: Vec<(Location, Option<Position>)>,
     pub typeshed_weak_cache: TypeshedWeakReferences, //cache of weak references to important typeshed symbols, to avoid having to look for them in the graph for each evaluation
     pub functions_in_build: Vec<FunctionKey>, // functions whose ARCH or ARCH_EVAL is being built, innermost last
     pub member_cache: Option<MemberCache>, // enabled during read-only work, see `MemberCache`
@@ -2017,6 +2018,17 @@ impl SyncOdoo {
         }
     }
 
+    /// Whether `name` is that of a model with its dots as `_` (`model_res_partner`, the `ir.model` record of the
+    /// registry), of one created in the database (`x_...`), or of one declared under an f-string `_name` of the same
+    /// literal prefix (`model_export_integer` of `f'export.{name}'`).
+    fn is_model_xml_id(session: &SessionInfo, name: &str) -> bool {
+        let st = session.st();
+        is_manual_name(name)
+            || session.model_mgr().iter_models().any(|(model, &key)| model.replace('.', "_") == name && session.model_mgr()[key].has_symbols(st))
+            || st.dynamic_model_prefixes.iter().any(|(class, prefix)| !class.is_expired(st)
+                && name.len() > prefix.len() && name.starts_with(prefix.replace('.', "_").as_str()))
+    }
+
     /// Whether `constraint` is `<table>_<name>`, with the table of a known model.
     fn starts_with_table(session: &SessionInfo, constraint: &str) -> bool {
         let is_before = |table: &str| !table.is_empty()
@@ -2046,7 +2058,7 @@ impl SyncOdoo {
         let module_name = st[module].dir_name.clone();
         if ModuleSymbol::get_xml_id(st, module, xml_id).is_some_and(|ids| !ids.is_empty(st))
             || SyncOdoo::generated_xml_id_model(session, &module_name, xml_id).is_some()
-            || xml_id.starts_with("model_")
+            || xml_id.strip_prefix("model_").is_some_and(|model| SyncOdoo::is_model_xml_id(session, model))
             || st.dynamic_xml_ids.contains(&crate::oyarn!("{}.{}", module_name, xml_id)) {
             return true;
         }

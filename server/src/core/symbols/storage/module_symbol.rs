@@ -119,6 +119,12 @@ impl ModuleSymbol {
     /// has `purchase_stock`, which `auto_install`s with `purchase` and `stock`).
     /// Whether Odoo installs `dir_name` with the module: one of its dependencies, or of what
     /// installing them installs (`installed_with`).
+    /// Whether the module depends on `dir_name` by the `depends` of the manifests, recursively: `dir_name` is loaded
+    /// before it, and its classes come before in the models they share.
+    pub fn depends_on(symbol_table: &SymbolTable, module_key: ModuleKey, dir_name: &OYarn) -> bool {
+        symbol_table[module_key].all_depends.contains(dir_name)
+    }
+
     pub fn is_in_deps(symbol_table: &SymbolTable, module_key: ModuleKey, dir_name: &OYarn) -> bool {
         let module = &symbol_table[module_key];
         module.dir_name == *dir_name || module.all_depends.contains(dir_name)

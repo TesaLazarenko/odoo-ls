@@ -251,12 +251,18 @@ impl AnalyzeAstResult {
 /// Returns `true` if the hit was pushed; `false` when the file or its file_info
 /// cannot be resolved, so callers can avoid claiming a match in that case.
 fn record_evaluation_hit(session: &mut SessionInfo, parent: SymbolKey, range: TextRange) -> bool {
+    record_named_hit(session, parent, range, None)
+}
+
+/// `expression`: the expression of the attribute whose name is at `range`.
+fn record_named_hit(session: &mut SessionInfo, parent: SymbolKey, range: TextRange, expression: Option<TextRange>) -> bool {
     let Some(file) = session.st().get_file(parent) else { return false };
     let file_path = session.st().file_path(file).to_string();
     let Some(file_info) = session.file_mgr().get_file_info(&file_path) else { return false };
     let transformed_range = session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding);
+    let anchor = expression.map(|expression| session.file_mgr()[file_info].offset_to_position(expression.start().to_u32(), session.sync_odoo.encoding));
     let uri = FileMgr::pathname2uri(&file_path);
-    session.sync_odoo.evaluation_locations.push(Location { uri, range: transformed_range });
+    session.sync_odoo.evaluation_locations.push((Location { uri, range: transformed_range }, anchor));
     true
 }
 
@@ -2606,7 +2612,11 @@ impl Evaluation {
                         || (matches!(ast, ExprOrIdent::Expr(Expr::Name(_) | Expr::Attribute(_)))
                         && SymbolTable::follow_imported_ref(&eval.symbol.sym, session, None).iter().any(|end_sym|
                             end_sym.upgrade_weak(session.st()).is_some_and(|symbol| evaluation_search_syms.contains(&symbol))))) {
-                        found_one_reference |= record_evaluation_hit(session, parent, ast.range());
+                        // of an attribute, the name itself: `a.x.x` holds two references of `x`, on any number of lines
+                        found_one_reference |= match ast {
+                            ExprOrIdent::Expr(Expr::Attribute(attribute)) => record_named_hit(session, parent, attribute.attr.range(), Some(attribute.range())),
+                            _ => record_evaluation_hit(session, parent, ast.range()),
+                        };
                     }
                 if let Some(value) = eval.value.as_ref()
                     && let EvaluationValue::CONSTANT(c) = value
@@ -2852,7 +2862,8 @@ impl Evaluation {
     /// The candidates of a call of a model method that the method called at run time overrides, by their index: a
     /// definition on another model (`base`, a mixin, `BaseModel`) when the model of the receiver defines it, and of
     /// two definitions on the model of the receiver, the one of a module the module of the other depends on (of each
-    /// receiver apart: `env['a'] if c else env['b']` overrides nothing). They
+    /// receiver apart: `env['a'] if c else env['b']` overrides nothing; by the `depends` of the manifests only: a module
+    /// installed with another one, `auto_install`, does not come before it). They
     /// take no part in the comparison of the candidates (OLS01009): `IrConfigParameter.init(self, force=False)`
     /// overrides `BaseModel.init(self)`.
     fn overridden_model_methods(session: &mut SessionInfo, candidates: &[EvaluationSymbolPtr]) -> HashSet<usize> {
@@ -2892,7 +2903,7 @@ impl Evaluation {
                 && (definition.receiver.is_none() || other.receiver == definition.receiver) && (
                 !own(definition)
                 || matches!((definition.module, other.module), (Some(module), Some(other_module)) if module != other_module
-                    && crate::core::symbols::ModuleSymbol::is_in_deps(session.st(), other_module, &session.st()[module].dir_name))
+                    && crate::core::symbols::ModuleSymbol::depends_on(session.st(), other_module, &session.st()[module].dir_name))
             ));
             if is_overridden {
                 overridden.insert(definition.index);

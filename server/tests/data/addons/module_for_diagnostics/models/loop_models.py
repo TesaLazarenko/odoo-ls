@@ -21,3 +21,5 @@ class LoopModelsUser(models.Model):
     def use_loop_models(self):
         self.env['loop_models.char'].search([])
         self.env['loop_modelsx.char'].search([])
+        self.env.ref('module_for_diagnostics.model_loop_models_char')
+        self.env.ref('module_for_diagnostics.model_loop_modelsx_char')

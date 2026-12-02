@@ -36,7 +36,7 @@ pub fn test_references(mut session: SessionInfo) {
     // reference of an attribute
     let mut references = get_references(&mut session, &test_file, Position::new(9, 8));
     assert_in_result(&mut references, "module_1/models/base_test_models.py", 9, 4);
-    assert_in_result(&mut references, "module_1/models/base_test_models.py", 39, 18);
+    assert_in_result(&mut references, "module_1/models/base_test_models.py", 39, 23);
     // in strings: `related=`, `@api.depends`, domains
     assert_in_result(&mut references, "module_1/models/base_test_models.py", 10, 57);
     assert_in_result(&mut references, "module_1/models/base_test_models.py", 29, 18);
@@ -274,7 +274,7 @@ pub fn test_references(mut session: SessionInfo) {
     // calls, through the import alias and through the package attribute
     assert_in_result(&mut references, "module_1/reexport/__init__.py", 6, 24);
     assert_in_result(&mut references, "module_1/models/reexport_usage.py", 6, 15);
-    assert_in_result(&mut references, "module_1/models/reexport_usage.py", 8, 15);
+    assert_in_result(&mut references, "module_1/models/reexport_usage.py", 8, 24);
     // the call is a reference, the name holding its result is not
     assert_in_result(&mut references, "module_1/models/reexport_usage.py", 16, 11);
     assert!(references.is_empty(), "Some references were not expected: {}",

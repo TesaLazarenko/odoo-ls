@@ -506,14 +506,35 @@ impl ReferenceFeature {
         session.sync_odoo.evaluation_search = Some(reference_target.clone());
         visitor.browse_file(session, file_symbol, py_ast.get_stmts());
         session.sync_odoo.evaluation_search = None;
-        let mut locations = std::mem::take(&mut session.sync_odoo.evaluation_locations);
+        let mut hits = std::mem::take(&mut session.sync_odoo.evaluation_locations);
+        // Innermost expressions are analyzed first: of the hits starting at one position (`Thing()` around `Thing`) the
+        // first is the most specific token. The names of attributes are all kept: `a.x.x` holds two references of `x`,
+        // both in expressions starting at `a`.
+        let start = |(location, anchor): &(Location, Option<lsp_types::Position>)| {
+            let position = anchor.unwrap_or(location.range.start);
+            (position.line, position.character)
+        };
+        hits.sort_by(|a, b| (a.0.uri.as_str(), start(a)).cmp(&(b.0.uri.as_str(), start(b))));
+        let mut locations: Vec<Location> = vec![];
+        let mut index = 0;
+        while index < hits.len() {
+            let end = index + hits[index..].iter().take_while(|hit| hit.0.uri == hits[index].0.uri && start(hit) == start(&hits[index])).count();
+            let group = &hits[index..end];
+            if group.iter().any(|(_, anchor)| anchor.is_some()) {
+                for (location, _) in group.iter().filter(|(_, anchor)| anchor.is_some()) {
+                    if !locations.contains(location) {
+                        locations.push(location.clone());
+                    }
+                }
+            } else {
+                locations.push(group[0].0.clone());
+            }
+            index = end;
+        }
         locations.extend(ReferenceFeature::references_in_strings(session, file_symbol, file_info, py_ast.get_stmts(), reference_target));
-        // Innermost expressions are analyzed first, so stable-sort by position
-        // and keep the first hit at each (uri, position) - that's the most
-        // specific token. Replaces a per-push O(N) scan with one O(N log N).
         locations.sort_by(|a, b| (a.uri.as_str(), a.range.start.line, a.range.start.character)
             .cmp(&(b.uri.as_str(), b.range.start.line, b.range.start.character)));
-        locations.dedup_by(|a, b| a.uri == b.uri && a.range.start == b.range.start);
+        locations.dedup();
         locations
     }
 
@@ -830,10 +851,10 @@ impl ReferenceVisitor {
                     end_sym.upgrade_weak(session.st()).is_some_and(|symbol| eval_search_syms.contains(&symbol))) {
                         let path = session.st().file_path(file_symbol).to_string();
                         let range = FileMgr::text_range_to_range(session, &path, alias.range);
-                        session.sync_odoo.evaluation_locations.push(Location {
+                        session.sync_odoo.evaluation_locations.push((Location {
                             uri: FileMgr::pathname2uri(&path),
                             range,
-                        });
+                        }, None));
                     }
             }
         }

@@ -99,3 +99,39 @@ fn test_auto_install_is_in_dependencies() {
         assert_eq!(codes(&ws_cx), [], "with the dependency ({scope})");
     }
 }
+
+/// An override in an `auto_install` module is installed with the module it extends, but comes after it: the two
+/// definitions do not override each other, and a call with arguments neither takes is reported. The XML id
+/// `model_<name>` exists for a model that exists only.
+#[test]
+fn test_auto_install_override_and_model_ids() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (lib, ws) = (root.join("lib"), root.join("ws"));
+    module(&lib, "lib_m", "{'name': 'lib_m', 'depends': ['base']}\n",
+        "from odoo import models\n\n\nclass M(models.Model):\n    _name = 'lib.m'\n    _description = 'm'\n\n    def hook(self):\n        return True\n");
+    module(&lib, "lib_m_auto", "{'name': 'lib_m_auto', 'depends': ['lib_m'], 'auto_install': True}\n",
+        "from odoo import models\n\n\nclass M(models.Model):\n    _inherit = 'lib.m'\n\n    def hook(self):\n        return super().hook()\n");
+    module(&ws, "ws_call", "{'name': 'ws_call', 'depends': ['lib_m'], 'data': ['data.xml']}\n",
+        "from odoo import models\n\n\nclass C(models.Model):\n    _inherit = 'lib.m'\n\n    def f(self):\n        self.hook()\n        return self.hook(1, 2)\n");
+    write(&ws, "ws_call/data.xml", "<odoo>\n    <record id=\"access_known\" model=\"ir.model.fields\">\n        <field name=\"name\">known</field>\n        <field name=\"model_id\" ref=\"lib_m.model_lib_m\"/>\n    </record>\n    <record id=\"access_unknown\" model=\"ir.model.fields\">\n        <field name=\"name\">unknown</field>\n        <field name=\"model_id\" ref=\"lib_m.model_lib_nothing\"/>\n    </record>\n</odoo>\n");
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [lib.sanitize(), ws.sanitize()]);
+    {
+        let file_mgr = &mut odoo.file_mgr;
+        let test_addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+        file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
+        file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
+    }
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let (models, data) = (ws.join("ws_call").join("models.py").sanitize(), ws.join("ws_call").join("data.xml").sanitize());
+    let published = crate::common::get_diagnostics_for_paths(&mut session, &[models.clone(), data.clone()]);
+    let codes = |path: &String| -> Vec<(u32, String)> {
+        let mut found: Vec<(u32, String)> = published.get(path).into_iter().flatten()
+            .filter_map(|d| match &d.code { Some(NumberOrString::String(code)) => Some((d.range.start.line + 1, code.clone())), _ => None }).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(codes(&models), [(9, S!("OLS01007"))], "neither definition takes two arguments");
+    assert_eq!(codes(&data), [(8, S!("OLS05001"))], "no model lib.nothing");
+}

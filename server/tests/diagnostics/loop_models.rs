@@ -8,6 +8,9 @@ fn test_loop_models() {
         ("integer_id = fields.Many2one('loop_models.integer')", None),
         ("self.env['loop_models.char'].search([])", None),
         ("self.env['loop_modelsx.char'].search([])", Some(("OLS03002", "'loop_modelsx.char'"))),
+        // the `ir.model` record the registry makes for each of them
+        ("self.env.ref('module_for_diagnostics.model_loop_models_char')", None),
+        ("self.env.ref('module_for_diagnostics.model_loop_modelsx_char')", Some(("OLS05001", "'module_for_diagnostics.model_loop_modelsx_char'"))),
     ];
     let failures = case_failures("loop_models.py", cases);
     assert!(failures.is_empty(), "loop models:\n{}", failures.join("\n"));
