@@ -196,7 +196,7 @@ pub struct Parsed {
 }
 
 pub fn parse(value: &str, offsets: &[usize]) -> Option<Parsed> {
-    if value.trim().is_empty() {
+    if value.trim().is_empty() || value.len() > crate::constants::MAX_XML_EXPRESSION_LEN {
         return None;
     }
     let wrapped = format!("({value})");
@@ -462,4 +462,19 @@ pub fn walk_xpath(session: &mut SessionInfo, value: &str, offsets: Option<&[usiz
     }
     walk.target_model = current;
     walk
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_very_long_expression_is_not_read() {
+        let read = |value: &str| parse(value, &(0..=value.len()).collect::<Vec<_>>()).is_some();
+        assert!(read("active and (name)"));
+        assert!(read(&format!("active{}", " ".repeat(1000))));
+        // the parser would overflow the stack of this thread
+        let deep = crate::constants::MAX_XML_EXPRESSION_LEN;
+        assert!(!read(&format!("{}active{}", "(".repeat(deep), ")".repeat(deep))));
+    }
 }

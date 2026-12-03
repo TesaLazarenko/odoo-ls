@@ -28,7 +28,8 @@ use tracing::{info, warn};
 /// Bump when the format or the scanning rules change: older cache files are ignored.
 /// 4: model parts with their members, chained `_name = _description = ...`, `countries` flag.
 /// 5: `_name`/`_inherit` constants, `_inherits` parents, template names.
-pub const INDEX_FORMAT_VERSION: u32 = 5;
+/// 6: an element with `t-inherit-mode="extension"` declares no template name.
+pub const INDEX_FORMAT_VERSION: u32 = 6;
 /// Index files not used for this long are removed from the cache directory.
 const CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 3600);
 /// At most this many index files are kept (the most recently used), one per set of addons paths.

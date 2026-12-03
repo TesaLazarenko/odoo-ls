@@ -300,6 +300,7 @@ impl XmlArchBuilder {
                 visitor::walk_expr(self, expr);
             }
         }
+        if eval.value().len() > crate::constants::MAX_XML_EXPRESSION_LEN { return vec![] }
         let Ok(parsed) = ruff_python_parser::parse_expression(eval.value()) else { return vec![] };
         let mut found = vec![];
         Refs(&mut found).visit_expr(parsed.expr());
@@ -332,6 +333,7 @@ impl XmlArchBuilder {
                 visitor::walk_expr(self, expr);
             }
         }
+        if eval.len() > crate::constants::MAX_XML_EXPRESSION_LEN { return vec![] }
         let Ok(parsed) = ruff_python_parser::parse_expression(eval) else { return vec![] };
         let mut ids = Ids(vec![]);
         ids.visit_expr(parsed.expr());
