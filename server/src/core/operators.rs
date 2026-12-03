@@ -48,6 +48,25 @@ fn methods(op: Operator) -> (&'static str, &'static str) {
     }
 }
 
+/// The method of `x op= y`.
+fn in_place_method(op: Operator) -> &'static str {
+    match op {
+        Operator::Add => "__iadd__",
+        Operator::Sub => "__isub__",
+        Operator::Mult => "__imul__",
+        Operator::MatMult => "__imatmul__",
+        Operator::Div => "__itruediv__",
+        Operator::Mod => "__imod__",
+        Operator::Pow => "__ipow__",
+        Operator::LShift => "__ilshift__",
+        Operator::RShift => "__irshift__",
+        Operator::BitOr => "__ior__",
+        Operator::BitXor => "__ixor__",
+        Operator::BitAnd => "__iand__",
+        Operator::FloorDiv => "__ifloordiv__",
+    }
+}
+
 /// The class `ptr` is an instance of.
 fn class_of(session: &SessionInfo, ptr: &Ptr) -> Option<ClassKey> {
     if !ptr.has_weak() || ptr.get_weak().instance != Some(true) {
@@ -116,6 +135,64 @@ pub fn results(session: &mut SessionInfo, left: &[Ptr], op: Operator, right: &[P
         }
     }
     Some(types)
+}
+
+/// The types of `x` after `x op= y`, of a known `x`. `right`: those of `y`, when known. `None` when they are not known
+/// for sure.
+pub fn augmented_results(session: &mut SessionInfo, left: &[Ptr], op: Operator, right: Option<&[Ptr]>) -> Option<Vec<Ptr>> {
+    let mut types: Vec<Ptr> = vec![];
+    for object in left {
+        for result in augmented(session, object, op, right)? {
+            if !types.contains(&result) {
+                types.push(result);
+            }
+        }
+    }
+    Some(types)
+}
+
+fn augmented(session: &mut SessionInfo, object: &Ptr, op: Operator, right: Option<&[Ptr]>) -> Option<Vec<Ptr>> {
+    let name = in_place_method(op);
+    if let Some(class) = class_of(session, object) && let Some(method) = method_of(session, class, name) {
+        let gives_itself = gives_itself(session, method?, object, class);
+        match right {
+            // the method says what it gives whatever the operand (`list.__iadd__`)
+            None => return gives_itself.then(|| vec![object.clone()]),
+            Some(right) => {
+                let mut types: Vec<Ptr> = vec![];
+                for other in right {
+                    let results = match call(session, object, name, other, Some(methods(op).0)) {
+                        Outcome::Refused => results(session, std::slice::from_ref(object), op, std::slice::from_ref(other))?,
+                        _ if gives_itself => vec![object.clone()],
+                        Outcome::Types(results) => results,
+                        Outcome::Unknown => return None,
+                    };
+                    types.extend(results);
+                }
+                return Some(types);
+            },
+        }
+    }
+    if let Some(result) = result_without_operand(session, object, op) {
+        return Some(vec![result]);
+    }
+    results(session, std::slice::from_ref(object), op, right?)
+}
+
+/// Whether `method` and its overloads give the object they are called on.
+fn gives_itself(session: &mut SessionInfo, method: FunctionKey, object: &Ptr, class: ClassKey) -> bool {
+    generics::overload_chain(session, method).into_iter().all(|overload| {
+        if is_external(session, overload) {
+            SyncOdoo::ensure_generic_func_evaluations(session, overload);
+        } else {
+            SyncOdoo::ensure_func_evaluations(session, overload);
+        }
+        if session.st()[overload].decorated.is_some() {
+            return false;
+        }
+        let results = decorators::method_results(session, object, class.into(), overload, &[]);
+        !results.is_empty() && results.iter().all(|result| matches!(result, Ptr::SELF(_)) || is_self(session, result) || result == object)
+    })
 }
 
 fn apply(session: &mut SessionInfo, left: &Ptr, op: Operator, right: &Ptr) -> Outcome {

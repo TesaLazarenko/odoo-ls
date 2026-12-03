@@ -676,6 +676,29 @@ impl Evaluation {
         Some(types)
     }
 
+    /// The value of `x` after `x += y`: what `__iadd__` gives, else `__add__`; nothing when it is not known for sure.
+    pub fn eval_augmented(session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign, parent: SymbolKey, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> Vec<Evaluation> {
+        let (op, position) = (aug_assign.op, aug_assign.range.start());
+        let context = &Context::default();
+        let (left, _) = Evaluation::eval_from_ast(session, &aug_assign.target, parent, &position, false, required_dependencies);
+        let Some(left) = Evaluation::all_known_types(session, &left, parent, context) else { return vec![] };
+        let (right, _) = Evaluation::eval_from_ast(session, &aug_assign.value, parent, &position, false, required_dependencies);
+        let right = Evaluation::all_known_types(session, &right, parent, context);
+        if let Some(file) = session.st().get_file(parent) {
+            for object in left.iter().chain(right.iter().flatten()) {
+                if object.has_weak() && let Some(SymbolKey::Class(class)) = object.upgrade_weak(session.st()) {
+                    ClassSymbol::ensure_bases(session, class, file, required_dependencies);
+                }
+            }
+        }
+        let results = operators::augmented_results(session, &left, op, right.as_deref()).unwrap_or_default();
+        generics::merge_alternatives(session, results).iter().map(|result| {
+            let mut eval = Evaluation::eval_from_ptr(result);
+            eval.range = Some(aug_assign.range);
+            eval
+        }).collect()
+    }
+
     /// The types of all the values of `evals`, when they are all known.
     pub(crate) fn all_known_types(session: &mut SessionInfo, evals: &[Evaluation], parent: SymbolKey, context: &Context) -> Option<Vec<EvaluationSymbolPtr>> {
         let mut types = vec![];

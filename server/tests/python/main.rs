@@ -90,6 +90,7 @@ fn test_features() {
         &test_lsp_features::test_folding_ranges,
         &test_lsp_features::test_rename,
         &test_lsp_features::test_attribute_narrowing,
+        &test_lsp_features::test_aug_assign,
         &test_lsp_features::test_pull_diagnostics,
         &test_lsp_features::test_semantic_tokens_range_and_delta,
         &test_lsp_features::test_formatting,

@@ -48,6 +48,11 @@ pub struct GotoSource {
 
 pub struct GotoUtils {}
 
+/// Whether `symbol` is one of `sources` (a name and its narrowing or `x += y`, on two ways to here).
+fn is_source(sources: &[GotoSource], symbol: SymbolKey) -> bool {
+    sources.iter().any(|source| matches!(source.source, GotoSourceType::SymbolKey(key) if key == symbol))
+}
+
 impl GotoUtils {
     fn push_string_sources(session: &mut SessionInfo, resolution: StringResolution, file_symbol: SourceFileKey, string_range: TextRange, sources: &mut Vec<GotoSource>) {
         let path = session.st().path(file_symbol).to_string();
@@ -206,7 +211,8 @@ impl GotoUtils {
                 let eval_ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
                 let end_symbols = SymbolTable::follow_imported_ref(&eval_ptr, session, None);
                 for end_symbol in end_symbols.iter() {
-                    if let Some(symbol) = end_symbol.upgrade_weak(session.st()) {
+                    if let Some(symbol) = end_symbol.upgrade_weak(session.st())
+                        && !is_source(&definition_sources, symbol) {
                         definition_sources.push(GotoSource{
                             source: GotoSourceType::SymbolKey(symbol),
                             origin_selection_range: None
@@ -220,10 +226,12 @@ impl GotoUtils {
                 };
                 // a narrowing (`isinstance(x, T)`) declares nothing
                 for declared in session.st().declared_symbols(&[symbol]) {
-                    definition_sources.push(GotoSource{
-                        source: GotoSourceType::SymbolKey(declared),
-                        origin_selection_range: None
-                    });
+                    if !is_source(&definition_sources, declared) {
+                        definition_sources.push(GotoSource{
+                            source: GotoSourceType::SymbolKey(declared),
+                            origin_selection_range: None
+                        });
+                    }
                 }
             }
             index += 1;

@@ -485,6 +485,7 @@ impl PythonArchBuilder {
                     self.visit_expr(session, &aug_assign_stmt.target);
                     self.visit_expr(session, &aug_assign_stmt.value);
                     self.extend_all(session, aug_assign_stmt);
+                    self.declare_augmented(session, aug_assign_stmt);
                 }
                 Stmt::Delete(stmt_delete) => {
                     stmt_delete.targets.iter().for_each(|del_target_expr| self.visit_expr(session, del_target_expr));
@@ -1280,6 +1281,27 @@ impl PythonArchBuilder {
             self.visit_expr(session, test);
             None
         }
+    }
+
+    /// `x += y`: what `x` is after it, declared as a narrowing of the name is (the declarations of `x` remain those
+    /// before). Its type is known at ARCH_EVAL. Not where the scope does not bind the name itself (`global x`), nor in
+    /// the body of a class, whose attributes the hooks read by their values (`_inherit`).
+    fn declare_augmented(&mut self, session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign) {
+        let Expr::Name(name) = aug_assign.target.as_ref() else { return };
+        let scope = *self.sym_stack.last().unwrap();
+        let start = aug_assign.range.start().to_u32();
+        if matches!(scope, SymbolKey::Class(_)) || name.id.as_str() == "__all__"
+            || session.st().get_content_symbol(scope, &name.id, start).symbols.is_empty() {
+            return;
+        }
+        let shadowed = SymbolTable::infer_name(session.sync_odoo, scope, &name.id, Some(start));
+        // the declarations themselves: each `if a: x += 1` would double the ways to them
+        let mut declared: Vec<SymbolKey> = session.st().declared_symbols(&shadowed.symbols).into_iter().collect();
+        declared.sort_by_key(|&symbol| session.st().range(symbol).start());
+        let anchor = narrowing_anchor_after(aug_assign.range.end());
+        let variable = session.st_mut().add_new_variable(scope, &name.id, narrowing_range(anchor));
+        session.st_mut()[variable].narrowed_from = declared.into_iter().map(Wk::from).collect();
+        session.st_mut()[variable].narrowing_check_range = Some(name.range);
     }
 
     /// `__all__ += [...]` of a module (`if sys.version_info >= (3, 12): __all__ += ["Buffer"]` in typeshed, in a

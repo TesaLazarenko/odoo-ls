@@ -217,6 +217,7 @@ impl PythonArchEval {
             Stmt::AugAssign(aug_assign_stmt) => {
                 self.visit_expr(session, &aug_assign_stmt.target);
                 self.visit_expr(session, &aug_assign_stmt.value);
+                self.resolve_augmented(session, aug_assign_stmt);
             }
             Stmt::Delete(stmt_delete) => {
                 stmt_delete.targets.iter().for_each(|del_target_expr| self.visit_expr(session, del_target_expr));
@@ -1641,6 +1642,22 @@ impl PythonArchEval {
         for check in match_narrowing_checks(test, want_negated) {
             self.resolve_narrowing_for_check(session, &check, anchor);
         }
+    }
+
+    /// The type of `x` after `x += y`, declared by the builder (`declare_augmented`).
+    fn resolve_augmented(&mut self, session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign) {
+        let Expr::Name(name) = aug_assign.target.as_ref() else { return };
+        let scope = *self.sym_stack.last().unwrap();
+        let anchor = narrowing_range(narrowing_anchor_after(aug_assign.range.end()));
+        let Some(variable) = session.st().get_narrowed_variable(scope, &name.id, &anchor, name.range) else { return };
+        let parent = session.st()[variable].parent();
+        let mut deps = vec![vec![], vec![]];
+        if !self.file_mode {
+            deps.push(vec![]);
+        }
+        let evaluations = Evaluation::eval_augmented(session, aug_assign, parent.into(), &mut deps);
+        session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+        session.st_mut()[variable].evaluations = evaluations;
     }
 
     fn _visit_for(&mut self, session: &mut SessionInfo, for_stmt: &StmtFor) {

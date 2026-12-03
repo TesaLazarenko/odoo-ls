@@ -164,6 +164,42 @@ pub fn test_attribute_narrowing(mut session: SessionInfo) {
     assert!(labels.contains(&"lid".to_string()) && labels.iter().all(|label| !label.contains("lid.")), "{labels:?}");
 }
 
+/// `x += y` changes the type of `x` only: renames and definition see where it is declared, hover what it is there.
+pub fn test_aug_assign(mut session: SessionInfo) {
+    use odoo_ls_server::core::odoo::SyncOdoo;
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/aug_assign_lsp.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    let uses = |needle: &str| -> Vec<(u32, u32)> {
+        content.lines().enumerate()
+            .flat_map(|(line, text)| text.match_indices(needle).map(move |(column, _)| (line as u32, column as u32)).collect::<Vec<_>>())
+            .collect()
+    };
+    for (name, needles) in [
+        ("total", ["total = Plus()", "total += Plus()", "total.two()", "total += total", "lambda: total"].as_slice()),
+        ("many_ifs", ["many_ifs = Plus()", "return many_ifs"].as_slice()),
+        ("VALUE", ["VALUE = Plus()", "VALUE += Plus()", "VALUE.two()", "return VALUE"].as_slice()),
+    ] {
+        for needle in needles {
+            let at = position(&content, needle, needle.find(name).unwrap() as u32);
+            // `global VALUE` is not found by the references, with or without `+=`
+            let expected: Vec<(u32, u32)> = uses(name).into_iter()
+                .filter(|&(line, _)| !content.lines().nth(line as usize).unwrap().contains("global")).collect();
+            assert_eq!(renamed(&mut session, &path, at, "renamed"), expected, "rename from {needle}");
+            let locations = common::get_definition_locs(&mut session, file_symbol, file_info, at.line, at.character + 1);
+            let declared = position(&content, &format!("{name} = Plus()"), 0).line;
+            assert_eq!(locations.iter().map(|l| l.target_range.start.line).collect::<Vec<_>>(), [declared], "definition of {needle}");
+        }
+    }
+    for (needle, shown) in [("total = Plus()", "total: Plus"), ("total.two()", "total: Other"), ("VALUE.two()", "VALUE: Other")] {
+        let at = position(&content, needle, 1);
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, at.line, at.character).unwrap();
+        assert!(hover.contains(shown), "hover of {needle}: {hover}");
+    }
+}
+
 /// A client that pulls the diagnostics: those of an open file are not pushed (an empty push
 /// clears the ones pushed before it was opened), the request gives them with an id, the same id
 /// gives an unchanged report, and closing a file of the workspace pushes them again (outside the
