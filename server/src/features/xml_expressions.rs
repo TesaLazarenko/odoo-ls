@@ -434,6 +434,10 @@ pub fn walk_xpath(session: &mut SessionInfo, value: &str, offsets: Option<&[usiz
                     if let Some(range) = range(&name_range) {
                         walk.mentions.push(FieldMention { model: on.clone(), segments: vec![(name.to_string(), range)], method: false });
                     }
+                    // of a subview: what it is on is not known
+                    if XmlAstUtils::resolve_member_on_model(session, &on, name, None, false).is_empty() {
+                        current = None;
+                    }
                     subview = Some(XmlAstUtils::field_comodel(session, &on, name).map(|comodel| session.model_mgr()[comodel].name().clone()));
                 },
                 _ => subview = Some(None),

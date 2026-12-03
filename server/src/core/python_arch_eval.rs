@@ -1531,7 +1531,8 @@ impl PythonArchEval {
             }
             match symbol {
                 SymbolKey::Variable(variable) if session.st()[variable].noop_narrowing => {
-                    queue.extend(session.st()[variable].narrowed_from.iter().filter_map(|shadowed| shadowed.upgrade(session.st())));
+                    let before = session.st()[variable].augmented_from.as_deref().unwrap_or(&session.st()[variable].narrowed_from);
+                    queue.extend(before.iter().filter_map(|shadowed| shadowed.upgrade(session.st())));
                 },
                 _ => result.push(symbol),
             }
@@ -1644,6 +1645,16 @@ impl PythonArchEval {
         }
     }
 
+    /// `evaluations`, as one when all give the same type (`r = []` and `r = r + [1]` in a branch).
+    fn one_type(session: &mut SessionInfo, mut evaluations: Vec<Evaluation>, parent: SymbolKey) -> Vec<Evaluation> {
+        if evaluations.len() > 1
+            && let Some(types) = Evaluation::all_known_types(session, &evaluations, parent, &Context::default())
+            && types.len() == 1 {
+                evaluations.truncate(1);
+            }
+        evaluations
+    }
+
     /// The type of `x` after `x += y`, declared by the builder (`declare_augmented`).
     fn resolve_augmented(&mut self, session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign) {
         let Expr::Name(name) = aug_assign.target.as_ref() else { return };
@@ -1657,7 +1668,9 @@ impl PythonArchEval {
         }
         let evaluations = Evaluation::eval_augmented(session, aug_assign, parent.into(), &mut deps);
         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
-        session.st_mut()[variable].evaluations = evaluations;
+        // it stays what it was: the lookup skips it, as a narrowing that changes nothing
+        session.st_mut()[variable].noop_narrowing = evaluations.is_none();
+        session.st_mut()[variable].evaluations = evaluations.unwrap_or_default();
     }
 
     fn _visit_for(&mut self, session: &mut SessionInfo, for_stmt: &StmtFor) {
@@ -1732,6 +1745,7 @@ impl PythonArchEval {
                             &for_stmt.target.range().start(), false, &mut deps);
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                         self.diagnostics.extend(diags);
+                        let eval_iter_node = Self::one_type(session, eval_iter_node, *self.sym_stack.last().unwrap());
                         if eval_iter_node.len() == 1 && for_stmt.target.is_name_expr() { //Only handle values that we are sure about
                             let eval_symbol = eval_iter_node[0].symbol.get_symbol(session, None, &mut vec![], None);
                             if !eval_symbol.is_expired_if_weak(session.st()) {

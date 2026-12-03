@@ -284,6 +284,42 @@ fn test_lsp_over_stdio() {
     let hover = client.request("textDocument/hover", pos);
     assert!(hover.to_string().contains("Greeter"), "{hover}");
 
+    // parameters that cannot be read: InvalidParams for a request, a notification is ignored, the server keeps working
+    let invalid = [json!({"textDocument": 1}), json!([1]), Value::Null];
+    for method in ["hover", "definition", "declaration", "references", "documentSymbol", "completion", "semanticTokens/full", "rename", "signatureHelp"] {
+        for params in invalid.iter() {
+            let answer = client.request_full(&format!("textDocument/{method}"), params.clone());
+            assert_eq!(answer["error"]["code"], json!(-32602), "{method} {params}: {answer}");
+        }
+    }
+    // as a completion of a client that leaves out `triggerKind`
+    let no_kind = client.request_full("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": {"line": 5, "character": 8}, "context": {}}));
+    assert_eq!(no_kind["error"]["code"], json!(-32602), "{no_kind}");
+    for method in ["workspace/symbol", "workspaceSymbol/resolve", "completionItem/resolve"] {
+        let answer = client.request_full(method, json!([1, {"x": 2}]));
+        assert_eq!(answer["error"]["code"], json!(-32602), "{method}: {answer}");
+    }
+    for method in ["textDocument/didOpen", "textDocument/didChange", "textDocument/didSave", "textDocument/didClose", "workspace/didChangeConfiguration",
+        "workspace/didChangeWorkspaceFolders", "workspace/didChangeWatchedFiles", "workspace/didCreateFiles", "workspace/didRenameFiles",
+        "workspace/didDeleteFiles", "$/cancelRequest"] {
+        client.notify(method, json!([1]));
+    }
+    // a change of a file whose didOpen could not be read, a reversed range, an unknown event, the URI of no file
+    let new_uri = format!("file://{}", workspace.join("new.py").display());
+    client.notify("textDocument/didOpen", json!({"textDocument": {"uri": new_uri, "languageId": "python", "text": "a = 1\n"}}));
+    let range = |from: u32, to: u32| json!({"start": {"line": from, "character": 0}, "end": {"line": to, "character": 0}});
+    client.notify("textDocument/didChange", json!({"textDocument": {"uri": new_uri, "version": 2}, "contentChanges": [{"range": range(0, 0), "text": "b"}]}));
+    client.notify("textDocument/didChange", json!({"textDocument": {"uri": new_uri, "version": 3}, "contentChanges": []}));
+    client.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": 90}, "contentChanges": [{"range": range(1, 0), "text": "\n"}]}));
+    client.notify("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": new_uri, "type": 7}]}));
+    for other in ["gitlens://abc/m.py", "vscode-vfs://github/x/m.py", "file://host/x.py", ""] {
+        for method in ["codeLens", "references", "documentHighlight", "foldingRange"] {
+            client.request(&format!("textDocument/{method}"), json!({"textDocument": {"uri": other}, "position": {"line": 0, "character": 0}, "context": {"includeDeclaration": true}}));
+        }
+    }
+    let hover = client.request("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 5, "character": 8}}));
+    assert!(hover.to_string().contains("Greeter"), "{hover}");
+
     // closed: pushed again (a file of the workspace)
     client.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}));
     let pushed = client.wait_for(Duration::from_secs(30), |m| {

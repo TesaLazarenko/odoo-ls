@@ -32,7 +32,7 @@
 
 use crate::core::js_import_graph::normalize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use oxc_linter::{ConfigStore, ConfigStoreBuilder, ExternalPluginStore, LintIgnoreMatcher, LintOptions, LintPlugins, Linter, Oxlintrc};
 use serde_json::{Map, Value, json};
@@ -100,12 +100,14 @@ pub struct JsLintSetup {
     /// `/* eslint rule: off */` in a file turns the rule off there: with an ESLint config, unless `noInlineConfig`
     /// (oxlint does not read these comments).
     inline_config: bool,
+    /// The files of the overrides with `noInlineConfig`.
+    no_inline_config: Vec<LintIgnoreMatcher>,
 }
 
 impl JsLintSetup {
     /// The rules the `/* eslint rule: off */` comments of a file turn off.
-    pub fn rules_off<'t>(&self, block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
-        if self.inline_config { inline_rules_off(block_comments) } else { HashSet::default() }
+    pub fn rules_off<'t>(&self, path: &Path, block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
+        if self.inline_config && !self.no_inline_config.iter().any(|files| files.should_ignore(path)) { inline_rules_off(block_comments) } else { HashSet::default() }
     }
 
     pub fn linter(&self) -> &Linter {
@@ -294,6 +296,7 @@ fn oxc_default() -> JsLintSetup {
         files: vec![],
         source: "oxc's default rules".to_string(),
         inline_config: true,
+        no_inline_config: vec![],
     }
 }
 
@@ -336,9 +339,11 @@ fn build_eslintrc(chain: &[PathBuf]) -> Option<JsLintSetup> {
     let ignores = std::mem::take(&mut translation.ignores);
     let files = std::mem::take(&mut translation.files);
     let inline_config = !translation.no_inline_config;
+    let no_inline_config: Vec<LintIgnoreMatcher> = std::mem::take(&mut translation.no_inline_files).iter()
+        .map(|(patterns, root)| LintIgnoreMatcher::new(patterns, root, vec![])).collect();
     let (json, skipped) = translation.into_oxlintrc();
     let source = chain.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + ");
-    let setup = build_setup(&json, chain.last().unwrap(), true, ignores, source).map(|setup| JsLintSetup { files, inline_config, ..setup });
+    let setup = build_setup(&json, chain.last().unwrap(), true, ignores, source).map(|setup| JsLintSetup { files, inline_config, no_inline_config, ..setup });
     log_built(&chain[0], &skipped, setup.is_some());
     setup
 }
@@ -404,6 +409,7 @@ fn build_setup(json: &Value, path: &Path, start_empty: bool, ignores: Vec<(Vec<S
         source,
         // those that start from no rule are translated from ESLint
         inline_config: start_empty,
+        no_inline_config: vec![],
     })
 }
 
@@ -484,6 +490,8 @@ struct Translation {
     /// The files extended.
     files: Vec<PathBuf>,
     no_inline_config: bool,
+    /// The files of the overrides with `noInlineConfig`, with the directory they are relative to.
+    no_inline_files: Vec<(Vec<String>, PathBuf)>,
     skipped: Vec<String>,
 }
 
@@ -542,6 +550,11 @@ impl Translation {
             if files.is_empty() {
                 continue;
             }
+            if r#override.get("noInlineConfig").and_then(Value::as_bool) == Some(true) {
+                let patterns = string_list(r#override.get("files")).iter().map(|p| rebase_pattern(p, ""))
+                    .chain(string_list(r#override.get("excludedFiles")).iter().map(|p| format!("!{}", rebase_pattern(p, "")))).collect();
+                self.no_inline_files.push((patterns, base_dir.to_path_buf()));
+            }
             let mut translated = Map::new();
             translated.insert("files".into(), json!(files));
             let excluded: Vec<String> = string_list(r#override.get("excludedFiles")).iter().map(|p| rebase_pattern(p, &prefix)).collect();
@@ -581,12 +594,42 @@ impl Translation {
         }
         let files = [ALL_FILES.to_string()];
         let mut later = Map::new();
+        let mut bare: HashSet<String> = HashSet::default();
         for (name, value) in rules {
+            if value.as_array().is_none_or(|value| value.len() < 2) {
+                bare.insert(name.to_string());
+            } else {
+                bare.remove(name);
+            }
             self.merge_override_rule(&mut later, &files, name, value);
         }
-        if !later.is_empty() {
-            self.overrides.push(json!({ "files": files, "rules": later }));
+        if later.is_empty() {
+            return;
         }
+        // the files of an earlier override keep the options it gives to a rule that only gets another severity
+        let mut kept = vec![];
+        for earlier in self.overrides.iter().filter(|earlier| string_list(earlier.get("files")) != files) {
+            let mut rules = Map::new();
+            for (name, value) in earlier.get("rules").and_then(Value::as_object).into_iter().flatten() {
+                if bare.contains(name) && value.as_array().is_some_and(|value| value.len() > 1) {
+                    let mut value = value.clone();
+                    set_severity(&mut value, later.get(name).and_then(severity).unwrap_or("off"));
+                    rules.insert(name.clone(), value);
+                }
+            }
+            if !rules.is_empty() {
+                let mut again = Map::new();
+                for key in ["files", "excludeFiles"] {
+                    if let Some(patterns) = earlier.get(key) {
+                        again.insert(key.into(), patterns.clone());
+                    }
+                }
+                again.insert("rules".into(), Value::Object(rules));
+                kept.push(Value::Object(again));
+            }
+        }
+        self.overrides.push(json!({ "files": files, "rules": later }));
+        self.overrides.extend(kept);
     }
 
     /// A rule of an override for `files`: a bare severity keeps the options the rule has before, for all files or in an
@@ -728,29 +771,39 @@ fn set_severity(value: &mut Value, sev: &str) {
 }
 
 /// The rules turned off by the comments `/* eslint no-console: "off", no-debugger: 0 */`: the last one that names a
-/// rule tells.
+/// rule tells. A comment that cannot be read is ignored, as in ESLint.
 fn inline_rules_off<'t>(block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
+    static DESCRIPTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s-{2,}\s").unwrap());
+    let unquoted = |text: &str| text.trim().trim_matches(['"', '\'']).to_string();
     let mut off = HashSet::default();
     for comment in block_comments {
         let Some(config) = comment.trim_start().strip_prefix("eslint").filter(|config| config.starts_with(char::is_whitespace)) else { continue };
         // `-- why`
-        let config = config.find(" -- ").map_or(config, |end| &config[..end]);
-        for entry in split_entries(config) {
-            let Some((rule, setting)) = entry.split_once(':') else { continue };
-            let unquoted = |text: &str| text.trim().trim_matches(['"', '\'']).to_string();
+        let config = DESCRIPTION.find(config).map_or(config, |end| &config[..end.start()]).trim();
+        let config = config.strip_prefix('{').and_then(|inner| inner.strip_suffix('}')).unwrap_or(config);
+        let Some(entries) = split_entries(config) else { continue };
+        let entries: Vec<&str> = entries.into_iter().filter(|entry| !entry.trim().is_empty()).collect();
+        let settings: Vec<Option<(String, bool)>> = entries.iter().map(|entry| {
+            let (rule, setting) = entry.split_once(':')?;
             let setting = setting.trim().trim_start_matches('[').split([',', ']']).next().unwrap_or("");
-            if matches!(unquoted(setting).as_str(), "off" | "0") {
-                off.insert(unquoted(rule));
+            Some((unquoted(rule), matches!(unquoted(setting).to_lowercase().as_str(), "off" | "0")))
+        }).collect();
+        if settings.iter().any(Option::is_none) {
+            continue;
+        }
+        for (rule, is_off) in settings.into_iter().flatten() {
+            if is_off {
+                off.insert(rule);
             } else {
-                off.remove(&unquoted(rule));
+                off.remove(&rule);
             }
         }
     }
     off
 }
 
-/// `a: 0, b: [1, {c: 2}]` at the commas that separate the rules.
-fn split_entries(config: &str) -> Vec<&str> {
+/// `a: 0, b: [1, {c: 2}]` at the commas that separate the rules; `None` when a bracket or a quote is not closed.
+fn split_entries(config: &str) -> Option<Vec<&str>> {
     let (mut entries, mut start, mut depth, mut quote) = (vec![], 0, 0usize, None);
     for (index, c) in config.char_indices() {
         match (quote, c) {
@@ -758,7 +811,7 @@ fn split_entries(config: &str) -> Vec<&str> {
             (Some(_), _) => {},
             (None, '"' | '\'') => quote = Some(c),
             (None, '[' | '{') => depth += 1,
-            (None, ']' | '}') => depth = depth.saturating_sub(1),
+            (None, ']' | '}') => depth = depth.checked_sub(1)?,
             (None, ',') if depth == 0 => {
                 entries.push(&config[start..index]);
                 start = index + 1;
@@ -767,7 +820,7 @@ fn split_entries(config: &str) -> Vec<&str> {
         }
     }
     entries.push(&config[start..]);
-    entries
+    (depth == 0 && quote.is_none()).then_some(entries)
 }
 
 /// JSON as ESLint and oxlint accept it (a byte order mark, comments, trailing commas), made plain JSON.
@@ -862,6 +915,9 @@ mod tests {
         assert_eq!(off(&["eslint 'no-empty': ['off', {a: [1, 2]}], no-undef: [2, {b: 0}], \"curly\": 0 -- no-var: 0"]), ["curly", "no-empty"]);
         assert_eq!(off(&[" eslint\n no-console: off,\n"]), ["no-console"]);
         assert_eq!(off(&[" eslint no-console: off", " eslint no-console: error "]), [""; 0]);
+        assert_eq!(off(&[" eslint no-debugger: OFF\n-- why, no-console: off"]), ["no-debugger"]);
+        assert_eq!(off(&[" eslint no-debugger: off --- why ", " eslint {\"no-var\": \"off\"} "]), ["no-debugger", "no-var"]);
+        assert_eq!(off(&[" eslint no-debugger: off, garbage", " eslint a: off ] , b: off", " eslint c: \"off'"]), [""; 0]);
         assert_eq!(off(&[" eslint-disable no-console: off", " eslintish no-console: off", " global a: off "]), [""; 0]);
     }
 

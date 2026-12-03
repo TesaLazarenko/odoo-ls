@@ -366,7 +366,10 @@ impl<'a> Visitor<'a> for Endings<'a> {
                 self.push(function.range.start(), Effect::Name(function.name.id.as_str()));
             },
             // its body runs here
-            Stmt::ClassDef(class) => self.push(class.range.start(), Effect::Any),
+            Stmt::ClassDef(class) => {
+                self.push(class.range.start(), Effect::Any);
+                self.push(class.range.start(), Effect::Name(class.name.id.as_str()));
+            },
             Stmt::Assign(assign) => {
                 let first = self.0.len();
                 self.visit_expr(&assign.value);
@@ -402,6 +405,9 @@ impl<'a> Visitor<'a> for Endings<'a> {
             },
             Stmt::With(with) => {
                 self.push(with.range.start(), Effect::Any);
+                for target in with.items.iter().filter_map(|item| item.optional_vars.as_deref()) {
+                    self.target(target, with.range.start());
+                }
                 self.visit_body(&with.body);
             },
             _ => visitor::walk_stmt(self, stmt),

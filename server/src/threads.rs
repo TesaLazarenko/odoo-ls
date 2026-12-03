@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use lsp_server::{Message, RequestId, Response, ResponseError};
+use lsp_server::{ErrorCode, Message, RequestId, Response, ResponseError};
 use lsp_types::{CompletionItem, CompletionResponse, DocumentSymbolResponse, GotoDefinitionResponse, Hover, Location, LogMessageParams, MessageType, SemanticTokensResult, ShowMessageParams, WorkspaceSymbol, WorkspaceSymbolResponse, notification::{DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders,
     DidCloseTextDocument, DidCreateFiles, DidDeleteFiles, DidOpenTextDocument, DidRenameFiles, DidSaveTextDocument, LogMessage,
     Notification, ShowMessage}, request::{Completion, DocumentSymbolRequest, GotoDeclaration, GotoDeclarationResponse, GotoDefinition, HoverRequest, References, Request, ResolveCompletionItem, SemanticTokensFullRequest, Shutdown, WorkspaceSymbolRequest, WorkspaceSymbolResolve}};
@@ -262,6 +262,16 @@ pub fn send_notification_via<T: Serialize>(sender: &Sender<Message>, method: &st
     )).map_err(Box::<dyn std::error::Error>::from)
 }
 
+/// The parameters of a request, or the error it is answered with.
+pub fn read_params<T: DeserializeOwned>(params: Value) -> Result<T, ResponseError> {
+    serde_json::from_value(params).map_err(|e| ResponseError { code: ErrorCode::InvalidParams as i32, message: e.to_string(), data: None })
+}
+
+/// The parameters of a notification: one that cannot be read is ignored, there is nothing to answer.
+fn read_notification<T: DeserializeOwned>(method: &str, params: Value) -> Option<T> {
+    serde_json::from_value(params).map_err(|e| error!("Invalid parameters of the notification {method}, ignored: {e}")).ok()
+}
+
 fn to_value<T: Serialize + std::fmt::Debug>(result: Result<Option<T>, ResponseError>) -> (Option<Value>, Option<ResponseError>) {
     let value = match &result {
         Ok(Some(r)) => Some(serde_json::json!(r)),
@@ -482,50 +492,50 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                         HoverRequest::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            to_value::<Hover>(Odoo::handle_hover(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<Hover>(read_params(r.params).and_then(|params| Odoo::handle_hover(&mut session, params)))
                         },
                         GotoDefinition::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            to_value::<GotoDefinitionResponse>(Odoo::handle_goto_definition(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<GotoDefinitionResponse>(read_params(r.params).and_then(|params| Odoo::handle_goto_definition(&mut session, params)))
                         },
                         GotoDeclaration::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            to_value::<GotoDeclarationResponse>(Odoo::handle_goto_declaration(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<GotoDeclarationResponse>(read_params(r.params).and_then(|params| Odoo::handle_goto_declaration(&mut session, params)))
                         },
                         References::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            to_value::<Vec<Location>>(Odoo::handle_references(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<Vec<Location>>(read_params(r.params).and_then(|params| Odoo::handle_references(&mut session, params)))
                         },
                         DocumentSymbolRequest::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            to_value::<DocumentSymbolResponse>(Odoo::handle_document_symbols(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<DocumentSymbolResponse>(read_params(r.params).and_then(|params| Odoo::handle_document_symbols(&mut session, params)))
                         },
                         WorkspaceSymbolRequest::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            to_value::<WorkspaceSymbolResponse>(Odoo::handle_workspace_symbols(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<WorkspaceSymbolResponse>(read_params(r.params).and_then(|params| Odoo::handle_workspace_symbols(&mut session, params)))
                         },
                         WorkspaceSymbolResolve::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            to_value_not_null::<WorkspaceSymbol>(Odoo::handle_workspace_symbols_resolve(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value_not_null::<WorkspaceSymbol>(read_params(r.params).and_then(|params| Odoo::handle_workspace_symbols_resolve(&mut session, params)))
                         },
                         Completion::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            to_value::<CompletionResponse>(Odoo::handle_autocomplete(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<CompletionResponse>(read_params(r.params).and_then(|params| Odoo::handle_autocomplete(&mut session, params)))
                         },
                         ResolveCompletionItem::METHOD => {
                             // No rebuild: resolving only re-queries tsserver about an item it
                             // already handed us, and the client is blocked on the answer.
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            to_value_not_null::<CompletionItem>(Odoo::handle_completion_resolve(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value_not_null::<CompletionItem>(read_params(r.params).and_then(|params| Odoo::handle_completion_resolve(&mut session, params)))
                         },
                         SemanticTokensFullRequest::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            to_value::<SemanticTokensResult>(Odoo::handle_semantic_tokens(&mut session, serde_json::from_value(r.params).unwrap()))
+                            to_value::<SemanticTokensResult>(read_params(r.params).and_then(|params| Odoo::handle_semantic_tokens(&mut session, params)))
                         },
                         method if crate::features::lsp_requests::METHODS.contains(&method) => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
@@ -549,48 +559,68 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                         DidOpenTextDocument::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            Odoo::handle_did_open(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_open(&mut session, params);
+                            }
                         }
                         DidChangeConfiguration::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            Odoo::handle_did_change_configuration(&mut session, serde_json::from_value(n.params).unwrap())
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_change_configuration(&mut session, params);
+                            }
                         }
                         DidChangeWorkspaceFolders::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            Odoo::handle_did_change_workspace_folders(&mut session, serde_json::from_value(n.params).unwrap())
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_change_workspace_folders(&mut session, params);
+                            }
                         }
                         DidChangeTextDocument::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            Odoo::handle_did_change(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_change(&mut session, params);
+                            }
                         }
                         DidCloseTextDocument::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
-                            Odoo::handle_did_close(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_close(&mut session, params);
+                            }
                         }
                         DidSaveTextDocument::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, false);
-                            Odoo::handle_did_save(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_save(&mut session, params);
+                            }
                         }
                         DidRenameFiles::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            Odoo::handle_did_rename(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_rename(&mut session, params);
+                            }
                         }
                         DidCreateFiles::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            Odoo::handle_did_create(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_create(&mut session, params);
+                            }
                         }
                         DidDeleteFiles::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            Odoo::handle_did_delete(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_delete(&mut session, params);
+                            }
                         }
                         DidChangeWatchedFiles::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            Odoo::handle_did_change_watched_files(&mut session, serde_json::from_value(n.params).unwrap());
+                            if let Some(params) = read_notification(&n.method, n.params) {
+                                Odoo::handle_did_change_watched_files(&mut session, params);
+                            }
                         }
                         "custom/server/register_capabilities" => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);

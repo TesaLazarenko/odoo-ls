@@ -2208,7 +2208,9 @@ impl SymbolTable {
         }
         // A narrowing symbol re-types a name, it does not bind it, so a path reaching only
         // narrowings has not defined the name here and the outer scope still supplies it.
-        if results.symbols.iter().any(|&sym| !symbol_table.is_narrowing_symbol(sym))
+        // `x += y` is of a name the scope binds.
+        if results.symbols.iter().any(|&sym| !symbol_table.is_narrowing_symbol(sym)
+                || matches!(sym, SymbolKey::Variable(v) if symbol_table[v].augmented_from.is_some()))
             || (results.always_defined && !results.symbols.is_empty()) {
                 return results;
             }

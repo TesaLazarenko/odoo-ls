@@ -46,6 +46,25 @@
             </xpath>
         </field>
     </record>
+    <record id="lambda_in_subview" model="ir.ui.view">
+        <field name="name">extension</field>
+        <field name="model">xml_lsp.lambda</field>
+        <field name="inherit_id" ref="lambda_form"/>
+        <field name="arch" type="xml">
+            <field name="of_a_subview" position="after">
+                <field name="title" string="in subview"/>
+            </field>
+            <xpath expr="//field[@name='of_a_subview']" position="attributes">
+                <attribute name="readonly">title == 'in subview'</attribute>
+            </xpath>
+            <list position="inside">
+                <field name="title" string="in list"/>
+            </list>
+            <field name="title" position="after">
+                <field name="title" string="of the view"/>
+            </field>
+        </field>
+    </record>
     <record id="lambda_no_model" model="ir.ui.view">
         <field name="name">no model</field>
         <field name="arch" type="xml">

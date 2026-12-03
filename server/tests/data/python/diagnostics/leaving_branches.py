@@ -1,3 +1,6 @@
+from contextlib import suppress
+
+
 class A:
     def one(self, a): ...
 
@@ -163,3 +166,56 @@ def in_loop(vs):
             continue
         x.one(1)
         x.one()  # OLS01007
+
+
+class Context(B):
+    def __enter__(self) -> "B": ...
+    def __exit__(self, *args): ...
+
+
+# what a `finally` binds
+def bound_in_finally(arg):
+    x = A()
+    try:
+        arg()
+    except KeyError:
+        return
+    finally:
+        with Context() as x:
+            pass
+    x.one()
+
+
+def wildcard_as(v):
+    x = A()
+    match v:
+        case int():
+            x = B()
+        case _ as z:
+            x = B()
+    x.one()
+
+
+def wildcard_or(v):
+    x = A()
+    match v:
+        case 1:
+            x = B()
+        case int() | _:
+            x = B()
+    x.one()
+
+
+# an exception of the body may be suppressed before it leaves
+def suppressed(v, d):
+    x = A()
+    match v:
+        case 1:
+            with suppress(KeyError):
+                x = B()
+                return d['a']
+        case _:
+            with suppress(KeyError):
+                x = B()
+                return d['b']
+    x.one()

@@ -68,6 +68,8 @@
 - The XML ids of the files the code loads itself (`convert_file`): `tools.file_path`, a file of another module, CSV files, `pathname`, `os.path.join`, loops over literals, helpers that take the module too.
 - The arch of a view that names no model is on no model, not on `ir.ui.view`.
 - JS lint: `/* eslint rule: off */` is read with an ESLint config (unless `noInlineConfig`); a byte order mark, trailing commas and a pattern that cannot be read do not discard a config.
+- A request whose parameters cannot be read is answered with `InvalidParams`, such a notification is ignored; the server stopped.
+- In an extension view, what is put beside a field the model does not have (of a subview) is on no model: rename edited it. A change of a file whose `didOpen` could not be read, a reversed range, the URI of no file (`gitlens:`) no longer stop the server. Find References and rename stop when cancelled.
 - OWL templates (Owl 2): the value of a `t-set` or `t-foreach` sees the names bound before it only (`<t t-set="total" t-value="total + 1"/>`).
 
 ### Improvements of the 1.9.0 roadmap (P2, see `ROADMAP-1.9.0.md`)

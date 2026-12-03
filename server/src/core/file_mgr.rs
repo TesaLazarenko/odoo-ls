@@ -244,7 +244,7 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     if setup.ignores(os_path) {
         return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
-    let rules_off = setup.rules_off(config_comments.into_iter());
+    let rules_off = setup.rules_off(os_path, config_comments.into_iter());
     let messages = setup.linter().run(os_path, vec![context_sub_host], &allocator);
     let lint_diagnostics = messages.into_iter().map(|m| m.error)
         .filter(|diagnostic| !js_utils::is_rule_off(diagnostic, &rules_off))
@@ -538,6 +538,13 @@ impl FileInfo {
                 _ => {},
             }
         }
+        // a change of a file that was not opened (its didOpen could not be read)
+        if let Some(content) = content
+            && !(content.len() == 1 && content[0].range.is_none())
+            && (session.file_mgr()[key].file_info_ast.text_document.get().is_none() || version.is_none()) {
+                session.log_message(MessageType::ERROR, format!("Change of the file {path}, which is not open, ignored"));
+                return false;
+            }
         if let Some(content) = content {
             // If we are in did open, we create a new text_document
             // I.E. we have one content change event with no range

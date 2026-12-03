@@ -46,6 +46,10 @@ fn test_minor_forms() {
         // `self.env[...]` is an object, not a type: `|` gives a recordset of its model
         ("(self.env['minor_forms.line'] | other).write({'unknown_united': 1})", Some(("OLS03014", "'unknown_united'"))),
         ("(other.sudo() | self.env['minor_forms.line']).write({'unknown_after': 1})", None),
+        // records accumulated in branches are still of one type, and reported once
+        ("self.env.ref('module_for_diagnostics.given_once')", Some(("OLS05001", "'module_for_diagnostics.given_once'"))),
+        ("rec.write({'unknown_accumulated': 1})", Some(("OLS03014", "'unknown_accumulated'"))),
+        ("self.search([('label', '=', 'inherited')])", None),
         // the default of a parameter is not the model it is given
         ("(records[0] | records[1]).write({'of_another_model': 1})", None),
         // the XML ids of a file the module loads itself with `convert_file`

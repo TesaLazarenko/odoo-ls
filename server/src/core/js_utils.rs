@@ -45,8 +45,10 @@ fn block(text: &str) -> Option<&str> {
 pub fn is_rule_off(diag: &OxcDiagnostic, off: &crate::utils::HashSet<String>) -> bool {
     let Some(rule) = diag.code.number.as_deref() else { return false };
     let scope = diag.code.scope.as_deref().unwrap_or("eslint");
+    let plugin_of = |name: &str| name.trim_start_matches("eslint-plugin-").trim_start_matches('@').trim_end_matches("-eslint").to_string();
     off.iter().any(|name| match name.rsplit_once('/') {
-        Some((plugin, name)) => name == rule && scope.trim_start_matches("eslint-plugin-").contains(plugin.trim_start_matches('@')),
+        // the rules of typescript-eslint that extend one of ESLint run as it
+        Some((plugin, name)) => name == rule && (plugin_of(plugin) == plugin_of(scope) || (plugin_of(plugin) == "typescript" && scope == "eslint")),
         None => name == rule && scope == "eslint",
     })
 }

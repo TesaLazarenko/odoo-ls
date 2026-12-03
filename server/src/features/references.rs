@@ -226,6 +226,9 @@ impl ReferenceFeature {
         }
         //We want to search for references of the definition, and not the current symbol. Let's use definition feature for that
         BuildScheduler::complete_rebuilds(session);
+        if session.sync_odoo.is_request_cancelled() {
+            return None;
+        }
         // the rebuilds may have evicted the AST of this file again
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let mut def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
@@ -235,6 +238,9 @@ impl ReferenceFeature {
             && SyncOdoo::load_modules_mentioning(session, &ReferenceFeature::spelled_names(session, &def_sources), false) {
             // validated too: it makes the files that use the target its dependents
             BuildScheduler::complete_rebuilds(session);
+            if session.sync_odoo.is_request_cancelled() {
+                return None;
+            }
             crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
             def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
         }
@@ -338,6 +344,9 @@ impl ReferenceFeature {
                     }
                     let target_name = session.st().name(definition_source).clone();
                     for &file in files_to_check.iter() {
+                        if session.sync_odoo.is_request_cancelled() {
+                            return None;
+                        }
                         let Some(dep_file_info) = session.file_mgr().get_file_info(session.st().file_path(file)) else {
                             continue;
                         };

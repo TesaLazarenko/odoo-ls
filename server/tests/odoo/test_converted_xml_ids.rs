@@ -92,4 +92,13 @@ fn test_converted_xml_ids() {
     edit(&mut session, "conv.py", 5, "from odoo import tools\n\n\ndef load(env, module, names):\n    for name in names:\n        tools.convert_file(env, module, name, {}, 'init')\n\n\ndef run(env):\n    load(env, 'ws_mod', ['res.partner.csv'])\n");
     revalidate(&mut session, 5);
     assert_eq!(unknown(&session), [0; 0], "the ids of a CSV file");
+    // the CSV file changes, also in the editor without being saved
+    open(&mut session, "res.partner.csv");
+    edit(&mut session, "res.partner.csv", 2, "id,name\nfirst,x\n");
+    revalidate(&mut session, 6);
+    assert_eq!(unknown(&session), [10], "an id of the CSV file is gone");
+    Odoo::handle_did_close(&mut session, lsp_types::DidCloseTextDocumentParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(&file("res.partner.csv")) } });
+    BuildScheduler::process_rebuilds(&mut session, false);
+    assert_eq!(unknown(&session), [0; 0], "the edit was not saved");
 }

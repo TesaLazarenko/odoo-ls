@@ -102,6 +102,16 @@ impl<'a> XmlScope<'a> {
         }
         let Some(model) = self.model_name(session) else { return self };
         match node.tag_name().name() {
+            // `<list position="inside">` of an extension of a form: of a subview
+            tag if SUBVIEW_TAGS.contains(&tag) && node.has_attribute("position") => {
+                let is_root = match XmlAstUtils::view_root_tag(session, node, self.module).as_deref() {
+                    Some(root) => root == tag || (matches!(root, "list" | "tree") && matches!(tag, "list" | "tree")),
+                    None => tag == "form",
+                };
+                if !is_root {
+                    self.subview_model = Some(None);
+                }
+            },
             "xpath" => if let Some(expr) = node.attribute("expr") {
                 let root = XmlAstUtils::view_root_tag(session, node, self.module);
                 let target = crate::features::xml_expressions::walk_xpath(session, expr, None, &model, root.as_deref()).target_model;
@@ -120,6 +130,14 @@ impl<'a> XmlScope<'a> {
     /// The scope of the children of `<field>` `node`: when they hold a subview, the comodel of the field
     /// (Odoo builds the subview on `self.env[field.comodel_name]`, `ir_ui_view.py`).
     pub fn for_field_children(mut self, session: &mut SessionInfo, node: &Node) -> Self {
+        // `<field name="x" position="after">` of an extension: what it holds is where the field is, in a subview when
+        // the model of the view has no such field
+        if self.in_view_arch && node.has_attribute("position")
+            && let (Some(model), Some(name)) = (self.model_name(session), node.attribute("name"))
+            && XmlAstUtils::resolve_member_on_model(session, &model, name, None, false).is_empty() {
+                self.subview_model = Some(None);
+                return self;
+            }
         // the arch of a view record holds the view itself, not a subview
         if node.attribute("name") == Some("arch") || node.attribute("type") == Some("xml")
             || !node.children().any(|c| c.is_element() && SUBVIEW_TAGS.contains(&c.tag_name().name())) {

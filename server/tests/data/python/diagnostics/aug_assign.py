@@ -1,5 +1,5 @@
 from datetime import date, timedelta
-from typing import Self
+from typing import Iterator, Self
 from dateutil.relativedelta import relativedelta
 
 
@@ -210,3 +210,40 @@ def containers(y):
     s = ''
     s += y
     s.encode(1, 2, 3)
+
+
+def total(a, b):
+    pass
+
+
+class Numbers:
+    def __iter__(self) -> "Iterator[Plain]": ...
+    def __iadd__(self, other) -> Self: ...
+
+
+# a `+=` that changes nothing in a branch: one type, also where it is iterated
+def iterated(c):
+    numbers = Numbers()
+    if c:
+        numbers += c
+    for number in numbers:
+        number.one()  # OLS01007
+    sums = Plus()
+    if c:
+        sums = sums + Plain()
+        sums += 1
+
+
+# a name bound on some ways only is the one of the function, not of the module
+def outer_name(fs):
+    for f in fs:
+        total = Plain()
+        total += f
+    return lambda: total.one(1)
+
+
+def outer_call(fs):
+    for f in fs:
+        total = f
+        total += f
+    return total(1)

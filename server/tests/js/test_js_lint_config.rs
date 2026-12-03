@@ -192,6 +192,26 @@ fn test_js_lint_inline_config() {
     assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console", "no-debugger"]);
 }
 
+/// A bare severity keeps the options an override of an extended config gives for its files; `noInlineConfig` of an
+/// override is of its files.
+#[test]
+fn test_js_lint_options_of_extended_override() {
+    let root = TempDir::new().unwrap();
+    let js_lint = JsLint::new(None, None);
+    write(&root, "base.json", "{\"overrides\": [{\"files\": [\"a.js\"], \"rules\": {\"no-console\": [\"error\", {\"allow\": [\"log\"]}]}}]}");
+    write(&root, ".eslintrc.json", "{\"root\": true, \"extends\": [\"./base.json\"], \"rules\": {\"no-console\": \"error\"}, \"overrides\": [{\"files\": [\"strict.js\"], \"noInlineConfig\": true}]}");
+    let source = "console.log(1);\n";
+    let file = write(&root, "a.js", source);
+    assert_eq!(lint(&js_lint, &file, source), []);
+    let file = write(&root, "b.js", source);
+    assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console"]);
+    let source = "/* eslint no-console: off */\nconsole.log(1);\n";
+    let file = write(&root, "c.js", source);
+    assert_eq!(lint(&js_lint, &file, source), []);
+    let file = write(&root, "strict.js", source);
+    assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console"]);
+}
+
 /// A byte order mark, trailing commas and a pattern that cannot be read do not discard a config.
 #[test]
 fn test_js_lint_lenient_config() {

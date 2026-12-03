@@ -1135,7 +1135,7 @@ impl PythonArchBuilder {
             Some(Stmt::If(i)) => i.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none())
                 && self.exits(session, &i.body, raising)
                 && i.elif_else_clauses.iter().all(|clause| self.exits(session, &clause.body, raising)),
-            Some(Stmt::With(w)) => self.exits(session, &w.body, false),
+            Some(Stmt::With(w)) => !Self::swallows_exceptions(w) && self.exits(session, &w.body, false),
             Some(Stmt::Try(t)) => self.exits(session, &t.finalbody, raising)
                 || ((self.exits(session, &t.body, raising) || self.exits(session, &t.orelse, raising))
                     && t.handlers.iter().all(|h| h.as_except_handler().is_some_and(|h| self.exits(session, &h.body, raising)))),
@@ -1149,9 +1149,28 @@ impl PythonArchBuilder {
         }
     }
 
-    /// `case _:`, `case name:`: a case that always matches.
+    /// `case _:`, `case name:`, `case _ as name:`, `case int() | _:`: a case that always matches.
     fn matches_anything(case: &ruff_python_ast::MatchCase) -> bool {
-        case.guard.is_none() && matches!(&case.pattern, Pattern::MatchAs(as_pattern) if as_pattern.pattern.is_none())
+        fn irrefutable(pattern: &Pattern) -> bool {
+            match pattern {
+                Pattern::MatchAs(p) => p.pattern.as_deref().is_none_or(irrefutable),
+                Pattern::MatchOr(p) => p.patterns.iter().any(irrefutable),
+                _ => false,
+            }
+        }
+        case.guard.is_none() && irrefutable(&case.pattern)
+    }
+
+    /// A `with` that goes on after an exception of its body: what its body leaves with may not be reached.
+    fn swallows_exceptions(with: &StmtWith) -> bool {
+        with.items.iter().any(|item| matches!(&item.context_expr, Expr::Call(call) if {
+            let name = match call.func.as_ref() {
+                Expr::Name(name) => name.id.as_str(),
+                Expr::Attribute(attribute) => attribute.attr.as_str(),
+                _ => "",
+            };
+            matches!(name, "suppress" | "subTest" | "raises") || name.starts_with("assertRaises")
+        }))
     }
 
     /// A call that never returns (`NoReturn`/`Never` in typeshed): `sys.exit()`, `os._exit()`, `os.abort()`,
@@ -1243,6 +1262,7 @@ impl PythonArchBuilder {
         let anchor = narrowing_anchor_after(aug_assign.range.end());
         let variable = session.st_mut().add_new_variable(scope, &name.id, narrowing_range(anchor));
         session.st_mut()[variable].narrowed_from = declared.into_iter().map(Wk::from).collect();
+        session.st_mut()[variable].augmented_from = Some(Box::new(shadowed.symbols.into_iter().map(Wk::from).collect()));
         session.st_mut()[variable].narrowing_check_range = Some(name.range);
     }
 
@@ -1522,7 +1542,7 @@ impl PythonArchBuilder {
             }
             // nothing reaches the code after it
             if after_sections.is_empty() {
-                after_sections.push(previous_section);
+                after_sections = stmt_sections.clone();
             }
             if !has_finally {
                 stmt_sections = after_sections;
@@ -1626,6 +1646,7 @@ impl PythonArchBuilder {
         let previous_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
         let mut stmt_sections = vec![previous_section.clone()];
         let mut previous_remains = true;
+        let mut ends = vec![];
         let subject_end = match_stmt.subject.range().end();
         self.end_narrowings(session, || type_narrowing::expr_endings(&match_stmt.subject));
         // the guard of a case that does not match runs before the next ones
@@ -1644,13 +1665,15 @@ impl PythonArchBuilder {
             self.end_narrowings(session, || type_narrowing::pattern_endings(&case.pattern));
             if let Some(test_clause) = case.guard.as_ref() { self.visit_expr(session, test_clause) }
             self.visit_node(session, &case.body);
+            let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
             if !self.body_always_exits(session, &case.body) {
-                stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+                stmt_sections.push(section.clone());
             }
+            ends.push(section);
         }
         // nothing reaches the code after it
         if stmt_sections.is_empty() {
-            stmt_sections.push(previous_section);
+            stmt_sections = ends;
         }
         session.st_mut().as_mut_symbol_mgr(scope).add_section(
             match_stmt.range().end() + TextSize::new(1),

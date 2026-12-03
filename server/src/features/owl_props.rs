@@ -47,7 +47,7 @@ use crate::threads::SessionInfo;
 use crate::utils::HashSet;
 
 /// Filename suffix of a props doc (`<stem>.__ols_props__.d.ts`).
-const PROPS_DTS_SUFFIX: &str = ".__ols_props__.d.ts";
+pub(crate) const PROPS_DTS_SUFFIX: &str = ".__ols_props__.d.ts";
 
 /// The types the augmentations use, local to each props doc (a module: `export {}`).
 const OWL_PROPS_TYPES: &str = "\

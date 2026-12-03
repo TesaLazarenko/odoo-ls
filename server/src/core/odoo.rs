@@ -1823,6 +1823,10 @@ impl SyncOdoo {
      */
     pub fn get_symbol_of_opened_file(session: &mut SessionInfo, path: &Path) -> Option<SourceFileKey> {
         let path_str = path.sanitize_cow();
+        // the URI of no file (`gitlens://...`)
+        if !path.is_absolute() && !FileMgr::is_untitled(&path_str) {
+            return None;
+        }
         let path_in_tree = path.to_tree_path();
         for entry in session.ep_mgr().iter_main() {
             let sym_in_data = session.ep_mgr()[entry].data_file_symbols.get(path_str.as_ref()).cloned();
@@ -2342,7 +2346,7 @@ impl SyncOdoo {
         for path in paths.iter().filter(|path| !Path::new(path).exists()) {
             session.st_mut().dynamic_xml_ids.forget(path);
         }
-        for path in paths.iter().filter(|path| path.ends_with(".xml")) {
+        for path in paths.iter().filter(|path| path.ends_with(".xml") || path.ends_with(".csv")) {
             DynamicXmlIds::loaded_file_changed(session, path);
         }
         // a directory, of any content
@@ -3037,7 +3041,7 @@ impl Odoo {
                 FileChangeType::CHANGED => {
                     to_change.push(event.uri);
                 }
-                _ => { panic!("Invalid File Change Event Type: {:?}", event);}
+                _ => warn!("Invalid file change event, ignored: {event:?}"),
             }
         }
         if !to_create.is_empty() {
@@ -3076,7 +3080,7 @@ impl Odoo {
             SyncOdoo::refresh_unloaded_module_of_path(session, &path);
             let file_extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             let (valid, updated) = Odoo::update_file_cache(session, &path.sanitize_cow(), file_extension, None, -100);
-            if updated && file_extension == "xml" {
+            if updated && matches!(file_extension, "xml" | "csv") {
                 DynamicXmlIds::loaded_file_changed(session, &path.sanitize());
             }
             if valid && updated {
@@ -3114,6 +3118,9 @@ impl Odoo {
                             range_length: None,
                             text: params.text_document.text
                         }]), params.text_document.version);
+                        if updated && matches!(file_extension, "xml" | "csv") {
+                            DynamicXmlIds::loaded_file_changed(session, &sanitized_path);
+                        }
                         if valid {
                             session.sync_odoo.opened_files.push(sanitized_path.to_string());
                             // pull diagnostics: the client pulls those of the file from now on,
@@ -3251,6 +3258,11 @@ impl Odoo {
         if let Some(file_info) = file_info {
             file_mgr[file_info].opened = false;
             file_mgr[file_info].version = None;
+        }
+        // an edit that was not saved is gone
+        if path.ends_with(".xml") || path.ends_with(".csv") {
+            DynamicXmlIds::loaded_file_changed(session, &path);
+            session.request_delayed_rebuild();
         }
         session.sync_odoo.entry_point_mgr.remove_entries_with_path(&mut session.sync_odoo.symbol_table, &Path::new(&path).to_tree_path().sanitize_cow());
         let path_exists = !FileMgr::is_untitled(&path) && Path::new(&path).exists();
@@ -3441,7 +3453,7 @@ impl Odoo {
             _ => return,
         };
         let (valid, updated) = Odoo::update_file_cache(session, &path, file_extension, Some(&params.content_changes), params.text_document.version);
-        if updated && file_extension == "xml" {
+        if updated && matches!(file_extension, "xml" | "csv") {
             DynamicXmlIds::loaded_file_changed(session, &path);
         }
         if session.sync_odoo.state_init != InitState::NOT_READY && valid && updated {

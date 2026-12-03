@@ -309,7 +309,11 @@ impl BuildScheduler {
     /// `process_rebuilds`): for a request that needs the dependencies the validation records.
     pub fn complete_rebuilds(session: &mut SessionInfo) {
         while Self::process_rebuilds(session, false) && Self::has_work(session)
-            && !session.sync_odoo.need_rebuild && !session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst) {}
+            && !session.sync_odoo.need_rebuild && !session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst)
+            && !session.sync_odoo.is_request_cancelled() {}
+        if Self::has_work(session) {
+            session.request_delayed_rebuild();
+        }
     }
 
     fn process_rebuilds_impl(session: &mut SessionInfo, no_validation: bool) -> bool {

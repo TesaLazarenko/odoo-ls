@@ -514,6 +514,11 @@ pub fn test_view_without_model(mut session: SessionInfo) {
         let labels = completion_labels(&mut session, &views, position_of(&content, needle, 0, 1));
         assert!(!labels.iter().any(|label| label == "arch_db" || label == "priority"), "completion in {needle}: {labels:?}");
     }
+    // what an extension puts beside a field its model does not have is on the model of a subview
+    for needle in ["title\" string=\"in subview\"", "title == 'in subview'", "title\" string=\"in list\""] {
+        assert_eq!(definition_targets(&mut session, &views, position_of(&content, needle, 0, 2)), vec![], "definition of {needle}");
+    }
+    assert!(!definition_targets(&mut session, &views, position_of(&content, "title\" string=\"of the view\"", 0, 2)).is_empty());
     let no_model = content.find("lambda_no_model").unwrap();
     let nth = content[..no_model].matches("<field name=\"arch\"").count() as u32;
     let target = definition_targets(&mut session, &views, position_of(&content, "<field name=\"arch\"", nth as usize, 15));
@@ -534,7 +539,10 @@ pub fn test_expressions_of_attributes(mut session: SessionInfo) {
     let expected = content.replace("                    title\n", "                    label\n").replace("\">not title<", "\">not label<")
         .replace("[('title', '=', title)]", "[('label', '=', label)]").replace("title == 'title'", "label == 'title'")
         .replace("[('title', '=', 1)]", "[('label', '=', 1)]").replace("<field name=\"title\"", "<field name=\"label\"")
-        .replace("/list/field[@name='title']", "/list/field[@name='label']");
+        .replace("/list/field[@name='title']", "/list/field[@name='label']")
+        // in a subview the model of which is not known
+        .replace("<field name=\"label\" string=\"in subview\"", "<field name=\"title\" string=\"in subview\"")
+        .replace("<field name=\"label\" string=\"in list\"", "<field name=\"title\" string=\"in list\"");
     assert_eq!(renamed, &expected);
 }
 

@@ -43,6 +43,9 @@ pub struct VariableSymbol {
     /// Assigned through an instance (`self.f = _plain`, `obj.f = lambda: 0`) with plain functions: Python stores them
     /// in the `__dict__` of the instance, so they are not bound to it when called.
     pub is_instance_attribute: bool,
+    /// What `x` is after `x += y`: what it was before, for when that changes nothing (`noop_narrowing`); what declares it
+    /// is in `narrowed_from`. Unlike the other narrowings, the scope binds the name.
+    pub augmented_from: Option<Box<Vec<Wk<SymbolKey>>>>,
     /// The end of the assignment that binds the name: the name is visible after it only, its value sees the
     /// previous binding (`d = Bar() if d is None else d`).
     pub bound_at: Option<ruff_text_size::TextSize>,
@@ -82,6 +85,7 @@ impl VariableSymbol {
             narrowed_from: vec![],
             narrowing_check_range: None,
             is_instance_attribute: false,
+            augmented_from: None,
             bound_at: None,
             visible_before: None,
             is_enum_member: false,

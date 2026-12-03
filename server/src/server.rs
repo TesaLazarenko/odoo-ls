@@ -382,12 +382,17 @@ impl Server {
                         self.shutdown_threads("Got a client exit notification. Exiting.");
                         break;
                     } else if n.method == Cancel::METHOD {
-                        let cancel_params = serde_json::from_value::<CancelParams>(n.params.clone()).unwrap();
+                        let Ok(cancel_params) = serde_json::from_value::<CancelParams>(n.params.clone()) else {
+                            error!("Invalid parameters of the notification {}, ignored", n.method);
+                            continue;
+                        };
                         let req_id: RequestId = match cancel_params.id {
                             lsp_types::NumberOrString::Number(id) => id.into(),
                             lsp_types::NumberOrString::String(id) => id.into(),
                         };
                         self.running_request_ids.lock().unwrap().retain(|id| id != &req_id);
+                        // a request that waits for the rebuilds sees it
+                        self.interrupt_rebuild_boolean.store(true, std::sync::atomic::Ordering::SeqCst);
                         continue;
                     }
                 }

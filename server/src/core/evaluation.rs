@@ -676,12 +676,22 @@ impl Evaluation {
         Some(types)
     }
 
-    /// The value of `x` after `x += y`: what `__iadd__` gives, else `__add__`; nothing when it is not known for sure.
-    pub fn eval_augmented(session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign, parent: SymbolKey, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> Vec<Evaluation> {
+    /// The value of `x` after `x += y`: what `__iadd__` gives, else `__add__`; nothing when it is not known for sure. `None`
+    /// when it is of the types it was before, or a list or a tuple whose value is known (`_inherit = NAME`): it stays
+    /// what it was. A string or a number of a known value is another one.
+    pub fn eval_augmented(session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign, parent: SymbolKey, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> Option<Vec<Evaluation>> {
         let (op, position) = (aug_assign.op, aug_assign.range.start());
         let context = &Context::default();
-        let (left, _) = Evaluation::eval_from_ast(session, &aug_assign.target, parent, &position, false, required_dependencies);
-        let Some(left) = Evaluation::all_known_types(session, &left, parent, context) else { return vec![] };
+        let (before, _) = Evaluation::eval_from_ast(session, &aug_assign.target, parent, &position, false, required_dependencies);
+        let mut has_constant = false;
+        for eval in before.iter() {
+            match eval.follow_ref_and_get_value(session, None, &mut vec![]) {
+                Some(EvaluationValue::CONSTANT(_)) => has_constant = true,
+                Some(_) => return None,
+                None => {},
+            }
+        }
+        let Some(left) = Evaluation::all_known_types(session, &before, parent, context) else { return Some(vec![]) };
         let (right, _) = Evaluation::eval_from_ast(session, &aug_assign.value, parent, &position, false, required_dependencies);
         let right = Evaluation::all_known_types(session, &right, parent, context);
         if let Some(file) = session.st().get_file(parent) {
@@ -692,11 +702,14 @@ impl Evaluation {
             }
         }
         let results = operators::augmented_results(session, &left, op, right.as_deref()).unwrap_or_default();
-        generics::merge_alternatives(session, results).iter().map(|result| {
+        if !has_constant && results.len() == left.len() && results.iter().all(|result| left.contains(result)) {
+            return None;
+        }
+        Some(generics::merge_alternatives(session, results).iter().map(|result| {
             let mut eval = Evaluation::eval_from_ptr(result);
             eval.range = Some(aug_assign.range);
             eval
-        }).collect()
+        }).collect())
     }
 
     /// The types of all the values of `evals`, when they are all known.

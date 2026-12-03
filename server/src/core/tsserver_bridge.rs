@@ -450,6 +450,13 @@ impl TsServerBridge {
         } else {
             self.ts_check_files.remove(js_path);
         }
+        if !before && self.has_ts_check_files() {
+            // the docs staged behind the templates too
+            let staged: Vec<String> = self.open_virtual_docs.iter().filter(|path| path.ends_with(crate::features::owl_props::PROPS_DTS_SUFFIX)).cloned().collect();
+            for path in staged {
+                self.stage_doc_of_kind(&path, "export {};\n", "TS");
+            }
+        }
         if before == self.has_ts_check_files() { vec![] } else { self.props_docs.keys().cloned().collect() }
     }
 

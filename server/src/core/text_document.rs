@@ -44,7 +44,7 @@ impl RangeExt for lsp_types::Range {
             encoding,
         );
 
-        TextRange::new(start, end)
+        TextRange::new(start.min(end), end.max(start))
     }
 }
 

@@ -6,6 +6,8 @@
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall, Operator, Stmt, StmtFor, StmtFunctionDef};
 
+use std::rc::Rc;
+
 use crate::utils::HashMap;
 
 /// How many times a parameter is followed to the calls that give it.
@@ -25,7 +27,7 @@ pub struct ConvertedFile {
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     Text { text: String, rooted: bool },
-    List(Vec<Value>),
+    List(Rc<[Value]>),
 }
 
 type Names<'a> = HashMap<&'a str, Value>;
@@ -117,7 +119,7 @@ fn bindings<'a>(sites: &Sites<'a>, site: &Site<'a>, depth: usize) -> Vec<Names<'
         for names in all {
             let items = match value(&for_stmt.iter, &names) {
                 Some(Value::List(items)) => items,
-                _ => vec![],
+                _ => Rc::from([]),
             };
             if items.is_empty() {
                 // the target hides a name of before
@@ -126,10 +128,13 @@ fn bindings<'a>(sites: &Sites<'a>, site: &Site<'a>, depth: usize) -> Vec<Names<'
                 inner.push(names);
                 continue;
             }
-            for item in items {
+            for item in items.iter() {
+                if inner.len() >= MAX_BINDINGS {
+                    break;
+                }
                 let mut names = names.clone();
                 hide(&for_stmt.target, &mut names);
-                bind(&for_stmt.target, item, &mut names);
+                bind(&for_stmt.target, item.clone(), &mut names);
                 inner.push(names);
             }
         }
@@ -183,7 +188,7 @@ fn bind<'a>(target: &'a Expr, value: Value, names: &mut Names<'a>) {
     match (target, value) {
         (Expr::Name(name), value) => { names.insert(name.id.as_str(), value); },
         (Expr::Tuple(tuple), Value::List(items)) if tuple.elts.len() == items.len() =>
-            tuple.elts.iter().zip(items).for_each(|(elt, item)| bind(elt, item, names)),
+            tuple.elts.iter().zip(items.iter()).for_each(|(elt, item)| bind(elt, item.clone(), names)),
         _ => {},
     }
 }
@@ -224,8 +229,8 @@ fn value(expr: &Expr, names: &Names) -> Option<Value> {
 /// What is not known is left out: it is not loaded.
 fn list_of(elts: &[Expr], names: &Names) -> Value {
     // the elements of a pair keep their place
-    let unknown = || Value::List(vec![]);
-    Value::List(elts.iter().map(|elt| value(elt, names).unwrap_or_else(unknown)).collect())
+    let unknown = || Value::List(Rc::from([]));
+    Value::List(elts.iter().take(MAX_BINDINGS).map(|elt| value(elt, names).unwrap_or_else(unknown)).collect())
 }
 
 fn is_path_join(func: &Expr) -> bool {
@@ -272,6 +277,14 @@ mod tests {
         assert_eq!(files("for m, f in [('hr', 'a.xml'), (other, 'b.xml')]:\n    convert_file(env, m, f, {})"), [file("hr", "a.xml", false)]);
         // the target is not the parameter of the same name
         assert_eq!(files("def load(f):\n    for f in found():\n        convert_file(env, 'hr', f, {})\nload('a.xml')"), []);
+    }
+
+    /// Nested loops over long lists: bounded.
+    #[test]
+    fn nested_loops() {
+        let names = (0..300).map(|n| format!("'{n}.xml'")).collect::<Vec<_>>().join(", ");
+        let code = format!("def load(a, b, c):\n    for x in a:\n        for y in b:\n            for z in c:\n                convert_file(env, 'hr', x + y + z, {{}})\nload([{names}], [{names}], [{names}])");
+        assert!(files(&code).len() <= MAX_BINDINGS);
     }
 
     #[test]

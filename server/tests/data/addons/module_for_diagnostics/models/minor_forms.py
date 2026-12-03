@@ -105,6 +105,15 @@ class MinorFormsLambda(models.Model):
         for position in range(3):
             self[position].write({'unknown_position': 1})
 
+    def accumulated(self, other):
+        if other:
+            self |= other
+        for rec in other:
+            self += rec
+        self.env.ref('module_for_diagnostics.given_once')
+        for rec in self:
+            rec.write({'unknown_accumulated': 1})
+
     def made(self, model='minor_forms.line'):
         return self.env[model].create([{}])
 
@@ -190,3 +199,16 @@ class MinorFormsLambda(models.Model):
         (self['line_id'] or self).write({'label': 'or_item'})
         (self.line_id or self.env['minor_forms.line'].browse(1)).write({'or_known': 1})
         (self.search([]) or self).write({'or_same': 1})
+
+
+MIXINS = ['minor_forms.line']
+MIXINS += []
+
+
+class MinorFormsMixins(models.Model):
+    _name = 'minor_forms.mixins'
+    _description = 'Minor Forms Mixins'
+    _inherit = MIXINS
+
+    def search_inherited(self):
+        self.search([('label', '=', 'inherited')])
