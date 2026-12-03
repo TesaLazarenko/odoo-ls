@@ -505,6 +505,21 @@ pub fn test_rename_of_the_name_only(mut session: SessionInfo) {
     }
 }
 
+/// A view that names no model: its arch is not on `ir.ui.view`, the fields of its record are.
+pub fn test_view_without_model(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_expressions.xml");
+    let content = std::fs::read_to_string(&views).unwrap();
+    for needle in ["priority\" invisible", "active == 'nothing'"] {
+        assert_eq!(definition_targets(&mut session, &views, position_of(&content, needle, 0, 2)), vec![], "definition of {needle}");
+        let labels = completion_labels(&mut session, &views, position_of(&content, needle, 0, 1));
+        assert!(!labels.iter().any(|label| label == "arch_db" || label == "priority"), "completion in {needle}: {labels:?}");
+    }
+    let no_model = content.find("lambda_no_model").unwrap();
+    let nth = content[..no_model].matches("<field name=\"arch\"").count() as u32;
+    let target = definition_targets(&mut session, &views, position_of(&content, "<field name=\"arch\"", nth as usize, 15));
+    assert!(target.iter().any(|(file, _)| file == "ir_ui_view.py"), "{target:?}");
+}
+
 /// Expressions that start with a blank or span lines, and those of `<attribute name="invisible">`.
 pub fn test_expressions_of_attributes(mut session: SessionInfo) {
     let views = module_file("views/xml_lsp_expressions.xml");

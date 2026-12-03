@@ -435,7 +435,9 @@ const IDENTITY_FILES: &[(&str, &str)] = &[
     ("lib/tpl/static/src/tpl.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<templates xml:space=\"preserve\">\n    <t t-name=\"near.TplOwl\"><div/></t>\n    <t t-name=\"TplPlain\"><div/></t>\n</templates>\n"),
     // modules that use the workspace module (Find References)
     ("lib/rdep/__manifest__.py", "{'name': 'rdep', 'depends': ['ws_mod']}\n"),
-    ("lib/rdep/__init__.py", "from . import models\n"),
+    ("lib/rdep/__init__.py", "from . import models\nfrom . import uses\n"),
+    // a use known once the file is validated only
+    ("lib/rdep/uses.py", "from odoo import fields, models\n\n\nclass Uses(models.Model):\n    _name = 'rdep.uses'\n    _description = 'uses'\n\n    target_id = fields.Many2one('ws.c')\n\n    def use(self):\n        for record in self:\n            record.display_name = record.target_id.rdep_target\n"),
     ("lib/rdep/models.py", "from odoo import models\n\n\nclass WsC(models.Model):\n    _inherit = 'ws.c'\n\n    def rdep_use(self):\n        return self.rdep_target\n"),
     ("lib/rdepjs/__manifest__.py", "{'name': 'rdepjs', 'depends': ['ws_mod'], 'assets': {'web.assets_backend': ['rdepjs/static/src/**/*']}}\n"),
     ("lib/rdepjs/__init__.py", ""),
@@ -759,7 +761,7 @@ fn test_modules_scope_references() {
     let fx = IdentityFixture::new();
     // `rdep_target = fields.Char()`, line 35 of the workspace models
     let all = workspace_references(&fx, "all", 35, 4, |_| {});
-    assert!(all.iter().any(|r| r.0.starts_with("lib/rdep/")), "\"all\" finds the use in rdep: {all:?}");
+    assert!(all.iter().any(|r| r.0.ends_with("rdep/models.py")) && all.iter().any(|r| r.0.ends_with("rdep/uses.py")), "\"all\" finds the use in rdep: {all:?}");
     let dependencies = workspace_references(&fx, "dependencies", 35, 4, |s| {
         assert!(loaded(s, "rdep"), "rdep spells the field and is loaded for the references");
         assert!(!loaded(s, "rnodep") && !loaded(s, "unused"), "the modules that do not spell it are not loaded");

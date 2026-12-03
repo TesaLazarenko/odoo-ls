@@ -1,5 +1,5 @@
 //! The XML ids that exist without being declared in the data of a module: those a data file or a Python file creates
-//! through `ir.model.data._update_xmlids`, and those of the XML files the code of a module loads itself
+//! through `ir.model.data._update_xmlids`, and those of the data files the code of a module loads itself
 //! (`convert_file`). Each is kept for the file that gives it, and goes with it.
 
 use std::path::Path;
@@ -15,7 +15,7 @@ use crate::utils::{HashMap, HashSet, PathSanitizer};
 pub struct DynamicSource {
     /// The ids it creates itself.
     pub own: HashSet<OYarn>,
-    /// The XML files it loads, each with the module that names their ids.
+    /// The data files it loads, each with the module that names their ids.
     pub files: Vec<(String, String)>,
 }
 
@@ -110,11 +110,19 @@ impl DynamicXmlIds {
             .filter(|&info| session.file_mgr()[info].opened)
             .and_then(|info| session.file_mgr()[info].text_document().map(|document| document.contents().to_string()));
         let Some(content) = opened.or_else(|| std::fs::read_to_string(Path::new(file)).ok()) else { return HashSet::default() };
+        let qualified = |id: &str| if id.contains('.') { oyarn!("{}", id) } else { oyarn!("{}.{}", module, id) };
+        if Path::new(file).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("csv")) {
+            let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(content.as_bytes());
+            let Some(column) = reader.headers().ok().and_then(|headers| headers.iter().position(|header| header == "id")) else { return HashSet::default() };
+            return reader.records().filter_map(Result::ok)
+                .filter_map(|record| record.get(column).filter(|id| !id.is_empty()).map(qualified))
+                .collect();
+        }
         let Ok(document) = roxmltree::Document::parse(&content) else { return HashSet::default() };
         document.descendants()
             .filter(|node| matches!(node.tag_name().name(), "record" | "template" | "menuitem" | "report" | "act_window" | "asset"))
             .filter_map(|node| node.attribute("id"))
-            .map(|id| if id.contains('.') { oyarn!("{}", id) } else { oyarn!("{}.{}", module, id) })
+            .map(qualified)
             .collect()
     }
 

@@ -305,6 +305,13 @@ impl BuildScheduler {
         done
     }
 
+    /// Build everything queued, validation included, though other requests are waiting (they interrupt
+    /// `process_rebuilds`): for a request that needs the dependencies the validation records.
+    pub fn complete_rebuilds(session: &mut SessionInfo) {
+        while Self::process_rebuilds(session, false) && Self::has_work(session)
+            && !session.sync_odoo.need_rebuild && !session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst) {}
+    }
+
     fn process_rebuilds_impl(session: &mut SessionInfo, no_validation: bool) -> bool {
         session.sync_odoo.interrupt_rebuild.store(false, Ordering::SeqCst);
         if session.sync_odoo.watched_file_updates > MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART {

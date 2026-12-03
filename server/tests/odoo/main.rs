@@ -192,5 +192,6 @@ fn test_xml_lsp() {
         &test_xml_lsp::test_lambdas_and_comprehensions,
         &test_xml_lsp::test_xml_completion,
         &test_xml_lsp::test_view_expressions,
+        &test_xml_lsp::test_view_without_model,
     ]);
 }

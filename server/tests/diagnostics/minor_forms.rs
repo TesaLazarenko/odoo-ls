@@ -43,6 +43,11 @@ fn test_minor_forms() {
         ("sorted(self)[0].write({'name': 'x'})", None),
         // an index from a `range` is an `int`: a record
         ("self[position].write({'unknown_position': 1})", Some(("OLS03014", "'unknown_position'"))),
+        // `self.env[...]` is an object, not a type: `|` gives a recordset of its model
+        ("(self.env['minor_forms.line'] | other).write({'unknown_united': 1})", Some(("OLS03014", "'unknown_united'"))),
+        ("(other.sudo() | self.env['minor_forms.line']).write({'unknown_after': 1})", None),
+        // the default of a parameter is not the model it is given
+        ("(records[0] | records[1]).write({'of_another_model': 1})", None),
         // the XML ids of a file the module loads itself with `convert_file`
         ("self.env.ref('module_for_diagnostics.scenario_partner')", None),
         ("self.env.ref('module_for_diagnostics.scenario_not_loaded')", Some(("OLS05001", "'module_for_diagnostics.scenario_not_loaded'"))),

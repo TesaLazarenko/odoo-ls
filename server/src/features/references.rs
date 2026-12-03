@@ -225,7 +225,7 @@ impl ReferenceFeature {
             return ReferenceFeature::get_reference_js(session, file_info, line, character);
         }
         //We want to search for references of the definition, and not the current symbol. Let's use definition feature for that
-        BuildScheduler::process_rebuilds(session, false);
+        BuildScheduler::complete_rebuilds(session);
         // the rebuilds may have evicted the AST of this file again
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let mut def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
@@ -233,7 +233,8 @@ impl ReferenceFeature {
         // the target are loaded and built, so that their references are found as with "all"
         if session.sync_odoo.module_index.is_some()
             && SyncOdoo::load_modules_mentioning(session, &ReferenceFeature::spelled_names(session, &def_sources), false) {
-            BuildScheduler::process_rebuilds(session, true);
+            // validated too: it makes the files that use the target its dependents
+            BuildScheduler::complete_rebuilds(session);
             crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
             def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
         }

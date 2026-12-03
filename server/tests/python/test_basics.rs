@@ -343,7 +343,7 @@ pub fn test_sections(mut session: SessionInfo) {
     assert_get_int_eval_values("l", HashSet::from_iter([30, 40]));
     assert_get_int_eval_values("m", HashSet::from_iter([80]));
     assert_get_int_eval_values("o", HashSet::from_iter([120]));
-    assert_get_int_eval_values("p", HashSet::from_iter([20, 30, 40]));
+    assert_get_int_eval_values("p", HashSet::from_iter([30, 40]));
     // Match statement sections
     assert_get_int_eval_values("q", HashSet::from_iter([33, 34, 43]));
     assert_get_int_eval_values("r", HashSet::from_iter([34, 43]));

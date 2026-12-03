@@ -95,7 +95,7 @@ finally:
     o = 120
 o
 
-# 5. With specific exception handler, all 3 values are possible
+# 5. With a specific exception handler too: without an exception `else` runs, another one leaves
 try:
     p = 20
 except ValueError:

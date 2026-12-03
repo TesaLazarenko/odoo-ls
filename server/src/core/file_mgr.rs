@@ -203,6 +203,11 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     interface.syntax_error = !syntax_diagnostics.is_empty();
 
     let program = allocator.alloc(ret.program);
+    let config_comments: Vec<&str> = program.comments.iter()
+        .filter(|comment| comment.is_block())
+        .map(|comment| comment.content_span().source_text(contents))
+        .filter(|comment| comment.trim_start().starts_with("eslint"))
+        .collect();
 
     // Collect template references, component descriptors and declarations before
     // semantic analysis
@@ -239,8 +244,10 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     if setup.ignores(os_path) {
         return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
+    let rules_off = setup.rules_off(config_comments.into_iter());
     let messages = setup.linter().run(os_path, vec![context_sub_host], &allocator);
     let lint_diagnostics = messages.into_iter().map(|m| m.error)
+        .filter(|diagnostic| !js_utils::is_rule_off(diagnostic, &rules_off))
         .filter(|diagnostic| !js_utils::copies_live_collection(diagnostic, contents) && !js_utils::constructor_returns_object(diagnostic, contents))
         .collect();
 

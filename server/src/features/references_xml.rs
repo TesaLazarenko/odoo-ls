@@ -176,10 +176,7 @@ impl XmlAstReferenceVisitor {
         // surrounding ir.ui.view itself.
         if node.attribute("name") == Some("arch") {
             child_scope.in_view_arch = true;
-            if let Some(target) = scope.view_target_model {
-                child_scope.record_model = Some(target);
-                child_scope.subview_model = None;
-            }
+            child_scope.enter_arch();
         }
         let child_scope = child_scope.for_field_children(session, node);
         for child in node.children() {

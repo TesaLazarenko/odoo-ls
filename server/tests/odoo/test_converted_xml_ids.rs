@@ -87,4 +87,9 @@ fn test_converted_xml_ids() {
     Odoo::handle_did_delete(&mut session, DeleteFilesParams { files: vec![FileDelete { uri }] });
     revalidate(&mut session, 4);
     assert_eq!(unknown(&session), [9, 10], "the file is gone");
+    // a CSV file, through a helper
+    fs::write(file("res.partner.csv"), "id,name\nfirst,x\nws_mod.second,y\n").unwrap();
+    edit(&mut session, "conv.py", 5, "from odoo import tools\n\n\ndef load(env, module, names):\n    for name in names:\n        tools.convert_file(env, module, name, {}, 'init')\n\n\ndef run(env):\n    load(env, 'ws_mod', ['res.partner.csv'])\n");
+    revalidate(&mut session, 5);
+    assert_eq!(unknown(&session), [0; 0], "the ids of a CSV file");
 }

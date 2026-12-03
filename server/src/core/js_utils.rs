@@ -41,6 +41,16 @@ fn block(text: &str) -> Option<&str> {
     None
 }
 
+/// Whether `diag` is of one of the rules `off`, named as in ESLint (`no-console`, `import/named`).
+pub fn is_rule_off(diag: &OxcDiagnostic, off: &crate::utils::HashSet<String>) -> bool {
+    let Some(rule) = diag.code.number.as_deref() else { return false };
+    let scope = diag.code.scope.as_deref().unwrap_or("eslint");
+    off.iter().any(|name| match name.rsplit_once('/') {
+        Some((plugin, name)) => name == rule && scope.trim_start_matches("eslint-plugin-").contains(plugin.trim_start_matches('@')),
+        None => name == rule && scope == "eslint",
+    })
+}
+
 /// `unicorn/no-useless-spread` on a copy that is needed: of a live DOM collection (`[...el.childNodes]`,
 /// `[...getElementsByTagName(x)]`), which changes with the document, or of what the `for…of` loop iterating the copy
 /// changes itself (`for (const c of [...columns]) { columns.splice(...) }`): without the copy the loop skips items. The

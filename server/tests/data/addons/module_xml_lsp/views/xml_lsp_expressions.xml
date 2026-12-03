@@ -46,6 +46,14 @@
             </xpath>
         </field>
     </record>
+    <record id="lambda_no_model" model="ir.ui.view">
+        <field name="name">no model</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="priority" invisible="active == 'nothing'"/>
+            </form>
+        </field>
+    </record>
     <record id="lambda_action" model="ir.actions.act_window">
         <field name="name">Lambdas</field>
         <field name="res_model">xml_lsp.lambda</field>

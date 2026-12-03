@@ -853,14 +853,20 @@ fn extract_tset_local(node: roxmltree::Node) -> Option<TemplateLocal> {
 /// the position of each declared identifier (for mapping go-to-definition back to the XML).
 /// De-duplicates by name so a shadowing inner declaration replaces the outer one (avoids a
 /// `let` redeclaration error); the innermost declaration wins.
-/// With `owl2`, the bare names of a `t-value` / `t-foreach` that are no template local are the
-/// component's members (see [`compile_owl2_expr`]).
+/// With `owl2`, the bare names of a `t-value` / `t-foreach` that no template local binds before it are the
+/// component's members (see [`compile_owl2_expr`]): `total` in `<t t-set="total" t-value="total + 1"/>`.
 fn emit_preamble(locals: &[TemplateLocal], owl2: bool) -> (String, Vec<PreDecl>) {
     let mut out = String::new();
     let mut decls = vec![];
-    let names = bound_names(locals);
-    let compile = |expr: &str| if owl2 { compile_owl2_expr(expr, |name| names.contains(name)).0 } else { compile_owl_expr(expr) };
-    for local in dedup_locals(locals) {
+    let mut names = crate::utils::HashSet::default();
+    for (index, local) in locals.iter().enumerate() {
+        let before = names.clone();
+        bind_names(local, &mut names);
+        // a later declaration of the name replaces it
+        if locals[index + 1..].iter().any(|later| later.name() == local.name()) {
+            continue;
+        }
+        let compile = |expr: &str| if owl2 { compile_owl2_expr(expr, |name| before.contains(name)).0 } else { compile_owl_expr(expr) };
         let xml_offset = local.decl_offset();
         let xml_name_len = local.name().len();
         // Record the `<ident>` that immediately follows the just-pushed `let `.
@@ -901,26 +907,20 @@ fn emit_preamble(locals: &[TemplateLocal], owl2: bool) -> (String, Vec<PreDecl>)
 fn bound_names(locals: &[TemplateLocal]) -> crate::utils::HashSet<String> {
     let mut names = crate::utils::HashSet::default();
     for local in locals {
-        let name = local.name();
-        names.insert(name.to_string());
-        if matches!(local, TemplateLocal::Foreach { .. }) {
-            for suffix in ["_value", "_index", "_first", "_last"] {
-                names.insert(format!("{name}{suffix}"));
-            }
-        }
+        bind_names(local, &mut names);
     }
     names
 }
 
-/// Keep only the last (innermost) declaration of each name, preserving order. Cheap O(n²)
-/// over the handful of locals a template node ever has in scope.
-fn dedup_locals(locals: &[TemplateLocal]) -> Vec<&TemplateLocal> {
-    let mut out: Vec<&TemplateLocal> = vec![];
-    for local in locals {
-        out.retain(|l| l.name() != local.name());
-        out.push(local);
+/// The names `local` binds, the derived ones of a `t-foreach` included.
+fn bind_names(local: &TemplateLocal, names: &mut crate::utils::HashSet<String>) {
+    let name = local.name();
+    names.insert(name.to_string());
+    if matches!(local, TemplateLocal::Foreach { .. }) {
+        for suffix in ["_value", "_index", "_first", "_last"] {
+            names.insert(format!("{name}{suffix}"));
+        }
     }
-    out
 }
 
 /// Assemble the virtual `.js` content — `import_line`, then one `@this` function per
@@ -1559,6 +1559,17 @@ mod tests {
         // t-set body form is an `any`.
         let body = vec![TemplateLocal::SetBody { name: "y".into(), decl_offset: 0 }];
         assert_eq!(emit_preamble(&body, false).0, "let y = /** @type {any} */ (undefined); ");
+    }
+
+    /// Owl 2: a value reads the component's member of the name it binds, and of a name bound later.
+    #[test]
+    fn emit_preamble_binds_names_in_order() {
+        let set = |name: &str, value: &str| TemplateLocal::Set { name: name.into(), value: value.into(), decl_offset: 0 };
+        assert_eq!(emit_preamble(&[set("total", "total + 1")], true).0, "let total = (this.total + 1); ");
+        assert_eq!(emit_preamble(&[set("a", "b"), set("b", "a")], true).0, "let a = (this.b); let b = (a); ");
+        let foreach = TemplateLocal::Foreach { name: "item".into(), collection: "item".into(), decl_offset: 0 };
+        assert!(emit_preamble(&[foreach], true).0.starts_with("let item = (this.item)[0]; "));
+        assert_eq!(emit_preamble(&[set("total", "total + 1")], false).0, "let total = (total + 1); ");
     }
 
     #[test]

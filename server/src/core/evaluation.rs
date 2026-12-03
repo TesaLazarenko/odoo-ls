@@ -890,6 +890,10 @@ impl Evaluation {
         let value = Evaluation::analyze_ast(session, &ExprOrIdent::Expr(ast), parent, max_infer, &mut context, for_annotation, &mut vec![]);
         if value.evaluations.len() == 1 { //only handle strict evaluations
             let eval = &value.evaluations[0];
+            // the default of a parameter: it may be given another one
+            if Evaluation::may_be_any(session, eval.symbol.get_symbol_ptr(), 0) {
+                return (None, value.diagnostics);
+            }
             let v = eval.follow_ref_and_get_value(session, None, diagnostics);
             if let Some(v) = v
                 && let EvaluationValue::CONSTANT(v) = v
@@ -2287,8 +2291,9 @@ impl Evaluation {
                 evals.extend(unique);
             },
             ExprOrIdent::Expr(Expr::BinOp(operator)) => {
+                // `A | B` in a type: either of them. A subscript may also be an object (`self.env["x"] | other`).
+                let mut operands = None;
                 if operator.op == ruff_python_ast::Operator::BitOr && (for_annotation || Evaluation::is_type_expr(&operator.left) || Evaluation::is_type_expr(&operator.right)) {
-                    // `A | B` in a type: either of them.
                     let (left, diags) = Evaluation::eval_from_ast(session, &operator.left, parent, max_infer, for_annotation, required_dependencies);
                     diagnostics.extend(diags);
                     let (right, diags) = Evaluation::eval_from_ast(session, &operator.right, parent, max_infer, for_annotation, required_dependencies);
@@ -2306,20 +2311,30 @@ impl Evaluation {
                             evals.push(eval);
                         }
                     }
-                } else {
+                    operands = Some((left, right, all_types || for_annotation));
+                }
+                if !matches!(operands, Some((_, _, true))) {
                     let odoo_search = session.sync_odoo.evaluation_search.is_some();
                     // `a + b`, `rec1 | rec2`, `"%s" % x`: the result of `a.__add__(b)`. Each operand is evaluated once
                     // (a chain `a + b + c + ...` would be evaluated again at each level otherwise).
-                    let (left, diags) = Evaluation::eval_from_ast(session, &operator.left, parent, max_infer, false, required_dependencies);
-                    if is_in_validation {
-                        diagnostics.extend(diags);
-                    }
+                    let (left, known_right) = match operands {
+                        Some((left, right, _)) => (left, Some(right)),
+                        None => {
+                            let (left, diags) = Evaluation::eval_from_ast(session, &operator.left, parent, max_infer, false, required_dependencies);
+                            if is_in_validation {
+                                diagnostics.extend(diags);
+                            }
+                            (left, None)
+                        },
+                    };
                     let left_types = Evaluation::all_known_types(session, &left, parent, context);
                     // the operators of a recordset and `"%s" % x` give their type whatever the right operand; with an
                     // unknown left one, it tells nothing: evaluated for the checks and the searches only
                     let alone: Option<Vec<EvaluationSymbolPtr>> = left_types.as_ref().and_then(|types| types.iter()
                         .map(|object| operators::result_without_operand(session, object, operator.op)).collect());
-                    let right = if is_in_validation || odoo_search || (left_types.is_some() && alone.is_none()) {
+                    let right = if let Some(right) = known_right {
+                        right
+                    } else if is_in_validation || odoo_search || (left_types.is_some() && alone.is_none()) {
                         let (right, diags) = Evaluation::eval_from_ast(session, &operator.right, parent, max_infer, false, required_dependencies);
                         if is_in_validation {
                             diagnostics.extend(diags);

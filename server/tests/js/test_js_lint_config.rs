@@ -172,6 +172,44 @@ fn test_js_lint_project_oxlintrc() {
 }
 
 /// `js_lint_config` in odools.toml names the config of every file, before the project's own.
+/// `/* eslint rule: off */` turns a rule off in its file, with an ESLint config that lets it; oxlint does not read it.
+#[test]
+fn test_js_lint_inline_config() {
+    let root = TempDir::new().unwrap();
+    let js_lint = JsLint::new(None, None);
+    let source = "/* eslint no-console: \"off\", no-debugger: 0 -- why */\nconsole.log(1);\ndebugger;\n";
+    let line = "// eslint no-console: off\nconsole.log(1);\n";
+    let console = "{\"rules\": {\"no-console\": \"error\", \"no-debugger\": \"error\"}, \"root\": true}";
+    write(&root, "eslint/.eslintrc.json", console);
+    let file = write(&root, "eslint/a.js", source);
+    assert_eq!(lint(&js_lint, &file, source), []);
+    assert_eq!(rules(&lint(&js_lint, &file, line)), ["no-console"]);
+    write(&root, "strict/.eslintrc.json", &console.replace("\"root\"", "\"noInlineConfig\": true, \"root\""));
+    let file = write(&root, "strict/a.js", source);
+    assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console", "no-debugger"]);
+    write(&root, "ox/.oxlintrc.json", "{\"rules\": {\"no-console\": \"error\"}}");
+    let file = write(&root, "ox/a.js", source);
+    assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console", "no-debugger"]);
+}
+
+/// A byte order mark, trailing commas and a pattern that cannot be read do not discard a config.
+#[test]
+fn test_js_lint_lenient_config() {
+    let source = "console.log(1);\ndebugger;\n";
+    for (name, config) in [
+        ("comma/.oxlintrc.json", "{\"rules\": {\"no-console\": \"error\",},}"),
+        ("bom/.eslintrc.json", "\u{feff}{\"root\": true, \"rules\": {\"no-console\": \"error\"}}"),
+        ("glob/.oxlintrc.json", "{\"rules\": {\"no-console\": \"error\"}, \"overrides\": [{\"files\": [\"[bad\", \"{a,b\"], \"rules\": {}}]}"),
+        ("some/.eslintrc.json", "{\"root\": true, \"overrides\": [{\"files\": [\"[bad\", \"*.js\"], \"excludedFiles\": \"{a,b\", \"rules\": {\"no-console\": \"error\"}}]}"),
+    ] {
+        let root = TempDir::new().unwrap();
+        write(&root, name, config);
+        let file = write(&root, &format!("{}/a.js", name.split('/').next().unwrap()), source);
+        let found = lint(&JsLint::new(None, None), &file, source);
+        assert!(rules(&found).contains(&"no-console"), "{name}: {found:?}");
+    }
+}
+
 #[test]
 fn test_js_lint_explicit_config() {
     let root = TempDir::new().unwrap();

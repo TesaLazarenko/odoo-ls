@@ -105,6 +105,17 @@ class MinorFormsLambda(models.Model):
         for position in range(3):
             self[position].write({'unknown_position': 1})
 
+    def made(self, model='minor_forms.line'):
+        return self.env[model].create([{}])
+
+    def use_made(self):
+        records = self.made(model='minor_forms.lambda')
+        (records[0] | records[1]).write({'of_another_model': 1})
+
+    def united(self, other):
+        (self.env['minor_forms.line'] | other).write({'unknown_united': 1})
+        (other.sudo() | self.env['minor_forms.line']).write({'unknown_after': 1})
+
     def load_scenario(self):
         convert_file(self.env, 'module_for_diagnostics', 'data/scenarios/loaded.xml', None, mode='init', kind='data')
         self.env.ref('module_for_diagnostics.scenario_partner')

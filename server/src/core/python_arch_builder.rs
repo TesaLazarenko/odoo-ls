@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::vec;
 use tracing::{trace, warn};
 
+use crate::core::converted_files;
 use crate::core::dynamic_xml_ids::{DynamicSource, DynamicXmlIds};
 use crate::constants::{
     BuildStatus, BuildSteps, COMPREHENSION_NAME, DEBUG_STEPS, DEBUG_STEPS_ONLY_INTERNAL, DiagnosticSource, LAMBDA_NAME, OYarn, SymType
@@ -236,13 +237,9 @@ impl PythonArchBuilder {
         ids.1.iter().map(|id| oyarn!("{}", id)).collect()
     }
 
-    /// A file loading an XML file of a module itself (`convert_file(env, 'hr', 'data/scenarios/hr_scenario.xml', ...)`,
-    /// as `hr_skills` does for its demo scenario): the XML ids of that file exist once the code ran, without being in
-    /// the data of the module. The module must be a literal; the path a literal, `file_path('<module>/<path>')`, or a
-    /// parameter of the enclosing function given as a literal by its calls in the same file
-    /// (`def _load(self, module, filepath): convert_file(..., filename=filepath)`, `self._load('mail', 'tests/x.xml')`).
+    /// The data files the code of `file` loads itself (`convert_file`, see `converted_files`): their XML ids exist once
+    /// the code ran, without being in the data of the module. Each with the module that names its ids.
     fn converted_files(session: &SessionInfo, file: SourceFileKey, stmts: &[Stmt]) -> Vec<(String, String)> {
-        use ruff_python_ast::visitor::{self, Visitor};
         let path = session.st().path(file).to_string();
         let converts = session.file_mgr().get_file_info(&path)
             .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().contains("convert_file")))
@@ -250,76 +247,16 @@ impl PythonArchBuilder {
         if !converts {
             return vec![];
         }
-        enum Filename { Path(String), Param(String, usize, String) }
-        #[derive(Default)]
-        struct Calls<'a> {
-            found: Vec<(String, Filename)>,
-            function: Vec<&'a ruff_python_ast::StmtFunctionDef>,
-            calls: Vec<&'a ruff_python_ast::ExprCall>,
-        }
-        impl<'a> Visitor<'a> for Calls<'a> {
-            fn visit_stmt(&mut self, stmt: &'a Stmt) {
-                if let Stmt::FunctionDef(function) = stmt {
-                    self.function.push(function);
-                    visitor::walk_stmt(self, stmt);
-                    self.function.pop();
-                } else {
-                    visitor::walk_stmt(self, stmt);
-                }
-            }
-            fn visit_expr(&mut self, expr: &'a Expr) {
-                if let Expr::Call(call) = expr {
-                    self.calls.push(call);
-                    if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "convert_file")
-                        || matches!(call.func.as_ref(), Expr::Attribute(a) if a.attr.as_str() == "convert_file") {
-                        let module = call.arguments.find_argument_value("module", 1).and_then(|arg| arg.as_string_literal_expr()).map(|s| s.value.to_str().to_string());
-                        let filename = match call.arguments.find_argument_value("filename", 2) {
-                            Some(Expr::StringLiteral(s)) => Some(Filename::Path(s.value.to_str().to_string())),
-                            // `file_path('base/tests/asset_tag.xml')`: from the root of the addons
-                            Some(Expr::Call(inner)) if matches!(inner.func.as_ref(), Expr::Name(n) if n.id.as_str() == "file_path") =>
-                                inner.arguments.args.first().and_then(|arg| arg.as_string_literal_expr()).map(|s| Filename::Path(s.value.to_str().to_string())),
-                            Some(Expr::Name(name)) => self.function.last().and_then(|function| {
-                                let params: Vec<&str> = function.parameters.posonlyargs.iter().chain(function.parameters.args.iter()).map(|p| p.parameter.name.id.as_str()).collect();
-                                params.iter().position(|p| *p == name.id.as_str()).map(|index| Filename::Param(function.name.id.to_string(), index, name.id.to_string()))
-                            }),
-                            _ => None,
-                        };
-                        if let (Some(module), Some(filename)) = (module, filename) {
-                            self.found.push((module, filename));
-                        }
-                    }
-                }
-                visitor::walk_expr(self, expr);
-            }
-        }
-        let mut calls = Calls::default();
-        for stmt in stmts {
-            calls.visit_stmt(stmt);
-        }
-        let mut loaded: Vec<(String, String)> = vec![];
-        for (module, filename) in calls.found.iter() {
-            match filename {
-                Filename::Path(path) => loaded.push((module.clone(), path.strip_prefix(&format!("{module}/")).unwrap_or(path).to_string())),
-                Filename::Param(function, index, name) => {
-                    // the calls of the function in the file, `self.f(...)` (without `self`) or `f(...)`
-                    for call in calls.calls.iter() {
-                        let shift = match call.func.as_ref() {
-                            Expr::Attribute(a) if a.attr.as_str() == function => 1,
-                            Expr::Name(n) if n.id.as_str() == function => 0,
-                            _ => continue,
-                        };
-                        let argument = index.checked_sub(shift).and_then(|position| call.arguments.find_argument_value(name, position));
-                        if let Some(Expr::StringLiteral(s)) = argument {
-                            loaded.push((module.clone(), s.value.to_str().to_string()));
-                        }
-                    }
-                },
-            }
-        }
-        loaded.into_iter().filter_map(|(module_name, filename)| {
-            let module = session.sync_odoo.modules.get(module_name.as_str()).and_then(|module| module.upgrade(session.st()))?;
-            let path = DynamicXmlIds::file_of_module(&session.st()[module].path, &filename);
-            Some((module_name, path))
+        converted_files::converted_files(stmts).into_iter().filter_map(|converted| {
+            // of the module itself, or from the root of the addons
+            let (holder, filename) = match converted.path.split_once('/') {
+                Some((holder, filename)) if converted.rooted || holder == converted.module => (holder, filename),
+                _ if converted.rooted => return None,
+                _ => (converted.module.as_str(), converted.path.as_str()),
+            };
+            let holder = session.sync_odoo.modules.get(holder).and_then(|module| module.upgrade(session.st()))?;
+            let path = DynamicXmlIds::file_of_module(&session.st()[holder].path, filename);
+            Some((converted.module, path))
         }).collect()
     }
 
@@ -1193,6 +1130,7 @@ impl PythonArchBuilder {
         match body.last() {
             Some(Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_)) => true,
             Some(Stmt::Raise(_)) => raising,
+            Some(Stmt::Assert(a)) => raising && matches!(a.test.as_ref(), Expr::BooleanLiteral(b) if !b.value),
             Some(Stmt::Expr(e)) => raising && self.never_returns(session, &e.value),
             Some(Stmt::If(i)) => i.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none())
                 && self.exits(session, &i.body, raising)
@@ -1201,8 +1139,7 @@ impl PythonArchBuilder {
             Some(Stmt::Try(t)) => self.exits(session, &t.finalbody, raising)
                 || ((self.exits(session, &t.body, raising) || self.exits(session, &t.orelse, raising))
                     && t.handlers.iter().all(|h| h.as_except_handler().is_some_and(|h| self.exits(session, &h.body, raising)))),
-            Some(Stmt::Match(m)) => m.cases.last().is_some_and(|case| case.guard.is_none()
-                && matches!(&case.pattern, Pattern::MatchAs(as_pattern) if as_pattern.pattern.is_none()))
+            Some(Stmt::Match(m)) => m.cases.last().is_some_and(Self::matches_anything)
                 && m.cases.iter().all(|case| self.exits(session, &case.body, raising)),
             Some(Stmt::While(w)) => !Self::breaks_out(&w.body)
                 && (Self::is_always_true(&w.test) || (!w.orelse.is_empty() && self.exits(session, &w.orelse, raising))),
@@ -1210,6 +1147,11 @@ impl PythonArchBuilder {
             Some(Stmt::For(f)) => !f.orelse.is_empty() && !Self::breaks_out(&f.body) && self.exits(session, &f.orelse, raising),
             _ => false,
         }
+    }
+
+    /// `case _:`, `case name:`: a case that always matches.
+    fn matches_anything(case: &ruff_python_ast::MatchCase) -> bool {
+        case.guard.is_none() && matches!(&case.pattern, Pattern::MatchAs(as_pattern) if as_pattern.pattern.is_none())
     }
 
     /// A call that never returns (`NoReturn`/`Never` in typeshed): `sys.exit()`, `os._exit()`, `os.abort()`,
@@ -1521,12 +1463,18 @@ impl PythonArchBuilder {
         let scope = *self.sym_stack.last().unwrap();
         let leaving = [&self.break_sections, &self.continue_sections].map(|sections| sections.last().map_or(0, |(_, sections)| sections.len()));
         self.visit_node(session, &try_stmt.body);
+        let mut after_finally = None;
         if !try_stmt.handlers.is_empty(){
             // Branching around except _T, except, and else act similar to if-elif-else
             // The direct link (eq. to empty section) to previous scope is always there
             // Unless both catch-all except and else clauses exist.
             let previous_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+            let has_finally = !try_stmt.finalbody.is_empty();
+            let body_exits = self.body_always_exits(session, &try_stmt.body);
+            // the ways to the `finally`, also those that leave after it
             let mut stmt_sections = vec![previous_section.clone()];
+            // the ways to the code after the statement: without an exception, the `else` runs after the body
+            let mut after_sections = if body_exits || !try_stmt.orelse.is_empty() { vec![] } else { vec![previous_section.clone()] };
             let mut catch_all_except_exists = false;
             for handler in try_stmt.handlers.iter() {
                 match handler {
@@ -1549,7 +1497,11 @@ impl PythonArchBuilder {
                         // the body may have left anywhere, before what it checks
                         self.end_narrowings(session, || type_narrowing::any_ending(h.body[0].range().start()));
                         self.visit_node(session, &h.body);
-                        stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+                        let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+                        if !self.body_always_exits(session, &h.body) {
+                            after_sections.push(section.clone());
+                        }
+                        stmt_sections.push(section);
                     }
                 }
             }
@@ -1562,7 +1514,20 @@ impl PythonArchBuilder {
                     Some(previous_section.clone())
                 );
                 self.visit_node(session, &try_stmt.orelse);
-                stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+                let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+                if !body_exits && !self.body_always_exits(session, &try_stmt.orelse) {
+                    after_sections.push(section.clone());
+                }
+                stmt_sections.push(section);
+            }
+            // nothing reaches the code after it
+            if after_sections.is_empty() {
+                after_sections.push(previous_section);
+            }
+            if !has_finally {
+                stmt_sections = after_sections;
+            } else if after_sections.len() < stmt_sections.len() && !type_narrowing::binds_names(&try_stmt.finalbody) {
+                after_finally = Some(after_sections);
             }
             // Next section is either the start of the finally block, or right after the try block if finally does not exist
             let next_section_start = try_stmt.finalbody.first().map(|stmt| stmt.range().start()).unwrap_or(try_stmt.range().end() + TextSize::new(1));
@@ -1593,6 +1558,12 @@ impl PythonArchBuilder {
                     sections.iter_mut().skip(before).for_each(|section| *section = end.clone());
                 }
             }
+        }
+        // the ways that leave end with the `finally`
+        if let Some(sections) = after_finally {
+            let after = narrowing_anchor_after(try_stmt.range().end());
+            session.st_mut().as_mut_symbol_mgr(scope).add_section(after, Some(SectionIndex::OR(sections)));
+            self.end_narrowings(session, || type_narrowing::any_ending(after));
         }
     }
 
@@ -1654,14 +1625,16 @@ impl PythonArchBuilder {
         self.visit_expr(session, &match_stmt.subject);
         let previous_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
         let mut stmt_sections = vec![previous_section.clone()];
+        let mut previous_remains = true;
         let subject_end = match_stmt.subject.range().end();
         self.end_narrowings(session, || type_narrowing::expr_endings(&match_stmt.subject));
         // the guard of a case that does not match runs before the next ones
         self.end_narrowings_at(session, subject_end, || match_stmt.cases.iter()
             .filter_map(|case| case.guard.as_deref()).flat_map(type_narrowing::expr_endings).collect());
         for case in match_stmt.cases.iter() {
-            if matches!(&case.pattern, ruff_python_ast::Pattern::MatchAs(_)){
+            if Self::matches_anything(case) && previous_remains {
                 stmt_sections.remove(0); // When we have a wildcard pattern, previous section is shadowed
+                previous_remains = false;
             }
             session.st_mut().as_mut_symbol_mgr(scope).add_section(
                 case.range().start(),
@@ -1671,7 +1644,13 @@ impl PythonArchBuilder {
             self.end_narrowings(session, || type_narrowing::pattern_endings(&case.pattern));
             if let Some(test_clause) = case.guard.as_ref() { self.visit_expr(session, test_clause) }
             self.visit_node(session, &case.body);
-            stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            if !self.body_always_exits(session, &case.body) {
+                stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            }
+        }
+        // nothing reaches the code after it
+        if stmt_sections.is_empty() {
+            stmt_sections.push(previous_section);
         }
         session.st_mut().as_mut_symbol_mgr(scope).add_section(
             match_stmt.range().end() + TextSize::new(1),

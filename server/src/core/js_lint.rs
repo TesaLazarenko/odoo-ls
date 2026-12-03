@@ -97,9 +97,17 @@ pub struct JsLintSetup {
     files: Vec<PathBuf>,
     /// What the config comes from, for logs and tests.
     pub source: String,
+    /// `/* eslint rule: off */` in a file turns the rule off there: with an ESLint config, unless `noInlineConfig`
+    /// (oxlint does not read these comments).
+    inline_config: bool,
 }
 
 impl JsLintSetup {
+    /// The rules the `/* eslint rule: off */` comments of a file turn off.
+    pub fn rules_off<'t>(&self, block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
+        if self.inline_config { inline_rules_off(block_comments) } else { HashSet::default() }
+    }
+
     pub fn linter(&self) -> &Linter {
         &self.linter
     }
@@ -262,7 +270,7 @@ fn read_eslintrc(file: &Path) -> Option<Value> {
         return None;
     }
     let text = std::fs::read_to_string(file).ok()?;
-    serde_json::from_str::<Value>(&strip_json_comments(&text)).ok().filter(Value::is_object)
+    serde_json::from_str::<Value>(&plain_json(&text)).ok().filter(Value::is_object)
 }
 
 fn build_source(source: &Source) -> Option<JsLintSetup> {
@@ -285,13 +293,14 @@ fn oxc_default() -> JsLintSetup {
         ignores: vec![],
         files: vec![],
         source: "oxc's default rules".to_string(),
+        inline_config: true,
     }
 }
 
 /// A `.oxlintrc.json` as oxlint reads it: its rules on top of oxc's default set.
 fn build_oxlintrc(file: &Path) -> Option<JsLintSetup> {
     let text = std::fs::read_to_string(file).map_err(|e| warn!("JS lint: cannot read {}: {e}", file.display())).ok()?;
-    let Ok(mut json) = serde_json::from_str::<Value>(&strip_json_comments(&text)) else {
+    let Ok(mut json) = serde_json::from_str::<Value>(&plain_json(&text)) else {
         warn!("JS lint: {} is not valid JSON, not used", file.display());
         return None;
     };
@@ -326,9 +335,10 @@ fn build_eslintrc(chain: &[PathBuf]) -> Option<JsLintSetup> {
     }
     let ignores = std::mem::take(&mut translation.ignores);
     let files = std::mem::take(&mut translation.files);
+    let inline_config = !translation.no_inline_config;
     let (json, skipped) = translation.into_oxlintrc();
     let source = chain.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + ");
-    let setup = build_setup(&json, chain.last().unwrap(), true, ignores, source).map(|setup| JsLintSetup { files, ..setup });
+    let setup = build_setup(&json, chain.last().unwrap(), true, ignores, source).map(|setup| JsLintSetup { files, inline_config, ..setup });
     log_built(&chain[0], &skipped, setup.is_some());
     setup
 }
@@ -374,7 +384,9 @@ fn log_built(file: &Path, skipped: &[String], ok: bool) {
 }
 
 fn build_setup(json: &Value, path: &Path, start_empty: bool, ignores: Vec<(Vec<String>, PathBuf)>, source: String) -> Option<JsLintSetup> {
-    let mut oxlintrc = Oxlintrc::from_json_value(json)
+    let mut json = json.clone();
+    drop_unreadable_overrides(&mut json, path);
+    let mut oxlintrc = Oxlintrc::from_json_value(&json)
         .map_err(|e| warn!("JS lint: {} is not a valid config, not used: {e}", path.display())).ok()?;
     oxlintrc.path = path.to_path_buf();
     let mut store = ExternalPluginStore::default();
@@ -390,7 +402,37 @@ fn build_setup(json: &Value, path: &Path, start_empty: bool, ignores: Vec<(Vec<S
         ignores,
         files: vec![],
         source,
+        // those that start from no rule are translated from ESLint
+        inline_config: start_empty,
     })
+}
+
+/// Drop the patterns of the overrides oxc cannot read (`[bad`), the overrides left without files or that cannot be
+/// read for another reason: not the whole config.
+fn drop_unreadable_overrides(json: &mut Value, path: &Path) {
+    let Some(overrides) = json.get_mut("overrides").and_then(Value::as_array_mut) else { return };
+    let readable = |r#override: &Value| Oxlintrc::from_json_value(&json!({ "overrides": [r#override] })).is_ok();
+    overrides.retain_mut(|r#override| {
+        if readable(r#override) {
+            return true;
+        }
+        for key in ["files", "excludeFiles"] {
+            if let Some(patterns) = r#override.get_mut(key).and_then(Value::as_array_mut) {
+                patterns.retain(|pattern| {
+                    let keep = readable(&json!({ "files": [pattern] }));
+                    if !keep {
+                        warn!("JS lint: {}: the pattern {pattern} of an override cannot be read, not used", path.display());
+                    }
+                    keep
+                });
+            }
+        }
+        let keep = r#override.get("files").and_then(Value::as_array).is_some_and(|files| !files.is_empty()) && readable(r#override);
+        if !keep {
+            warn!("JS lint: {}: an override cannot be read, not used", path.display());
+        }
+        keep
+    });
 }
 
 /// The (plugin, rule) of every rule in oxc's default set.
@@ -441,6 +483,7 @@ struct Translation {
     ignores: Vec<(Vec<String>, PathBuf)>,
     /// The files extended.
     files: Vec<PathBuf>,
+    no_inline_config: bool,
     skipped: Vec<String>,
 }
 
@@ -482,6 +525,9 @@ impl Translation {
             if LintPlugins::try_from(plugin.as_str()).is_ok() && !self.plugins.contains(&plugin) {
                 self.plugins.push(plugin);
             }
+        }
+        if let Some(no_inline_config) = config.get("noInlineConfig").and_then(Value::as_bool) {
+            self.no_inline_config = no_inline_config;
         }
         merge_object(&mut self.env, config.get("env"), |v| v.is_boolean());
         merge_object(&mut self.globals, config.get("globals"), valid_global);
@@ -681,6 +727,68 @@ fn set_severity(value: &mut Value, sev: &str) {
     }
 }
 
+/// The rules turned off by the comments `/* eslint no-console: "off", no-debugger: 0 */`: the last one that names a
+/// rule tells.
+fn inline_rules_off<'t>(block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
+    let mut off = HashSet::default();
+    for comment in block_comments {
+        let Some(config) = comment.trim_start().strip_prefix("eslint").filter(|config| config.starts_with(char::is_whitespace)) else { continue };
+        // `-- why`
+        let config = config.find(" -- ").map_or(config, |end| &config[..end]);
+        for entry in split_entries(config) {
+            let Some((rule, setting)) = entry.split_once(':') else { continue };
+            let unquoted = |text: &str| text.trim().trim_matches(['"', '\'']).to_string();
+            let setting = setting.trim().trim_start_matches('[').split([',', ']']).next().unwrap_or("");
+            if matches!(unquoted(setting).as_str(), "off" | "0") {
+                off.insert(unquoted(rule));
+            } else {
+                off.remove(&unquoted(rule));
+            }
+        }
+    }
+    off
+}
+
+/// `a: 0, b: [1, {c: 2}]` at the commas that separate the rules.
+fn split_entries(config: &str) -> Vec<&str> {
+    let (mut entries, mut start, mut depth, mut quote) = (vec![], 0, 0usize, None);
+    for (index, c) in config.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {},
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '[' | '{') => depth += 1,
+            (None, ']' | '}') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                entries.push(&config[start..index]);
+                start = index + 1;
+            },
+            _ => {},
+        }
+    }
+    entries.push(&config[start..]);
+    entries
+}
+
+/// JSON as ESLint and oxlint accept it (a byte order mark, comments, trailing commas), made plain JSON.
+fn plain_json(text: &str) -> String {
+    let text = strip_json_comments(text.trim_start_matches('\u{feff}'));
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (index, c) in text.char_indices() {
+        if in_string {
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' && text[index + 1..].trim_start().starts_with(['}', ']']) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// JSON with `//` and `/* */` comments, as ESLint and oxlint accept it, made plain JSON.
 fn strip_json_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -734,6 +842,27 @@ mod tests {
         let text = "{\n// a\n\"a\": \"//not\", /* b */ \"b\": \"/*x*/\"\n}";
         let value: Value = serde_json::from_str(&strip_json_comments(text)).unwrap();
         assert_eq!(value, json!({"a": "//not", "b": "/*x*/"}));
+    }
+
+    #[test]
+    fn test_plain_json() {
+        let text = "\u{feff}{\"a\": [1, 2, ], // c,}\n \"b\": \",}\\\",]\",\n}";
+        let value: Value = serde_json::from_str(&plain_json(text)).unwrap();
+        assert_eq!(value, json!({"a": [1, 2], "b": ",}\",]"}));
+    }
+
+    #[test]
+    fn test_inline_rules_off() {
+        let off = |comments: &[&str]| {
+            let mut rules: Vec<String> = inline_rules_off(comments.iter().copied()).into_iter().collect();
+            rules.sort();
+            rules
+        };
+        assert_eq!(off(&[" eslint no-console: \"off\", no-debugger: 0 "]), ["no-console", "no-debugger"]);
+        assert_eq!(off(&["eslint 'no-empty': ['off', {a: [1, 2]}], no-undef: [2, {b: 0}], \"curly\": 0 -- no-var: 0"]), ["curly", "no-empty"]);
+        assert_eq!(off(&[" eslint\n no-console: off,\n"]), ["no-console"]);
+        assert_eq!(off(&[" eslint no-console: off", " eslint no-console: error "]), [""; 0]);
+        assert_eq!(off(&[" eslint-disable no-console: off", " eslintish no-console: off", " global a: off "]), [""; 0]);
     }
 
     #[test]

@@ -72,10 +72,7 @@ impl<'a> XmlScope<'a> {
                 }
                 if node.attribute("name") == Some("arch") {
                     child_scope.in_view_arch = true;
-                    if let Some(target) = self.view_target_model {
-                        child_scope.record_model = Some(target);
-                        child_scope.subview_model = None;
-                    }
+                    child_scope.enter_arch();
                 }
                 return child_scope.for_field_children(session, node);
             },
@@ -83,6 +80,16 @@ impl<'a> XmlScope<'a> {
             _ => return self.for_view_children(session, node),
         }
         self
+    }
+
+    /// Enter the arch of a view record: on its target model, on an unknown one when the view names none.
+    pub fn enter_arch(&mut self) {
+        if let Some(target) = self.view_target_model {
+            self.record_model = Some(target);
+            self.subview_model = None;
+        } else if self.record_model == Some("ir.ui.view") {
+            self.subview_model = Some(None);
+        }
     }
 
     /// The scope of the children of an element of a view that are on another model than it: what an `<xpath>` puts
@@ -325,10 +332,7 @@ impl XmlAstUtils {
         // surrounding ir.ui.view itself.
         if node.attribute("name") == Some("arch") {
             child_scope.in_view_arch = true;
-            if let Some(target) = scope.view_target_model {
-                child_scope.record_model = Some(target);
-                child_scope.subview_model = None;
-            }
+            child_scope.enter_arch();
         }
         let child_scope = child_scope.for_field_children(session, node);
         for child in node.children() {
