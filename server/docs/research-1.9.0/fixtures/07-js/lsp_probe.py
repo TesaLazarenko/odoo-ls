@@ -6,7 +6,7 @@ then the diagnostics last published for the opened files."""
 import json, os, queue, subprocess, sys, threading, time
 BIN, WS, PROBES = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3]
 p = subprocess.Popen([BIN, '--logs-directory', os.path.join(WS, 'logs')], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL, env=os.environ, cwd='/home/whoami/odoo-ls/server')
+                     stderr=subprocess.DEVNULL, env=os.environ, cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), *['..'] * 4))
 msgs = queue.Queue(); nid = [0]; responses = {}
 def send(obj):
     data = json.dumps(obj).encode(); p.stdin.write(b'Content-Length: %d\r\n\r\n' % len(data) + data); p.stdin.flush()

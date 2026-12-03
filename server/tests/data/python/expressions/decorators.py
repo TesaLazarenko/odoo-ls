@@ -199,11 +199,11 @@ class WorkerBase:
     pass
 
 
-def register_worker(cls: type[WorkerBase]) -> type[WorkerBase]:
+def register_base(cls: type[WorkerBase]) -> type[WorkerBase]:
     return cls
 
 
-@register_worker
+@register_base
 class Worker(WorkerBase):
     def work(self) -> Item: ...
 

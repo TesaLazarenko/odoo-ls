@@ -490,14 +490,14 @@ T-* (справжні, разом)                                           117
 ### C. Команди
 
 ```bash
-S=/tmp/claude-1000/-home-whoami-odoo-ls/571a0771-da45-4bc0-a82c-290aba617f38/scratchpad
+S=${OLS_SCRATCH:-/tmp/ols-research}
 T=server/docs/research-1.9.0/fixtures/06-diagnostics-stock/tools
 # останні події diagnostic з whole-{18,19,20}.0-star.json -> diags.json (у $S/research/w06)
 python3 $T/extract.py
 python3 $T/classify.py                       # таблиці B; `classify.py '<клас>'` — список місць
 python3 $T/ctx.py OLS03014 18.0,19.0 2       # діагностики коду з контекстом сирця
 python3 $T/guards.py OLS03002 18.0,19.0,20.0 # рядки перевірок (in env, _get, skipTest, _fields...) до def
-# фікстура (cwd /home/whoami/odoo-ls/server, ~4 с):
+# фікстура (cwd server/ репозиторію, ~4 с):
 $T/run.sh $PWD/server/docs/research-1.9.0/fixtures/06-diagnostics-stock/addons 18.0
 # закриття встановлення, як в Odoo:
 python3 server/docs/regression-1.7.0/tools/closure.py ~/odoo_linter/.odoo-src/18.0 l10n_sg_ubl_pint l10n_sg

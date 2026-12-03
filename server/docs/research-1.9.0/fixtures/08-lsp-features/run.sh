@@ -23,7 +23,7 @@ python_path = "$PY"
 tsserver_command = "$TS"
 TOML
 export B W08="$T"
-cd /home/whoami/odoo-ls/server   # typeshed is looked up from here
+cd "$F/../../../.."   # typeshed is looked up from here
 RUNS=${*:-run1 run2 run3 run4 run5 run6 run8 run9 run10 run11 run12}
 for r in $RUNS; do echo "=== $r"; timeout 600 python3 "$F/tools/$r.py" 2>&1; done
 # CLI part: the TODO probes (diagnostics only)

@@ -2,10 +2,10 @@
 # usage: run.sh <odoo version> <tag>
 W=${W:-${OLS_SCRATCH:-/tmp/ols-research}/research/w01}
 B=${B:?set B to the odoo_ls_server binary built from 94248334}
-FX=/home/whoami/odoo-ls/server/docs/research-1.9.0/fixtures/01-type-checking
+FX=$(cd "$(dirname "$0")/.." && pwd)
 O=~/odoo_linter/.odoo-src/$1
 rm -rf $W/addons; mkdir -p $W/addons; cp -r $FX/tc_probe $W/addons/
-cd /home/whoami/odoo-ls/server
+cd "$FX/../../../.."   # server/
 XDG_CACHE_HOME=$W/xdg timeout 600 $B -p -c $O -a $O/addons -a $W/addons -t $W/addons -o $W/out-$2.json \
    --python ${PY:-python3} --log-level error >/dev/null 2>&1
 echo "exit $?"

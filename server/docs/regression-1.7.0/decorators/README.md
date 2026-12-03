@@ -7,7 +7,7 @@ both AST cache modes):
 
 | plan | test |
 |---|---|
-| 1. `@decorator` (the form of `rabbitmq`) | `ols01007_decorators.py`: `wrapped = with_env(entrypoint)`; probe `wrapped` of `test_decorated_call_results` |
+| 1. `@decorator` (the form of a private project) | `ols01007_decorators.py`: `wrapped = with_env(entrypoint)`; probe `wrapped` of `test_decorated_call_results` |
 | 2. `def ident(f: T) -> T`, `return f` keep OLS01007 | `ols01007_decorators.py`: `one()`, `two(1, 2)` |
 | 3. `-> Callable[[T, list], T]` (`model_create_multi`) | `Model().create()` (OLS01007), `Model().create([])` |
 | 4. wrapper `(*args, **kwargs)` without `wraps` | `three()` / `three(1, 2, 3)`: checked against the function, the wrapper passing everything to it; probe `c` |
@@ -27,6 +27,6 @@ The verification steps of the plan (`check.sh`, builds of 74f93e74^ and 74f93e74
   on every `create`;
 - time and memory within +5% (`time.txt`, two runs each): 18.0 10.5-10.9 s after against 11.1-11.2 s before,
   680-683 MB against 688-693 MB; 20.0 13.9-15.3 s against 15.0-18.2 s, 836-838 MB against 828-831 MB (+0.9%);
-- `rabbitmq` (`rabbitmq.txt`): OLS01007 on `controller.py:75` before, none after; in the bot's interpreter, a
-  function of the same form (`@decorator def controller_env(func, self, *args, **kwargs)`, then
-  `controller_env(method)`) is called with one argument and keeps the signature of `method`.
+- a module of a private project (`private-module.txt`): OLS01007 on one call before, none after; in the bot's interpreter, a
+  function of the same form (`@decorator def with_env(func, self, *args, **kwargs)`, then
+  `with_env(method)`) is called with one argument and keeps the signature of `method`.

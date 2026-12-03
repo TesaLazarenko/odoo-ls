@@ -30,7 +30,7 @@ libs.py 28 OLS01007 own takes 1 positional arguments but 2 was given  |  st.own(
 libs.py 32 OLS01007 own takes 1 positional arguments but 2 was given  |  parse_obj_as(List[Status], [])[0].own(1)        # probe gene
 libs.py 43 OLS01007 m takes 1 positional arguments but 2 was given  |  A1(Probe()).p.m(1)                  # probe
 libs.py 52 OLS01007 m takes 1 positional arguments but 2 was given  |  A2(Probe()).p.m(1)                  # probe
-modga_use.py 2 OLS02001 /.home.whoami.odoo_linter..odoo-src.19.0.odoo.addons.rc05.modga.lazy_value not found  |  from .modga import lazy_value       # PEP 562: works in Pyth
+modga_use.py 2 OLS02001 /<ODOO_SRC>.19.0.odoo.addons.rc05.modga.lazy_value not found  |  from .modga import lazy_value       # PEP 562: works in Pyth
 nt.py 16 OLS01007 m takes 1 positional arguments but 2 was given  |  pr.b.m(1)                           # probe field
 nt.py 24 OLS01007 total takes 1 positional arguments but 2 was given  |  pr.total(1)                         # probe own method -> OL
 nt.py 41 OLS01007 norm takes 1 positional arguments but 2 was given  |  Sub(1, 2).norm(1)                   # probe own method -> OL

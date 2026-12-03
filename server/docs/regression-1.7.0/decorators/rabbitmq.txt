@@ -1,2 +1,0 @@
-rabbitmq pre: [('rabbit/controller.py', 75, 'OLS01007', 'controller_env takes 2 positional arguments but 1 was given')]
-rabbitmq post: []

@@ -403,7 +403,7 @@ QWeb — серверні `<template>`; CSV; JS (і OWL-шаблони `static/*
 
 ## Додаток
 
-Усі команди — з `cwd /home/whoami/odoo-ls/server`.
+Усі команди — з `cwd` `server/` репозиторію.
 
 - Матриця й межі (LSP-клієнт через stdio, `tools/lsp.py` + `tools/start.py`, ~4 с на запуск):
   ```bash
@@ -426,4 +426,4 @@ QWeb — серверні `<template>`; CSV; JS (і OWL-шаблони `static/*
   ```
   Ті самі скрипти з `~/odoo_bot_18/addons` дають числа для бота (лише кількості).
   Поле `subview_fields` у `count_xml.py` рахує всі поля arch і не використовується — правильне число дає `count_subview.py`.
-- Перелік TODO: `git -C /home/whoami/odoo-ls grep -n "TODO\|FIXME\|XXX\|unimplemented!\|todo!" -- server/src`.
+- Перелік TODO: `git grep -n "TODO\|FIXME\|XXX\|unimplemented!\|todo!" -- server/src`.

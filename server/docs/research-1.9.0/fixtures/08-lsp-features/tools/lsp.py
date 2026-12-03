@@ -6,7 +6,7 @@ B = os.environ.get("B", "odoo_ls_server")
 class Client:
     def __init__(self, logs, env=None):
         os.makedirs(logs, exist_ok=True)
-        self.p = subprocess.Popen([B, "--logs-directory", logs, "--log-level", "warn"], cwd="/home/whoami/odoo-ls/server",
+        self.p = subprocess.Popen([B, "--logs-directory", logs, "--log-level", "warn"], cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), *[".."] * 5),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
         self.lock = threading.Lock()
         self.responses = {}

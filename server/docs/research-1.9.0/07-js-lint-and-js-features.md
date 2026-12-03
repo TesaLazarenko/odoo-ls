@@ -309,7 +309,7 @@ tsserver недоступна (лише читанням коду: `tsserver_bri
   Шум lint стосується передусім коду Odoo, відкритого в редакторі, і проєктів у стилі Odoo.
 
 ## Додаток
-Шляхи: `S=/tmp/claude-1000/-home-whoami-odoo-ls/571a0771-da45-4bc0-a82c-290aba617f38/scratchpad`, `W=$S/research/w07`,
+Шляхи: `S=${OLS_SCRATCH:-/tmp/ols-research}`, `W=$S/research/w07`,
 `F=server/docs/research-1.9.0/fixtures/07-js`. ESLint 8.57.1 (+ eslint-config-prettier, eslint-plugin-prettier,
 eslint-plugin-unicorn) — у `$S/eslint`. tsserver 5.9.3 — `$S/tsc/node_modules/.bin/tsserver`.
 

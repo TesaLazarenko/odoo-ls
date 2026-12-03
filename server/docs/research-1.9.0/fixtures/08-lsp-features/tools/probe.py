@@ -4,7 +4,7 @@ from start import start, M
 from lsp import uri, pos_of
 
 def short(u):
-    return u.replace("file://", "").replace(M + "/", "").replace("/home/whoami/odoo_linter/.odoo-src/18.0/", "O/")
+    return u.replace("file://", "").replace(M + "/", "").replace(os.environ.get("O", "odoo").rstrip("/") + "/", "O/")
 
 def summarize(method, r):
     if "__dead__" in r or "__timeout__" in r:

@@ -377,7 +377,7 @@ OLS01007 в Odoo 18/19/20. Рекомендовано: спершу два P1 (S
 Запуск фікстури (з `server/`, бо там typeshed); результат — `fixtures/03-generics/server-output-<V>.txt`:
 
 ```bash
-cd /home/whoami/odoo-ls/server
+cd server   # з кореня репозиторію
 docs/research-1.9.0/fixtures/03-generics/run.sh <бінарник сервера> 18.0 <python модулів>
 # у дослідженні: бінарник scratchpad/rmap/star (HEAD 94248334), python scratchpad/pybin/python
 ```

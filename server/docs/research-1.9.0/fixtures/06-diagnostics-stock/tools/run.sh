@@ -1,6 +1,6 @@
 #!/bin/bash
 # run.sh <fixture addons dir> <odoo version>
-cd /home/whoami/odoo-ls/server
+cd "$(dirname "$0")/../../../../.."   # server/
 S=${OLS_SCRATCH:-/tmp/ols-research}
 B=${B:?set B to the odoo_ls_server binary built from 94248334}
 W=$S/research/w06

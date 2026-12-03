@@ -17,4 +17,4 @@ for e in json.load(open('$OUT/out.json'))['events']:
 for u,ds in sorted(last.items()):
     for x in sorted(ds, key=lambda x:x['range']['start']['line']):
         L=open(u[7:]).read().split(chr(10))[x['range']['start']['line']].strip()[:60]
-        print(u.split('/')[-1], x['range']['start']['line']+1, x.get('code'), x['message'][:90], ' | ', L)"
+        print(u.split('/')[-1], x['range']['start']['line']+1, x.get('code'), x['message'][:90].replace('/' + '$O'.replace('/', '.'), '/<ODOO_SRC>.$V'), ' | ', L)"
