@@ -444,3 +444,42 @@ fn test_special_params_keep_declared_type() {
         names(&session, &resolved)
     );
 }
+
+/// The records of a model are shown by the model name (`res.partner`), whatever class of the model they come
+/// from; a class used as itself, the instances of other classes and the field classes keep the class name.
+pub fn test_hover_names_records_by_model(mut session: SessionInfo) {
+    let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let test_file = test_addons_path.join("module_1").join("models").join("arch_eval_hooks_model.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let Some(file_symbol) = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)) else {
+        panic!("Failed to get file symbol for {}", test_file);
+    };
+
+    const MODEL: &str = "pygls.tests.arch_eval_hooks_model";
+    // (text of the line, hovered word, expected in the hover)
+    let cases = [
+        ("own = self", "own", format!("own: {MODEL}")),
+        ("own = self", "self", format!("self: {MODEL}")),
+        ("parent = super()", "parent", format!("parent: super[{MODEL}]")),
+        ("super().chain_methods()", "()", format!("(super[{MODEL}])")),
+        ("kind = ArchEvalHooksModel", "kind", "kind: ArchEvalHooksModel".to_string()),
+        ("partner = self.partner_ids", "partner", "partner: res.partner".to_string()),
+        ("partner = self.partner_ids", "partner_ids", "partner_ids: res.partner".to_string()),
+        ("either = record if self else partner", "either", format!("either: ({MODEL} | res.partner)")),
+        ("plain = ArchEvalPlain()", "plain", "plain: ArchEvalPlain".to_string()),
+        ("return own, parent, kind, partner, either, plain, records", "records", format!("records: list[{MODEL}]")),
+        ("def make_record(self, record: ArchEvalHooksModel):", "make_record", format!("def make_record(self, record: {MODEL}) -> {MODEL}")),
+        ("class ArchEvalNaming(models.Model):", "ArchEvalNaming", "(class) ArchEvalNaming".to_string()),
+        ("partner_ids = fields.Many2many(\"res.partner\")", "partner_ids", "partner_ids: (res.partner) Many2many".to_string()),
+    ];
+    for (line_text, word, expected) in cases {
+        let (line, text) = content.lines().enumerate().find(|(_, l)| l.trim() == line_text)
+            .unwrap_or_else(|| panic!("no line `{line_text}`"));
+        let character = text.rfind(line_text).unwrap() + line_text.find(word).unwrap();
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, character as u32)
+            .unwrap_or_default();
+        assert!(hover.contains(&expected), "hover on `{word}` in `{line_text}` should show `{expected}`, got: {hover:?}");
+    }
+}

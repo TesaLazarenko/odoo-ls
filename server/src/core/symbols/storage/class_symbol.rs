@@ -83,6 +83,15 @@ impl ClassSymbol {
         res
     }
 
+    /// The name a type of this class is shown with: the records of a model go by the model name, the class itself
+    /// and the instances of any other class by the class name.
+    pub fn shown_name(&self, instance: bool) -> &OYarn {
+        match &self._model {
+            Some(model) if instance => &model.name,
+            _ => &self.name,
+        }
+    }
+
     /// Before `inherits` of `class_key` in the build of `from_file`: the bases of the class are known once the files of
     /// its classes are evaluated. They are, and those of the workspace are added to `deps` (by build step), to read
     /// them again after an edit.

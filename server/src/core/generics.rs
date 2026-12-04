@@ -13,6 +13,8 @@
 
 use std::sync::Arc;
 
+use itertools::Itertools;
+
 use crate::constants::SymType;
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak};
 use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
@@ -1004,9 +1006,8 @@ fn display_alternatives(session: &SessionInfo, alternatives: &[EvaluationSymbolP
     if alternatives.is_empty() {
         return "Any".to_string();
     }
-    let mut names: Vec<String> = alternatives.iter().map(|ptr| display_ptr(session, ptr, depth)).collect();
-    names.dedup();
-    names.join(" | ")
+    // the classes of one model show the same name, wherever they stand
+    alternatives.iter().map(|ptr| display_ptr(session, ptr, depth)).unique().collect::<Vec<_>>().join(" | ")
 }
 
 /// `int, str | None`: lists of possible values (type arguments, parameters), separated by commas.
@@ -1022,7 +1023,10 @@ fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> 
                 return display_signature(session, callable, depth);
             }
             let Some(sym) = w.weak.upgrade(session.st()) else { return "Any".to_string() };
-            let name = session.st().name(sym).to_string();
+            let name = match sym {
+                SymbolKey::Class(class) => session.st()[class].shown_name(w.instance == Some(true)),
+                _ => session.st().name(sym),
+            }.to_string();
             let name = if name == "ellipsis" { "...".to_string() } else { name };
             match type_args(ptr) {
                 Some(args) if depth < 4 => format!("{name}[{}]", display_list(session, args, depth + 1)),

@@ -254,7 +254,11 @@ fn build_block_1(session: &mut SessionInfo, symbol_type: SymType, symbol_name: &
         value += &format!("def {}({}) -> ", symbol_name, arguments);
     } else {
         if symbol_type == SymType::CLASS && inferred_types.len() == 1 && inferred_types[0].eval_ptr.has_weak() && inferred_types[0].eval_ptr.get_weak().is_super {
-            value += &format!("(super[{}]) ", symbol_name);
+            let super_name = match inferred_types[0].eval_ptr.upgrade_weak(session.st()) {
+                Some(SymbolKey::Class(class_key)) => session.st()[class_key].shown_name(inferred_types[0].eval_ptr.get_weak().instance == Some(true)),
+                _ => symbol_name,
+            };
+            value += &format!("(super[{super_name}]) ");
         } else {
             value += symbol_name;
         }

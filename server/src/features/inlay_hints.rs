@@ -97,8 +97,7 @@ impl InlayHintFeature {
                     return None;
                 }
                 let label = match weak.weak.upgrade(session.st()) {
-                    Some(SymbolKey::Class(class)) => session.st()[class]._model.as_ref().map(|m| m.name.to_string())
-                        .unwrap_or_else(|| crate::core::generics::display_with_type_args(session, &session.st()[class].name, &weak.context)),
+                    Some(SymbolKey::Class(class)) => crate::core::generics::display_with_type_args(session, session.st()[class].shown_name(true), &weak.context),
                     _ => return None,
                 };
                 if !labels.contains(&label) {

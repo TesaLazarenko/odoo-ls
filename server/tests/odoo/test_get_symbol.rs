@@ -21,8 +21,6 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
     assert!(Path::new(&test_file).exists(), "Test file does not exist: {}", test_file);
 
     // Use Lazy value for partner and country class names
-    let partner_class_name = common::PARTNER_CLASS_NAME(session.sync_odoo.version);
-    let country_class_name = common::COUNTRY_CLASS_NAME(session.sync_odoo.version);
     // Get file symbol and file info
     let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
     // Use get_file_info().symbol instead of get_file_symbol
@@ -55,12 +53,12 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
     // Hover on related field "partner_company_phone_code"
     let hover_partner_id = common::get_hover_markdown(&mut session, file_symbol, file_info, 10, 63).unwrap_or_default();
     assert!(
-        hover_partner_id.contains(&format!("partner_id: {}", partner_class_name)),
+        hover_partner_id.contains("partner_id: res.partner"),
         "Hover on field_name in related field name should show field name and field type"
     );
     let hover_country_id = common::get_hover_markdown(&mut session, file_symbol, file_info, 10, 74).unwrap_or_default();
     assert!(
-        hover_country_id.contains(&format!("country_id: {}", country_class_name)),
+        hover_country_id.contains("country_id: res.country"),
         "Hover on field_name in related field name should show field name and field type"
     );
     let hover_phone_code = common::get_hover_markdown(&mut session, file_symbol, file_info, 10, 86).unwrap_or_default();
@@ -73,7 +71,7 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
     // (as opposed to the `@api.depends(...)` decorator, already covered above).
     let hover_partner_id_dep = common::get_hover_markdown(&mut session, file_symbol, file_info, 79, 122).unwrap_or_default();
     assert!(
-        hover_partner_id_dep.contains(&format!("partner_id: {}", partner_class_name)),
+        hover_partner_id_dep.contains("partner_id: res.partner"),
         "Hover on field_name in depends kwarg should show field name and field type"
     );
     let hover_display_name_dep = common::get_hover_markdown(&mut session, file_symbol, file_info, 79, 134).unwrap_or_default();
@@ -116,12 +114,12 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
     // Hover on depends decorator, on different sections
     let hover_partner_id = common::get_hover_markdown(&mut session, file_symbol, file_info, 29, 22).unwrap_or_default();
     assert!(
-        hover_partner_id.contains(&format!("partner_id: {}", partner_class_name)),
+        hover_partner_id.contains("partner_id: res.partner"),
         "Hover on field_name in depends should show field name and field type"
     );
     let hover_country_id = common::get_hover_markdown(&mut session, file_symbol, file_info, 29, 35).unwrap_or_default();
     assert!(
-        hover_country_id.contains(&format!("country_id: {}", country_class_name)),
+        hover_country_id.contains("country_id: res.country"),
         "Hover on field_name in depends should show field name and field type"
     );
     let hover_code = common::get_hover_markdown(&mut session, file_symbol, file_info, 29, 43).unwrap_or_default();
@@ -145,12 +143,12 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
     // Hover on domains, on different sections
     let hover_partner_id = common::get_hover_markdown(&mut session, file_symbol, file_info, 33, 25).unwrap_or_default();
     assert!(
-        hover_partner_id.contains(&format!("partner_id: {}", partner_class_name)),
+        hover_partner_id.contains("partner_id: res.partner"),
         "Hover on field_name in search domain should show field name and field type"
     );
     let hover_country_id = common::get_hover_markdown(&mut session, file_symbol, file_info, 33, 39).unwrap_or_default();
     assert!(
-        hover_country_id.contains(&format!("country_id: {}", country_class_name)),
+        hover_country_id.contains("country_id: res.country"),
         "Hover on field_name in search domain should show field name and field type"
     );
     let hover_code = common::get_hover_markdown(&mut session, file_symbol, file_info, 33, 48).unwrap_or_default();
@@ -162,7 +160,7 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
     // Hover on a variable assignment (baseInstance1)
     let hover_var = common::get_hover_markdown(&mut session, file_symbol, file_info, 43, 0).unwrap_or_default();
     assert!(
-        hover_var.contains("BaseTestModel"),
+        hover_var.contains("baseInstance1: pygls.tests.base_test_model"),
         "Hover on variable should show type info"
     );
 
@@ -170,8 +168,8 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
     // To check that the descriptor is correctly resolved
     let hover_var = common::get_hover_markdown(&mut session, file_symbol, file_info, 38, 10).unwrap_or_default();
     assert!(
-        hover_var.contains(common::PARTNER_CLASS_NAME(session.sync_odoo.version)),
-        "Hover on variable should show type info"
+        hover_var.contains("def _get_partner_id(self) -> res.partner"),
+        "Hover on the method should show the model it returns"
     );
 
 }
@@ -192,7 +190,7 @@ pub fn test_hover_inverse_name_o2m(mut session: SessionInfo) {
     };
     let hover_var = common::get_hover_markdown(&mut session, file_symbol, file_info, 9, 73).unwrap_or_default();
     assert!(
-        hover_var.contains("(variable) diagnostics_id: ModelWithDiagnostics"),
+        hover_var.contains("(variable) diagnostics_id: module_1.diagnostics_model"),
         "Hover on inverse o2m field should show correct type info"
     );
 

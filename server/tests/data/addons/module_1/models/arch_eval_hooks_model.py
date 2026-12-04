@@ -93,3 +93,24 @@ class ArchEvalHooksModel(models.Model):
         child_ids_res = self.child_ids
         partner_ids_res = self.partner_ids
         return child_ids_res, partner_ids_res
+
+
+class ArchEvalNaming(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    def naming(self, record: ArchEvalHooksModel, records: list[ArchEvalHooksModel]):
+        own = self
+        parent = super()
+        kind = ArchEvalHooksModel
+        partner = self.partner_ids
+        either = record if self else partner
+        plain = ArchEvalPlain()
+        super().chain_methods()
+        return own, parent, kind, partner, either, plain, records
+
+    def make_record(self, record: ArchEvalHooksModel):
+        return record.browse(1)
+
+
+class ArchEvalPlain:
+    pass

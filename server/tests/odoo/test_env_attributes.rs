@@ -102,11 +102,11 @@ pub fn test_env_user_through_variable_resolves(mut session: SessionInfo) {
         "the `user` variable should resolve to the res.users class, got: {user_var:?}"
     );
 
-    // (b) its hover type presents the model class, and not `Any`
+    // (b) its hover type presents the model, and not `Any`
     let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, 15, 8)
         .unwrap_or_default();
     assert!(
-        hover.contains(&format!("(variable) user: {}", user_var[0])) && !hover.contains(": Any"),
+        hover.contains("(variable) user: res.users") && !hover.contains(": Any"),
         "hover on the `user` variable should show its model type, got: {hover:?}"
     );
 

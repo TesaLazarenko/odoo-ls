@@ -49,7 +49,11 @@ fn argument_presentation(session: &mut SessionInfo, arg: &Argument) -> String {
                 else {
                 return arg_name.to_string()
             };
-            let type_name = session.st().name(type_symbol);
+            // the annotation names the class, the argument holds an instance of it
+            let type_name = match type_symbol {
+                SymbolKey::Class(class_key) => session.st()[class_key].shown_name(true),
+                _ => session.st().name(type_symbol),
+            };
             format!("{}: {}", arg_name, type_name)
         },
         None => arg_name.to_string()
@@ -99,6 +103,9 @@ fn get_function_type_info(
             let eval_symbol = eval.symbol.get_symbol_weak_transformed(session, ctx.as_ref(), &mut vec![], None);
             let weak_eval_symbols = SymbolTable::follow_ref(&eval_symbol, session, ctx.as_ref(), false, false, None, None);
             weak_eval_symbols.iter().map(|weak_eval_symbol| match weak_eval_symbol.upgrade_weak(session.st()) {
+                Some(SymbolKey::Class(class_key)) => {
+                    session.st()[class_key].shown_name(weak_eval_symbol.get_weak().instance == Some(true)).to_string()
+                }
                 //if fct is a variable, it means that evaluation is None.
                 Some(s_type) if s_type.typ() != SymType::VARIABLE => session.st().repr(s_type).to_string(),
                 _ => "Any".to_string()
@@ -135,10 +142,11 @@ fn get_class_type_info(
         let comodel_name = comodel_name.as_str();
         return TypeInfo::VALUE(format!("({comodel_name}) {}", session.st()[class_key].name));
     }
+    let name = session.st()[class_key].shown_name(eval_weak.instance == Some(true));
     TypeInfo::VALUE(if eval_weak.is_super {
-        format!("super[{}]", session.st()[class_key].name)
+        format!("super[{name}]")
     } else {
-        crate::core::generics::display_with_type_args(session, &session.st()[class_key].name, &eval_weak.context)
+        crate::core::generics::display_with_type_args(session, name, &eval_weak.context)
     })
 }
 

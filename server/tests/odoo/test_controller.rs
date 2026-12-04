@@ -87,17 +87,15 @@ pub fn test_request_env_definition(session: &mut SessionInfo) {
 /// Test that request.env["model_name"] resolves to Model instance
 pub fn test_request_env_subscript(session: &mut SessionInfo) {
     let (file_symbol, file_info) = controller_file(session);
-    let partner_class = common::PARTNER_CLASS_NAME(session.sync_odoo.version);
 
     // Test 1: Hover over 'partner' variable (line 18: partner = request.env['res.partner'])
-    // Should show Partner/ResPartner class
+    // Should show the model of the record
     let hover_text = common::get_hover_markdown(session, file_symbol, file_info, 17, 8)
         .expect("Should get hover text for 'partner' variable");
 
     assert!(
-        hover_text.contains(partner_class),
-        "Hover over 'partner' should show {} class. Got: {}",
-        partner_class,
+        hover_text.contains("partner: res.partner"),
+        "Hover over 'partner' should show the res.partner model. Got: {}",
         hover_text
     );
 
