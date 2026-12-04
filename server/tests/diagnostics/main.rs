@@ -7,6 +7,7 @@ use lsp_types::{Diagnostic, NumberOrString};
 use odoo_ls_server::utils::PathSanitizer;
 
 pub mod manual_names;
+pub mod targets;
 pub mod orm_bases;
 pub mod abstract_fields;
 pub mod guards;

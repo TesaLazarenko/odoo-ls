@@ -96,7 +96,7 @@ impl CodeActionFeature {
         let manifest = Path::new(&session.st()[own].path).join("__manifest__.py").sanitize();
         let manifest_text = session.file_mgr().get_file_info(&manifest)
             .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().to_string()))
-            .or_else(|| std::fs::read_to_string(&manifest).ok())?;
+            .or_else(|| crate::utils::read_source(&manifest).ok())?;
         let parsed = ruff_python_parser::parse_module(&manifest_text).ok()?;
         let Some(Stmt::Expr(statement)) = parsed.suite().first() else { return None };
         let Expr::Dict(dict) = &*statement.value else { return None };

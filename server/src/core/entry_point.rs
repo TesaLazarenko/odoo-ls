@@ -620,7 +620,16 @@ impl EntryPoint {
     /// build it again (see `SymbolTable::invalidate`).
     fn dispatch_rebuild(session: &mut SessionInfo, to_add: HashMap<SourceFileKey, BuildSteps>) {
         for (source, step) in to_add {
+            // the names of a file out of the workspace change: also those of the files out of the workspace that import
+            // them with `*`, whose dependencies are not kept
+            let importers = match step == BuildSteps::ARCH && !session.st().in_workspace(source.into()) {
+                true => session.st().importers_out_of_workspace(source.into(), false, &crate::core::odoo::SyncOdoo::files_of_used_models(session)),
+                false => vec![],
+            };
             SymbolTable::invalidate(session, source, step);
+            for (importer, step) in importers {
+                SymbolTable::invalidate(session, importer, step);
+            }
         }
     }
 
@@ -655,6 +664,12 @@ impl EntryPoint {
     from the not_found_symbols list to the rebuild list. Return True is something should be rebuilt */
     pub fn search_symbols_to_rebuild(session: &mut SessionInfo, entry: EntryPointKey, path: &str, tree: Tree) {
         let flat_tree = tree.flatten();
+        // as an absolute import names it
+        let absolute = flat_tree.strip_prefix(session.ep_mgr()[entry].tree.as_slice()).filter(|absolute| !absolute.is_empty()).map(<[OYarn]>::to_vec);
+        let is_missing = |not_found: &[OYarn]| std::iter::once(&flat_tree).chain(&absolute).any(|tree| {
+            let prefix = cmp::min(not_found.len(), tree.len());
+            tree[..prefix] == not_found[..prefix]
+        });
         let mut to_add = HashMap::default();
         let to_process: Vec<SourceFileKey> = session.ep_mgr()[entry].not_found_symbols.iter_valid(session.st()).collect();
         for s in to_process {
@@ -674,8 +689,7 @@ impl EntryPoint {
             }
             let not_found = session.st_mut().not_found_paths_mut(s);
             not_found.retain(|(step, not_found_tree)| {
-                let prefix = cmp::min(not_found_tree.len(), flat_tree.len());
-                if flat_tree[..prefix] != not_found_tree[..prefix] {
+                if !is_missing(not_found_tree) {
                     return true; // keep
                 }
                 if let Some(previous) = to_add.get(&s) {

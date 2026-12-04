@@ -1,7 +1,7 @@
 use std::{io::Error, panic, sync::{Arc, Mutex, atomic::AtomicBool}, thread::JoinHandle};
 
 use crossbeam_channel::{Receiver, Select, Sender};
-use lsp_server::{Connection, IoThreads, Message, ProtocolError, RequestId, ResponseError};
+use lsp_server::{Connection, Message, ProtocolError, RequestId, ResponseError};
 use lsp_types::{CancelParams, CompletionOptions, DeclarationOptions, DefinitionOptions, DocumentSymbolOptions, FileOperationFilter, FileOperationPattern, FileOperationRegistrationOptions, HoverProviderCapability, InitializeParams, InitializeResult, OneOf, ReferencesOptions, SaveOptions, ServerCapabilities, ServerInfo, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, WorkDoneProgressOptions, WorkspaceFileOperationsServerCapabilities, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities, WorkspaceSymbolOptions, notification::{Cancel, DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders, DidCloseTextDocument, DidCreateFiles, DidDeleteFiles, DidOpenTextDocument, DidRenameFiles, DidSaveTextDocument, Notification}, request::{Completion, DocumentSymbolRequest, GotoDeclaration, GotoDefinition, HoverRequest, References, Request, ResolveCompletionItem, Shutdown, WorkspaceSymbolRequest, WorkspaceSymbolResolve, SemanticTokensFullRequest}};
 use crate::features::semantic_tokens::SemanticTokensFeature;
 use ruff_source_file::PositionEncoding;
@@ -23,6 +23,8 @@ pub struct Server {
     client_process_id: u32,
     receivers_w_to_s: Vec<Receiver<Message>>,
     msg_id: i32,
+    /// The requests of the server the client has not answered.
+    sent_request_ids: std::collections::HashSet<RequestId>,
     main_thread: JoinHandle<()>,
     response_sender_to_main: Sender<Message>, // specific channel to threads, to handle responses (main -> s -> client and back)
     generic_sender_to_main: Sender<ThreadMessage>, //channel server to main threads. Will handle new request message (client -> s -> main and back)
@@ -58,17 +60,11 @@ impl From<serde_json::Error> for ServerError {
 impl Server {
 
     pub fn new_tcp() -> Result<Self, Error> {
-        match Connection::listen("127.0.0.1:2087") {
-            Ok((conn, io_threads)) => {
-                Ok(Server::init(conn, io_threads))
-            },
-            Err(e) => Err(e)
-        }
+        Ok(Server::init(crate::transport::listen("127.0.0.1:2087")?))
     }
 
     pub fn new_stdio() -> Self {
-        let (conn, io_threads) = Connection::stdio();
-        Server::init(conn, io_threads)
+        Server::init(crate::transport::stdio())
     }
 
     /**
@@ -82,7 +78,7 @@ impl Server {
      *    channel server_to_delayed - channel to send messages from server to delayed process thread. Sender available in a session
      *    channel delayed_to_server - channel to send messages from delayed process thread to server, then to client.
      */
-    fn init(conn: Connection, _io_threads: IoThreads) -> Self {
+    fn init(conn: Connection) -> Self {
         let sync_odoo = Arc::new(Mutex::new(SyncOdoo::new()));
         let interrupt_rebuild_boolean = sync_odoo.lock().unwrap().interrupt_rebuild.clone();
         let terminate_rebuild_boolean = sync_odoo.lock().unwrap().terminate_rebuild.clone();
@@ -116,6 +112,7 @@ impl Server {
             connection: Some(conn),
             client_process_id: 0,
             msg_id: 0,
+            sent_request_ids: std::collections::HashSet::new(),
             receivers_w_to_s,
             main_thread,
             generic_sender_to_main,
@@ -131,11 +128,23 @@ impl Server {
 
     pub fn initialize(&mut self) -> Result<(), ServerError> {
         info!("Waiting for a connection...");
-        let (id, params) = self.connection.as_ref().unwrap().initialize_start()?;
+        let (id, raw_capabilities, initialize_params) = loop {
+            let (id, params) = self.wait_initialize()?;
+            let params = Self::readable_initialize_params(params);
+            let raw_capabilities = params.get("capabilities").cloned().unwrap_or_default();
+            match serde_json::from_value::<InitializeParams>(params) {
+                Ok(initialize_params) => break (id, raw_capabilities, initialize_params),
+                Err(e) => {
+                    error!("Invalid parameters of initialize: {e}");
+                    let response = lsp_server::Response::new_err(id, lsp_server::ErrorCode::InvalidParams as i32, format!("Invalid parameters of initialize: {e}"));
+                    if self.connection.as_ref().unwrap().sender.send(response.into()).is_err() {
+                        return Err(ServerError::Serialization(e));
+                    }
+                },
+            }
+        };
         info!("Starting connection initialization");
 
-        let raw_capabilities = params.get("capabilities").cloned().unwrap_or_default();
-        let initialize_params: InitializeParams = serde_json::from_value(params)?;
         {
             let mut sync_odoo = self.sync_odoo.lock().unwrap();
             sync_odoo.load_capabilities(&initialize_params.capabilities, &raw_capabilities);
@@ -273,7 +282,15 @@ impl Server {
         }
         let mut initialize_value = serde_json::to_value(initialize_data).unwrap();
         crate::features::lsp_requests::extend_capabilities_json(&mut initialize_value);
-        self.connection.as_ref().unwrap().initialize_finish(id, initialize_value)?;
+        let connection = self.connection.as_ref().unwrap();
+        let disconnected = || ServerError::ServerError("The client is disconnected".to_string());
+        connection.sender.send(lsp_server::Response::new_ok(id, initialize_value).into()).map_err(|_| disconnected())?;
+        loop {
+            match connection.receiver.recv().map_err(|_| disconnected())? {
+                Message::Notification(n) if n.method == "initialized" => break,
+                message => self.answer_too_early(message)?,
+            }
+        }
         let _ = self.connection.as_ref().unwrap().sender.send(Message::Notification(lsp_server::Notification {
             method: OdooNotification::SetPid.as_str().to_string(),
             params: json!({
@@ -284,6 +301,57 @@ impl Server {
         self.generic_sender_to_main.send(ThreadMessage::LSPMessage(Message::Notification(lsp_server::Notification { method: S!("custom/server/register_capabilities"), params: serde_json::Value::Null }))).unwrap();
         self.generic_sender_to_main.send(ThreadMessage::LSPMessage(Message::Notification(lsp_server::Notification { method: S!("custom/server/init"), params: serde_json::Value::Null }))).unwrap();
         Ok(())
+    }
+
+    fn wait_initialize(&self) -> Result<(RequestId, serde_json::Value), ServerError> {
+        loop {
+            let message = self.connection.as_ref().unwrap().receiver.recv()
+                .map_err(|_| ServerError::ServerError("The client is disconnected".to_string()))?;
+            match message {
+                Message::Request(r) if r.method == "initialize" => return Ok((r.id, r.params)),
+                message => self.answer_too_early(message)?,
+            }
+        }
+    }
+
+    /// A message before the end of the initialization: a request is refused, what is no request ignored.
+    fn answer_too_early(&self, message: Message) -> Result<(), ServerError> {
+        match message {
+            Message::Request(r) => {
+                let response = lsp_server::Response::new_err(r.id, lsp_server::ErrorCode::ServerNotInitialized as i32, format!("The server is not initialized: {}", r.method));
+                let _ = self.connection.as_ref().unwrap().sender.send(response.into());
+            },
+            Message::Notification(n) if n.method == "exit" => return Err(ServerError::ServerError("Exit before the initialization".to_string())),
+            Message::Notification(n) => warn!("Notification before the initialization, ignored: {}", n.method),
+            Message::Response(r) => warn!("Response before the initialization, ignored: {}", r.id),
+        }
+        Ok(())
+    }
+
+    /// The parameters of `initialize` without those that do not matter and cannot be read.
+    fn readable_initialize_params(mut params: serde_json::Value) -> serde_json::Value {
+        let Some(object) = params.as_object_mut() else { return params };
+        if object.get("trace").is_some_and(|trace| !matches!(trace.as_str(), Some("off" | "messages" | "verbose"))) {
+            object.remove("trace");
+        }
+        if object.get("processId").is_some_and(|id| id.as_u64().is_none_or(|id| u32::try_from(id).is_err())) {
+            object.insert("processId".to_string(), serde_json::Value::Null);
+        }
+        if object.get("capabilities").is_none_or(|capabilities| !capabilities.is_object()) {
+            object.insert("capabilities".to_string(), json!({}));
+        }
+        // the parts of the capabilities that cannot be read are as if the client had not them
+        if let Some(capabilities) = object.get_mut("capabilities").and_then(|capabilities| capabilities.as_object_mut()) {
+            capabilities.retain(|name, value| {
+                let part = json!({ name: value.clone() });
+                let readable = serde_json::from_value::<lsp_types::ClientCapabilities>(part).is_ok();
+                if !readable {
+                    error!("Client capabilities that cannot be read, ignored: {name}");
+                }
+                readable
+            });
+        }
+        params
     }
 
     fn shutdown_threads(&mut self, message: &str){
@@ -402,6 +470,7 @@ impl Server {
                     Message::Request(mut r) => {
                         r.id = RequestId::from(self.msg_id);
                         self.msg_id += 1;
+                        self.sent_request_ids.insert(r.id.clone());
                         self.connection.as_ref().unwrap().sender.send(Message::Request(r)).unwrap();
                     },
                     Message::Notification(n) => {
@@ -466,6 +535,10 @@ impl Server {
                 }
             },
             Message::Response(r) => {
+                if !self.sent_request_ids.remove(&r.id) {
+                    warn!("Response to no request, ignored: {}", r.id);
+                    return;
+                }
                 if DEBUG_THREADS {
                     info!("Sending response to main thread : {}", r.id);
                 }

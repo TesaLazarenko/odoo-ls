@@ -29,10 +29,17 @@ fn write_message(stdin: &mut impl Write, message: &Value) {
 }
 
 impl Client {
-    fn start(workspace: &std::path::Path, logs: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_odoo_ls_server"))
-            .arg("--logs-directory")
-            .arg(logs)
+    fn start(logs: &std::path::Path) -> Self {
+        Self::start_with(logs, json!({"result": [{"selectedProfile": "default"}]}))
+    }
+
+    /// `configuration`: the `result` or `error` the client answers `workspace/configuration` with.
+    fn start_with(logs: &std::path::Path, configuration: Value) -> Self {
+        Self::start_command(Command::new(env!("CARGO_BIN_EXE_odoo_ls_server")).arg("--logs-directory").arg(logs), configuration)
+    }
+
+    fn start_command(command: &mut Command, configuration: Value) -> Self {
+        let mut child = command
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -69,16 +76,28 @@ impl Client {
                 let message: Value = serde_json::from_slice(&body).unwrap();
                 match (message.get("method"), message.get("id")) {
                     (Some(method), Some(id)) => {
-                        let result = match method.as_str() {
-                            Some("workspace/configuration") => json!([{"selectedProfile": "default"}]),
+                        let mut answer = match method.as_str() {
+                            Some("workspace/configuration") => configuration.clone(),
                             Some("workspace/diagnostic/refresh") => {
                                 *refreshes_r.lock().unwrap() += 1;
-                                Value::Null
+                                json!({"result": null})
                             },
-                            _ => Value::Null,
+                            _ => json!({"result": null}),
+                        };
+                        answer["jsonrpc"] = json!("2.0");
+                        answer["id"] = match answer.as_object_mut().unwrap().remove("id_in_a_string") {
+                            Some(_) => json!(id.to_string()),
+                            None => id.clone(),
                         };
                         if let Some(stdin) = answers_r.lock().unwrap().as_mut() {
-                            write_message(stdin, &json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                            match answer.as_object_mut().unwrap().remove("cut") {
+                                Some(_) => {
+                                    let body = answer.to_string();
+                                    write!(stdin, "Content-Length: {}\r\n\r\n{}", body.len() - 1, &body[..body.len() - 1]).unwrap();
+                                    stdin.flush().unwrap();
+                                },
+                                None => write_message(stdin, &answer),
+                            }
                         }
                     },
                     (None, Some(id)) => {
@@ -90,7 +109,6 @@ impl Client {
                 }
             }
         });
-        let _ = workspace;
         let mut client = Client { child, stdin, notifications, responses, refreshes, next_id: 0, seen: vec![] };
         // one writer: requests and answers go through the same pipe, behind the same lock
         let shared = unsafe_clone_stdin(&mut client);
@@ -175,7 +193,7 @@ fn test_lsp_over_stdio() {
     let logs = temp.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
 
-    let mut client = Client::start(&workspace, &logs);
+    let mut client = Client::start(&logs);
     let capabilities = json!({
         "textDocument": {
             "diagnostic": {"dynamicRegistration": false},
@@ -325,10 +343,136 @@ fn test_lsp_over_stdio() {
     let pushed = client.wait_for(Duration::from_secs(30), |m| {
         m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == uri && m["params"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty())
     });
-    assert!(pushed.is_some(), "the diagnostics of the closed file are pushed again");
+    let pushed = pushed.expect("the diagnostics of the closed file are pushed again");
+    // the edits were not saved: those of the file on the disk
+    assert_eq!(codes(&json!({"items": pushed["params"]["diagnostics"]})), ["OLS02001"], "{pushed}");
 
     client.request("shutdown", Value::Null);
     client.notify("exit", Value::Null);
     let status = client.child.wait().unwrap();
     assert!(status.success());
+}
+
+/// Clients that are not as the protocol wants: the server answers what it can and goes on.
+#[cfg(unix)]
+#[test]
+fn test_lsp_of_odd_clients() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
+    let file = workspace.join("script.py");
+    let text = "class Greeter:\n    def hello(self):\n        return self.hello()\n";
+    std::fs::write(&file, text).unwrap();
+    let uri = format!("file://{}", file.display());
+    let logs = temp.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let folder = format!("file://{}", workspace.display());
+    let initialize = json!({
+        "processId": null, "rootUri": null, "capabilities": {"workspace": {"configuration": true, "workspaceFolders": true}},
+        "workspaceFolders": [{"uri": folder, "name": "ws"}],
+    });
+    let loaded = |client: &mut Client| client.wait_for(Duration::from_secs(120), |m| m["method"] == "$Odoo/loadingStatusUpdate" && m["params"] == "stop").is_some();
+    let hovers = |client: &mut Client| {
+        client.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": text}}));
+        let hover = client.request("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 8}}));
+        hover.to_string().contains("Greeter")
+    };
+
+    // before the initialization: a request is refused, the rest ignored; `initialize` may be sent again after an error
+    let mut client = Client::start(&logs);
+    let early = client.request_full("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 8}}));
+    assert_eq!(early["error"]["code"], json!(-32002), "{early}");
+    client.notify("textDocument/didOpen", json!({}));
+    let mut odd = initialize.clone();
+    odd["workspaceFolders"] = json!(5);
+    let refused = client.request_full("initialize", odd.clone());
+    assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+    odd["workspaceFolders"] = initialize["workspaceFolders"].clone();
+    odd["trace"] = json!("weird");
+    odd["processId"] = json!(-1);
+    odd["capabilities"]["textDocument"] = json!("all");
+    let answer = client.request_full("initialize", odd);
+    assert!(answer["result"]["capabilities"].is_object(), "{answer}");
+    client.send(json!({"jsonrpc": "2.0", "id": 77, "result": null}));
+    client.notify("initialized", json!({}));
+    // responses to no request, messages that are none
+    for message in [json!({"jsonrpc": "2.0", "id": 0, "result": "early"}), json!({"jsonrpc": "2.0", "id": 77, "result": ["x"]}),
+        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "x"}}), json!([]), json!(1),
+        json!({"jsonrpc": "2.0", "id": 1.5, "method": "textDocument/hover", "params": {}})] {
+        client.send(message);
+    }
+    client.stdin.write_all(b"Content-Length: 9\r\n\r\n{not json").unwrap();
+    // a size that is not that of the message: the messages after it are read
+    client.stdin.write_all(b"Content-Length: 20\r\n\r\n{\"jsonrpc\": \"2.0\", \"method\": \"odd/short\", \"params\": {}}").unwrap();
+    // half of a character
+    client.stdin.write_all(b"Content-Length: 72\r\n\r\n{\"jsonrpc\": \"2.0\", \"method\": \"odd/surrogate\", \"params\": {\"a\": \"\\ud83d\"}}").unwrap();
+    // a notification with an id of nothing
+    client.send(json!({"jsonrpc": "2.0", "id": null, "method": "workspace/didChangeWatchedFiles", "params": {"changes": []}}));
+    client.stdin.flush().unwrap();
+    assert!(loaded(&mut client));
+    assert!(hovers(&mut client));
+    // a path that is not UTF-8
+    let odd_uri = format!("{folder}/%FF%FE.py");
+    client.notify("textDocument/didOpen", json!({"textDocument": {"uri": odd_uri, "languageId": "python", "version": 1, "text": "x = 1\n"}}));
+    client.notify("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": odd_uri, "type": 1}, {"uri": odd_uri, "type": 2}, {"uri": odd_uri, "type": 3}]}));
+    client.request("textDocument/documentSymbol", json!({"textDocument": {"uri": odd_uri}}));
+    assert!(hovers(&mut client));
+    client.request("shutdown", Value::Null);
+    client.notify("exit", Value::Null);
+    assert!(client.child.wait().unwrap().success());
+
+    // a client that has no configuration to give
+    for configuration in [json!({"result": null}), json!({"result": []}), json!({"result": "x"}), json!({"error": {"code": -1, "message": "x"}}),
+        // not as the protocol wants
+        json!({"error": {}}), json!({"error": {"code": 1.5, "message": null}}), json!({"result": [{"selectedProfile": "default"}], "id_in_a_string": true}),
+        // that cannot be read at all
+        json!({"result": [{"selectedProfile": "default"}], "cut": true})] {
+        let mut client = Client::start_with(&logs, configuration.clone());
+        client.request("initialize", initialize.clone());
+        client.notify("initialized", json!({}));
+        assert!(loaded(&mut client), "{configuration}");
+        assert!(hovers(&mut client), "{configuration}");
+        client.request("shutdown", Value::Null);
+        client.notify("exit", Value::Null);
+        assert!(client.child.wait().unwrap().success());
+    }
+}
+
+/// The ESLint config of the home directory is that of the projects that have none.
+#[cfg(unix)]
+#[test]
+fn test_personal_lint_config() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let home = std::fs::canonicalize(temp.path()).unwrap();
+    let workspace = home.join("ws");
+    std::fs::create_dir_all(workspace.join("own")).unwrap();
+    std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
+    std::fs::write(home.join(".eslintrc.json"), r#"{"rules": {"no-console": "error"}, "ignorePatterns": ["gen.js"]}"#).unwrap();
+    std::fs::write(workspace.join("own").join(".eslintrc.json"), r#"{"rules": {"no-debugger": "error"}}"#).unwrap();
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let folder = format!("file://{}", workspace.display());
+    let mut client = Client::start_command(Command::new(env!("CARGO_BIN_EXE_odoo_ls_server")).arg("--logs-directory").arg(&logs).env("HOME", &home),
+        json!({"result": [{"selectedProfile": "default"}]}));
+    client.request("initialize", json!({
+        "processId": null, "rootUri": null, "capabilities": {"workspace": {"configuration": true, "workspaceFolders": true}},
+        "workspaceFolders": [{"uri": folder, "name": "ws"}],
+    }));
+    client.notify("initialized", json!({}));
+    assert!(client.wait_for(Duration::from_secs(120), |m| m["method"] == "$Odoo/loadingStatusUpdate" && m["params"] == "stop").is_some());
+    let text = "console.log(1);\ndebugger;\n";
+    for (name, codes) in [("gen.js", vec![]), ("a.js", vec!["oxc_eslint(no-console)"]), ("own/a.js", vec!["oxc_eslint(no-debugger)"])] {
+        let uri = format!("{folder}/{name}");
+        std::fs::write(workspace.join(name), text).unwrap();
+        client.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "javascript", "version": 1, "text": text}}));
+        client.request("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}));
+        let published = client.wait_for(Duration::from_secs(if codes.is_empty() { 1 } else { 30 }), |m| m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["uri"] == json!(uri) && !m["params"]["diagnostics"].as_array().unwrap().is_empty());
+        let found: Vec<_> = published.iter().flat_map(|m| m["params"]["diagnostics"].as_array().unwrap()).map(|d| d["code"].as_str().unwrap().to_string()).collect();
+        assert_eq!(found, codes, "{name}");
+    }
+    client.request("shutdown", Value::Null);
+    client.notify("exit", Value::Null);
+    assert!(client.child.wait().unwrap().success());
 }

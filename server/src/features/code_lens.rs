@@ -36,7 +36,7 @@ impl CodeLensFeature {
                 }
                 let locations: Vec<Location> = definitions.iter().filter_map(|&definition| {
                     let file = session.st().get_file(definition)?;
-                    let path = session.st().path(file).to_string();
+                    let path = session.st().file_path(file).to_string();
                     let range = match definition { SymbolKey::Function(f) => session.st()[f].range, other => session.st().range(other) };
                     Some(Location { uri: crate::core::file_mgr::FileMgr::pathname2uri(&path), range: crate::core::file_mgr::FileMgr::text_range_to_range(session, &path, range) })
                 }).collect();

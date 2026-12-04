@@ -1,3 +1,5 @@
+from typing import AsyncIterator
+
 class Item:
     def need(self, a): ...
 
@@ -99,3 +101,27 @@ Node().children()[0].ping() # OLS01007
 Leaf().children()[0].ping(1) # OLS01007
 Node().by_name()["x"].ping() # OLS01007
 Leaf().children()[0].ping(1, 2)
+
+
+class AsyncItems:
+    async def __aiter__(self):
+        yield Item()
+
+
+async def async_items():
+    yield Item()
+
+
+async def async_typed() -> AsyncIterator[Item]: ...
+
+
+async def async_for():
+    async for a in async_items():
+        a.need() # OLS01007
+        a.need(1)
+    async for b in AsyncItems():
+        b.need() # OLS01007
+    [c.need() async for c in async_items()] # OLS01007
+    async for d in async_typed():
+        d.need() # OLS01007
+        d.need(1)

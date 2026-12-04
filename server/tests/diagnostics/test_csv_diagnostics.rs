@@ -56,7 +56,8 @@ fn diagnostics_csv_path(dir: &str) -> String {
 /// The text a single-line diagnostic covers, read by UTF-16 column on BMP-only text.
 fn diag_text(path: &str, diag: &Diagnostic) -> String {
     let content = std::fs::read_to_string(path).unwrap();
-    let line = content.lines().nth(diag.range.start.line as usize).expect("diagnostic line");
+    // an editor does not count the byte order mark
+    let line = content.trim_start_matches('\u{feff}').lines().nth(diag.range.start.line as usize).expect("diagnostic line");
     let (start, end) = (diag.range.start.character as usize, diag.range.end.character as usize);
     line.chars().skip(start).take(end - start).collect()
 }
@@ -268,10 +269,9 @@ fn test_escaped_quotes_before_id(diagnostics: &[Diagnostic], path: &str) {
     assert_eq!(diag_text(path, unknown[0]), "bike_wheel_ESCAPED_MISSING");
 }
 
-/// The header range of a BOM file must not start inside the BOM
+/// The ranges of a file with a byte order mark are those of an editor, which does not count it
 fn test_bom_unknown_first_column(diagnostics: &[Diagnostic], path: &str) {
     let unknown: Vec<_> = diagnostics.iter().filter(|d| has_code(d, "OLS05057")).collect();
     assert_eq!(unknown.len(), 1, "Expected one unknown column, got: {:?}", diagnostics);
-    // the disk text keeps the BOM and counts it as a column on line 0 (T11)
     assert_eq!(diag_text(path, unknown[0]), "xy");
 }

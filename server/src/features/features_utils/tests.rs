@@ -95,7 +95,11 @@ fn test_special_params_named() {
     let v20_0 = OdooVersion::new(20, 0, 0);
     let model_method = SpecialArg::Field(FieldParam::ModelMethod);
     // Of the model methods, and of the ones `web` adds to all the models
-    assert_eq!(kinds(v19_0, "domain"), [SpecialArg::Domain; 2]);
+    // and of the relational fields
+    assert_eq!(
+        kinds(v19_0, "domain"),
+        [SpecialArg::Domain, SpecialArg::Domain, SpecialArg::Field(FieldParam::ComodelDomain)]
+    );
     assert_eq!(kinds(v19_0, "args"), [SpecialArg::Domain]);
     assert_eq!(
         kinds(v19_0, "comodel_name"),

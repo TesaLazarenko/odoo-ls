@@ -165,9 +165,12 @@ impl XmlValidator {
                 let ref_xml_id = xml_id_split[0];
                 if ref_xml_id.is_empty() {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05039, &[], ref_key_range));
-                } else if let Some(module) = session.st().find_module(crate::core::symbols::symbol_keys::SymbolKey::from(self.xml_symbol))
-                    && !SyncOdoo::xml_id_is_known(session, module, ref_xml_id) {
-                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS05001, &[], ref_key_range));
+                } else if let Some(module) = session.st().find_module(crate::core::symbols::symbol_keys::SymbolKey::from(self.xml_symbol)) {
+                    let known = SyncOdoo::xml_id_is_known(session, module, ref_xml_id);
+                    SyncOdoo::depend_on_xml_id(session, self.xml_symbol.into(), module, ref_xml_id, known);
+                    if !known {
+                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS05001, &[], ref_key_range));
+                    }
                 }
             },
             2 => {
@@ -179,8 +182,11 @@ impl XmlValidator {
                     return;
                 }
                 // the record must exist, in a module installed with the current one
-                let known = session.sync_odoo.modules.get(module_name).and_then(|m| m.upgrade(session.st()))
-                    .is_some_and(|module| SyncOdoo::xml_id_is_known(session, module, xml_id_split[1]));
+                let module = session.sync_odoo.modules.get(module_name).and_then(|m| m.upgrade(session.st()));
+                let known = module.is_some_and(|module| SyncOdoo::xml_id_is_known(session, module, xml_id_split[1]));
+                if let Some(module) = module {
+                    SyncOdoo::depend_on_xml_id(session, self.xml_symbol.into(), module, xml_id_split[1], known);
+                }
                 if !known {
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05001, &[], ref_key_range));
                     return;

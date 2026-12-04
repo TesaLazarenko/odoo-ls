@@ -718,8 +718,13 @@ fn structural_bindings(session: &mut SessionInfo, class: SymbolKey, args: Option
     if params.is_empty() {
         return out;
     }
-    // The class must have every method of the protocol (`list` is not a
+    // The class must have every member of the protocol and of those it inherits (`list` is not a
     // `SupportsKeysAndGetItem`: it has `__getitem__` but no `keys`).
+    if let (SymbolKey::Class(class), SymbolKey::Class(protocol)) = (class, protocol)
+        && session.st()[protocol].is_protocol
+        && !crate::core::python_arch_eval::PythonArchEval::implements_protocol(session, class, protocol) {
+            return out;
+        }
     let methods: Vec<String> = session.st().iter_symbols(protocol)
         .filter(|(_, section)| section.values().flat_map(|keys| keys.iter()).any(|s| matches!(s, SymbolKey::Function(_))))
         .map(|(name, _)| name.to_string())

@@ -46,6 +46,8 @@ pub struct FunctionSymbol {
     pub body_range: TextRange,
     /// What stands in a comprehension but is evaluated in the enclosing scope: its first iterable.
     pub enclosing_range: Option<TextRange>,
+    /// A lambda of the target of an assignment (`records.filtered(lambda r: ...).name = x`): called where it stands.
+    pub in_target: bool,
     pub args: Vec<Argument>,
     pub is_overloaded: bool, //used for @overload decorator. Only indicates if the decorator is present. Use is_overloaded() to know if this function is overloaded
     pub is_class_method: bool, //used for @classmethod decorator
@@ -87,6 +89,7 @@ impl FunctionSymbol {
             range,
             body_range: TextRange::new(body_start, range.end()),
             enclosing_range: None,
+            in_target: false,
             is_static: false,
             is_property: false,
             diagnostics: HashMap::default(),

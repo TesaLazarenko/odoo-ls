@@ -16,8 +16,8 @@ use super::field_paths;
 use super::model_members;
 use super::order;
 use super::recordset_args::RecordsetArg;
-use super::special_args::SpecialArg;
-use super::string_resolution::{SegmentPick, StringResolution};
+use super::special_args::{domain_path, SpecialArg};
+use super::string_resolution::{SegmentPick, StringResolution, recordset_models};
 
 /// Resolve `string` in an argument of `call_expr`, merging the results of all the callables.
 pub(super) fn resolve_call_argument(
@@ -32,11 +32,20 @@ pub(super) fn resolve_call_argument(
     let (_, value, keyword_name) = argument;
     if keyword_name.is_some_and(|name| {
         !SpecialArg::can_be_special_keyword(session, name, value, string)
-            && !matches!(name, "func" | "key" | "fields" | "groupby" | "aggregates")
+            && !matches!(name, "func" | "key" | "fields" | "groupby" | "aggregates" | "having" | "order" | "orderby" | "fields_to_export" | "field_names" | "fnames" | "allfields" | "fields_list" | "field_name" | "parent" | "expected_values")
+            // the parameter of an override may have another name
+            && SpecialArg::RecordValuesList.keys_to(value, string).is_none()
     }) {
         return None;
     }
-    resolve_callables(session, scope, call_expr)
+    let callables = resolve_callables(session, scope, call_expr);
+    // an override that names the parameter otherwise than the method it overrides: `def write(self, values)`
+    let position = keyword_name.and_then(|name| callables.iter().find_map(|&(_, callable)| match callable {
+        SymbolKey::Function(function) => session.st()[function].args.iter()
+            .position(|arg| arg.symbol.upgrade(session.st()).is_some_and(|parameter| session.st()[parameter].name.as_str() == name)),
+        _ => None,
+    }));
+    callables
         .into_iter()
         .filter_map(|(callable, callable_sym)| {
             resolve_string_argument(
@@ -48,6 +57,7 @@ pub(super) fn resolve_call_argument(
                 argument,
                 &callable,
                 callable_sym,
+                position,
                 pick,
             )
         })
@@ -135,6 +145,7 @@ fn resolve_string_argument(
     (arg_index, value, keyword_name): (usize, &Expr, Option<&str>),
     callable: &EvaluationSymbolWeak,
     callable_sym: SymbolKey,
+    position: Option<usize>,
     pick: SegmentPick,
 ) -> Option<StringResolution> {
     if let SymbolKey::Function(function_key) = callable_sym
@@ -146,6 +157,38 @@ fn resolve_string_argument(
         return StringResolution::from_members(find_decorator_arg_symbols(session, scope, from_module, string, decorator, pick));
     }
 
+    // `getattr(record, 'name')`
+    if arg_index == 1
+        && let Expr::StringLiteral(literal) = value
+        && literal.range == string.range
+        && ["getattr", "setattr", "hasattr", "delattr"].into_iter().any(|name| session.sync_odoo.match_tree_from_any_entry(callable_sym, (&["builtins"], &[name])))
+    {
+        let (evaluations, _) = Evaluation::eval_from_ast(session, call_expr.arguments.args.first()?, scope, &call_expr.range().start(), false, &mut vec![]);
+        let mut members = vec![];
+        for evaluation in evaluations {
+            let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for followed in SymbolTable::follow_ref(&symbol, session, None, false, false, None, None) {
+                if let Some(object) = followed.upgrade_weak(session.st()) {
+                    members.extend(SymbolTable::get_member_symbol(session, object, string.value.to_str(), from_module, false, false, false, true, false).0);
+                }
+            }
+        }
+        return StringResolution::from_members(members.into_iter().unique().map(|symbol| (symbol, string.range)).collect());
+    }
+
+    // `assertRecordValues(records, [{'name': 'x'}])` of Odoo's tests
+    if (keyword_name == Some("expected_values") || keyword_name.is_none() && arg_index == 1)
+        && matches!(callable_sym, SymbolKey::Function(function) if session.st()[function].name.as_str() == "assertRecordValues")
+        && SpecialArg::RecordValuesList.keys_to(value, string).is_some_and(|path| path.is_empty())
+        && matches!(session.sync_odoo.get_main_entry_tree(callable_sym).0.as_slice(), [odoo, tests, ..] if odoo == "odoo" && tests == "tests") {
+            let mut members = vec![];
+            for model in recordset_models(session, scope, call_expr.arguments.args.first()?) {
+                let fields = model_members::find_fields(session, model, from_module, string.value.to_str());
+                members.extend(fields.into_iter().map(|symbol| (symbol, string.range)));
+            }
+            return StringResolution::from_members(members.into_iter().unique().collect());
+        }
+
     let param = find_call_param(
         session,
         from_module,
@@ -153,18 +196,22 @@ fn resolve_string_argument(
         callable_sym,
         call_expr,
         arg_index,
-    );
+    ).or_else(|| match callable_sym {
+        SymbolKey::Function(function) => session.st()[function].args.get(position?)?.symbol.upgrade(session.st()),
+        _ => None,
+    });
     if let Some(recordset_arg) = RecordsetArg::classify(session, callable_sym, param, arg_index, keyword_name)
         .filter(|recordset_arg| recordset_arg.is_in_value(value, string))
     {
         let model = model_called_on(session, callable)?;
         return StringResolution::from_members(recordset_arg.find_fields(session, model, from_module, string, pick));
     }
-    match SpecialArg::classify_call_argument(session, callable_sym, param, keyword_name)
-        .filter(|special_arg| special_arg.is_in_value(value, string))?
-    {
+    let special_arg = SpecialArg::classify_call_argument(session, callable_sym, param, keyword_name)
+        .filter(|special_arg| special_arg.is_in_value(value, string))?;
+    match special_arg {
         SpecialArg::Domain => {
             let model = model_called_on(session, callable)?;
+            let model = field_paths::comodel_at(session, model, from_module, &domain_path(value, string)?)?;
             StringResolution::from_members(field_paths::find_nested_fields(session, model, from_module, string, pick))
         },
         SpecialArg::Order => {
@@ -172,10 +219,17 @@ fn resolve_string_argument(
             StringResolution::from_members(order::find_order_fields(session, model, from_module, string, pick))
         },
         SpecialArg::Field(field_param) => {
-            resolve_field_param(session, scope, from_module, string, call_expr, field_param, pick)
+            resolve_field_param(session, scope, from_module, string, value, call_expr, field_param, pick)
         },
         SpecialArg::RecordValuesList | SpecialArg::RecordValues => {
             let model = model_called_on(session, callable)?;
+            // in the values of the records of a relational field
+            let path = special_arg.keys_to(value, string).unwrap_or_default();
+            if !path.is_empty() {
+                let comodel = field_paths::comodel_at(session, model, from_module, &path)?;
+                let fields = model_members::find_fields(session, comodel, from_module, string.value.to_str());
+                return StringResolution::from_members(fields.into_iter().map(|symbol| (symbol, string.range)).collect());
+            }
             StringResolution::from_members(
                 model_members::find_fields(session, model, from_module, string.value.to_str())
                     .into_iter()

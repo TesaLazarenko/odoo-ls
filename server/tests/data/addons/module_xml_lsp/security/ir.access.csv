@@ -1,0 +1,2 @@
+id,name,model_id,group_id/id,operation,domain
+vp_access,access,xml_lsp.vp.doc,base.group_user,ru,"[('vp_mark', '=', 1)]"

@@ -9,6 +9,7 @@ use crate::core::decorators;
 use crate::core::evaluation::{EvaluationSymbolPtr, EvaluationSymbolPtr as Ptr};
 use crate::core::generics;
 use crate::core::odoo::SyncOdoo;
+use crate::core::python_arch_eval::PythonArchEval;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SymbolKey};
 use crate::core::symbols::{ClassSymbol, SymbolTable};
 use crate::threads::SessionInfo;
@@ -481,12 +482,11 @@ fn accepts(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &Evaluat
         return accepts_args(session, param_class, &param_args, arg_class, arg, depth);
     }
     if session.st()[param_class].is_protocol {
-        // its own methods only
         let inherited = session.st()[param_class].bases.iter().filter_map(|base| base.upgrade(session.st()))
             .any(|base| !matches!(session.st()[base].name.as_str(), "object" | "Protocol" | "Generic" | "_SpecialForm"));
         let plain = !inherited && param_args.is_none();
         return match implements(session, arg_class, param_class) {
-            Some(true) if plain => Fit::Yes,
+            Some(true) if plain && PythonArchEval::implements_protocol(session, arg_class, param_class) => Fit::Yes,
             Some(false) => Fit::No,
             _ => Fit::Undecided,
         };
@@ -573,7 +573,7 @@ fn accepts_args(session: &mut SessionInfo, param_class: ClassKey, param_args: &g
     result
 }
 
-/// Whether `class` has the methods of `protocol`; `None` when the protocol has none of its own.
+/// Whether `class` has the special methods of `protocol`; `None` when the protocol has none of its own.
 fn implements(session: &mut SessionInfo, class: ClassKey, protocol: ClassKey) -> Option<bool> {
     let names: Vec<String> = session.st().iter_symbols(protocol.into()).map(|(name, _)| name.to_string())
         .filter(|name| name.starts_with("__") && !matches!(name.as_str(), "__slots__" | "__doc__")).collect();

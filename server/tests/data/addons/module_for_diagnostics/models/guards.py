@@ -171,6 +171,23 @@ class GuardsKeys(models.Model):
         vals = self._guards_filter(vals, self.GUARDS_HELPER_KEYS)
         return super().write(vals)
 
+    def copy_data(self, default=None):
+        default = dict(default or {})
+        default.pop('guards_copy_data', None)
+        return super().copy_data(default)
+
+    def new(self, values=None, origin=None, ref=None):
+        values = dict(values or {})
+        values.pop('guards_new', None)
+        return super().new(values, origin, ref)
+
+    def use_copies(self):
+        self.copy({'guards_copy_data': 1, 'guards_taken': 1})
+        self.copy_data({'guards_copy_data': 1, 'guards_taken': 1})
+        self.new({'guards_new': 1})
+        self.copy({'guards_new': 1})  # OLS03014
+        self.new({'guards_copy_data': 1})  # OLS03014
+
     def use_keys(self):
         self.create({'guards_taken': 1, 'guards_tested': 1, 'guards_item': 1, 'guards_first_item': 1})
         self.create({'guards_copied': 1})

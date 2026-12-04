@@ -2,7 +2,7 @@ use lsp_server::Notification;
 use serde_json::json;
 use odoo_ls_server::{args::{Cli, LogLevel}, cli_backend::CliBackend, constants::*, server::Server, crash_buffer};
 use clap::Parser;
-use tracing::{info, Level};
+use tracing::{error, info, Level};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_panic::panic_hook;
 use tracing_subscriber::{fmt, FmtSubscriber, layer::SubscriberExt};
@@ -121,7 +121,12 @@ fn main() {
             Server::new_stdio()
         };
         serv.set_config_cli_args(cli.config_path, cli.selected_config);
-        serv.initialize().expect("Error while initializing server");
+        if let Err(e) = serv.initialize() {
+            error!("Error while initializing server: {e:?}");
+            serv.connection = None;
+            odoo_ls_server::transport::wait_for_writer();
+            process::exit(1);
+        }
         let sender_panic = serv.connection.as_ref().unwrap().sender.clone();
         std::panic::set_hook(Box::new(move |panic_info| {
             let backtrace = std::backtrace::Backtrace::capture();
@@ -137,7 +142,9 @@ fn main() {
                 })
             }));
         }));
-        if !serv.run(cli.clientProcessId) {
+        let ended = serv.run(cli.clientProcessId);
+        odoo_ls_server::transport::wait_for_writer();
+        if !ended {
             info!(">>>>>>>>>>>>>>>>>> End Session <<<<<<<<<<<<<<<<<<");
             process::exit(1);
         }

@@ -1,0 +1,6 @@
+<odoo>
+    <record id="converted_order" model="xml_lsp.ref.order">
+        <field name="order_mark">order_mark</field>
+        <field name="parent_id" ref="record_mark"/>
+    </record>
+</odoo>

@@ -392,6 +392,12 @@ impl<'a, 'b, 's> Visitor<'a> for SemanticTokenVisitor<'a, 'b, 's> {
             }
             Expr::Call(call) => {
                 self.visit_expr(&call.func);
+                // The values of a command are those of the records of the call it is given to
+                if matches!(self.string_ctx, Some(StringContext::CallArgument(_) | StringContext::Assigned(..))) && AstUtils::is_command(call)
+                    || matches!(self.string_ctx, Some(StringContext::CallArgument(_))) && AstUtils::domain_call(call).is_some() {
+                    self.visit_arguments(&call.arguments);
+                    return;
+                }
                 // Only set the CallArgument context around the call arguments, not the call expression itself.
                 let prev = self.string_ctx.replace(StringContext::CallArgument(call));
                 self.visit_arguments(&call.arguments);
@@ -433,7 +439,7 @@ impl<'a, 'b, 's> Visitor<'a> for SemanticTokenVisitor<'a, 'b, 's> {
 
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         // Expose the statement context (i.e. `_order = "..."`) to its string value.
-        let Some((ctx, _)) = StringContext::try_to_model_order(stmt) else {
+        let Some(ctx) = StringContext::try_to_model_order(stmt).map(|(ctx, _)| ctx).or_else(|| StringContext::try_to_assigned(stmt)) else {
             walk_stmt(self, stmt);
             return;
         };

@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="vp_action" model="ir.actions.act_window">
+        <field name="name">Documents</field>
+        <field name="res_model">xml_lsp.vp.doc</field>
+    </record>
+    <record id="vp_form" model="ir.ui.view">
+        <field name="name">form</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="line_ids">
+                    <list><field name="vp_mark" class="base of lines"/><button name="vp_act" type="object" class="base of lines"/></list>
+                    <form><group name="in_lines"><footer/></group></form>
+                </field>
+                <sheet>
+                    <field name="vp_mark" class="base"/>
+                    <button name="vp_act" type="object" class="base"/>
+                    <field name="name" filename="vp_mark" options="{'currency_field': 'vp_mark', 'mode': 'vp_mark'}"/>
+                </sheet>
+                <!-- <button name="%(vp_action)d" type="action"/> -->
+                <button name="module_xml_lsp.vp_action" type="action"/>
+            </form>
+        </field>
+    </record>
+    <record id="vp_form_first" model="ir.ui.view">
+        <field name="name">first</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="inherit_id" ref="vp_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='vp_mark']" position="after"><field name="vp_mark" class="by the first one, of lines"/></xpath>
+            <field name="vp_mark" position="after"><field name="vp_mark" class="by a located one, of lines"/></field>
+            <xpath expr="//button[@name='vp_act']" position="after"><field name="vp_mark" class="by a button of lines"/></xpath>
+            <xpath expr="//sheet/field[@name='vp_mark']" position="after"><field name="vp_mark" class="in the sheet"/></xpath>
+            <xpath expr="//sheet/button[@name='vp_act']" position="attributes"><attribute name="invisible">vp_mark</attribute></xpath>
+            <group name="in_lines" position="inside"><field name="vp_mark" class="by a group of lines"/></group>
+            <footer position="inside"><button name="vp_act" type="object" class="in a footer of lines"/></footer>
+            <xpath expr="//button[@name='vp_fetch']" position="attributes"><attribute name="readonly">vp_mark</attribute></xpath>
+            <xpath expr="//field[@name='line_ids']" position="before"><div class="added"><field name="vp_mark" class="before the lines"/></div></xpath>
+            <xpath expr="//sheet/field[@name='name']" position="replace"><div class="wrapped">$0</div></xpath>
+        </field>
+    </record>
+    <record id="vp_form_second" model="ir.ui.view">
+        <field name="name">second</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="inherit_id" ref="vp_form_first"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='vp_mark']" position="after"><field name="vp_mark" class="by the one before the lines"/></xpath>
+            <xpath expr="//div[hasclass('wrapped')]/field[@name='name']" position="after"><field name="vp_mark" class="by the wrapped one"/></xpath>
+            <xpath expr="//div[hasclass('added')]" position="replace"/>
+        </field>
+    </record>
+    <record id="vp_form_third" model="ir.ui.view">
+        <field name="name">third</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="inherit_id" ref="vp_form_second"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='vp_mark']" position="after"><field name="vp_mark" class="by the first one again, of lines"/></xpath>
+            <xpath expr="//sheet" position="after"><xpath expr="//field[@name='line_ids']" position="move"/></xpath>
+        </field>
+    </record>
+    <record id="vp_form_fourth" model="ir.ui.view">
+        <field name="name">fourth</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="inherit_id" ref="vp_form_third"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='vp_mark']" position="after"><field name="vp_mark" class="by the one of the sheet, the lines are moved"/></xpath>
+        </field>
+    </record>
+    <record id="vp_list" model="ir.ui.view">
+        <field name="name">list</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="arch" type="xml">
+            <list action="vp_act" type="object">
+                <groupby name="line_id"><field name="vp_mark" class="of the groups"/></groupby>
+                <field name="vp_mark" class="of the list"/>
+            </list>
+        </field>
+    </record>
+    <record id="vp_list_first" model="ir.ui.view">
+        <field name="name">first</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="inherit_id" ref="vp_list"/>
+        <field name="arch" type="xml">
+            <xpath expr="//groupby[@name='line_id']/field[@name='vp_mark']" position="after"><field name="vp_mark" class="by one of the groups"/></xpath>
+            <xpath expr="//list/field[@name='vp_mark']" position="after"><field name="vp_mark" class="by one of the list"/></xpath>
+        </field>
+    </record>
+    <record id="vp_kanban" model="ir.ui.view">
+        <field name="name">kanban</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="arch" type="xml">
+            <kanban quick_create_view="module_xml_lsp.vp_form"><templates><t t-name="card"><field name="vp_mark" class="of a card"/></t></templates></kanban>
+        </field>
+    </record>
+    <record id="vp_kanban_first" model="ir.ui.view">
+        <field name="name">first</field>
+        <field name="model">xml_lsp.vp.doc</field>
+        <field name="inherit_id" ref="vp_kanban"/>
+        <field name="arch" type="xml">
+            <xpath expr="//t[@t-name='card']" position="inside"><t t-if="record.vp_mark.raw_value"/></xpath>
+            <field name="vp_mark" position="after"><t t-if="record['vp_mark'].raw_value"/></field>
+        </field>
+    </record>
+    <template id="vp_template">
+        <t t-if="env.user.has_group('module_xml_lsp.vp_group')"><t t-out="env.ref('module_xml_lsp.vp_action').id"/></t>
+    </template>
+    <record id="vp_group" model="res.groups"><field name="name">Group</field></record>
+    <record id="vp_filter" model="ir.filters">
+        <field name="name">Filter</field>
+        <field name="model_id">xml_lsp.vp.doc</field>
+        <field name="sort">["vp_mark desc", "id"]</field>
+    </record>
+    <record id="vp_default" model="ir.default">
+        <field name="field_id" ref="field_xml_lsp_vp_doc__vp_mark"/>
+        <field name="json_value" eval="ref('selection__xml_lsp_vp_doc__vp_state__draft')"/>
+        <field name="condition" ref="field_xml_lsp_vp_doc__vp_mixed"/>
+    </record>
+    <record id="vp_sequence" model="ir.sequence">
+        <field name="name">Sequence</field>
+        <field name="code">xml_lsp.vp.doc</field>
+    </record>
+    <record id="vp_doc" model="xml_lsp.vp.doc">
+        <field name="line_ids" eval="[(0, 0, {'vp_mark': 'of a line'}), Command.create({'vp_mark': 'of a line too'})]"/>
+        <field name="name" eval="obj().search([('vp_mark', '=', 'of the document')])"/>
+    </record>
+    <function model="xml_lsp.vp.doc" name="write">
+        <value eval="[ref('vp_doc')]"/>
+        <value eval="{'vp_mark': 'of the function'}"/>
+    </function>
+    <record id="vp_same" model="module_xml_lsp.vp_same"/>
+    <record id="vp-dash" model="xml_lsp.vp.doc"><field name="line_id" ref="vp-dash"/></record>
+</odoo>

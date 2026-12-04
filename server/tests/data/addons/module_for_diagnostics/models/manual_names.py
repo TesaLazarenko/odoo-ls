@@ -9,6 +9,9 @@ class ManualNames(models.Model):
 
     name = fields.Char()
     partner_ref = fields.Char(related='x_parent_id.name')
+    partner_code = fields.Char(related='partner_id.x_code')
+    typo_code = fields.Char(related='partnr_id.x_code')
+    partner_id = fields.Many2one('res.partner')
     manual_link_id = fields.Many2one('x_manual_model')
     total = fields.Integer(compute='_compute_total')
 
@@ -16,6 +19,14 @@ class ManualNames(models.Model):
     def _compute_total(self):
         for record in self:
             record.total = 0
+
+    @api.depends('partner_id.x_amount', 'partner_id.parent_id.x_amount')
+    def _compute_partner(self):
+        pass
+
+    @api.depends('partner_id.parnt_id.x_amount')
+    def _compute_typo(self):
+        pass
 
     @api.onchange('x_flag')
     def _onchange_flag(self):

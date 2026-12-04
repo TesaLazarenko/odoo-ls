@@ -186,6 +186,33 @@ def bound_in_finally(arg):
     x.one()
 
 
+# a `finally` is reached by the ways that leave too, the code after it only by those that go on
+def finally_of_continue(c, it):
+    for i in it:
+        x = A()
+        try:
+            if c(i):
+                x = B()
+                continue
+        finally:
+            x.one(1)  # OLS01009
+        x.one(1)
+
+
+def finally_that_binds(c):
+    x = A()
+    done = False
+    try:
+        if c(1):
+            x = B()
+            return 1
+    finally:
+        done = True
+        x.one(1)  # OLS01009
+    x.one(1)
+    return done
+
+
 def wildcard_as(v):
     x = A()
     match v:

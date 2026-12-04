@@ -11,7 +11,7 @@
 
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::{
-    constants::{OYarn, PackageType, SymType}, core::{
+    constants::{BuildSteps, OYarn, PackageType, SymType}, core::{
         entry_point::{EntryPointToken, EntryPointKey, EntryPointMgr}, odoo::SyncOdoo, symbols::{
             ClassSymbol, CompiledSymbol, CsvFileSymbol, Dependencies, DiskDirSymbol, FileSymbol, FunctionSymbol, JsFileSymbol, ModuleSymbol, NamespaceSymbol, PythonPackageSymbol, RootSymbol, SymbolTable, VariableSymbol, XmlFileSymbol, storage::{
                 FileContentParent, FileSystemSymbolParent, JsFileParent, XmlDataParent, XmlFieldParent, xml::{
@@ -23,7 +23,7 @@ use crate::{
                 ClassKey, CompiledKey, CsvFileKey, DiskDirKey, FileKey, FileSystemSymbolKey, FunctionKey, JsFileKey, ModuleKey, NamespaceKey, PythonPackageKey, RootKey, SourceFileKey, SymbolKey, VariableKey, XmlAssetKey, XmlDeleteKey, XmlFieldKey, XmlFileKey, XmlMenuItemKey, XmlRecordKey, XmlTemplateKey,
             },
         },
-    }, oyarn, threads::SessionInfo,
+    }, oyarn, threads::SessionInfo, utils::{HashMap, HashSet},
 };
 use ruff_text_size::{TextRange, TextSize};
 use std::{ops::Range, path::Path};
@@ -343,6 +343,68 @@ impl SymbolTable {
         Self::unload_recursively(session, symbol.into());
         session.st_mut().unlink_from_parent(symbol);
         session.st_mut().remove(symbol.into());
+    }
+
+    /// The files out of the workspace that import from `unloaded`, with the step to build again: their own dependencies
+    /// are not kept. Only those that files of the workspace depend on or use the models of (`of_models`). A file that
+    /// imports `*` gets its names anew, so do those that import from it. `with_content`: what is in the package
+    /// `unloaded` is unloaded with it.
+    pub fn importers_out_of_workspace(&self, unloaded: FileSystemSymbolKey, with_content: bool, of_models: &HashSet<SourceFileKey>) -> Vec<(SourceFileKey, BuildSteps)> {
+        let candidates = self.files.keys().map(SourceFileKey::from)
+            .chain(self.python_packages.keys().map(SourceFileKey::from))
+            .chain(self.modules.keys().map(SourceFileKey::from))
+            .filter(|&file| !self.in_workspace(file.into()))
+            .filter(|&file| of_models.contains(&file) || (0..3).any(|level| self.dependents(file)[level].iter().any(|dependents| !dependents.is_empty(self))));
+        // what each imports, and whether as `*`
+        let mut imports: Vec<(SourceFileKey, SourceFileKey, bool)> = vec![];
+        for file in candidates {
+            for (_, sections) in self.iter_symbols(file.into()) {
+                for &symbol in sections.values().flatten() {
+                    let SymbolKey::Variable(variable) = symbol else { continue };
+                    let variable = &self[variable];
+                    if !variable.is_import_variable {
+                        continue;
+                    }
+                    let is_star = variable.name.len() != variable.range.len().to_usize() && variable.range.len() == TextSize::new(1);
+                    // with what it is imported from there
+                    let mut imported = vec![symbol];
+                    let mut next = 0;
+                    while let Some(&symbol) = imported.get(next) {
+                        next += 1;
+                        let SymbolKey::Variable(variable) = symbol else { continue };
+                        if self[variable].is_import_variable {
+                            let found: Vec<_> = self[variable].evaluations.iter().filter_map(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(self))
+                                .filter(|found| !imported.contains(found)).collect();
+                            imported.extend(found);
+                        }
+                    }
+                    imports.extend(imported.into_iter().filter_map(|symbol| self.get_file(symbol)).filter(|&from| from != file).map(|from| (file, from, is_star)));
+                }
+            }
+        }
+        let mut found: HashMap<SourceFileKey, BuildSteps> = HashMap::default();
+        let unloaded = SymbolKey::from(unloaded);
+        let is_unloaded = |file: SourceFileKey| SymbolKey::from(file) == unloaded || with_content && self.is_symbol_in_parents(file.into(), unloaded);
+        let mut renewed: Vec<SourceFileKey> = imports.iter().map(|(_, imported, _)| *imported).filter(|&imported| is_unloaded(imported)).collect();
+        while let Some(source) = renewed.pop() {
+            for &(file, imported, is_star) in &imports {
+                if imported != source || is_unloaded(file) {
+                    continue;
+                }
+                let step = if is_star { BuildSteps::ARCH } else { BuildSteps::ARCH_EVAL };
+                let before = found.get(&file).copied();
+                if before.is_none_or(|before| step < before) {
+                    found.insert(file, step);
+                    if is_star {
+                        renewed.push(file);
+                    }
+                }
+            }
+        }
+        // in the order of the imports of a fresh server (`BuildScheduler::pop_item`)
+        let mut found: Vec<(SourceFileKey, BuildSteps)> = found.into_iter().collect();
+        found.sort_by_key(|&(file, _)| self.arch_order(file));
+        found
     }
 
     /// Remove the variables, functions and classes of `symbol`, before its arch is walked again.

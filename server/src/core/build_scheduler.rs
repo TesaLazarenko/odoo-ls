@@ -4,7 +4,7 @@ use std::{path::Path, sync::atomic::Ordering};
 use lsp_types::MessageType;
 use tracing::{error, info, trace};
 
-use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::HashSet};
+use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet}};
 
 #[derive(Debug, Clone)]
 pub struct BuildScheduler {
@@ -221,8 +221,11 @@ impl BuildScheduler {
             BuildSteps::ARCH_EVAL => &bs!(session).rebuild_arch_eval,
             BuildSteps::VALIDATION => &bs!(session).rebuild_validation,
         };
-        let mut selected_sym: Option<BuildableSymbolKey> = None;
-        let mut selected_count: u32 = 999999999;
+        // the one that waits for the fewest others, the first that waits for none. ARCH: in the order of the imports of
+        // a fresh server, as Python runs them. A file builds the files it imports with `*` when it reads the import
+        // (`build_arch_in_import_order`): where the imports enter a cycle gives the names of the others. Files out of
+        // the workspace keep no dependencies, a file loaded again has none yet; a plain import is not read before ARCH_EVAL.
+        let mut selected: Option<(u32, u32, BuildableSymbolKey)> = None;
         for sym in set.iter_valid(&session.sync_odoo.symbol_table) {
             let file = session.sync_odoo.symbol_table.get_file(sym.into()).unwrap();
             // Queues of previous steps are empty at this point, only dependencies on the current step can be pending
@@ -231,14 +234,15 @@ impl BuildScheduler {
                     .filter(|&dep| set.contains(&dep.into()))
                     .count() as u32)
                 .unwrap_or(0);
-            if current_count < selected_count {
-                selected_sym = Some(sym);
-                selected_count = current_count;
-                if current_count == 0 {
+            let order = if step == BuildSteps::ARCH { session.sync_odoo.symbol_table.arch_order(file) } else { u32::MAX };
+            if selected.is_none_or(|(selected_order, selected_count, _)| (order, current_count) < (selected_order, selected_count)) {
+                selected = Some((order, current_count, sym));
+                if current_count == 0 && step != BuildSteps::ARCH {
                     break;
                 }
             }
         }
+        let selected_sym = selected.map(|(_, _, sym)| sym);
         let set =  match step {
             BuildSteps::ARCH_EVAL => &mut bs!(session).rebuild_arch_eval,
             BuildSteps::VALIDATION => &mut bs!(session).rebuild_validation,
@@ -256,7 +260,7 @@ impl BuildScheduler {
     }
 
     fn add_from_self_reload(session: &mut SessionInfo) {
-        for (weak_sym, path) in std::mem::take(&mut session.sync_odoo.must_reload_paths) {
+        for (weak_sym, path, by_itself) in std::mem::take(&mut session.sync_odoo.must_reload_paths) {
             let Some(parent) = weak_sym.upgrade(session.st()) else {
                 continue;
             };
@@ -264,10 +268,18 @@ impl BuildScheduler {
             let new_symbol = match SymbolTable::create_from_path(session, Path::new(&path), parent, in_addons) {
                 Ok(symbol) => symbol,
                 Err(CreateError::NothingOnDisk) => continue,
+                // imported since
+                Err(CreateError::Existing(_)) if !by_itself => continue,
                 Err(CreateError::Existing(existing)) => panic!(
                    "reload path {path} still occupied by {existing:?}: unload failed to unlink it" 
                 ),
             };
+            if !by_itself {
+                if let Some(buildable) = new_symbol.as_buildable_symbol_key() {
+                    BuildScheduler::queue(session, buildable);
+                }
+                continue;
+            }
             session.st_mut().set_is_external(new_symbol, false);
             match new_symbol {
                 SymbolKey::PythonPackage(p) => {
@@ -317,6 +329,7 @@ impl BuildScheduler {
     }
 
     fn process_rebuilds_impl(session: &mut SessionInfo, no_validation: bool) -> bool {
+        const MAX_REBUILDS: u8 = 3;
         session.sync_odoo.interrupt_rebuild.store(false, Ordering::SeqCst);
         if session.sync_odoo.watched_file_updates > MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART {
             return false;
@@ -325,8 +338,10 @@ impl BuildScheduler {
         session.sync_odoo.import_cache = Some(ImportCache::default());
         // invalidations requested by builds done out of this loop, for a request for example
         SymbolTable::apply_pending_invalidations(session);
-        let mut already_arch_rebuilt: HashSet<Tree> = HashSet::default();
-        let mut already_arch_eval_rebuilt: HashSet<Tree> = HashSet::default();
+        // how many times each was built in this rebuild: a file invalidated again by what is built after it is built
+        // again, a few times (not forever, if two invalidate each other)
+        let mut already_arch_rebuilt: HashMap<Tree, u8> = HashMap::default();
+        let mut already_arch_eval_rebuilt: HashMap<Tree, u8> = HashMap::default();
 
         //workdone progress
         let mut reporter = Self::has_work(session)
@@ -364,11 +379,12 @@ impl BuildScheduler {
                     trace!("PROCESSING FROM ARCH - {}", session.st().debug_path(sym_key.into()));
                 }
                 let (tree, entry) = session.st().get_tree_and_entry(sym_key.into());
-                if already_arch_rebuilt.contains(&tree) {
+                let built = already_arch_rebuilt.entry(tree).or_default();
+                if *built >= MAX_REBUILDS {
                     info!("Already arch rebuilt, skipping");
                     continue;
                 }
-                already_arch_rebuilt.insert(tree);
+                *built += 1;
                 if let Some(python_buildable) = sym_key.as_python_buildable()
                 && let Some(mut builder) = PythonArchBuilder::new(session.st(), entry, python_buildable) {
                     builder.load_arch(session);
@@ -381,11 +397,12 @@ impl BuildScheduler {
                     trace!("PROCESSING FROM ARCH_EVAL - {}", session.st().debug_path(sym_key.into()));
                 }
                 let (tree, entry) = session.st().get_tree_and_entry(sym_key.into());
-                if already_arch_eval_rebuilt.contains(&tree) {
+                let built = already_arch_eval_rebuilt.entry(tree).or_default();
+                if *built >= MAX_REBUILDS {
                     info!("Already arch eval rebuilt, skipping");
                     continue;
                 }
-                already_arch_eval_rebuilt.insert(tree);
+                *built += 1;
                 if let Some(python_buildable) = sym_key.as_python_buildable()
                 && let Some(mut builder) = PythonArchEval::new(session.st(), entry, python_buildable) {
                     builder.eval_arch(session);
@@ -398,6 +415,11 @@ impl BuildScheduler {
             && session.sync_odoo.interrupt_rebuild.load(Ordering::SeqCst) {
                 session.sync_odoo.interrupt_rebuild.store(false, Ordering::SeqCst);
                 session.log_message(MessageType::INFO, S!("Rebuild interrupted"));
+                // what interrupts it (a cancelled request, the symbols of a document) may ask for no rebuild itself
+                if Self::has_work(session) {
+                    session.request_delayed_rebuild();
+                }
+                session.sync_odoo.import_cache = None;
                 return true;
             }
             // functions are built even without validation: requests need them (instance attributes, return types...)
@@ -465,6 +487,21 @@ impl BuildScheduler {
         let mut visited = HashSet::default();
         let symbol = symbol.into();
         Self::defer_invalidations(session, |session| Self::build_now_impl(session, symbol, step, &mut visited))
+    }
+
+    /// Build the ARCH of `symbol` now, as Python runs a module an import reaches: what it imports is built when its
+    /// import is read, not before (`build_now` builds them first, which runs a cycle of `*` imports backwards).
+    pub fn build_arch_in_import_order(session: &mut SessionInfo, symbol: BuildableSymbolKey) {
+        Self::defer_invalidations(session, |session| {
+            if !session.st().ready_for_step(symbol, BuildSteps::ARCH) {
+                return;
+            }
+            let entry_point = session.st().get_entry(symbol);
+            if let Some(python_buildable) = symbol.as_python_buildable()
+                && let Some(mut builder) = PythonArchBuilder::new(session.st(), entry_point, python_buildable) {
+                    builder.load_arch(session);
+                }
+        })
     }
 
     /// Helper for build_now. Mutually recursive with build_now_dependencies.

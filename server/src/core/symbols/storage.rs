@@ -72,6 +72,9 @@ pub struct SymbolTable {
     /// The classes with an f-string `_name` (`_name = f'export.{name}'` in a loop), with its literal prefix: the models
     /// they declare exist, under names the server does not evaluate. A class that is gone declares none.
     pub(crate) dynamic_model_prefixes: Vec<(Wk<ClassKey>, OYarn)>,
+    /// The order in which the files began their first build, by path: that of the imports a fresh server follows.
+    /// A rebuild of the files of a cycle of `*` imports starts where the imports entered it (`BuildScheduler::pop_item`).
+    arch_orders: crate::utils::HashMap<String, u32>,
 }
 
 /// What installing a module installs (`ModuleSymbol::installed_with`), with the
@@ -114,7 +117,21 @@ impl SymbolTable {
             installed_with_cache: Default::default(),
             dynamic_xml_ids: Default::default(),
             dynamic_model_prefixes: vec![],
+            arch_orders: Default::default(),
         }
+    }
+
+    /// `path` begins a build: the first time, it takes the next place in the order of the builds.
+    pub(crate) fn note_arch_order(&mut self, path: &str) {
+        if !self.arch_orders.contains_key(path) {
+            let next = self.arch_orders.len() as u32;
+            self.arch_orders.insert(path.to_string(), next);
+        }
+    }
+
+    /// The place of `file` in the order of the first builds (`u32::MAX` for one not built yet).
+    pub(crate) fn arch_order(&self, file: crate::core::symbols::symbol_keys::SourceFileKey) -> u32 {
+        self.arch_orders.get(self.file_path(file)).copied().unwrap_or(u32::MAX)
     }
 
     pub(crate) fn add_dynamic_model_prefix(&mut self, class: ClassKey, prefix: OYarn) {

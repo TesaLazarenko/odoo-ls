@@ -23,6 +23,7 @@ mod test_references;
 mod test_semantic_tokens;
 mod test_converted_xml_ids;
 mod test_core_imports;
+mod test_external_edit;
 mod test_shadowed_modules;
 mod test_auto_install_deps;
 mod test_operand_guards;
@@ -188,6 +189,16 @@ fn test_xml_lsp() {
         &test_xml_lsp::test_rename_positions,
         &test_xml_lsp::test_rename_in_views,
         &test_xml_lsp::test_rename_of_the_name_only,
+        &test_xml_lsp::test_rename_of_members,
+        &test_xml_lsp::test_rename_of_scopes,
+        &test_xml_lsp::test_rename_of_references,
+        &test_xml_lsp::test_rename_of_values,
+        &test_xml_lsp::test_rename_of_names,
+        &test_xml_lsp::test_rename_of_places,
+        &test_xml_lsp::test_rename_of_view_places,
+        &test_xml_lsp::test_rename_of_view_specs,
+        &test_xml_lsp::test_rename_of_aliases,
+        &test_xml_lsp::test_references_everywhere,
         &test_xml_lsp::test_expressions_of_attributes,
         &test_xml_lsp::test_lambdas_and_comprehensions,
         &test_xml_lsp::test_xml_completion,

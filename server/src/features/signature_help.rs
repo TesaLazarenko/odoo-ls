@@ -95,7 +95,7 @@ impl SignatureHelpFeature {
     fn signature(session: &SessionInfo, function: FunctionKey, skip_first: bool) -> SignatureInformation {
         let func = &session.st()[function];
         let file_text = session.st().get_file(function.into())
-            .and_then(|file| session.file_mgr().get_file_info(session.st().path(file)))
+            .and_then(|file| session.file_mgr().get_file_info(session.st().file_path(file)))
             .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().to_string()));
         let mut label = format!("{}(", func.name);
         let mut parameters = vec![];

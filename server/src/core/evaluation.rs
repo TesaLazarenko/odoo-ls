@@ -6,6 +6,7 @@ use crate::core::generics;
 use crate::core::decorators::{self, Decorated};
 use crate::core::odoo::{SyncOdoo, Unloaded};
 use crate::core::python_odoo_builder::ACCESS_OPERATOR_OPTIONS;
+use crate::core::python_utils;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
 use crate::core::operators;
 use crate::core::symbols::ClassSymbol;
@@ -505,7 +506,7 @@ impl Evaluation {
         let parent_sym_mgr = symbol_table.as_symbol_mgr(parent_key);
         let mut res = vec![];
         let section = parent_sym_mgr.get_section_for(u32::MAX);
-        let content_symbols = symbol_table.get_loc_symbol(parent_sym_mgr, sections, u32::MAX, &SectionIndex::INDEX(section.index), &mut HashSet::default());
+        let content_symbols = symbol_table.get_loc_symbol(parent_sym_mgr, sections, u32::MAX, &SectionIndex::INDEX(section.index));
         for sym_key in content_symbols.symbols {
             let mut is_instance = None;
             let sym_type = sym_key.typ();
@@ -562,17 +563,17 @@ impl Evaluation {
         }
     }
 
-    /** Build evaluations from an ast node that can be associated to a LocalizedSymbol
-    * For example: a = "5"
-    *  eval_from_ast should be called on '"5"' to build the evaluation of 'a'
-    * The result is a list, because some ast can give various possible results. For example: a = func()
-    * required_dependencies will be filled with dependencies required to build the value, step by step.
-    * You have to provide a vector with the length matching the available steps. For example, in arch_eval, required_dependencies
-    * should be equal to vec![vec![], vec![]] to be able to get arch and arch_eval deps at index 0 and 1. It means that if validation is
-    * not build but required during the eval_from_ast, it will NOT be built
-    */
-    /// A comprehension's `for ... in <iter>` and `if <cond>` clauses. Only the element decides
-    /// the resulting type, but the clauses are ordinary expressions and still have to be walked.
+    /// The function whose first argument `super()` takes in `scope`: that of a comprehension (Python 3.12) is the one
+    /// around it.
+    fn method_around(session: &SessionInfo, mut scope: SymbolKey) -> SymbolKey {
+        while let SymbolKey::Function(function) = scope
+            && matches!(session.st()[function].name.as_str(), COMPREHENSION_NAME | LAMBDA_NAME)
+            && let Some(around) = session.st().parent(scope) {
+                scope = around;
+            }
+        scope
+    }
+
     /// The scope the elements of the comprehension at `range` are evaluated in, and where: its own (with its `for`
     /// targets, see `PythonArchBuilder::visit_comprehension`), at its end so that they are all visible.
     fn comprehension_scope(session: &SessionInfo, parent: SymbolKey, max_infer: &TextSize, range: TextRange) -> (SymbolKey, TextSize) {
@@ -583,6 +584,7 @@ impl Evaluation {
     }
 
     /// The `for` and `if` clauses of a comprehension: the first iterable in the enclosing scope, the rest in its own.
+    /// Only the element decides the resulting type, but the clauses are ordinary expressions and have to be walked.
     #[allow(clippy::too_many_arguments)]
     fn eval_comprehension_clauses(session: &mut SessionInfo, generators: &[Comprehension], parent: SymbolKey, max_infer: &TextSize, inner: (SymbolKey, TextSize), required_dependencies: &mut Vec<Vec<SourceFileKey>>, diagnostics: &mut Vec<Diag>, is_in_validation: bool) {
         for (index, generator) in generators.iter().enumerate() {
@@ -872,6 +874,15 @@ impl Evaluation {
         (!kept.is_empty() && kept.len() < values.len()).then(|| kept.into_iter().cloned().collect())
     }
 
+    /** Build evaluations from an ast node that can be associated to a LocalizedSymbol
+    * For example: a = "5"
+    *  eval_from_ast should be called on '"5"' to build the evaluation of 'a'
+    * The result is a list, because some ast can give various possible results. For example: a = func()
+    * required_dependencies will be filled with dependencies required to build the value, step by step.
+    * You have to provide a vector with the length matching the available steps. For example, in arch_eval, required_dependencies
+    * should be equal to vec![vec![], vec![]] to be able to get arch and arch_eval deps at index 0 and 1. It means that if validation is
+    * not build but required during the eval_from_ast, it will NOT be built
+    */
     pub fn eval_from_ast(session: &mut SessionInfo, ast: &Expr, parent: impl Into<SymbolKey>, max_infer: &TextSize, for_annotation: bool, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> (Vec<Evaluation>, Vec<Diag>) {
         let parent = parent.into();
         let from_module;
@@ -1555,7 +1566,7 @@ impl Evaluation {
                                         vec![]
                                     } else {
                                         let mut default_instance = true; //used if we can't evaluate the instance parameter
-                                        if let SymbolKey::Function(f) = parent && session.st()[f].is_class_method {
+                                        if let SymbolKey::Function(f) = Evaluation::method_around(session, parent) && session.st()[f].is_class_method {
                                             default_instance = false;
                                         }
                                         let is_instance = if expr.arguments.args.len() >= 2 {
@@ -1591,7 +1602,7 @@ impl Evaluation {
                                         Some(SymbolKey::Class(parent_class)) if session.st()[parent_class].uncertain_bases => vec![],
                                         Some(parent_class) => {
                                             let mut instance = Some(true);
-                                            if let SymbolKey::Function(f)  = parent {
+                                            if let SymbolKey::Function(f) = Evaluation::method_around(session, parent) {
                                                 let func = &session.st()[f];
                                                 if func.is_class_method {
                                                     instance = Some(false);
@@ -2062,6 +2073,9 @@ impl Evaluation {
                             SymbolKey::Function(f) if odoo.symbol_table[f].name == COMPREHENSION_NAME
                                 && odoo.symbol_table[f].range.end() == *max_infer
                                 && odoo.symbol_table[f].range.contains_range(expr.range) => expr.range.start(),
+                            // what a `:=` of the same statement binds before the name
+                            _ if *max_infer < expr.range.start() && odoo.symbol_table.is_bound_by_named_expr(parent, &name, max_infer.to_u32(), expr.range.start().to_u32()) =>
+                                expr.range.start(),
                             _ => *max_infer,
                         };
                         (SymbolTable::infer_name(odoo, parent, &name, Some(position.to_u32())), name)
@@ -2133,14 +2147,25 @@ impl Evaluation {
             ExprOrIdent::Expr(Expr::Subscript(sub)) => 'subscript: {
                 let (eval_left, diags) = Evaluation::eval_from_ast(session, &sub.value, parent, max_infer, false, required_dependencies);
                 diagnostics.extend(diags);
-                // TODO handle multiple eval_left
-                if eval_left.is_empty() {
+                // of several values (an attribute assigned in several places), the one whose type says what its items are
+                // (`dict[str, X]` before `{}`), whatever the order they were found in
+                let left = match eval_left.len() > 1 {
+                    true => eval_left.iter().find(|left| {
+                        let symbol = left.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
+                        SymbolTable::follow_ref(&symbol, session, None, false, false, None, None).iter().any(|followed| generics::type_args(followed).is_some())
+                    }).or(eval_left.first()),
+                    false => eval_left.first(),
+                };
+                let base = left.map(|left| left.symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent)))
+                    .filter(|base| !base.is_expired_if_weak(session.st()) && !Evaluation::is_enum_value(session, base, parent));
+                let Some(base) = base.as_ref() else {
+                    // the items of what is not known: the index is an expression as another
+                    if is_in_validation || session.sync_odoo.evaluation_search.is_some() {
+                        let (_, diags) = Evaluation::eval_from_ast(session, &sub.slice, parent, max_infer, false, required_dependencies);
+                        diagnostics.extend(diags);
+                    }
                     return AnalyzeAstResult::from_only_diagnostics(diagnostics);
-                }
-                let base = &eval_left[0].symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent));
-                if base.is_expired_if_weak(session.st()) || Evaluation::is_enum_value(session, base, parent) {
-                    return AnalyzeAstResult::from_only_diagnostics(diagnostics);
-                }
+                };
                 // `Optional[X]`, `List[X]`, `type[X]`...
                 if let Some(left) = base.upgrade_weak(session.st())
                     && let Some(form) = {
@@ -2163,7 +2188,21 @@ impl Evaluation {
                             }));
                             break 'subscript;
                         }
-                        let args = Evaluation::eval_type_args(session, &sub.slice, parent, max_infer, context, required_dependencies, &mut diagnostics);
+                        // `Annotated[X, Field(gt=0), "meta"]`: what follows the type is metadata, expressions whose strings
+                        // are values
+                        let slice = match (form, sub.slice.as_ref()) {
+                            (generics::SpecialForm::Unwrap, Expr::Tuple(tuple)) if !tuple.elts.is_empty() => {
+                                if is_in_validation || session.sync_odoo.evaluation_search.is_some() {
+                                    for metadata in tuple.elts[1..].iter() {
+                                        let (_, diags) = Evaluation::eval_from_ast(session, metadata, parent, max_infer, false, required_dependencies);
+                                        diagnostics.extend(diags);
+                                    }
+                                }
+                                &tuple.elts[0]
+                            },
+                            _ => sub.slice.as_ref(),
+                        };
+                        let args = Evaluation::eval_type_args(session, slice, parent, max_infer, context, required_dependencies, &mut diagnostics);
                         evals.extend(Evaluation::eval_special_form(session, form, args, for_annotation, sub.range()));
                         break 'subscript;
                     }
@@ -2467,8 +2506,7 @@ impl Evaluation {
                     .value
                     .iter()
                     .filter_map(|part|if let FStringPartRef::FString(expr) = part {Some(expr)} else {None})
-                    .flat_map(|expr| expr.elements.interpolations())
-                    .map(|i| &i.expression);
+                    .flat_map(|expr| python_utils::interpolated(&expr.elements));
                     for expr in exprs {
                         let (_, diags) = Evaluation::eval_from_ast(session, expr, parent, max_infer, false, required_dependencies);
                         if is_in_validation {
@@ -2482,8 +2520,7 @@ impl Evaluation {
                     let exprs = t_string_expr
                     .value
                     .iter()
-                    .flat_map(|expr| expr.elements.interpolations())
-                    .map(|i| &i.expression);
+                    .flat_map(|expr| python_utils::interpolated(&expr.elements));
                     for expr in exprs {
                         let (_, diags) = Evaluation::eval_from_ast(session, expr, parent, max_infer, false, required_dependencies);
                         if is_in_validation {
@@ -2534,6 +2571,13 @@ impl Evaluation {
                             session.st_mut().set_build_status(lambda_sym.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::IN_PROGRESS);
                         }
                         let (_, diags) = Evaluation::eval_from_ast(session, &lambda_expr.body, lambda_sym, &lambda_expr.body.range().start(), false, required_dependencies);
+                        // evaluated where the lambda stands
+                        for default in lambda_expr.parameters.iter().flat_map(|parameters| parameters.iter()).filter_map(|parameter| parameter.default()) {
+                            let (_, default_diags) = Evaluation::eval_from_ast(session, default, parent, max_infer, false, required_dependencies);
+                            if is_validating_steps {
+                                diagnostics.extend(default_diags);
+                            }
+                        }
                         if is_validating_steps {
                             session.st_mut().set_build_status(lambda_sym.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::DONE);
                             diagnostics.extend(diags);
@@ -2655,7 +2699,9 @@ impl Evaluation {
             ExprOrIdent::Expr(Expr::IpyEscapeCommand(_ipy_escape_command_expr)) =>{},
         }
         let evaluation_search = session.sync_odoo.evaluation_search.clone();
-        if let Some(evaluation_search) = evaluation_search.as_ref() {
+        // what one of its parts gives (`a if c else z`, `a or z`, `(x := z)`): the part is the reference
+        let of_a_part = matches!(ast, ExprOrIdent::Expr(Expr::If(_) | Expr::BoolOp(_) | Expr::Named(_)));
+        if let Some(evaluation_search) = evaluation_search.as_ref().filter(|_| !of_a_part) {
             for eval in evals.iter() {
                 if found_one_reference {
                     //if we have multiple matches, it means that that ast can reference it multiple times, but we only want to know if that ast matches or not
@@ -2683,6 +2729,14 @@ impl Evaluation {
                                 ReferenceTarget::String(evaluation_search_string) => {
                                     if constant.value.to_str() == evaluation_search_string {
                                         found_one_reference |= record_evaluation_hit(session, parent, ast.range());
+                                    } else {
+                                        // `groups='base.group_user,!module.group'`
+                                        for (group, start) in crate::features::ast_utils::AstUtils::groups_of(constant.value.to_str()) {
+                                            if group == evaluation_search_string
+                                                && let Some(range) = crate::features::ast_utils::AstUtils::range_in_file(constant, start, start + group.len()) {
+                                                    found_one_reference |= record_evaluation_hit(session, parent, range);
+                                                }
+                                        }
                                     }
                                 },
                                 ReferenceTarget::Symbols(evaluation_search_syms) => {

@@ -136,7 +136,9 @@ impl CsvValidator {
                 };
                 let complete_id = oyarn!("{}.{}", module_name, id_split.last().unwrap());
                 let Some(module) = module_symbol.upgrade(session.st()) else {continue};
-                if !crate::core::odoo::SyncOdoo::xml_id_is_known(session, module, id_split.last().unwrap()) {
+                let known = crate::core::odoo::SyncOdoo::xml_id_is_known(session, module, id_split.last().unwrap());
+                crate::core::odoo::SyncOdoo::depend_on_xml_id(session, csv_symbol.into(), module, id_split.last().unwrap(), known);
+                if !known {
                     session.st_mut()[csv_module].not_found_data_ids.insert(MissingDataSource::XML_ID(complete_id), BuildSteps::VALIDATION);
                     let main_entry = session.sync_odoo.get_main_entry();
                     session.ep_mgr_mut()[main_entry].not_found_data_ids.insert(csv_module.into());

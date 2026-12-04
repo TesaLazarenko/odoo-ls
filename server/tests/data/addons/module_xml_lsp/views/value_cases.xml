@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="value_action" model="ir.actions.act_window">
+        <field name="name">%(value_action)d %(value_action)s</field>
+        <field name="res_model">xml_lsp.value.order</field>
+        <field name="domain" eval="[('value_mark', '=', 'value_mark'), ('id', '=', ref('value_record'))]"/>
+        <field name="context">{'group_by': ['value_mark'], 'search_default_value_mark': 1}</field>
+    </record>
+    <record id="value_form" model="ir.ui.view">
+        <field name="name">value</field>
+        <field name="model">xml_lsp.value.order</field>
+        <field name="arch" type="xml">
+            <form>
+                <label for="value_mark"/>
+                <field name="line_ids" mode="list"/>
+                <field name="more_ids">
+                    <list><field name="value_mark"/></list>
+                </field>
+                <field name="state" context="{'a': %(value_action)d, 'b': value_mark}" invisible="value_mark == %(value_action)d"/>
+                <a name="act_value" type="object"/>
+            </form>
+        </field>
+    </record>
+    <record id="value_extension" model="ir.ui.view">
+        <field name="name">value extension</field>
+        <field name="model">xml_lsp.value.order</field>
+        <field name="inherit_id" ref="value_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//label[@for='value_mark']" position="after"><field name="value_mark"/></xpath>
+            <xpath expr="//field[@name='line_ids']" position="inside">
+                <list><field name="value_mark" column_invisible="parent.value_mark" invisible="value_mark"/></list>
+            </xpath>
+            <xpath expr="//field[@name='more_ids']/list/field[@name='value_mark']" position="attributes">
+                <attribute name="column_invisible">parent.value_mark</attribute>
+            </xpath>
+            <xpath expr="//list/field[@name='value_mark']" position="after"><field name="order_id"/></xpath>
+            <xpath expr="//a[@name='act_value']" position="attributes"><attribute name="name">act_value</attribute></xpath>
+        </field>
+    </record>
+    <record id="value_kanban" model="ir.ui.view">
+        <field name="name">value kanban</field>
+        <field name="model">xml_lsp.value.order</field>
+        <field name="arch" type="xml">
+            <kanban>
+                <progressbar field="value_mark" colors="{'value_mark': 'success'}"/>
+                <templates><t t-name="card"><field name="value_mark"/><t t-if="record.value_mark.raw_value == 'value_mark'"/></t></templates>
+            </kanban>
+        </field>
+    </record>
+    <record id="value_rule" model="ir.rule">
+        <field name="name">value_mark</field>
+        <field name="model_id" ref="model_xml_lsp_value_order"/>
+        <field name="domain_force">[('value_mark', '=', 'value_mark'), ('id', '=', user.id)]</field>
+    </record>
+    <record id="value_filter" model="ir.filters">
+        <field name="name">value_mark</field>
+        <field name="model_id">xml_lsp.value.order</field>
+        <field name="domain">[('value_mark', '=', 1)]</field>
+        <field name="context">{'group_by': ['value_mark']}</field>
+    </record>
+    <record id="value_default" model="ir.default">
+        <field name="field_id" ref="field_xml_lsp_value_order__value_mark"/>
+        <field name="json_value">1</field>
+    </record>
+    <record id="value_record" model="xml_lsp.value.order">
+        <field name="value_mark">value_mark</field>
+        <field name="coin_id" model="res.currency" search="[('name', '=', 'value_mark')]"/>
+    </record>
+    <delete model="xml_lsp.value.order" search="[('value_mark', '=', 'value_mark')]"/>
+    <function model="xml_lsp.value.order" name="act_value">
+        <value model="xml_lsp.value.order" search="[('value_mark', '=', 1)]"/>
+    </function>
+    <template id="value_template"><span t-field="o.value_mark"/><t t-call="module_xml_lsp.value_template"/></template>
+    <template id="value_template_extension" inherit_id="module_xml_lsp.value_template">
+        <xpath expr="//t[@t-call='module_xml_lsp.value_template']" position="after"><span/></xpath>
+    </template>
+    <record id="value_report" model="ir.actions.report">
+        <field name="name">value</field>
+        <field name="model">xml_lsp.value.order</field>
+        <field name="report_name">module_xml_lsp.value_template</field>
+        <field name="report_file">module_xml_lsp.value_template</field>
+    </record>
+    <asset id="value_asset" name="value"><bundle>web.assets_backend</bundle><path>module_xml_lsp/static/src/value.js</path></asset>
+    <asset id="module_xml_lsp.value_asset" name="value"><bundle>web.assets_backend</bundle><path>module_xml_lsp/static/src/value.js</path></asset>
+</odoo>

@@ -1,5 +1,5 @@
-//! The keys of values a class overriding `create` or `write` takes out of them itself, so that they need not be fields:
-//! `account.payment.create` does `vals.pop('write_off_line_vals')`.
+//! The keys of values a class overriding `create`, `write`, `copy`, `copy_data` or `new` takes out of them itself, so
+//! that they need not be fields: `account.payment.create` does `vals.pop('write_off_line_vals')`.
 
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{CmpOp, Comprehension, Expr, ExprContext, Stmt, StmtClassDef, StmtFunctionDef};
@@ -15,12 +15,16 @@ pub struct ValuesKeys {
     pub create: HashSet<OYarn>,
     /// Read by the body of `write`.
     pub write: HashSet<OYarn>,
+    /// Read by the bodies of `copy` and `copy_data` (`default`), which give it to `create`.
+    pub copy: HashSet<OYarn>,
+    /// Read by the body of `new`.
+    pub new: HashSet<OYarn>,
     /// The strings of the lists of the class that `create` or `write` uses
     /// (`ALIAS_WRITEABLE_FIELDS = ['alias_contact', ...]`): the code they are given to does the reading, for both.
     pub lists: HashSet<OYarn>,
 }
 
-/// The keys a class overriding `create` or `write` reads itself: in each body `vals.pop('k')`, `vals.get('k')`,
+/// The keys a class overriding `create`, `write`, `copy`, `copy_data` or `new` reads itself: in each body `vals.pop('k')`, `vals.get('k')`,
 /// `vals['k']`, `del vals['k']` and `'k' in vals`, `vals` being the parameter, one of its items or a copy; and the
 /// strings of the lists of the class it uses. `None` for a class that overrides neither, or takes nothing.
 pub fn of_class(class_def: &StmtClassDef) -> Option<ValuesKeys> {
@@ -32,6 +36,8 @@ pub fn of_class(class_def: &StmtClassDef) -> Option<ValuesKeys> {
         let read = match function.name.id.as_str() {
             "create" => &mut keys.create,
             "write" => &mut keys.write,
+            "copy" | "copy_data" => &mut keys.copy,
+            "new" => &mut keys.new,
             _ => continue,
         };
         overrides = true;
@@ -56,7 +62,8 @@ pub fn of_class(class_def: &StmtClassDef) -> Option<ValuesKeys> {
         };
         keys.lists.extend(elements.iter().filter_map(|element| element.as_string_literal_expr().map(|key| oyarn!("{}", key.value.to_str()))));
     }
-    (!keys.create.is_empty() || !keys.write.is_empty() || !keys.lists.is_empty()).then_some(keys)
+    let read = [&keys.create, &keys.write, &keys.copy, &keys.new, &keys.lists];
+    read.iter().any(|keys| !keys.is_empty()).then_some(keys)
 }
 
 /// The reads of the values given to a `create` or a `write`.

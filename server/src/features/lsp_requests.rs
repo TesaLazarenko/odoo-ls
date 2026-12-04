@@ -19,6 +19,7 @@ use lsp_types::{
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::core::dynamic_xml_ids::DynamicXmlIds;
 use crate::core::file_mgr::{FileInfoKey, FileMgr};
 use crate::core::odoo::{InitState, SyncOdoo};
 use crate::core::symbols::symbol_keys::SourceFileKey;
@@ -174,6 +175,13 @@ pub struct OpenedFile {
     pub path: String,
     pub symbol: Option<SourceFileKey>,
     pub info: FileInfoKey,
+}
+
+impl OpenedFile {
+    /// Its symbol, or the module whose code loads it, when it is a data file of no manifest (`convert_file`).
+    pub fn symbol_or_loader(&self, session: &SessionInfo) -> Option<SourceFileKey> {
+        self.symbol.or_else(|| DynamicXmlIds::loader(session, &self.path))
+    }
 }
 
 /// The file of `uri`, if the server knows it.

@@ -51,10 +51,13 @@ pub struct ContentSymbols {
     pub always_defined: bool
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SectionIndex {
     INDEX(u32),
     OR(Vec<SectionIndex>),
+    /// After a `finally`: its end, but what was before it comes from the third, not from the ways that left through
+    /// it (a `return`, a `raise`, a `break`). The second is the index of the section that starts the `finally`.
+    THROUGH(Box<SectionIndex>, u32, Box<SectionIndex>),
     NONE,
 }
 
@@ -72,6 +75,7 @@ pub trait SymbolMgr {
     fn get_section_for(&self, position: u32) -> SectionRange;
     fn get_last_index(&self) -> u32;
     fn add_section(&mut self, range_start: TextSize, maybe_previous_indexes: Option<SectionIndex>) -> SectionRange;
+    fn set_previous_indexes(&mut self, index: u32, previous_indexes: SectionIndex);
     fn _init_symbol_mgr(&mut self);
     fn reset_sections(&mut self);
 }
@@ -129,6 +133,10 @@ impl SymbolMgr for name {
         };
         self.sections.push(new_section.clone());
         new_section
+    }
+
+    fn set_previous_indexes(&mut self, index: u32, previous_indexes: SectionIndex) {
+        self.sections[index as usize].previous_indexes = previous_indexes;
     }
 }
 

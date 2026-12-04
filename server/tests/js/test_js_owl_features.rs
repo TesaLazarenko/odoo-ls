@@ -99,25 +99,39 @@ fn test_js_owl_features() {
     );
 }
 
+/// The `Greeting` fixture declares its props with `useProps` of Owl 3 (Odoo 20), which Owl 2 (17-19) does not have:
+/// there its props are `any`. The props of Owl 2 are checked by the `test_owl2_*` cases, on `TallyCard`.
+fn owl3(session: &SessionInfo) -> bool {
+    session.sync_odoo.version.major >= 20
+}
+
 /// Hover in the component's own `.js`: a class field, a member assigned in `setup()` (which only
 /// resolves because we hand tsserver `.js`, not `.ts`), a prop, and a helper imported from `web`.
 fn test_hover_in_js(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { js, .. } = fixtures;
     assert_hover(session, js, "|separator = \", \"", "separator: string");
     assert_hover(session, js, "this.|punctuation.repeat", "punctuation: string");
-    assert_hover(session, js, "capitalize(this.props.|name)", "name: string");
-    assert_hover(session, js, "return |capitalize(", "capitalize(str: string): string");
+    if owl3(session) {
+        assert_hover(session, js, "capitalize(this.props.|name)", "name: string");
+    }
+    // its parameter is `s` up to Odoo 18, `str` since 19
+    let param = if session.sync_odoo.version.major >= 19 { "str" } else { "s" };
+    assert_hover(session, js, "return |capitalize(", &format!("capitalize({param}: string): string"));
 }
 
 /// Hover in the template, where every expression is typed through the component's virtual doc.
 fn test_hover_in_template(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { xml, .. } = fixtures;
-    assert_hover(session, xml, "t-out=\"this.props.|name\"", "name: string");
+    if owl3(session) {
+        assert_hover(session, xml, "t-out=\"this.props.|name\"", "name: string");
+    }
     assert_hover(session, xml, "t-out=\"this.|title\"", "title: string");
     assert_hover(session, xml, "t-out=\"this.|separator\"", "separator: string");
     assert_hover(session, xml, "t-out=\"this.|punctuation\"", "punctuation: string");
     assert_hover(session, xml, "this.|shout(", "shout(count: any): string");
-    assert_hover(session, xml, "this.shout(this.props.|exclamations)", "exclamations: number");
+    if owl3(session) {
+        assert_hover(session, xml, "this.shout(this.props.|exclamations)", "exclamations: number");
+    }
     assert_hover(session, xml, "t-out=\"th|is.title\"", "this: Greeting");
 }
 
@@ -126,7 +140,9 @@ fn test_hover_in_subclass_template(session: &mut SessionInfo, fixtures: &Fixture
     let Fixtures { sub_xml, .. } = fixtures;
     assert_hover(session, sub_xml, "t-out=\"this.|title\"", "title: string");
     assert_hover(session, sub_xml, "t-out=\"this.|punctuation\"", "punctuation: string");
-    assert_hover(session, sub_xml, "t-out=\"this.props.|name\"", "name: string");
+    if owl3(session) {
+        assert_hover(session, sub_xml, "t-out=\"this.props.|name\"", "name: string");
+    }
     assert_hover(session, sub_xml, "this.|shout(", "shout(count: any): string");
     assert_hover(session, sub_xml, "this.shout(this.|volume)", "volume: number");
     assert_hover(session, sub_xml, "t-out=\"th|is.title\"", "this: LoudGreeting");
@@ -316,10 +332,12 @@ fn test_completion_in_js(session: &mut SessionInfo, fixtures: &Fixtures) {
         ("shout", CompletionItemKind::METHOD),
         ("onClick", CompletionItemKind::METHOD),
     ]);
-    assert_completions(session, js, "capitalize(this.props.|name)", &[
-        ("name", CompletionItemKind::PROPERTY),
-        ("exclamations", CompletionItemKind::PROPERTY),
-    ]);
+    if owl3(session) {
+        assert_completions(session, js, "capitalize(this.props.|name)", &[
+            ("name", CompletionItemKind::PROPERTY),
+            ("exclamations", CompletionItemKind::PROPERTY),
+        ]);
+    }
 }
 
 /// Completion inside template expressions, including the members a subclass inherits
@@ -331,10 +349,12 @@ fn test_completion_in_template(session: &mut SessionInfo, fixtures: &Fixtures) {
         ("title", CompletionItemKind::PROPERTY),
         ("shout", CompletionItemKind::METHOD),
     ]);
-    assert_completions(session, xml, "t-out=\"this.props.|name\"", &[
-        ("name", CompletionItemKind::PROPERTY),
-        ("exclamations", CompletionItemKind::PROPERTY),
-    ]);
+    if owl3(session) {
+        assert_completions(session, xml, "t-out=\"this.props.|name\"", &[
+            ("name", CompletionItemKind::PROPERTY),
+            ("exclamations", CompletionItemKind::PROPERTY),
+        ]);
+    }
     assert_completions(session, sub_xml, "t-out=\"this.|title\"", &[
         ("volume", CompletionItemKind::PROPERTY),
         ("punctuation", CompletionItemKind::PROPERTY),
@@ -468,7 +488,7 @@ fn test_lib_module_paths(session: &mut SessionInfo, fixtures: &Fixtures) {
 }
 
 /// `@odoo/owl` is named by the `.d.ts` that types it: Odoo's, else (Odoo 17) the types of Owl 2 the server maps
-/// `@odoo/hoot-mock` is the `alias=` of a real `static/lib` file
+/// `@odoo/hoot-mock` is the `alias=` of a real `static/lib` file (Odoo 18 and later)
 fn test_odoo_scoped_module_paths(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { js, tests_js, .. } = fixtures;
     let community = std::path::PathBuf::from(std::env::var("COMMUNITY_PATH").expect("setup_server checked it already"));
@@ -478,7 +498,12 @@ fn test_odoo_scoped_module_paths(session: &mut SessionInfo, fixtures: &Fixtures)
         "odoo-ls/typings/owl-2.8.3/owl.d.ts"
     };
     assert_import_resolves_in(session, js, "@odoo/owl", owl_types);
-    assert_import_resolves_in(session, tests_js, "@odoo/hoot-mock", "web/static/lib/hoot/hoot-mock.js");
+    // Hoot comes with Odoo 18
+    if community.join("addons/web/static/lib/hoot/hoot-mock.js").is_file() {
+        assert_import_resolves_in(session, tests_js, "@odoo/hoot-mock", "web/static/lib/hoot/hoot-mock.js");
+    } else {
+        assert_import_unresolved(session, tests_js, "@odoo/hoot-mock");
+    }
 }
 
 /// In an unfinished import statement, the completion is the whole statement.

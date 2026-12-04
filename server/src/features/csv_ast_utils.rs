@@ -8,6 +8,7 @@ use crate::core::file_mgr::FileInfoKey;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
 use crate::core::symbols::symbol_keys::CsvFileKey;
 use crate::features::goto_utils::{GotoSource, GotoSourceType};
+use crate::features::xml_expressions::{self, FieldMention};
 use crate::utils::range_to_text_range;
 use crate::{
     constants::OYarn,
@@ -81,17 +82,43 @@ impl<'a> Iterator for CsvFieldIter<'a> {
     }
 }
 
+/// The offset in `content` of each byte of the value of the cell at `cell_start`, and of its end: the quotes of the cell
+/// are not of it, `""` is one quote, what follows the closing quote is. `None` when the cell does not read as `value`.
+fn csv_value_offsets(value: &str, content: &str, cell_start: usize) -> Option<Vec<usize>> {
+    let mut quoted = is_quoted(content, cell_start);
+    let mut index = cell_start + usize::from(quoted);
+    let mut offsets = Vec::with_capacity(value.len() + 1);
+    let bytes = content.as_bytes();
+    for &byte in value.as_bytes() {
+        if quoted && bytes.get(index) == Some(&b'"') {
+            index += 1;
+            // the closing quote: the rest of the cell is as it is
+            quoted = bytes.get(index) == Some(&b'"');
+        }
+        if bytes.get(index) != Some(&byte) {
+            return None;
+        }
+        offsets.push(index);
+        index += 1;
+    }
+    offsets.push(index);
+    Some(offsets)
+}
+
 /// Each non-empty xml id of a comma separated `/id` cell, with its byte range in `content`.
 pub fn split_csv_xml_ids<'a>(field: &'a str, content: &str, cell_start: TextSize) -> impl Iterator<Item = (&'a str, TextRange)> {
-    let cell_start = cell_start.to_usize();
-    // the cell spans its quotes when it carries them, the ids inside it do not
-    let value_start = cell_start + usize::from(is_quoted(content, cell_start));
+    let offsets = csv_value_offsets(field, content, cell_start.to_usize());
     let mut offset = 0;
     field.split(',').filter_map(move |segment| {
-        let start = value_start + offset + segment.len() - segment.trim_start().len();
+        let start = offset + segment.len() - segment.trim_start().len();
         offset += segment.len() + 1;
         let xml_id = segment.trim();
-        (!xml_id.is_empty()).then(|| (xml_id, range_to_text_range(start..start + xml_id.len())))
+        if xml_id.is_empty() {
+            return None;
+        }
+        let offsets = offsets.as_ref()?;
+        // up to the end of its last character, not to the start of what follows (a quote may stand between)
+        Some((xml_id, range_to_text_range(offsets[start]..offsets[start + xml_id.len() - 1] + 1)))
     })
 }
 
@@ -138,9 +165,71 @@ impl<'a> Iterator for CsvRecordIter<'a> {
     }
 }
 
+/// What a record of `ir.access` (Odoo 20) names: the model of its `model_id`, a field of its `domain`.
+pub struct AccessCell {
+    pub range: std::ops::Range<usize>,
+    model: OYarn,
+    /// the mention of the domain, and the segment of it
+    field: Option<(FieldMention, usize)>,
+}
+
+impl AccessCell {
+    pub fn symbols(&self, session: &mut SessionInfo, module: Option<ModuleKey>) -> Vec<SymbolKey> {
+        match &self.field {
+            Some((mention, index)) => xml_expressions::resolve_mention(session, mention, *index, module).into_iter().nth(*index).map(|(_, symbols)| symbols).unwrap_or_default(),
+            None => match session.model_mgr().get_model_key(&self.model) {
+                Some(model) => session.model_mgr()[model].get_model_symbols(session.st(), None).map(SymbolKey::from).collect(),
+                None => vec![],
+            },
+        }
+    }
+}
+
+/// The models and the fields that `cells`, those of a record of `ir.access`, name.
+pub fn access_cell(session: &SessionInfo, headers: &[OYarn], cells: CsvFieldIter, content: &str) -> Vec<AccessCell> {
+    let cells: Vec<(TextRange, &str)> = cells.collect();
+    let cell = |name: &str| headers.iter().position(|header| header == name).and_then(|index| cells.get(index).copied());
+    let mut found = vec![];
+    // by the name of the model, or by its XML id
+    let model = match (cell("model_id"), cell("model_id/id").or_else(|| cell("model_id:id"))) {
+        (Some((range, name)), _) => {
+            let trimmed = name.trim();
+            let Some(offsets) = csv_value_offsets(name, content, range.start().to_usize()) else { return found };
+            let start = name.len() - name.trim_start().len();
+            let model = oyarn!("{}", trimmed);
+            if let Some(&at) = offsets.get(start).filter(|_| !trimmed.is_empty()) {
+                found.push(AccessCell { range: at..at + trimmed.len(), model: model.clone(), field: None });
+            }
+            Some(model)
+        },
+        (None, Some((_, id))) => {
+            let id = id.trim().rsplit('.').next().unwrap_or_default().strip_prefix("model_").unwrap_or_default().to_string();
+            session.model_mgr().iter_models().map(|(model, _)| model).find(|model| model.replace('.', "_") == id).cloned()
+        },
+        (None, None) => None,
+    };
+    let Some(model) = model else { return found };
+    if let Some((range, domain)) = cell("domain") && !domain.trim().is_empty()
+        && let Some(offsets) = csv_value_offsets(domain, content, range.start().to_usize()) {
+            for mention in xml_expressions::domain_mentions(domain, &offsets, &model, None) {
+                for index in 0..mention.segments.len() {
+                    let (name, range) = mention.segments[index].clone();
+                    let field = FieldMention { model: mention.model.clone(), segments: mention.segments.clone(), method: false };
+                    found.push(AccessCell { range: range.start..range.start + name.len(), model: model.clone(), field: Some((field, index)) });
+                }
+            }
+        }
+    found
+}
+
 pub struct CsvAstUtils {}
 
 impl CsvAstUtils {
+
+    /// Whether the records of the file are the accesses of Odoo 20.
+    pub fn is_access(path: &str) -> bool {
+        path.rsplit('/').next().is_some_and(|name| name == "ir.access.csv")
+    }
 
     pub fn get_symbols(
         session: &mut SessionInfo,
@@ -166,57 +255,26 @@ impl CsvAstUtils {
             headers.push(oyarn!("{}", h));
             let (h_start, end) = (range.start().to_usize(), range.end().to_usize());
             if offset >= h_start && offset <= end {
-                let has_quotes = is_quoted(content, h_start);
-                let header_elts = h.splitn(2, [':', '/']).collect::<Vec<_>>();
-                let mut deep_field_walker = DeepFieldEvalWalker::new(main_symbol.into(), module);
-                let symbols =
-                    deep_field_walker.get_model_fields(session, main_symbol.into(), header_elts[0]);
-                if offset <= h_start + has_quotes as usize + header_elts[0].len() {
-                    // Offset is on the field name, not on the relational part
-                    for sym in symbols {
-                        let substring_end = if header_elts.len() > 1 {
-                            // start + field_name + initial quote + 1 to make end inclusive
-                            (h_start + header_elts[0].len() + has_quotes as usize + 1) as u32
-                        } else {
-                            end as u32
-                        };
-                        results.push(GotoSource {
-                            source: GotoSourceType::SymbolKey(sym),
-                            origin_selection_range: Some(Range {
-                                start: session.file_mgr()[file_info]
-                                    .offset_to_position(h_start as u32, session.sync_odoo.encoding),
-                                end: session.file_mgr()[file_info]
-                                    .offset_to_position(substring_end, session.sync_odoo.encoding),
-                            }),
-                        })
+                let mut start = h_start + usize::from(is_quoted(content, h_start));
+                // each field of the path, on the model of the one before
+                let mut walker = DeepFieldEvalWalker::new(main_symbol.into(), module);
+                for segment in h.split([':', '/']) {
+                    let Some(base) = walker.get_model_symbol(session) else { break };
+                    let symbols = walker.get_model_fields(session, base, segment);
+                    let segment_end = start + segment.len();
+                    if offset <= segment_end {
+                        let position = |offset: usize| session.file_mgr()[file_info].offset_to_position(offset as u32, session.sync_odoo.encoding);
+                        // the quote before the first one, the separator or the quote after it
+                        let is_first = start == h_start + usize::from(is_quoted(content, h_start));
+                        let is_last = h_start + h.len() <= segment_end;
+                        let origin_selection_range = Some(Range {
+                            start: position(if is_first { h_start } else { start }),
+                            end: position(if is_last { end } else { segment_end + 1 }),
+                        });
+                        results.extend(symbols.into_iter().map(|symbol| GotoSource { source: GotoSourceType::SymbolKey(symbol), origin_selection_range }));
+                        break;
                     }
-                } else {
-                    // Offset is on the relational part
-                    let next_base = deep_field_walker.get_model_symbol(session);
-                    let Some(relational_field) = header_elts.get(1) else {
-                        return results;
-                    };
-                    let Some(next_base) = next_base else {
-                        return results;
-                    };
-                    let sub_symbols =
-                        deep_field_walker.get_model_fields(session, next_base, relational_field);
-                    for sym in sub_symbols {
-                        // start + quotes + field name + separator
-                        let substring_start =
-                            (h_start + header_elts[0].len() + has_quotes as usize + 1) as u32;
-                        results.push(GotoSource {
-                            source: GotoSourceType::SymbolKey(sym),
-                            origin_selection_range: Some(Range {
-                                start: session.file_mgr()[file_info].offset_to_position(
-                                    substring_start,
-                                    session.sync_odoo.encoding,
-                                ),
-                                end: session.file_mgr()[file_info]
-                                    .offset_to_position(end as u32, session.sync_odoo.encoding),
-                            }),
-                        })
-                    }
+                    start = segment_end + 1;
                 }
             }
         }
@@ -265,13 +323,26 @@ impl CsvAstUtils {
         let field_elts = headers.get(idx).unwrap().splitn(2, [':', '/']).collect::<Vec<_>>();
         let field_name = field_elts[0];
         let relational_field = field_elts.get(1);
+        // the model and the fields of the domain of an access
+        if CsvAstUtils::is_access(session.st().path(csv_symbol.into())) {
+            let Some(cells) = CsvFieldIter::new(record, content) else { return };
+            let found = access_cell(session, headers, cells, content).into_iter().find(|cell| cell.range.start <= offset && offset <= cell.range.end);
+            if let Some(cell) = found {
+                let position = |offset: usize| session.file_mgr()[file_info].offset_to_position(offset as u32, session.sync_odoo.encoding);
+                let origin_selection_range = Some(Range { start: position(cell.range.start), end: position(cell.range.end) });
+                let symbols = cell.symbols(session, module);
+                results.extend(symbols.into_iter().map(|symbol| GotoSource { source: GotoSourceType::SymbolKey(symbol), origin_selection_range }));
+                return;
+            }
+        }
         //if the selected field is "id", return the xml_id record with the same id from the same csv file
         if field_name == "id" {
             for data in session.st()[csv_symbol].data_symbols().iter() {
                 if let Some(record_key) = data.as_xml_record_key() {
                     let record = &session.st()[record_key];
                     let Some(record_xml_id) = &record.xml_id else {continue;};
-                    if record.range.contains_range(field_range) && field_data == *record_xml_id
+                    let is_id = field_data == *record_xml_id || field_data.rsplit('.').next() == Some(record_xml_id.as_str());
+                    if record.range.contains_range(field_range) && is_id
                         && let Some(xml_id) = record.fields().get(XmlFieldName::Id.as_str())
                     {
                         results.push(GotoSource {
@@ -319,7 +390,7 @@ impl CsvAstUtils {
 
 #[cfg(test)]
 mod tests {
-    use super::{CsvFieldIter, CsvRecordIter};
+    use super::{CsvFieldIter, CsvRecordIter, split_csv_xml_ids};
 
     fn raw_fields(content: &str) -> Vec<Vec<&str>> {
         let mut reader = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(content.as_bytes());
@@ -367,6 +438,21 @@ mod tests {
         let long = format!("\"{}\"", "é".repeat(300));
         let content = format!("{long},y\n");
         assert_eq!(raw_fields(&content), [[long.as_str(), "y"]]);
+    }
+
+    #[test]
+    fn xml_ids_of_a_cell() {
+        let ids = |cell: &'static str| -> Vec<(String, String)> {
+            let mut reader = csv::ReaderBuilder::new().has_headers(false).from_reader(cell.as_bytes());
+            let record = reader.records().next().unwrap().unwrap();
+            let (range, field) = CsvFieldIter::new(&record, cell).unwrap().next().unwrap();
+            split_csv_xml_ids(field, cell, range.start()).map(|(id, range)| (id.to_string(), cell[range].to_string())).collect()
+        };
+        let pairs = |ids: &[(&str, &str)]| ids.iter().map(|(id, text)| (id.to_string(), text.to_string())).collect::<Vec<_>>();
+        assert_eq!(ids("a,x"), pairs(&[("a", "a")]));
+        assert_eq!(ids("\" a, m.b,,é \",x"), pairs(&[("a", "a"), ("m.b", "m.b"), ("é", "é")]));
+        assert_eq!(ids("\"a1\"é,x"), pairs(&[("a1é", "a1\"é")]));
+        assert_eq!(ids("\"a1\"\",é\""), pairs(&[("a1\"", "a1\"\""), ("é", "é")]));
     }
 
     #[test]

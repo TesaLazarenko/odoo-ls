@@ -125,6 +125,15 @@ impl SymbolTable {
         result
     }
 
+    /// What the ext symbol `variable` is injected into. `None` for a variable of its own scope.
+    pub fn ext_symbol_target(&self, variable: VariableKey) -> Option<SymbolKey> {
+        let owner = SymbolKey::from(self[variable].parent());
+        let name = &self[variable].name;
+        self.ext_symbols.symbols_by_owner.get(&owner)?.iter()
+            .find(|(_, named)| named.get(name).is_some_and(|sections| sections.values().flatten().any(|&symbol| symbol == variable)))
+            .map(|(&target, _)| target)
+    }
+
     /// Returns all the ext symbols injected into `target` whose name starts with `name_prefix`, grouped by name
     pub fn get_all_ext_symbols(&self, target: SymbolKey, name_prefix: &str) -> HashMap<OYarn, Vec<VariableKey>> {
         let mut result: HashMap<OYarn, Vec<VariableKey>> = HashMap::default();

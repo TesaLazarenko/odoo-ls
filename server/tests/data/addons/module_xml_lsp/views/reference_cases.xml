@@ -1,0 +1,67 @@
+<odoo>
+    <record id="group_mark" model="res.groups"><field name="name">Mark</field></record>
+    <record id="action_mark" model="ir.actions.act_window">
+        <field name="name">order_mark</field>
+        <field name="res_model">
+            xml_lsp.ref.order
+        </field>
+        <field name="domain"><![CDATA[[('order_mark', '<', 'a'), ('line_ids.line_mark', '=', 1)]]]></field>
+        <field name="context">{'group_by': ['order_mark:month'], 'form_view_ref': 'module_xml_lsp.ref_form'}</field>
+        <field name="help">%(action_mark)s %%(action_mark)d</field>
+    </record>
+    <record id="ref_form" model="ir.ui.view">
+        <field name="name">form</field>
+        <field name="model">xml_lsp.ref.order</field>
+        <field name="arch" type="xml">
+            <form>
+                <label for="order_mark"/>
+                <button name="%(action_mark)d" type="action" groups="module_xml_lsp.group_mark" context="{'action': %(module_xml_lsp.action_mark)d, 'mark': order_mark}"/>
+                <field name="line_ids">
+                    <list default_order="line_mark desc" decoration-info="line_mark == 'order_mark' or parent.order_mark">
+                        <field name="line_mark" column_invisible="parent.order_mark" readonly="parent.order_mark != line_mark"/>
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="ref_list" model="ir.ui.view">
+        <field name="name">list</field>
+        <field name="model">xml_lsp.ref.order</field>
+        <field name="arch" type="xml">
+            <list default_order="parent_id, order_mark desc" default_group_by="order_mark" decoration-danger="order_mark == 'x'">
+                <field name="order_mark"/>
+            </list>
+        </field>
+    </record>
+    <record id="ref_search" model="ir.ui.view">
+        <field name="name">search</field>
+        <field name="model">xml_lsp.ref.order</field>
+        <field name="arch" type="xml">
+            <search><filter name="by_date" date="order_mark"/></search>
+        </field>
+    </record>
+    <record id="ref_extension" model="ir.ui.view">
+        <field name="name">extension</field>
+        <field name="model">xml_lsp.ref.order</field>
+        <field name="inherit_id" ref="ref_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='order_mark' and @readonly]" position="attributes">
+                <attribute name="invisible" add="order_mark == 'done'" separator=" or "/>
+                <attribute name="groups">base.group_user,module_xml_lsp.group_mark</attribute>
+                <attribute name="groups" add="module_xml_lsp.group_mark" separator=","/>
+            </xpath>
+            <xpath expr="//button" position="attributes"><attribute name="name">%(module_xml_lsp.action_mark)d</attribute></xpath>
+            <xpath expr="//field[@name='line_ids'][1]/list" position="attributes"><attribute name="decoration-info">line_mark == 'a'</attribute></xpath>
+        </field>
+    </record>
+    <record id="record_mark" model="xml_lsp.ref.order">
+        <field name="parent_id" search="[('id', '=', ref('record_mark'))]"/>
+    </record>
+    <delete id="record_mark" model="xml_lsp.ref.order"/>
+    <record id="qweb_mark" model="ir.ui.view">
+        <field name="name">mark</field>
+        <field name="type">qweb</field>
+        <field name="arch" type="xml"><t t-name="module_xml_lsp.qweb_mark"><t t-call="module_xml_lsp.template_mark"/></t></field>
+    </record>
+    <template id="template_mark"><span/></template>
+</odoo>

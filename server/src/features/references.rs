@@ -1,7 +1,7 @@
 use crate::constants::{BuildSteps, PackageType};
 use crate::core::build_scheduler::BuildScheduler;
 use crate::core::odoo::SyncOdoo;
-use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
+use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, ExprOrIdent};
 use crate::core::file_mgr::{Ast, AstKind, FileInfo, FileInfoKey};
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::Dependencies;
@@ -9,10 +9,14 @@ use crate::core::symbols::ModuleSymbol;
 use crate::core::symbols::storage::XmlDataParent;
 use crate::core::symbols::symbol_keys::{ModuleKey, SourceFileKey, SymbolKey, XmlFileKey};
 use crate::core::symbols::storage::SymbolTable;
+use crate::features::csv_ast_utils::CsvAstUtils;
+use crate::features::ast_utils::AstUtils;
 use crate::features::definition::DefinitionFeature;
+use crate::features::hierarchy::HierarchyFeature;
 use crate::features::goto_utils::{GotoRequest, GotoSourceType, GotoUtils};
 use crate::features::js_references;
 use crate::features::node_index_ast::IndexedModule;
+use crate::features::python_scopes::{NameKind, PythonScopes};
 use crate::features::references_csv::CsvAstReferenceVisitor;
 use crate::features::references_xml::XmlAstReferenceVisitor;
 use crate::{
@@ -22,10 +26,11 @@ use crate::{
     utils::PathSanitizer,
 };
 use lsp_types::Location;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{
     Alias, Decorator, ExceptHandler, Expr, Identifier, Parameters, Pattern, Stmt, StmtAnnAssign,
     StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtFunctionDef, StmtIf, StmtMatch,
-    StmtRaise, StmtReturn, StmtTry, StmtTypeAlias, StmtWith,
+    StmtRaise, StmtReturn, StmtTry, StmtTypeAlias, StmtWith, TypeParam, TypeParams,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use tracing::error;
@@ -48,6 +53,12 @@ impl ReferenceTarget {
     }
 }
 
+/// The declarations a rename changes together.
+struct Members<'a> {
+    accepts: &'a dyn Fn(&SessionInfo, SymbolKey) -> bool,
+    found: Vec<SymbolKey>,
+}
+
 pub struct ReferenceFeature {
 
 }
@@ -60,9 +71,19 @@ impl ReferenceFeature {
     pub fn get_references(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
         // symbols do not change during the search (except through builds, that suspend the cache)
         let member_cache = MemberCache::start(session);
-        let result = ReferenceFeature::get_references_impl(session, file_symbol, file_info, line, character);
+        let result = ReferenceFeature::get_references_impl(session, file_symbol, file_info, line, character, None);
         MemberCache::end(session, member_cache);
         result
+    }
+
+    /// The references of what is at the position, and of the other declarations of the same members (the overrides),
+    /// given too. `None` also when `accepts` refuses one of these declarations.
+    pub fn get_references_of_members(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32, accepts: &dyn Fn(&SessionInfo, SymbolKey) -> bool) -> Option<(Vec<Location>, Vec<SymbolKey>)> {
+        let member_cache = MemberCache::start(session);
+        let mut declarations = Members { accepts, found: vec![] };
+        let result = ReferenceFeature::get_references_impl(session, file_symbol, file_info, line, character, Some(&mut declarations));
+        MemberCache::end(session, member_cache);
+        result.map(|locations| (locations, declarations.found))
     }
 
     /// The references of what is at the position that are in the file itself (document
@@ -112,23 +133,9 @@ impl ReferenceFeature {
             if let GotoSourceType::SymbolKey(source) = definition.source
                 && matches!(source.typ(), SymType::CLASS | SymType::FUNCTION | SymType::VARIABLE)
                 && session.st().get_file(source) == Some(file_symbol) {
-                    let range = match source {
-                        SymbolKey::Class(class) => session.st()[class].range,
-                        SymbolKey::Function(function) => session.st()[function].range,
-                        _ => session.st().range(source),
-                    };
-                    let text = session.file_mgr()[file_info].text_document().map(|td| td.contents().to_string()).unwrap_or_default();
                     // the name itself: `def name`, `class Name`, the target of the assignment
-                    let name = session.st().name(source).to_string();
-                    let start = text.get(range.start().to_usize()..range.end().to_usize())
-                        .and_then(|declaration| declaration.find(name.as_str()))
-                        .map(|index| range.start().to_usize() + index);
-                    if let Some(start) = start {
-                        let name_range = ruff_text_size::TextRange::at(ruff_text_size::TextSize::new(start as u32), ruff_text_size::TextSize::new(name.len() as u32));
-                        locations.push(Location {
-                            uri: crate::core::file_mgr::FileMgr::pathname2uri(&session.file_mgr()[file_info].uri),
-                            range: session.file_mgr()[file_info].text_range_to_range(name_range, session.sync_odoo.encoding),
-                        });
+                    if let Some((uri, _, range)) = HierarchyFeature::location(session, source) {
+                        locations.push(Location { uri, range });
                     }
                 }
         }
@@ -166,7 +173,17 @@ impl ReferenceFeature {
             AstKind::Pending | AstKind::JsAst => return None,
             AstKind::PythonAst => GotoUtils::get_symbols(session, GotoRequest::Definition, file_symbol, file_info, line, character),
             AstKind::XmlAst => GotoUtils::get_symbols_xml(session, file_symbol, file_info, line, character),
-            AstKind::CsvAst => GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character),
+            AstKind::CsvAst => {
+                let mut sources = GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character);
+                // the id of a record is the record
+                for source in sources.iter_mut() {
+                    if let GotoSourceType::SymbolKey(field @ SymbolKey::XmlField(_)) = source.source
+                        && let Some(record @ SymbolKey::XmlRecord(_)) = session.st().parent(field) {
+                            source.source = GotoSourceType::SymbolKey(record);
+                        }
+                }
+                sources
+            },
         })
     }
 
@@ -211,7 +228,7 @@ impl ReferenceFeature {
         names
     }
 
-    fn get_references_impl(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
+    fn get_references_impl(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32, members: Option<&mut Members>) -> Option<Vec<Location>> {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         if matches!(session.file_mgr()[file_info].file_info_ast.ast, Ast::JsAst(_)) {
             // modules_scope = "dependencies": the modules whose JS spells the identifier are
@@ -246,13 +263,36 @@ impl ReferenceFeature {
         }
 
 
+        if let Some(members) = members {
+            for symbol in def_sources.iter().filter_map(|definition| match definition.source {
+                GotoSourceType::SymbolKey(symbol) => Some(symbol),
+                _ => None,
+            }).collect::<Vec<_>>() {
+                for member in HierarchyFeature::same_member(session, symbol) {
+                    if !members.found.contains(&member) {
+                        members.found.push(member);
+                    }
+                    if !def_sources.iter().any(|definition| matches!(definition.source, GotoSourceType::SymbolKey(key) if key == member)) {
+                        def_sources.push(crate::features::goto_utils::GotoSource { source: GotoSourceType::SymbolKey(member), origin_selection_range: None });
+                    }
+                }
+            }
+            if !members.found.iter().all(|&member| (members.accepts)(session, member)) {
+                return None;
+            }
+        }
+
         let mut locations = Vec::new();
         // A model name resolves to every class of the model, so search all of them in one visit per file
         let target = ReferenceTarget::Symbols(def_sources.iter().filter_map(|definition| match definition.source {
             GotoSourceType::SymbolKey(symbol) if matches!(symbol.typ(), SymType::CLASS | SymType::FUNCTION | SymType::VARIABLE | SymType::FILE) => Some(symbol),
             _ => None,
         }).collect());
+        // the name an import gives it here (`import f as g`): the files that spell this one are searched too
+        let alias = ReferenceFeature::identifier_at(session, file_info, line, character)
+            .filter(|word| !ReferenceFeature::spelled_names(session, &def_sources).contains(word));
         let mut visited_files = HashSet::default();
+        let mut loaded_files = HashSet::default();
         for definition in def_sources.iter() {
             let GotoSourceType::SymbolKey(definition_source) = definition.source else {
                 continue;
@@ -279,6 +319,11 @@ impl ReferenceFeature {
                     files_to_check.insert(file_symbol);
 
                     if let Some(target_file) = session.st().get_file(definition_source) {
+                        files_to_check.extend(ReferenceFeature::importers_through(session, definition_source, target_file, alias.as_deref()));
+                        // no file depends on itself (libraries and typeshed are not searched)
+                        if !session.st().is_external(target_file.into()) {
+                            files_to_check.insert(target_file);
+                        }
                         let dependents = session.st().dependents(target_file);
                         //take arch and arch_eval dependents
                         for dep_level in [BuildSteps::ARCH, BuildSteps::ARCH_EVAL, BuildSteps::VALIDATION] {
@@ -317,7 +362,10 @@ impl ReferenceFeature {
                     }
                     // A view names a model through a subview, an xpath, `res_model` or `<function model>`, a member through
                     // a mixin or `_inherits`: nothing makes its file a dependent then. The data files of the modules
-                    // that see the model and spell the name are searched too.
+                    // that see the model and spell the name are searched too. So are the Python files for a field, which the
+                    // strings (`related`, domains, `mapped`) and the attributes of records read without a dependency, and those
+                    // of a model or a method, which a string names (`'res_model': 'sale.order'`, `compute='_compute_x'` in a
+                    // model that inherits it).
                     if let Some(SymbolKey::Class(class_model)) = class_model_to_check
                         && let Some(spelled) = session.st()[class_model]._model.as_ref().map(|model| match target_typ {
                             SymType::CLASS => model.name.to_string(),
@@ -326,19 +374,44 @@ impl ReferenceFeature {
                         && let Some(declaring) = session.st().find_module(definition_source)
                     {
                         let declaring = session.st()[declaring].dir_name.clone();
+                        let is_field = SymbolTable::is_field(session, definition_source);
                         let modules: Vec<_> = session.sync_odoo.modules.values().filter_map(|module| module.upgrade(session.st())).collect();
                         for module in modules {
                             if !ModuleSymbol::is_in_deps(session.st(), module, &declaring) {
                                 continue;
                             }
-                            let data_files: Vec<SourceFileKey> = session.st()[module].data_file_symbols().values().copied()
-                                .filter(|file| matches!(file, SourceFileKey::XmlFile(_)) && !files_to_check.contains(file)).collect();
-                            for file in data_files {
+                            let mut files: Vec<SourceFileKey> = session.st()[module].data_file_symbols().values().copied()
+                                .filter(|file| match file {
+                                    SourceFileKey::XmlFile(_) => true,
+                                    SourceFileKey::CsvFile(csv) => is_field || target_typ == SymType::CLASS && CsvAstUtils::is_access(&session.st()[*csv].path),
+                                    _ => false,
+                                }).collect();
+                            files.extend(ReferenceFeature::python_files_of(session, module));
+                            let quoted = [format!("'{spelled}'"), format!("\"{spelled}\"")];
+                            for file in files.into_iter().filter(|file| !files_to_check.contains(file)).collect::<Vec<_>>() {
+                                let in_strings = !is_field && matches!(file, SourceFileKey::File(_) | SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_));
                                 let spells = session.file_mgr().get_file_info(session.st().file_path(file))
-                                    .is_some_and(|info| session.file_mgr()[info].text_document().is_some_and(|document| document.contents().contains(spelled.as_str())));
+                                    .is_some_and(|info| session.file_mgr()[info].text_document().is_some_and(|document| match in_strings {
+                                        true => quoted.iter().any(|quoted| document.contents().contains(quoted.as_str())),
+                                        false => document.contents().contains(spelled.as_str()),
+                                    }));
                                 if spells {
                                     files_to_check.insert(file);
                                 }
+                            }
+                        }
+                    }
+                    if let Some(SymbolKey::Class(class_model)) = class_model_to_check
+                        && let Some(spelled) = session.st()[class_model]._model.as_ref().map(|model| match target_typ {
+                            SymType::CLASS => model.name.to_string(),
+                            _ => session.st().name(definition_source).to_string(),
+                        })
+                        && let Some(declaring) = session.st().find_module(definition_source)
+                    {
+                        let declaring = session.st()[declaring].dir_name.clone();
+                        for (path, module, text) in ReferenceFeature::loaded_files(session, &declaring, &spelled) {
+                            if loaded_files.insert(path.clone()) {
+                                locations.extend(ReferenceFeature::references_in_loaded_file(session, &path, module, &text, &target));
                             }
                         }
                     }
@@ -352,10 +425,11 @@ impl ReferenceFeature {
                         };
                         // The text may have been evicted from the AST/text cache.
                         // A reference spells the target's name, so skip the files that never contain it. Classes are exceptions, as a `self.env['my.class']` reference it without spelling it, so they are excluded here
-                        if target_typ != SymType::CLASS && !session.file_mgr()[dep_file_info].text_document().is_some_and(|td| td.contents().contains(target_name.as_str())) {
+                        let spells = |name: &str| session.file_mgr()[dep_file_info].text_document().is_some_and(|td| td.contents().contains(name));
+                        if target_typ != SymType::CLASS && !spells(target_name.as_str()) && !alias.as_deref().is_some_and(spells) {
                             continue;
                         }
-                        if !matches!(file, SourceFileKey::CsvFile(_)) && !visited_files.insert(file) {
+                        if !visited_files.insert(file) {
                             continue;
                         }
                         match file {
@@ -363,7 +437,7 @@ impl ReferenceFeature {
                                 locations.extend(ReferenceFeature::references_in_file(session, file, dep_file_info, &target));
                             },
                             SourceFileKey::XmlFile(xml_file) => {
-                                let data = session.file_mgr()[dep_file_info].text_document()?.contents().to_string();
+                                let Some(data) = ReferenceFeature::text_of(session, dep_file_info) else { continue };
                                 let document = roxmltree::Document::parse(&data);
                                 if let Ok(document) = document {
                                     let root = document.root_element();
@@ -371,18 +445,23 @@ impl ReferenceFeature {
                                 }
                             },
                             SourceFileKey::CsvFile(csv_file) => {
-                                if SymbolTable::is_field(session, definition_source) {
-                                    let data = session.file_mgr()[dep_file_info].text_document()?.contents().to_string();
+                                let is_access = CsvAstUtils::is_access(&session.st()[csv_file].path);
+                                if SymbolTable::is_field(session, definition_source) || is_access && target_typ == SymType::CLASS {
+                                    let Some(data) = ReferenceFeature::text_of(session, dep_file_info) else { continue };
                                     let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
-                                    let model_class = session.st().get_in_parents(definition_source, &[SymType::CLASS], true);
-                                    if let Some(SymbolKey::Class(model_class)) = model_class
-                                        && let Some(model) = &session.st()[model_class]._model {
-                                            let model_name = model.name.clone();
-                                            locations.extend(CsvAstReferenceVisitor::search_target(session, csv_file, &mut csv_reader, Some(&model_name), &target, &data));
-                                        }
+                                    // the model of its records
+                                    let path = session.st()[csv_file].path.clone();
+                                    let model_name = Path::new(&path).file_stem().and_then(|stem| stem.to_str())
+                                        .map(|stem| crate::oyarn!("{}", crate::utils::csv_model_name(stem)));
+                                    locations.extend(CsvAstReferenceVisitor::search_target(session, csv_file, &mut csv_reader, model_name.as_ref(), &target, &data));
                                 }
                             },
                             SourceFileKey::JsFile(_) => { unreachable!("tsserverbridge should have handled js references")}
+                        }
+                    }
+                    if target_typ == SymType::FUNCTION {
+                        for name in std::iter::once(target_name.as_str()).chain(alias.as_deref()) {
+                            locations.extend(ReferenceFeature::find_hook_in_manifests(session, definition_source, name));
                         }
                     }
                     //add definition
@@ -407,7 +486,7 @@ impl ReferenceFeature {
                     let Some(xml_id) = xml_id else {continue;};
                     let xml_id_file = session.st().get_file(definition_source).unwrap();
                     let current_module = session.st().find_module(xml_id_file).unwrap();
-                    locations.extend(ReferenceFeature::xml_id_references(session, current_module, &xml_id)?);
+                    locations.extend(ReferenceFeature::xml_id_references(session, current_module, &xml_id));
                 },
                 _ => {
                     error!("Unsupported definition source type for reference: {}", definition_source.typ());
@@ -546,12 +625,34 @@ impl ReferenceFeature {
         let Some(py_ast) = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned() else { //filter modules with only manifest or file outside of workspace
             return vec![];
         };
+        // a field has no other name: only the statements that spell it are evaluated
+        let spelled = match reference_target {
+            ReferenceTarget::Symbols(targets) if targets.iter().all(|&target| SymbolTable::is_field(session, target)) => {
+                let names: Vec<String> = targets.iter().map(|&target| session.st().name(target).to_string()).collect();
+                session.file_mgr()[file_info].text_document().map(|text| (names, text.contents().to_string()))
+            },
+            _ => None,
+        };
         let mut visitor = ReferenceVisitor {
             sym_stack: vec![],
+            spelled,
         };
         session.sync_odoo.evaluation_locations = vec![];
         session.sync_odoo.evaluation_search = Some(reference_target.clone());
         visitor.browse_file(session, file_symbol, py_ast.get_stmts());
+        // what was evaluated may have built a copy of the file in another entry (the entry of an open file that its
+        // module does not import), which drops the FileInfo of a file out of the workspace: it is read again
+        let file_info = match session.file_mgr().get_file_info(session.st().file_path(file_symbol)) {
+            Some(info) if info == file_info => file_info,
+            _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
+        };
+        let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
+        if let Some((scopes, text)) = scopes.as_ref() {
+            for expr in scopes.string_annotations(text) {
+                let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
+                Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
+            }
+        }
         session.sync_odoo.evaluation_search = None;
         let mut hits = std::mem::take(&mut session.sync_odoo.evaluation_locations);
         // Innermost expressions are analyzed first: of the hits starting at one position (`Thing()` around `Thing`) the
@@ -578,11 +679,80 @@ impl ReferenceFeature {
             }
             index = end;
         }
+        if let Some((scopes, _)) = scopes.as_ref() {
+            ReferenceFeature::retain_bound(session, file_symbol, file_info, scopes, reference_target, &mut locations);
+        }
+        ReferenceFeature::retain_model_names(session, file_info, py_ast.get_stmts(), reference_target, &mut locations);
         locations.extend(ReferenceFeature::references_in_strings(session, file_symbol, file_info, py_ast.get_stmts(), reference_target));
+        locations.extend(ReferenceFeature::models_in_routes(session, file_info, py_ast.get_stmts(), reference_target));
         locations.sort_by(|a, b| (a.uri.as_str(), a.range.start.line, a.range.start.character)
             .cmp(&(b.uri.as_str(), b.range.start.line, b.range.start.character)));
         locations.dedup();
         locations
+    }
+
+    /// The scopes of a file, and its text, if it spells the name of a target.
+    fn scopes_of(session: &SessionInfo, file_info: FileInfoKey, stmts: &[Stmt], reference_target: &ReferenceTarget) -> Option<(PythonScopes, String)> {
+        let ReferenceTarget::Symbols(targets) = reference_target else { return None };
+        let text = session.file_mgr()[file_info].text_document()?.contents();
+        let spells = targets.iter().any(|&target| text.contains(session.st().name(target).as_str()));
+        spells.then(|| (PythonScopes::new(stmts, text), text.to_string()))
+    }
+
+    /// Leaves out the names of another scope: `total = 0` in a function is no reference of the `total` of the file.
+    fn retain_bound(session: &SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, scopes: &PythonScopes, reference_target: &ReferenceTarget, locations: &mut Vec<Location>) {
+        let ReferenceTarget::Symbols(targets) = reference_target else { return };
+        let names: HashSet<String> = targets.iter().map(|&target| session.st().name(target).to_string()).collect();
+        let declared: HashSet<(String, usize)> = targets.iter()
+            .filter(|&&target| matches!(target, SymbolKey::Class(_) | SymbolKey::Function(_) | SymbolKey::Variable(_))
+                && session.st().get_file(target) == Some(file_symbol))
+            .filter_map(|&target| {
+                let name = session.st().name(target).to_string();
+                scopes.declaration_scope(&name, session.st().range(target)).map(|scope| (name, scope))
+            })
+            .collect();
+        locations.retain(|location| {
+            let start = session.file_mgr()[file_info].position_to_offset(location.range.start.line, location.range.start.character, session.sync_odoo.encoding);
+            let Some(occurrence) = scopes.at(TextSize::new(start as u32)) else { return true };
+            if !names.contains(&occurrence.name) || scopes.is_read_in_class(occurrence) {
+                return true;
+            }
+            let Some(scope) = scopes.binding(occurrence) else { return true };
+            declared.contains(&(occurrence.name.clone(), scope))
+                || scopes.may_be_star_imported(scope, &occurrence.name)
+                || scopes.bound_to(scope, &occurrence.name).any(|other| other.kind.is_unaliased_import() || other.kind == NameKind::ImportAlias)
+        });
+    }
+
+    /// Leaves out the strings spelled as a model that stand where no model is named: of a model of one word (`'note'`), a
+    /// value, a key, the name of a field; of any, the code of a sequence, an XML id. And the models spelled as an XML id.
+    fn retain_model_names(session: &SessionInfo, file_info: FileInfoKey, stmts: &[Stmt], reference_target: &ReferenceTarget, locations: &mut Vec<Location>) {
+        let (is_model, one_word) = match reference_target {
+            ReferenceTarget::Symbols(targets) => {
+                let models: Vec<bool> = targets.iter().filter_map(|target| match target {
+                    SymbolKey::Class(class) => session.st()[*class]._model.as_ref().map(|model| !model.name.contains('.')),
+                    _ => None,
+                }).collect();
+                (!models.is_empty(), models.contains(&true))
+            },
+            ReferenceTarget::String(_) => (false, false),
+        };
+        if locations.is_empty() || !is_model && matches!(reference_target, ReferenceTarget::Symbols(_)) {
+            return;
+        }
+        use ruff_python_ast::visitor::Visitor;
+        let mut names = ModelNames::default();
+        for stmt in stmts {
+            names.visit_stmt(stmt);
+        }
+        locations.retain(|location| {
+            let start = session.file_mgr()[file_info].position_to_offset(location.range.start.line, location.range.start.character, session.sync_odoo.encoding);
+            let start = TextSize::new(start as u32);
+            match is_model {
+                true => !names.others.contains(&start) && (!one_word || !names.strings.contains(&start) || names.named.contains(&start)),
+                false => !names.named.contains(&start),
+            }
+        });
     }
 
     /// A field or a method named in a string (`[('partner_id.name', ...)]`, `@api.depends('x')`,
@@ -594,7 +764,9 @@ impl ReferenceFeature {
         // members of a class: fields and methods
         let names: HashSet<String> = targets.iter()
             .filter(|&&target| matches!(target.typ(), SymType::VARIABLE | SymType::FUNCTION)
-                && session.st().parent(target).is_some_and(|parent| parent.typ() == SymType::CLASS))
+                && (session.st().parent(target).is_some_and(|parent| parent.typ() == SymType::CLASS)
+                    // assigned by a method (`self.x = …`), that `getattr` names
+                    || matches!(target, SymbolKey::Variable(variable) if session.st().ext_symbol_target(variable).is_some_and(|of| of.typ() == SymType::CLASS))))
             .map(|&target| session.st().name(target).to_string())
             .collect();
         if names.is_empty() {
@@ -641,10 +813,90 @@ impl ReferenceFeature {
         locations
     }
 
+    /// The models of the converters of routes (`'/shop/<model("product.template"):product>'`).
+    fn models_in_routes(session: &SessionInfo, file_info: FileInfoKey, stmts: &[Stmt], reference_target: &ReferenceTarget) -> Vec<Location> {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct Routes<'a>(Vec<&'a ruff_python_ast::ExprStringLiteral>);
+        impl<'a> Visitor<'a> for Routes<'a> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::StringLiteral(string) if string.value.to_str().contains("<model(") => self.0.push(string),
+                    _ => visitor::walk_expr(self, expr),
+                }
+            }
+        }
+        let ReferenceTarget::Symbols(targets) = reference_target else { return vec![] };
+        let names: HashSet<String> = targets.iter().filter_map(|target| match target {
+            SymbolKey::Class(class) => session.st()[*class]._model.as_ref().map(|model| model.name.to_string()),
+            _ => None,
+        }).collect();
+        let spelled = session.file_mgr()[file_info].text_document().is_some_and(|document| document.contents().contains("<model("));
+        if names.is_empty() || !spelled {
+            return vec![];
+        }
+        let mut routes = Routes(vec![]);
+        for stmt in stmts {
+            routes.visit_stmt(stmt);
+        }
+        let mut locations = vec![];
+        for string in routes.0 {
+            for (model, start) in AstUtils::route_models(string.value.to_str()) {
+                if names.contains(model) && let Some(range) = AstUtils::range_in_file(string, start, start + model.len()) {
+                    locations.push(Location {
+                        uri: FileMgr::pathname2uri(&session.file_mgr()[file_info].uri),
+                        range: session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding),
+                    });
+                }
+            }
+        }
+        locations
+    }
+
+    /// The text of a file, unless it cannot be read (it is not UTF-8).
+    fn text_of(session: &SessionInfo, file_info: FileInfoKey) -> Option<String> {
+        session.file_mgr()[file_info].text_document().map(|document| document.contents().to_string())
+    }
+
+    /// The XML ids of fields and of values of selections (`field_<model>__<field>`) that the files of the modules spell.
+    pub(crate) fn generated_ids(session: &SessionInfo) -> Vec<String> {
+        let modules: Vec<_> = session.sync_odoo.modules.values().filter_map(|module| module.upgrade(session.st())).collect();
+        let mut found: HashSet<String> = HashSet::default();
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        let mut read = |text: &str| {
+            for prefix in ["field_", "selection__"] {
+                for (index, _) in text.match_indices(prefix) {
+                    if text[..index].ends_with(is_name) {
+                        continue;
+                    }
+                    let rest = &text[index..];
+                    let id = &rest[..rest.find(|c: char| !is_name(c)).unwrap_or(rest.len())];
+                    if id[prefix.len()..].contains("__") && !found.contains(id) {
+                        found.insert(id.to_string());
+                    }
+                }
+            }
+        };
+        for module in modules {
+            let data = session.st()[module].data_file_symbols().values().copied();
+            for file in data.chain(ReferenceFeature::python_files_of(session, module)) {
+                if let Some(text) = session.file_mgr().get_file_info(session.st().file_path(file)).and_then(|info| session.file_mgr()[info].text_document()) {
+                    read(text.contents());
+                }
+            }
+        }
+        for (_, path) in session.st().dynamic_xml_ids.loaded_files() {
+            if let Some(text) = crate::core::dynamic_xml_ids::DynamicXmlIds::text_of_file(session, &path) {
+                read(&text);
+            }
+        }
+        let mut found: Vec<String> = found.into_iter().collect();
+        found.sort();
+        found
+    }
+
     /// The uses of the XML id `xml_id` of `current_module` (unqualified): in the data files of the
-    /// modules depending on it, and in their Python files that spell it. `None` when a data file
-    /// cannot be read.
-    pub(crate) fn xml_id_references(session: &mut SessionInfo, current_module: ModuleKey, xml_id: &str) -> Option<Vec<Location>> {
+    /// modules depending on it, and in their Python files that spell it.
+    pub(crate) fn xml_id_references(session: &mut SessionInfo, current_module: ModuleKey, xml_id: &str) -> Vec<Location> {
         let mut locations = vec![];
         //we do not have any dependency for xml-id usage. So let's search in the current module and all modules that depend on it.
         let data_module_name = session.st()[current_module].dir_name.clone();
@@ -678,6 +930,10 @@ impl ReferenceFeature {
                 }
             }
         }
+        let target = ReferenceTarget::String(format!("{}.{}", data_module_name, xml_id));
+        for (path, module, text) in ReferenceFeature::loaded_files(session, &data_module_name, xml_id) {
+            locations.extend(ReferenceFeature::references_in_loaded_file(session, &path, module, &text, &target));
+        }
         for source_file in files_to_process {
             let file_info = session.file_mgr().get_file_info(session.st().file_path(source_file));
             if let Some(file_info) = file_info {
@@ -687,7 +943,7 @@ impl ReferenceFeature {
                         locations.extend(ReferenceFeature::references_in_file(session, source_file, file_info, &ReferenceTarget::String(full_xml_id)));
                     },
                     SourceFileKey::XmlFile(xml_file) => {
-                        let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
+                        let Some(data) = ReferenceFeature::text_of(session, file_info).filter(|data| data.contains(xml_id)) else { continue };
                         let document = roxmltree::Document::parse(&data);
                         if let Ok(document) = document {
                             let root = document.root_element();
@@ -695,7 +951,7 @@ impl ReferenceFeature {
                         }
                     },
                     SourceFileKey::CsvFile(csv_file) => {
-                        let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
+                        let Some(data) = ReferenceFeature::text_of(session, file_info).filter(|data| data.contains(xml_id)) else { continue };
                         let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
                         locations.extend(CsvAstReferenceVisitor::search_target(session, csv_file, &mut csv_reader, None, &ReferenceTarget::String(full_xml_id), &data));
                     },
@@ -703,7 +959,107 @@ impl ReferenceFeature {
                 }
             }
         }
-        Some(locations)
+        locations
+    }
+
+    /// The files that import the module-level name of `symbol`, or the `alias` an import gives it, from another file than
+    /// its own: from a package that imports it (`from .models import Thing`, `from .thing import *`).
+    fn importers_through(session: &SessionInfo, symbol: SymbolKey, file: SourceFileKey, alias: Option<&str>) -> Vec<SourceFileKey> {
+        let st = session.st();
+        // of the file, or the file itself (`from . import thing as other`)
+        let of_file = match symbol.typ() {
+            SymType::CLASS | SymType::FUNCTION | SymType::VARIABLE => st.parent(symbol) == Some(SymbolKey::from(file)),
+            _ => symbol == SymbolKey::from(file),
+        };
+        if !of_file || st.is_external(file.into()) {
+            return vec![];
+        }
+        let names: Vec<String> = std::iter::once(st.name(symbol).to_string()).chain(alias.map(String::from)).collect();
+        let dependents = |file: SourceFileKey| {
+            [BuildSteps::ARCH, BuildSteps::ARCH_EVAL].into_iter()
+                .flat_map(|step| st.dependents(file)[step as usize].iter().flat_map(|set| set.iter_valid(st)).collect::<Vec<_>>())
+                .collect::<HashSet<SourceFileKey>>()
+        };
+        let mut found = vec![];
+        let mut seen = HashSet::from_iter([file]);
+        let mut queue = vec![file];
+        while let Some(exporter) = queue.pop() {
+            for dependent in dependents(exporter) {
+                if !matches!(dependent, SourceFileKey::File(_) | SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_)) || !seen.insert(dependent) {
+                    continue;
+                }
+                if exporter != file && session.file_mgr().get_file_info(st.file_path(dependent))
+                    .is_some_and(|info| session.file_mgr()[info].text_document().is_some_and(|document| names.iter().any(|name| document.contents().contains(name.as_str())))) {
+                        found.push(dependent);
+                    }
+                let imports_it = names.iter().any(|name| st.get_content_symbol(dependent.into(), name, u32::MAX).symbols.iter()
+                    .any(|symbol| matches!(symbol, SymbolKey::Variable(variable) if st[*variable].is_import_variable)));
+                if imports_it {
+                    queue.push(dependent);
+                }
+            }
+        }
+        found
+    }
+
+    /// The Python files that may use `symbol` (a function or a class) and spell `spelled`: those that depend on its file
+    /// or on its model, and those of the modules that see a member of a model.
+    pub(crate) fn python_files_using(session: &SessionInfo, symbol: SymbolKey, spelled: &str) -> HashSet<SourceFileKey> {
+        let st = session.st();
+        let mut files = HashSet::default();
+        let Some(file) = st.get_file(symbol) else { return files };
+        files.insert(file);
+        for step in [BuildSteps::ARCH, BuildSteps::ARCH_EVAL, BuildSteps::VALIDATION] {
+            files.extend(st.dependents(file)[step as usize].iter().flat_map(|set| set.iter_valid(st)));
+        }
+        files.extend(ReferenceFeature::importers_through(session, symbol, file, None));
+        if let Some(SymbolKey::Class(class)) = st.get_in_parents(symbol, &[SymType::CLASS], true)
+            && let Some(model) = st[class]._model.as_ref() {
+                if let Some(model) = session.model_mgr().get_model(&model.name) {
+                    files.extend(model.dependents.iter_valid(st));
+                }
+                if let Some(declaring) = st.find_module(symbol) {
+                    let declaring = st[declaring].dir_name.clone();
+                    for module in session.sync_odoo.modules.values().filter_map(|module| module.upgrade(st)) {
+                        if ModuleSymbol::is_in_deps(st, module, &declaring) {
+                            files.extend(ReferenceFeature::python_files_of(session, module));
+                        }
+                    }
+                }
+            }
+        files.retain(|&file| matches!(file, SourceFileKey::File(_) | SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_))
+            && session.file_mgr().get_file_info(st.file_path(file))
+                .is_some_and(|info| session.file_mgr()[info].text_document().is_some_and(|document| document.contents().contains(spelled))));
+        files
+    }
+
+    /// The data files that the code of the modules that see the module `seen` loads itself (`convert_file`), that spell
+    /// `spelled` and are no data of a module: path, module and text.
+    fn loaded_files(session: &SessionInfo, seen: &crate::constants::OYarn, spelled: &str) -> Vec<(String, ModuleKey, String)> {
+        session.st().dynamic_xml_ids.loaded_files().into_iter().filter_map(|(module, path)| {
+            let module = session.sync_odoo.modules.get(module.as_str()).and_then(|module| module.upgrade(session.st()))?;
+            if !ModuleSymbol::is_in_deps(session.st(), module, seen) || session.st()[module].data_file_symbols().contains_key(path.as_str()) {
+                return None;
+            }
+            let text = crate::core::dynamic_xml_ids::DynamicXmlIds::text_of_file(session, &path)?;
+            text.contains(spelled).then_some((path, module, text))
+        }).collect()
+    }
+
+    fn references_in_loaded_file(session: &mut SessionInfo, path: &str, module: ModuleKey, text: &str, target: &ReferenceTarget) -> Vec<Location> {
+        let extension = Path::new(path).extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
+        match extension.as_str() {
+            "xml" => match roxmltree::Document::parse(text) {
+                Ok(document) => XmlAstReferenceVisitor::search_file(session, path, Some(module), document.root_element(), target),
+                Err(_) => vec![],
+            },
+            "csv" => {
+                let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(text.as_bytes());
+                let model = Path::new(path).file_stem().and_then(|stem| stem.to_str()).map(|stem| crate::oyarn!("{}", crate::utils::csv_model_name(stem)));
+                CsvAstReferenceVisitor::search_file(session, path, Some(module), &mut reader, model.as_ref(), target, text)
+            },
+            _ => vec![],
+        }
     }
 
     /// The Python files of `module`: its `__init__.py`, its packages and their files.
@@ -763,6 +1119,59 @@ impl ReferenceFeature {
         locations
     }
 
+    /// The strings of the manifest `stmts` that name a function of the module.
+    pub(crate) fn hooks_of_manifest(stmts: &[Stmt]) -> Vec<&ruff_python_ast::ExprStringLiteral> {
+        let [Stmt::Expr(expr)] = stmts else { return vec![] };
+        let Expr::Dict(manifest) = expr.value.as_ref() else { return vec![] };
+        manifest.items.iter().filter_map(|item| match (item.key.as_ref(), &item.value) {
+            (Some(Expr::StringLiteral(key)), Expr::StringLiteral(value))
+                if matches!(key.value.to_str(), "pre_init_hook" | "post_init_hook" | "uninstall_hook" | "post_load") => Some(value),
+            _ => None,
+        }).collect()
+    }
+
+    /// The functions that the module gives as `name`, also those it imports.
+    pub(crate) fn functions_of_module(session: &SessionInfo, module: ModuleKey, name: &str) -> Vec<SymbolKey> {
+        let st = session.st();
+        let mut found = vec![];
+        for mut symbol in st.get_content_symbol(module.into(), name, u32::MAX).symbols {
+            for _ in 0..32 {
+                match symbol {
+                    SymbolKey::Variable(variable) if st[variable].is_import_variable => {
+                        match st[variable].evaluations.iter().find_map(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(st)) {
+                            Some(imported) => symbol = imported,
+                            None => break,
+                        }
+                    },
+                    _ => break,
+                }
+            }
+            if matches!(symbol, SymbolKey::Function(_)) && !found.contains(&symbol) {
+                found.push(symbol);
+            }
+        }
+        found
+    }
+
+    /// Where the manifests name the function `symbol` (`'post_init_hook': 'post_init'`), that a module gives as `name`.
+    fn find_hook_in_manifests(session: &mut SessionInfo, symbol: SymbolKey, name: &str) -> Vec<Location> {
+        let modules: Vec<_> = session.sync_odoo.modules.values().filter_map(|module| module.upgrade(session.st())).collect();
+        let mut locations = vec![];
+        for module in modules {
+            if !ReferenceFeature::functions_of_module(session, module, name).contains(&symbol) {
+                continue;
+            }
+            let Some((manifest_path, py_ast)) = Self::get_manifest_ast(session, module) else { continue };
+            for hook in Self::hooks_of_manifest(py_ast.get_stmts()) {
+                if hook.value.to_str() == name && let Some(range) = AstUtils::range_in_file(hook, 0, name.len()) {
+                    let range = FileMgr::text_range_to_range(session, &manifest_path, range);
+                    locations.push(Location { uri: FileMgr::pathname2uri(&manifest_path), range });
+                }
+            }
+        }
+        locations
+    }
+
     fn find_depend_in_manifest(session: &mut SessionInfo, module: ModuleKey, module_name: &str) -> Vec<Location> {
         let mut locations = Vec::new();
         let Some((manifest_path, py_ast)) = Self::get_manifest_ast(session, module) else {
@@ -796,8 +1205,151 @@ impl ReferenceFeature {
     }
 }
 
+/// The strings of a file, by their start, those that stand where a model is named, and those where another thing is (an
+/// XML id, the code of a sequence).
+#[derive(Default)]
+struct ModelNames {
+    strings: HashSet<TextSize>,
+    named: HashSet<TextSize>,
+    others: HashSet<TextSize>,
+}
+
+impl ModelNames {
+    fn name(&mut self, expr: &Expr) {
+        match expr {
+            Expr::StringLiteral(string) => {
+                self.named.insert(string.range.start());
+            },
+            Expr::List(list) => list.elts.iter().for_each(|elt| self.name(elt)),
+            Expr::Tuple(tuple) => tuple.elts.iter().for_each(|elt| self.name(elt)),
+            Expr::Dict(dict) => dict.items.iter().filter_map(|item| item.key.as_ref()).for_each(|key| self.name(key)),
+            Expr::If(ternary) => {
+                self.name(&ternary.body);
+                self.name(&ternary.orelse);
+            },
+            Expr::BoolOp(operation) => operation.values.iter().for_each(|value| self.name(value)),
+            Expr::Named(named) => self.name(&named.value),
+            _ => {},
+        }
+    }
+
+    /// Whether `expr` holds the models by their names: an environment or a registry.
+    fn is_models(expr: &Expr) -> bool {
+        let name = match expr {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Attribute(attribute) => attribute.attr.as_str(),
+            Expr::Call(call) => match call.func.as_ref() {
+                Expr::Name(name) => name.id.as_str(),
+                Expr::Attribute(attribute) => attribute.attr.as_str(),
+                _ => "",
+            },
+            _ => "",
+        };
+        matches!(name, "env" | "pool" | "registry" | "Environment" | "Registry")
+    }
+}
+
+impl<'a> ruff_python_ast::visitor::Visitor<'a> for ModelNames {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let assigned = match stmt {
+            Stmt::Assign(assign) => assign.targets.first().map(|target| (target, assign.value.as_ref())),
+            Stmt::AnnAssign(assign) => assign.value.as_deref().map(|value| (assign.target.as_ref(), value)),
+            _ => None,
+        };
+        if let Some((Expr::Name(target), value)) = assigned
+            && matches!(target.id.as_str(), "_name" | "_inherit" | "_inherits" | "_depends") {
+                self.name(value);
+            }
+        ruff_python_ast::visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_annotation(&mut self, expr: &'a Expr) {
+        self.name(expr);
+        ruff_python_ast::visitor::walk_expr(self, expr);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        let last_name = |expr: &'a Expr| match expr {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Attribute(attribute) => attribute.attr.as_str(),
+            _ => "",
+        };
+        match expr {
+            Expr::StringLiteral(string) => {
+                self.strings.insert(string.range.start());
+            },
+            // `env['note']`
+            Expr::Subscript(subscript) if Self::is_models(&subscript.value) => self.name(&subscript.slice),
+            // `'note' in self.env`, `record._name == 'note'`
+            Expr::Compare(compare) if compare.operands.iter().any(|value| Self::is_models(value) || matches!(last_name(value), "_name")) => {
+                compare.operands.iter().for_each(|value| self.name(value));
+            },
+            Expr::Dict(dict) => {
+                for item in dict.items.iter() {
+                    if matches!(item.key.as_ref(), Some(Expr::StringLiteral(key)) if matches!(key.value.to_str(), "model" | "res_model" | "active_model" | "relation" | "default_res_model" | "default_model")) {
+                        self.name(&item.value);
+                    }
+                    if let (Some(Expr::StringLiteral(key)), Expr::StringLiteral(value)) = (item.key.as_ref(), &item.value) && matches!(key.value.to_str(), "code" | "template") {
+                        self.others.insert(value.range.start());
+                    }
+                }
+            },
+            Expr::Tuple(leaf) if let [Expr::StringLiteral(field), Expr::StringLiteral(_), Expr::StringLiteral(value)] = leaf.elts.as_slice()
+                && field.value.to_str() == "code" => {
+                    self.others.insert(value.range.start());
+                },
+            // `('res_model', '=', 'note')`
+            Expr::Tuple(leaf) if let [Expr::StringLiteral(field), Expr::StringLiteral(_), value] = leaf.elts.as_slice()
+                && matches!(field.value.to_str(), "model" | "res_model" | "model_name" | "relation") => self.name(value),
+            Expr::Call(call) => {
+                let callee = last_name(&call.func);
+                if AstUtils::names_no_model(callee) && let Some(Expr::StringLiteral(other)) = call.arguments.args.first() {
+                    self.others.insert(other.range.start());
+                }
+                // `env.get('note')`, `env['ir.model']._get('note')`
+                if let Expr::Attribute(attribute) = call.func.as_ref()
+                    && (callee == "get" && Self::is_models(&attribute.value) || matches!(callee, "_get" | "_get_id")
+                        || callee == "check" && matches!(call.arguments.args.get(1), Some(Expr::StringLiteral(mode)) if matches!(mode.value.to_str(), "read" | "write" | "create" | "unlink")))
+                    && let Some(model) = call.arguments.args.first() {
+                        self.name(model);
+                    }
+                if matches!(callee, "Many2one" | "One2many" | "Many2many") && let Some(comodel) = call.arguments.args.first() {
+                    self.name(comodel);
+                }
+                // `fields.Reference([('note', "Note")])`
+                let selection = |expr: &'a Expr| -> Vec<&'a Expr> {
+                    match expr {
+                        Expr::List(list) => list.elts.iter().filter_map(|item| match item {
+                            Expr::Tuple(tuple) => tuple.elts.first(),
+                            _ => None,
+                        }).collect(),
+                        _ => vec![],
+                    }
+                };
+                if callee == "Reference" && let Some(models) = call.arguments.args.first() {
+                    selection(models).into_iter().for_each(|model| self.name(model));
+                }
+                for keyword in call.arguments.keywords.iter() {
+                    match keyword.arg.as_ref().map(|arg| arg.as_str()) {
+                        Some("comodel_name" | "model" | "res_model" | "active_model" | "relation" | "default_res_model" | "default_model") => self.name(&keyword.value),
+                        Some("selection") if callee == "Reference" => selection(&keyword.value).into_iter().for_each(|model| self.name(model)),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        ruff_python_ast::visitor::walk_expr(self, expr);
+    }
+}
+
+/// The scope of PEP 695 type parameters: its `def` or `class`, the end of the parameters, their names.
+type TypeParamScope = (SymbolKey, TextSize, Vec<String>);
+
 struct ReferenceVisitor {
     sym_stack: Vec<SymbolKey>,
+    /// The names searched and the text of the file, to pass over the statements that spell none of them.
+    spelled: Option<(Vec<String>, String)>,
 }
 
 impl ReferenceVisitor {
@@ -809,6 +1361,11 @@ impl ReferenceVisitor {
 
     pub fn visit_vec_stmt(&mut self, session: &mut SessionInfo, vec_ast: &[Stmt]) {
         for stmt in vec_ast.iter() {
+            if let Some((names, text)) = self.spelled.as_ref()
+                && let Some(code) = text.get(stmt.start().to_usize()..stmt.end().to_usize())
+                && !names.iter().any(|name| code.contains(name.as_str())) {
+                    continue;
+                }
             match stmt {
                 Stmt::FunctionDef(f) => {
                     self.visit_func_def(session, f);
@@ -891,9 +1448,9 @@ impl ReferenceVisitor {
             let Some(SymbolKey::Variable(variable_key)) = variable else { continue };
             for evaluation in session.st()[variable_key].evaluations.clone() {
                 let eval_sym = evaluation.symbol.get_symbol(session, None, &mut vec![], Some(file_symbol.into()));
-                let EvaluationSymbolPtr::WEAK(_) = eval_sym else {
-                    panic!("Internal error: evaluated has invalid evaluationType");
-                };
+                if !matches!(eval_sym, EvaluationSymbolPtr::WEAK(_)) {
+                    continue;
+                }
                 if SymbolTable::follow_imported_ref(&eval_sym, session, None).iter().any(|end_sym|
                     end_sym.upgrade_weak(session.st()).is_some_and(|symbol| eval_search_syms.contains(&symbol))) {
                         let path = session.st().file_path(file_symbol).to_string();
@@ -913,11 +1470,12 @@ impl ReferenceVisitor {
         }
     }
 
-    /// Defaults and annotations are evaluated where the `def` is, not inside it.
-    fn visit_parameters(&mut self, session: &mut SessionInfo, parameters: &Parameters, max_infer: &TextSize) {
+    /// Defaults and annotations are evaluated where the `def` is, not inside it; the annotations see its
+    /// PEP 695 type parameters (`def f[T](x: T)`), in `annotations`.
+    fn visit_parameters(&mut self, session: &mut SessionInfo, parameters: &Parameters, max_infer: &TextSize, annotations: Option<&TypeParamScope>) {
         for parameter in parameters.iter() {
             if let Some(annotation) = parameter.annotation() {
-                self.visit_expr(session, annotation, max_infer);
+                self.visit_annotation(session, annotation, max_infer, annotations);
             }
             if let Some(default) = parameter.default() {
                 self.visit_expr(session, default, max_infer);
@@ -925,13 +1483,150 @@ impl ReferenceVisitor {
         }
     }
 
+    /// An annotation or a base: where the `def` or `class` is, but a name of its type parameters in their scope.
+    fn visit_annotation(&mut self, session: &mut SessionInfo, expr: &Expr, max_infer: &TextSize, annotations: Option<&TypeParamScope>) {
+        /// The names and attributes of names of an expression (`a.b` of `a.b[c]`, and `c`), and its strings (forward
+        /// references, `dict["Model", T]`).
+        struct Chains<'a>(Vec<&'a Expr>);
+        impl<'a> Visitor<'a> for Chains<'a> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::Name(_) | Expr::StringLiteral(_) => self.0.push(expr),
+                    Expr::Attribute(attribute) if AstUtils::root_name(&ExprOrIdent::Expr(&attribute.value)).is_some() && !matches!(attribute.value.as_ref(), Expr::Subscript(_)) => self.0.push(expr),
+                    Expr::Subscript(subscript) => ReferenceVisitor::walk_typing_subscript(self, subscript),
+                    _ => walk_expr(self, expr),
+                }
+            }
+        }
+        let Some((scope, end, names)) = annotations else {
+            self.visit_expr(session, expr, max_infer);
+            return self.visit_forward_references(session, expr);
+        };
+        let mut chains = Chains(vec![]);
+        chains.visit_expr(expr);
+        let mut chains: Vec<Expr> = chains.0.into_iter().cloned().collect();
+        // a forward reference is read as the expression it holds, at its place in the file
+        if chains.iter().any(|chain| chain.is_string_literal_expr()) && let Some(text) = self.file_text(session) {
+            for _ in 0..4 {
+                let (strings, others): (Vec<Expr>, Vec<Expr>) = chains.into_iter().partition(|chain| chain.is_string_literal_expr());
+                chains = others;
+                if strings.is_empty() {
+                    break;
+                }
+                for string in strings {
+                    let parsed = match string.as_string_literal_expr().map(|literal| literal.value.as_slice()) {
+                        Some([literal]) => ruff_python_parser::parse_string_annotation(&text, literal).ok(),
+                        _ => None,
+                    };
+                    match parsed {
+                        Some(parsed) => {
+                            let parsed = parsed.into_expr();
+                            let mut inner = Chains(vec![]);
+                            inner.visit_expr(&parsed);
+                            chains.extend(inner.0.into_iter().cloned());
+                        },
+                        None => chains.push(string),
+                    }
+                }
+            }
+        }
+        let in_scope = |chain: &Expr| AstUtils::root_name(&ExprOrIdent::Expr(chain)).is_some_and(|root| names.iter().any(|name| name == root));
+        if !chains.iter().any(in_scope) {
+            self.visit_expr(session, expr, max_infer);
+            return self.visit_forward_references(session, expr);
+        }
+        for chain in chains.iter() {
+            match in_scope(chain) {
+                true => {
+                    Evaluation::eval_from_ast(session, chain, *scope, end, false, &mut vec![]);
+                },
+                false => self.visit_expr(session, chain, max_infer),
+            }
+        }
+    }
+
+    /// The strings of an annotation (`x: "b.Thing | None"`): read late, as the names of the whole scope, also in a file
+    /// that does not spell the name searched (`b.Alias` of `Thing`).
+    fn visit_forward_references(&mut self, session: &mut SessionInfo, expr: &Expr) {
+        struct Strings<'a>(Vec<&'a ruff_python_ast::StringLiteral>);
+        impl<'a> Visitor<'a> for Strings<'a> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::StringLiteral(string) => if let [literal] = string.value.as_slice() {
+                        self.0.push(literal);
+                    },
+                    Expr::Subscript(subscript) => ReferenceVisitor::walk_typing_subscript(self, subscript),
+                    _ => walk_expr(self, expr),
+                }
+            }
+        }
+        let mut strings = Strings(vec![]);
+        strings.visit_expr(expr);
+        if strings.0.is_empty() {
+            return;
+        }
+        let Some(text) = self.file_text(session) else { return };
+        let scope = *self.sym_stack.last().unwrap();
+        for literal in strings.0 {
+            if let Ok(parsed) = ruff_python_parser::parse_string_annotation(&text, literal) {
+                Evaluation::eval_from_ast(session, &parsed.into_expr(), scope, &TextSize::new(u32::MAX), false, &mut vec![]);
+            }
+        }
+    }
+
+    /// Walks a subscript of an annotation: the strings of `Literal[...]` and the metadata of `Annotated[...]` are values,
+    /// not forward references (as `python_scopes` reads them).
+    fn walk_typing_subscript<'a, V: Visitor<'a>>(visitor: &mut V, subscript: &'a ruff_python_ast::ExprSubscript) {
+        let name = match subscript.value.as_ref() {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Attribute(attribute) => attribute.attr.as_str(),
+            _ => "",
+        };
+        visitor.visit_expr(&subscript.value);
+        match (name, subscript.slice.as_ref()) {
+            ("Literal", _) => {},
+            ("Annotated", Expr::Tuple(tuple)) => if let Some(annotation) = tuple.elts.first() {
+                visitor.visit_expr(annotation);
+            },
+            (_, slice) => visitor.visit_expr(slice),
+        }
+    }
+
+    /// The text of the file browsed.
+    fn file_text(&self, session: &SessionInfo) -> Option<String> {
+        let file = self.sym_stack.first().copied()?;
+        let path = session.st().paths(file).into_iter().next()?;
+        let info = session.file_mgr().get_file_info(&path)?;
+        session.file_mgr()[info].text_document().map(|text| text.contents().to_string())
+    }
+
+    /// The scope of the PEP 695 type parameters of `symbol`, if any, and their bounds visited.
+    fn visit_type_params(&mut self, session: &mut SessionInfo, symbol: Option<SymbolKey>, type_params: Option<&TypeParams>, max_infer: &TextSize) -> Option<TypeParamScope> {
+        let type_params = type_params?;
+        let symbol = symbol?;
+        let names = AstUtils::type_param_names(type_params).into_iter().map(str::to_string).collect();
+        let scope = (symbol, type_params.range.end(), names);
+        for type_param in type_params.type_params.iter() {
+            let exprs = match type_param {
+                TypeParam::TypeVar(t) => [t.bound.as_deref(), t.default.as_deref()],
+                TypeParam::ParamSpec(t) => [None, t.default.as_deref()],
+                TypeParam::TypeVarTuple(t) => [None, t.default.as_deref()],
+            };
+            for expr in exprs.into_iter().flatten() {
+                self.visit_annotation(session, expr, max_infer, Some(&scope));
+            }
+        }
+        Some(scope)
+    }
+
     fn visit_func_def(&mut self, session: &mut SessionInfo, f: &StmtFunctionDef) {
         self.visit_decorators(session, &f.decorator_list);
-        self.visit_parameters(session, &f.parameters, &f.range.start());
-        if let Some(returns) = f.returns.as_ref() {
-            self.visit_expr(session, returns, &f.range.start());
-        }
         let sym = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &f.name, &f.range);
+        let annotations = self.visit_type_params(session, sym, f.type_params.as_deref(), &f.range.start());
+        self.visit_parameters(session, &f.parameters, &f.range.start(), annotations.as_ref());
+        if let Some(returns) = f.returns.as_ref() {
+            self.visit_annotation(session, returns, &f.range.start(), annotations.as_ref());
+        }
         if let Some(sym) = sym {
             self.sym_stack.push(sym);
             self.visit_vec_stmt(session, &f.body);
@@ -941,15 +1636,16 @@ impl ReferenceVisitor {
 
     fn visit_class_def(&mut self, session: &mut SessionInfo, c: &StmtClassDef) {
         self.visit_decorators(session, &c.decorator_list);
+        let sym = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &c.name, &c.range);
+        let bases = self.visit_type_params(session, sym, c.type_params.as_deref(), &c.range.start());
         if let Some(arguments) = c.arguments.as_ref() {
             for base in arguments.args.iter() {
-                self.visit_expr(session, base, &c.range.start());
+                self.visit_annotation(session, base, &c.range.start(), bases.as_ref());
             }
             for keyword in arguments.keywords.iter() {
-                self.visit_expr(session, &keyword.value, &c.range.start());
+                self.visit_annotation(session, &keyword.value, &c.range.start(), bases.as_ref());
             }
         }
-        let sym = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &c.name, &c.range);
         if let Some(sym) = sym {
             self.sym_stack.push(sym);
             self.visit_vec_stmt(session, &c.body);
@@ -959,6 +1655,35 @@ impl ReferenceVisitor {
 
     fn visit_expr(&mut self, session: &mut SessionInfo, expr: &Expr, max_infer: &TextSize) {
         Evaluation::eval_from_ast(session, expr, *self.sym_stack.last().unwrap(), max_infer, false, &mut vec![]);
+        // the types written as strings in `cast('T', x)`, `TypeVar('T', bound='B')`, `NewType('N', 'A')`
+        struct Types<'a>(Vec<&'a Expr>);
+        impl<'a> Visitor<'a> for Types<'a> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::Call(call) = expr {
+                    let callee = match call.func.as_ref() {
+                        Expr::Name(name) => name.id.as_str(),
+                        Expr::Attribute(attribute) => attribute.attr.as_str(),
+                        _ => "",
+                    };
+                    match callee {
+                        "cast" => self.0.extend(call.arguments.args.first()),
+                        "TypeVar" | "NewType" => {
+                            self.0.extend(call.arguments.args.iter().skip(1));
+                            self.0.extend(call.arguments.keywords.iter()
+                                .filter(|keyword| keyword.arg.as_ref().is_some_and(|arg| matches!(arg.as_str(), "bound" | "default" | "tp")))
+                                .map(|keyword| &keyword.value));
+                        },
+                        _ => {},
+                    }
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut types = Types(vec![]);
+        types.visit_expr(expr);
+        for type_expr in types.0 {
+            self.visit_forward_references(session, type_expr);
+        }
     }
 
     fn visit_assert(&mut self, session: &mut SessionInfo, stmt_assert: &StmtAssert) {
@@ -1030,7 +1755,25 @@ impl ReferenceVisitor {
     }
 
     fn visit_type_alias(&mut self, session: &mut SessionInfo, stmt_type_alias: &StmtTypeAlias) {
-        self.visit_expr(session, &stmt_type_alias.value, &stmt_type_alias.range.start());
+        // its value is evaluated when it is used: it sees the names of the whole scope, its own too, and its type
+        // parameters, names of the statement only
+        let late = TextSize::new(u32::MAX);
+        let Some(type_params) = stmt_type_alias.type_params.as_deref() else {
+            return self.visit_annotation(session, &stmt_type_alias.value, &late, None);
+        };
+        let names = AstUtils::type_param_names(type_params).into_iter().map(str::to_string).collect();
+        let scope = (*self.sym_stack.last().unwrap(), stmt_type_alias.range.end(), names);
+        for type_param in type_params.type_params.iter() {
+            let exprs = match type_param {
+                TypeParam::TypeVar(t) => [t.bound.as_deref(), t.default.as_deref()],
+                TypeParam::ParamSpec(t) => [None, t.default.as_deref()],
+                TypeParam::TypeVarTuple(t) => [None, t.default.as_deref()],
+            };
+            for expr in exprs.into_iter().flatten() {
+                self.visit_annotation(session, expr, &late, Some(&scope));
+            }
+        }
+        self.visit_annotation(session, &stmt_type_alias.value, &late, Some(&scope));
     }
 
     fn visit_aug_assign(&mut self, session: &mut SessionInfo, assign: &StmtAugAssign) {
@@ -1075,6 +1818,7 @@ impl ReferenceVisitor {
     fn visit_ann_assign(&mut self, session: &mut SessionInfo, assign: &StmtAnnAssign) {
         self.visit_expr(session, &assign.target, &assign.range.start());
         self.visit_expr(session, &assign.annotation, &assign.range.start());
+        self.visit_forward_references(session, &assign.annotation);
         if let Some(value) = assign.value.as_ref() {
             self.visit_expr(session, value, &assign.range.start());
         }

@@ -3,7 +3,7 @@
 import contextlib
 import enum
 import sys
-from typing import Generic, Iterator, Protocol, Self, TypeVar
+from typing import Callable, Generic, Iterator, Protocol, Self, TypeVar
 from unittest import TestCase
 
 T = TypeVar("T")
@@ -321,3 +321,80 @@ class FailingTest(TestCase):
             self.fail()
         x.one(1, 2)
         x.one(1)  # OLS01007
+
+
+# a class binds the type variable of a protocol when it has all its members: attributes, and those of the protocols
+# it inherits
+class HasKeys(Protocol):
+    def keys(self): ...
+
+
+class Getter(HasKeys, Protocol[T]):
+    def __getitem__(self, index) -> T: ...
+
+
+class NamedGetter(Protocol[T]):
+    name: str
+
+    def __getitem__(self, index) -> T: ...
+
+
+class OnlyGet:
+    def __getitem__(self, index) -> Item: ...
+
+
+class KeysGet(OnlyGet):
+    def keys(self): ...
+
+
+class NameGet(OnlyGet):
+    def __init__(self):
+        self.name = "x"
+
+
+def of_getter(value: Getter[T]) -> T: ...
+def of_named(value: NamedGetter[T]) -> T: ...
+
+
+of_getter(OnlyGet()).one()
+of_getter(KeysGet()).one() # OLS01007
+of_named(OnlyGet()).one()
+of_named(NameGet()).one() # OLS01007
+
+
+# an attribute gives what a property of a protocol reads, `Callable` a method, `None` an attribute that may be it
+class NameProperty(Protocol[T]):
+    @property
+    def name(self) -> str: ...
+
+    def __getitem__(self, index) -> T: ...
+
+
+class AttributeName(OnlyGet):
+    name: str = "x"
+
+
+class ParentGetter(Protocol[T]):
+    parent: "Item | None"
+
+    def __getitem__(self, index) -> T: ...
+
+
+class NoParent(OnlyGet):
+    parent = None
+
+
+class CallableKeys(OnlyGet):
+    keys: Callable
+
+
+def of_property(value: NameProperty[T]) -> T: ...
+def of_parent(value: ParentGetter[T]) -> T: ...
+
+
+of_property(OnlyGet()).one()
+of_property(AttributeName()).one() # OLS01007
+of_property(NameGet()).one() # OLS01007
+of_parent(OnlyGet()).one()
+of_parent(NoParent()).one() # OLS01007
+of_getter(CallableKeys()).one() # OLS01007

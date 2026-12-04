@@ -5,6 +5,7 @@ pub mod cli_backend;
 pub mod constants;
 pub mod core;
 pub mod threads;
+pub mod transport;
 pub mod features;
 pub mod fifo_ptr_weak_hash_set;
 pub mod lsp_types_custom;

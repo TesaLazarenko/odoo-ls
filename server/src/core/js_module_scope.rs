@@ -103,7 +103,12 @@ pub fn module_of_path(session: &SessionInfo, path: &str) -> Option<ModuleKey> {
     }
 }
 
-/// The module registered at exactly `dir`. 
+/// The module `path` is of, wherever it is in it.
+pub fn owner_of_path(session: &SessionInfo, path: &Path) -> Option<ModuleKey> {
+    path.ancestors().skip(1).find_map(|dir| module_at(session, dir))
+}
+
+/// The module registered at exactly `dir`.
 fn module_at(session: &SessionInfo, dir: &Path) -> Option<ModuleKey> {
     let module = session.sync_odoo.modules.get(dir.file_name()?.to_str()?)?.upgrade(session.st())?;
     // Definite check

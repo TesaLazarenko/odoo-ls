@@ -122,7 +122,7 @@ impl SymbolTable {
         self.try_as_symbol_mgr(target).expect("Not a symbol Mgr")
     }
 
-    fn try_as_symbol_mgr(&self, target: SymbolKey) -> Option<&dyn SymbolMgr> {
+    pub(crate) fn try_as_symbol_mgr(&self, target: SymbolKey) -> Option<&dyn SymbolMgr> {
         FileContentParent::try_from(target).map(|p| p.as_symbol_mgr(self)).ok()
     }
 
@@ -847,7 +847,9 @@ impl SymbolTable {
         if !(main_entry_tree == (&["odoo", "addons"], &[]) && path.join("__manifest__.py").exists()) {
             return Err(CreateError::NothingOnDisk);
         }
-        let name = path.components().next_back().unwrap().as_os_str().to_str().unwrap();
+        let Some(name) = path.components().next_back().and_then(|name| name.as_os_str().to_str()) else {
+            return Err(CreateError::NothingOnDisk);
+        };
         let module = Self::add_new_module_package(session, addons, name, path)?;
         let dir_name = session.sync_odoo.symbol_table[module].dir_name.clone();
         session.sync_odoo.modules.insert(dir_name, module.into());
@@ -960,7 +962,7 @@ impl SymbolTable {
         let sections = target_sym_mgr.symbols().get(name);
         let mut content = if let Some(sections) = sections {
             let section: SectionRange = target_sym_mgr.get_section_for(position);
-            self.get_loc_symbol(target_sym_mgr, sections, position, &SectionIndex::INDEX(section.index), &mut HashSet::default())
+            self.get_loc_symbol(target_sym_mgr, sections, position, &SectionIndex::INDEX(section.index))
         } else {
             ContentSymbols::default()
         };
@@ -997,8 +999,7 @@ impl SymbolTable {
             if !name.starts_with(name_prefix) || name.contains('.') || name == LAMBDA_NAME || name == crate::constants::COMPREHENSION_NAME {
                 continue;
             }
-            let mut seen = HashSet::default();
-            let content = self.get_loc_symbol(target_sym_mgr, section_map, position, &current_index, &mut seen);
+            let content = self.get_loc_symbol(target_sym_mgr, section_map, position, &current_index);
 
             if !content.symbols.is_empty() {
                 result.insert(name.clone(), content.symbols);
@@ -1031,12 +1032,29 @@ impl SymbolTable {
     }
 
     ///given all the sections of a symbol and a position, return all the Symbols that can represent the symbol
-    pub fn get_loc_symbol(&self, target: &dyn SymbolMgr, map: &SectionSymbols, position: u32, index: &SectionIndex, acc: &mut HashSet<u32>) -> ContentSymbols {
+    pub fn get_loc_symbol(&self, target: &dyn SymbolMgr, map: &SectionSymbols, position: u32, index: &SectionIndex) -> ContentSymbols {
+        self.get_loc_symbol_through(target, map, position, index, &mut HashSet::default(), &[])
+    }
+
+    /// The way a walk of the sections is on: the `SectionIndex::THROUGH` it went through and is not out of yet. A section
+    /// gives other names on another way (its previous sections are others), so it is walked once on each.
+    fn way_of(redirects: &[(u32, &SectionIndex)]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (start, before) in redirects {
+            (start, std::ptr::from_ref(*before) as usize).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// [`Self::get_loc_symbol`], with the sections whose previous sections are others (`SectionIndex::THROUGH`).
+    fn get_loc_symbol_through(&self, target: &dyn SymbolMgr, map: &SectionSymbols, position: u32, index: &SectionIndex, acc: &mut HashSet<(u32, u64)>, redirects: &[(u32, &SectionIndex)]) -> ContentSymbols {
         let mut res = ContentSymbols::default();
         match index {
                 SectionIndex::NONE => { return res; },
                 SectionIndex::INDEX(index) => {
-                if acc.contains(index){
+                let visited = (*index, Self::way_of(redirects));
+                if acc.contains(&visited) {
                     res.always_defined = true;
                     return res;
                 }
@@ -1060,10 +1078,17 @@ impl SymbolTable {
                         // a name bound by an assignment: on the name itself, then after the assignment, not in its
                         // value (`d = Bar() if d is None else d` sees the previous `d`)
                         let visible = match sym_key {
-                            SymbolKey::Variable(v) if let Some(bound_at) = self[v].bound_at =>
-                                (start < position && position <= range.end().to_u32()) || position > bound_at.to_u32(),
-                            SymbolKey::Variable(v) if let Some(visible_before) = self[v].visible_before =>
-                                start < position || position <= visible_before.to_u32(),
+                            SymbolKey::Variable(v) => {
+                                let bound = match self[v].bound_at {
+                                    Some(bound_at) => (start < position && position <= range.end().to_u32()) || position > bound_at.to_u32(),
+                                    None => start < position,
+                                };
+                                match self[v].visibility.as_ref() {
+                                    None => bound,
+                                    Some(visibility) => visibility.until.is_none_or(|until| position <= until.to_u32())
+                                        && (bound || visibility.also_in.iter().any(|range| (range.start().to_u32()..=range.end().to_u32()).contains(&position))),
+                                }
+                            },
                             _ => start < position,
                         };
                         if visible || narrowing_here {
@@ -1072,12 +1097,21 @@ impl SymbolTable {
                         }
                     }
                 }
-                acc.insert(*index);
+                acc.insert(visited);
                 if !res.symbols.is_empty() {
                     res.always_defined = true;
                     return res;
                 }
-                res = self.get_loc_symbol(target, map, position, &section.previous_indexes, acc);
+                res = match redirects.iter().position(|(start, _)| start == index) {
+                    Some(found) => self.get_loc_symbol_through(target, map, position, redirects[found].1, acc, &redirects[..found]),
+                    None => self.get_loc_symbol_through(target, map, position, &section.previous_indexes, acc, redirects),
+                };
+            },
+            SectionIndex::THROUGH(end, start, before) => {
+                let mut redirects = redirects.to_vec();
+                redirects.push((*start, before));
+                // the sections are walked again on this way, that ends otherwise (sections make no cycle)
+                res = self.get_loc_symbol_through(target, map, position, end, acc, &redirects);
             },
             SectionIndex::OR(indexes) => {
                 if indexes.is_empty() {
@@ -1085,7 +1119,7 @@ impl SymbolTable {
                 }
                 res.always_defined = true;
                 for index in indexes.iter() {
-                    let sub_result = self.get_loc_symbol(target, map, position, index, acc);
+                    let sub_result = self.get_loc_symbol_through(target, map, position, index, acc, redirects);
                     res.symbols.extend(sub_result.symbols);
                     res.always_defined = res.always_defined && sub_result.always_defined;
                 }
@@ -1114,7 +1148,8 @@ impl SymbolTable {
         if target == dependency {
             return;
         }
-        if !self.in_workspace(target.into()) || !self.in_workspace(dependency.into()) {
+        // what a file out of the workspace depends on is not kept
+        if !self.in_workspace(target.into()) {
             return;
         }
         let step_i = step as usize;
@@ -1147,7 +1182,9 @@ impl SymbolTable {
             let in_workspace = session.st().in_workspace(ref_to_inv.into());
             // every level from `step` is not reached anymore: dependents have to rebuild the step that depends on it
             for level in (step as usize)..=(BuildSteps::VALIDATION as usize) {
-                if !in_workspace {
+                // a file out of the workspace is not validated: what its dependents have from it is its symbols
+                // (ARCH, ARCH_EVAL). A model of a module that comes asks for its validation: nothing to pass on.
+                if !in_workspace && level == BuildSteps::VALIDATION as usize {
                     break;
                 }
                 let dependents = &session.st().dependents(ref_to_inv)[level];
@@ -1166,7 +1203,7 @@ impl SymbolTable {
                         vec_to_invalidate.push_back(sym);
                     }
                 }
-                if level == BuildSteps::ARCH_EVAL as usize {
+                if in_workspace && level == BuildSteps::ARCH_EVAL as usize {
                     for (model, from_module) in session.st().iter_all_model_keys(session, ref_to_inv.into()) {
                         Model::add_dependents_to_validation(session, model, from_module);
                     }
@@ -2015,9 +2052,11 @@ impl SymbolTable {
             return;
         }
         acc.insert(symbol_key);
-        let mut append_result = |name: OYarn, symbol: SymbolKey| {
+        let mut append_result = |st: &SymbolTable, name: OYarn, symbol: SymbolKey| {
             // lambda functions are not real call members
             if name == LAMBDA_NAME || name == crate::constants::COMPREHENSION_NAME { return; }
+            // nor are the parameters of a `type X[T] = ...` statement (`C.T` is no attribute)
+            if matches!(symbol, SymbolKey::Variable(v) if st[v].is_type_param) { return; }
             if let Some(vec) = result.get_mut(&name) {
                 vec.push(symbol);
             } else {
@@ -2033,7 +2072,7 @@ impl SymbolTable {
                             continue;
                         }
                         let name = session.st().name(symbol).clone();
-                        append_result(name, symbol);
+                        append_result(session.st(), name, symbol);
                     }
                 }
                 let model_option = session.st()[class_key]._model.as_ref().and_then(|model_data|
@@ -2056,7 +2095,7 @@ impl SymbolTable {
                                     continue;
                                 }
                                 let name = session.st().name(s).clone();
-                                append_result(name, s);
+                                append_result(session.st(), name, s);
                             }
                         }
                     }
@@ -2083,7 +2122,7 @@ impl SymbolTable {
                     Some((f_key, Sy!(field_name)))
                 });
                 for (field_key, field_name) in fields_with_names {
-                    append_result(field_name, field_key.into());
+                    append_result(session.st(), field_name, field_key.into());
                 }
             }
             SymbolKey::Function(_) => {
@@ -2094,7 +2133,7 @@ impl SymbolTable {
                 session.st().all_symbols(symbol_key).into_iter().for_each(|s|
                     if !only_fields || Self::is_field(session, s) {
                         let name = session.st().name(s).clone();
-                        append_result(name, s);
+                        append_result(session.st(), name, s);
                     }
                 )
             }
@@ -2109,40 +2148,29 @@ impl SymbolTable {
 
     /* return the Symbol (class, function or file) the closest to the given offset */
     pub fn get_scope_symbol(&self, file: impl Into<SymbolKey>, offset: u32, is_param: bool) -> SymbolKey {
-        let mut result = file.into();
-        let file_sym_mgr = self.as_symbol_mgr(result); // formely Rc (strong)
-        let section_id = file_sym_mgr.get_section_for(offset);
-        for sym_map in file_sym_mgr.symbols().values() {
-            let Some(symbols) = sym_map.get(&section_id.index) else { continue };
-            for &key in symbols {
-                match key {
-                    SymbolKey::Class(c) => {
-                        let class = &self[c];
-                        let range = match is_param {
-                            true => class.range.start().to_u32(),
-                            false => class.body_range.start().to_u32(),
-                        };
-                        if range <= offset && class.body_range.end().to_u32() > offset {
-                            result = self.get_scope_symbol(key, offset, is_param);
-                        }
-                    },
-                    SymbolKey::Function(f) => {
-                        let function = &self[f];
-                        let range = match is_param {
-                            true => function.range.start().to_u32(),
-                            false => function.body_range.start().to_u32(),
-                        };
-                        // the first iterable of a comprehension is of the enclosing scope
-                        let enclosing = function.enclosing_range.is_some_and(|range| range.start().to_u32() <= offset && offset < range.end().to_u32());
-                        if range <= offset && function.body_range.end().to_u32() > offset && !enclosing {
-                            result = self.get_scope_symbol(key, offset, is_param);
-                        }
+        let file = file.into();
+        // of any section: the decorators and the defaults of a function (`p=a or b`) may start others
+        let scopes = self.as_symbol_mgr(file).symbols().values().flat_map(|sections| sections.values().flatten());
+        let inner = scopes.filter_map(|&key| {
+            let (range, body_range) = match key {
+                SymbolKey::Class(c) => (self[c].range, self[c].body_range),
+                SymbolKey::Function(f) => {
+                    // the first iterable of a comprehension is of the enclosing scope
+                    if self[f].enclosing_range.is_some_and(|range| range.start().to_u32() <= offset && offset < range.end().to_u32()) {
+                        return None;
                     }
-                    _ => {}
-                }
-            }
+                    (self[f].range, self[f].body_range)
+                },
+                _ => return None,
+            };
+            let start = if is_param { range.start() } else { body_range.start() }.to_u32();
+            (start <= offset && offset < body_range.end().to_u32()).then_some((body_range.end().to_u32() - start, key))
+        }).min_by_key(|(len, _)| *len);
+        match inner {
+            // a comprehension of its decorators rather than the function
+            Some((_, key)) => self.get_scope_symbol(key, offset, is_param),
+            None => file,
         }
-        result
     }
 
     pub fn get_all_inferred_names(&self, on_symbol: SymbolKey, name: &str, position: u32) -> HashMap<OYarn, Vec<SymbolKey>> {
@@ -2191,6 +2219,12 @@ impl SymbolTable {
         Some((bound.into_iter().map(|(symbol, _)| symbol).collect(), shadows))
     }
 
+    /// Whether a `:=` binds `name` in `scope` from `position` to `until`.
+    pub fn is_bound_by_named_expr(&self, scope: SymbolKey, name: &str, position: u32, until: u32) -> bool {
+        self.try_as_symbol_mgr(scope).and_then(|scope| scope.symbols().get(name)).is_some_and(|sections| sections.values().flatten()
+            .any(|&symbol| matches!(symbol, SymbolKey::Variable(v) if self[v].is_named_expr && (position..until).contains(&self[v].range.start().to_u32()))))
+    }
+
     //infer a name, given a position
     pub fn infer_name(odoo: &SyncOdoo, on_symbol: SymbolKey, name: &str, position: Option<u32>) -> ContentSymbols {
         let symbol_table = &odoo.symbol_table;
@@ -2218,15 +2252,31 @@ impl SymbolTable {
         let outer = if !matches!(on_symbol_type, SymType::FILE | SymType::PACKAGE(_) | SymType::ROOT) {
             let mut parent = symbol_table.parent(on_symbol).unwrap();
             while let SymbolKey::Class(c) = parent {
+                // the PEP 695 type parameters of a class are seen by what it holds (`class C[T]: def f(self) -> T`)
+                let type_params: Vec<SymbolKey> = symbol_table[c].symbols().get(name).into_iter()
+                    .flat_map(|sections| sections.values().flatten().copied())
+                    .filter(|&symbol| matches!(symbol, SymbolKey::Variable(v) if symbol_table[v].is_type_param))
+                    .collect();
+                if !type_params.is_empty() {
+                    results.symbols.extend(type_params);
+                    results.always_defined = true;
+                    return results;
+                }
                 parent = symbol_table[c].parent().into();
             }
             // A function can reference another name from the full outer scope so no position is needed; a
-            // comprehension runs where it stands: the names of the outer scope are those at its position
+            // comprehension runs where it stands: the names of the outer scope are those at its position. So does a
+            // lambda of the target of an assignment (`records.filtered(lambda r: ...).name = x`), unless the name is
+            // bound after it only. Another may be called later: in the next iteration of a loop, with what it binds.
+            let is_lambda = matches!(on_symbol, SymbolKey::Function(f) if symbol_table[f].name == LAMBDA_NAME && symbol_table[f].in_target);
             let position = match on_symbol {
-                SymbolKey::Function(f) if symbol_table[f].name == crate::constants::COMPREHENSION_NAME => Some(symbol_table[f].range.start().to_u32()),
+                SymbolKey::Function(f) if is_lambda || symbol_table[f].name == crate::constants::COMPREHENSION_NAME => Some(symbol_table[f].range.start().to_u32()),
                 _ => None,
             };
             let mut outer = Self::infer_name(odoo, parent, name, position);
+            if is_lambda && outer.symbols.is_empty() {
+                outer = Self::infer_name(odoo, parent, name, None);
+            }
             if let (SymbolKey::Function(comprehension), Some(_)) = (on_symbol, position)
                 && let Some((bound, shadows)) = Self::bound_in_comprehension(symbol_table, comprehension, parent, name, asked_at) {
                     // a `:=` in the comprehension binds the name in the enclosing scope
@@ -2613,6 +2663,10 @@ impl SymbolTable {
             if let Some(model) = model {
                 let mut walker = ModelClassesWalker::new(model);
                 while let Some((model_symbols, through_inherits)) = walker.next_model(session, from_module) {
+                    // a field of the model is not that of the models of `_inherits`
+                    if through_inherits && result.iter().any(|&found| Self::is_field(session, found)) {
+                        break;
+                    }
                     for (model_symbol, member_from_module) in model_symbols {
                         if target == model_symbol || search.visited_classes.contains(&model_symbol) {
                             continue;

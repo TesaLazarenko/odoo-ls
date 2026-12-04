@@ -25,6 +25,52 @@ macro_rules! Sy {
     };
 }
 
+/// Whether the file on the disk starts with a byte order mark.
+pub fn has_byte_order_mark(path: impl AsRef<std::path::Path>) -> bool {
+    use std::io::Read;
+    let mut start = [0; 3];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == *b"\xEF\xBB\xBF"
+}
+
+/// The text of a source file, as an editor has it: without its byte order mark.
+pub fn read_source(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    let path = path.as_ref();
+    let mut text = match String::from_utf8(std::fs::read(path)?) {
+        Ok(text) => text,
+        Err(error) => {
+            let is_xml = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("xml"));
+            let latin = if is_xml { latin_xml(error.as_bytes()) } else { None };
+            latin.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))?
+        },
+    };
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
+/// The text of an XML file that declares one of the Latin encodings (`<?xml version="1.0" encoding="iso-8859-1"?>`).
+fn latin_xml(bytes: &[u8]) -> Option<String> {
+    let declaration = bytes.strip_prefix(b"<?xml")?;
+    let declaration = String::from_utf8_lossy(&declaration[..declaration.windows(2).position(|end| end == b"?>")?]).to_ascii_lowercase();
+    let rest = declaration.split_once("encoding")?.1.trim_start().strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let encoding = rest[1..].split(quote).next()?;
+    if !matches!(encoding, "iso-8859-1" | "iso_8859-1" | "latin-1" | "latin1" | "l1" | "windows-1252" | "cp1252") {
+        return None;
+    }
+    // what Windows has in place of the control characters
+    const WINDOWS: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+        '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    let is_windows = encoding.ends_with("1252");
+    Some(bytes.iter().map(|&byte| match byte {
+        0x80..=0x9f if is_windows => WINDOWS[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }).collect())
+}
+
 /// The model a CSV data file loads, from its name without the extension: up to the first `-`, as
 /// Odoo's `convert_csv_import` reads it (`filename.split('-')[0]`: `model-translated.csv`).
 pub fn csv_model_name(file_stem: &str) -> &str {
@@ -136,7 +182,11 @@ impl ToFilePath for lsp_types::Uri {
         }
         let str_repr = s.replace("file:////", "file://");
         let url = url::Url::from_str(&str_repr)?;
-        url.to_file_path().map_err(|_| Box::<dyn std::error::Error>::from("Failed to convert URL to file path"))
+        let path = url.to_file_path().map_err(|_| Box::<dyn std::error::Error>::from("Failed to convert URL to file path"))?;
+        if path.to_str().is_none() {
+            return Err("The name of the file is not UTF-8".into());
+        }
+        Ok(path)
     }
 }
 
@@ -201,7 +251,7 @@ impl PathSanitizer for Path {
         Tree(
             modified_path
                 .components()
-                .map(|c| oyarn!("{}", c.as_os_str().to_str().unwrap()))
+                .map(|c| oyarn!("{}", c.as_os_str().to_string_lossy()))
                 .collect(),
             vec![],
         )
@@ -210,7 +260,7 @@ impl PathSanitizer for Path {
     /// Convert the path to a path valid for the tree structure (without __init__.py or __manifest__.py).
     fn to_tree_path(&self) -> PathBuf {
         if let Some(file_name) = self.file_name()
-            && (file_name.to_str().unwrap() == "__init__.py" || file_name.to_str().unwrap() == "__manifest__.py") {
+            && (file_name == "__init__.py" || file_name == "__manifest__.py") {
                 return self.parent().unwrap().to_path_buf();
             }
         self.to_path_buf()
@@ -334,3 +384,34 @@ macro_rules! warn_or_panic {
 /// `HashMap::default()` infers a concrete type.
 pub type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
 pub type HashSet<T> = std::collections::HashSet<T, rustc_hash::FxBuildHasher>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sources are read as editors read them: without a byte order mark, XML files in the encoding they declare.
+    #[test]
+    fn sources() {
+        let dir = std::env::temp_dir().join(format!("odoo_ls_sources_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            read_source(dir.join(name)).ok()
+        };
+        for name in ["a.py", "a.js", "a.xml", "a.csv"] {
+            assert_eq!(read(name, "\u{feff}é = 1".as_bytes()).as_deref(), Some("é = 1"), "{name}");
+            assert!(has_byte_order_mark(dir.join(name)), "{name}");
+        }
+        for encoding in ["iso-8859-1", "Latin-1", "windows-1252"] {
+            let declared = format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?><a>");
+            let expected = format!("{declared}é</a>");
+            assert_eq!(read("b.xml", &[declared.as_bytes(), b"\xe9</a>"].concat()), Some(expected), "{encoding}");
+        }
+        assert_eq!(read("c.xml", b"<?xml version='1.0' encoding='cp1252'?>\x80").as_deref(), Some("<?xml version='1.0' encoding='cp1252'?>€"));
+        for (name, bytes) in [("d.xml", &b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\xe9"[..]), ("e.xml", b"<a>\xe9</a>"), ("f.py", b"# -*- coding: latin-1 -*-\n'\xe9'")] {
+            assert_eq!(read(name, bytes), None, "{name}");
+        }
+        assert!(!has_byte_order_mark(dir.join("f.py")) && !has_byte_order_mark(dir.join("absent")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

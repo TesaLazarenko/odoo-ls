@@ -14,6 +14,17 @@ use crate::{
     threads::SessionInfo,
 };
 
+/// The exceptions to the order of the text in which a name is bound, then visible.
+#[derive(Debug, Clone, Default)]
+pub struct Visibility {
+    /// Where it is visible though it is bound further in the text: the elements of a comprehension for the target of
+    /// its `for`, the body of a ternary for a `:=` of its test.
+    pub also_in: Vec<TextRange>,
+    /// Where another binding of the name replaces it: the end of the statement whose value has the `:=`
+    /// (`v = a if (v := b) else c`).
+    pub until: Option<ruff_text_size::TextSize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AttributeNarrowing {
     pub types: Vec<Wk<ClassKey>>,
@@ -49,8 +60,10 @@ pub struct VariableSymbol {
     /// The end of the assignment that binds the name: the name is visible after it only, its value sees the
     /// previous binding (`d = Bar() if d is None else d`).
     pub bound_at: Option<ruff_text_size::TextSize>,
-    /// The target of a `for` of a comprehension: visible in its elements too, which stand before this position.
-    pub visible_before: Option<ruff_text_size::TextSize>,
+    /// Where else the name is visible, or is not any more.
+    pub visibility: Option<Box<Visibility>>,
+    /// Bound by a `:=`.
+    pub is_named_expr: bool,
     /// A member of an `Enum`: its name in the body of the class is still the value.
     pub is_enum_member: bool,
     /// A parameter known by its default only (`def f(rec=None)`): what it is given may be of any type.
@@ -69,6 +82,10 @@ pub struct VariableSymbol {
 }
 
 impl VariableSymbol {
+    pub fn visibility_mut(&mut self) -> &mut Visibility {
+        self.visibility.get_or_insert_default()
+    }
+
 
     pub fn new(name: &str, parent: FileContentParent, range: TextRange, is_external: bool) -> Self {
         Self {
@@ -87,7 +104,8 @@ impl VariableSymbol {
             is_instance_attribute: false,
             augmented_from: None,
             bound_at: None,
-            visible_before: None,
+            visibility: None,
+            is_named_expr: false,
             is_enum_member: false,
             noop_narrowing: false,
             narrowing_reset: false,

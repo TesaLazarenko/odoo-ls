@@ -68,13 +68,18 @@ pub(crate) fn validate_record_values_arg(
 }
 
 /// Whether an override of `method` of `model` takes the key `key` out of the values itself (`account.payment.create`:
-/// `vals.pop('write_off_line_vals')`), see `values_keys`.
+/// `vals.pop('write_off_line_vals')`), see `values_keys`. What `copy` and `copy_data` are given goes to `create`.
 fn taken_by_override(session: &mut SessionInfo<'_>, model: ModelSymbolKey, from_module: Option<ModuleKey>, method: &str, key: &str) -> bool {
-    if !matches!(method, "create" | "write") {
-        return false;
-    }
+    let overridden: &[&str] = match method {
+        "create" => &["create"],
+        "write" => &["write"],
+        "copy" => &["copy", "copy_data", "create"],
+        "copy_data" => &["copy_data", "create"],
+        "new" => &["new"],
+        _ => return false,
+    };
     let base_model = get_base_model_symbol(session.sync_odoo);
-    for overridden in ["create", "write"] {
+    for &overridden in overridden {
         let (definitions, _) = SymbolTable::get_member_symbol(session, model.into(), overridden, from_module, false, false, true, true, false);
         for definition in definitions {
             let Some(SymbolKey::Class(class)) = session.st().get_in_parents(definition, &[SymType::CLASS], true) else { continue };
@@ -83,7 +88,12 @@ fn taken_by_override(session: &mut SessionInfo<'_>, model: ModelSymbolKey, from_
                 continue;
             }
             let Some(keys) = session.st()[class].values_keys.as_ref() else { continue };
-            let read = if method == "create" { &keys.create } else { &keys.write };
+            let read = match overridden {
+                "create" => &keys.create,
+                "write" => &keys.write,
+                "new" => &keys.new,
+                _ => &keys.copy,
+            };
             if read.contains(key) || keys.lists.contains(key) {
                 return true;
             }

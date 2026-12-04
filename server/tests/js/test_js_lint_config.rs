@@ -187,6 +187,9 @@ fn test_js_lint_inline_config() {
     write(&root, "strict/.eslintrc.json", &console.replace("\"root\"", "\"noInlineConfig\": true, \"root\""));
     let file = write(&root, "strict/a.js", source);
     assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console", "no-debugger"]);
+    let disabled = "/* eslint-disable */\nconsole.log(1);\n";
+    assert_eq!(rules(&lint(&js_lint, &file, disabled)), ["no-console"], "noInlineConfig");
+    assert_eq!(lint(&js_lint, root.child("eslint/a.js").path(), disabled), []);
     write(&root, "ox/.oxlintrc.json", "{\"rules\": {\"no-console\": \"error\"}}");
     let file = write(&root, "ox/a.js", source);
     assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console", "no-debugger"]);
@@ -210,6 +213,180 @@ fn test_js_lint_options_of_extended_override() {
     assert_eq!(lint(&js_lint, &file, source), []);
     let file = write(&root, "strict.js", source);
     assert_eq!(rules(&lint(&js_lint, &file, source)), ["no-console"]);
+}
+
+/// The rules `eslint-config-prettier` turns off, by its short and its long name.
+#[test]
+fn test_js_lint_extends_prettier() {
+    let root = TempDir::new().unwrap();
+    let source = "export function f(a) {\n    if (a) return 1;\n    debugger;\n}\n";
+    for (name, found) in [("prettier", &["no-debugger"][..]), ("eslint-config-prettier", &["no-debugger"]), ("./none.json", &["curly", "no-debugger"])] {
+        write(&root, "base.json", r#"{"rules": {"curly": "error", "no-debugger": "error"}}"#);
+        write(&root, "none.json", "{}");
+        write(&root, ".eslintrc.json", &format!(r#"{{"root": true, "extends": ["./base.json", "{name}"], "parserOptions": {{"sourceType": "module"}}}}"#));
+        let file = write(&root, "a.js", source);
+        assert_eq!(rules(&lint(&JsLint::new(None, None), &file, source)), found, "{name}");
+    }
+}
+
+/// The overrides that hold for a file are those ESLint 8 takes: patterns of minimatch relative to the directory of the
+/// config, `extends` and `overrides` of an override, the options of the nearest earlier one for a bare severity.
+#[test]
+fn test_js_lint_overrides_of_a_file() {
+    let root = TempDir::new().unwrap();
+    let js_lint = JsLint::new(None, None);
+    let source = "debugger;\nconsole.log(1);\n";
+    let found = |name: &str, overrides: &str, file: &str| {
+        write(&root, &format!("{name}/.eslintrc.json"), &format!("{{\"root\": true, \"rules\": {{\"no-console\": \"error\", \"no-debugger\": \"error\"}}, \"overrides\": [{overrides}]}}"));
+        let file = write(&root, &format!("{name}/{file}"), source);
+        lint(&js_lint, &file, source).into_iter().map(|(_, rule)| rule).collect::<Vec<_>>()
+    };
+    let anchored = r#"{"files": ["./*.js"], "excludedFiles": ["./b.js"], "rules": {"no-debugger": "off"}}"#;
+    assert_eq!(found("anchored", anchored, "a.js"), ["no-console"]);
+    assert_eq!(found("anchored", anchored, "b.js"), ["no-debugger", "no-console"]);
+    assert_eq!(found("anchored", anchored, "sub/a.js"), ["no-debugger", "no-console"]);
+    let list = r#"{"files": ["@(a|b).js", "!*.js"], "rules": {"no-debugger": "off"}}"#;
+    assert_eq!(found("list", list, "sub/b.js"), ["no-console"]);
+    assert_eq!(found("list", list, "c.js"), ["no-debugger", "no-console"]);
+    let options = r#"{"files": ["*.js"], "rules": {"no-console": ["error", {"allow": ["log"]}]}}, {"files": ["b.js"], "rules": {"no-console": "warn"}}"#;
+    assert_eq!(found("options", options, "b.js"), ["no-debugger"]);
+    write(&root, "inner/off.json", r#"{"rules": {"no-debugger": "off"}, "overrides": [{"files": ["b.js"], "rules": {"no-console": "off"}}]}"#);
+    let inner = r#"{"files": ["sub/*.js"], "extends": "./off.json", "overrides": [{"files": ["c.js"], "rules": {"no-debugger": "error"}}]}"#;
+    assert_eq!(found("inner", inner, "sub/a.js"), ["no-console"]);
+    assert_eq!(found("inner", inner, "sub/b.js"), [""; 0]);
+    assert_eq!(found("inner", inner, "sub/c.js"), ["no-debugger", "no-console"]);
+    assert_eq!(found("inner", inner, "b.js"), ["no-debugger", "no-console"]);
+}
+
+/// `ignorePatterns` of a cascade are one list: a nearer config takes back what a farther one ignores. Files and
+/// directories that start with a dot are ignored, as `node_modules`.
+#[test]
+fn test_js_lint_ignored_files() {
+    let root = TempDir::new().unwrap();
+    let js_lint = JsLint::new(None, None);
+    write(&root, ".eslintrc.json", r#"{"root": true, "rules": {"no-debugger": "error"}, "ignorePatterns": ["*.gen.js", "!.kept.js"]}"#);
+    write(&root, "sub/.eslintrc.json", r#"{"ignorePatterns": ["!a.gen.js", "b.js"]}"#);
+    for (name, linted) in [
+        ("a.js", true), ("a.gen.js", false), ("sub/a.gen.js", true), ("sub/c.gen.js", false), ("sub/b.js", false), ("sub/x/b.js", false),
+        ("b.js", true), (".a.js", false), (".kept.js", true), ("sub/.x/a.js", false), ("node_modules/x/a.js", false),
+    ] {
+        let file = write(&root, name, "debugger;\n");
+        assert_eq!(lint(&js_lint, &file, "debugger;\n").len(), usize::from(linted), "{name}");
+    }
+}
+
+/// The patterns of the config the client gives (`js_lint_config`) and the default ignores are relative to the workspace
+/// folder, as ESLint run there with `--config`.
+#[test]
+fn test_js_lint_patterns_of_the_folder() {
+    let root = TempDir::new().unwrap();
+    let source = "debugger;\n";
+    let config = write(&root, "ws/tools/eslintrc.json", r#"{"rules": {"no-debugger": "error"}, "ignorePatterns": ["/addons/gen/"],
+        "overrides": [{"files": ["**/tests/**/*.js", "addons/*/top.js"], "rules": {"no-debugger": "off"}}, {"files": ["sub/**/", "*/"], "rules": {"no-debugger": "off"}}]}"#);
+    let js_lint = JsLint::new(Some(config), None);
+    js_lint.set_folders([root.child("ws").path().to_path_buf()]);
+    for (name, linted) in [("addons/m/src/a.js", true), ("addons/m/tests/a.js", false), ("addons/m/top.js", false), ("addons/gen/a.js", false), ("sub/a.js", true), (".x/a.js", false)] {
+        let file = write(&root, &format!("ws/{name}"), source);
+        assert_eq!(lint(&js_lint, &file, source).len(), usize::from(linted), "{name}");
+    }
+    // a folder below a directory that starts with a dot
+    write(&root, "repo/.eslintrc.json", r#"{"rules": {"no-debugger": "error"}}"#);
+    write(&root, "repo/.worktrees/one/.eslintrc.json", r#"{"rules": {"no-console": "error"}}"#);
+    let js_lint = JsLint::new(None, None);
+    js_lint.set_folders([root.child("repo/.worktrees/one").path().to_path_buf()]);
+    for (name, linted) in [("a.js", true), (".x/a.js", false), ("node_modules/a.js", false)] {
+        let file = write(&root, &format!("repo/.worktrees/one/{name}"), source);
+        assert_eq!(lint(&js_lint, &file, source).len(), usize::from(linted), "{name}");
+    }
+    // what a config above it ignores is of the directory of that config
+    write(&root, "repo/.eslintrc.json", r#"{"rules": {"no-debugger": "error"}, "ignorePatterns": ["*.min.js"]}"#);
+    let js_lint = JsLint::new(None, None);
+    js_lint.set_folders([root.child("repo/.worktrees/one").path().to_path_buf()]);
+    assert_eq!(lint(&js_lint, root.child("repo/.worktrees/one/a.js").path(), source), []);
+}
+
+/// A byte order mark is not of the text of a file: the rule about it reads the file.
+#[test]
+fn test_js_lint_byte_order_mark() {
+    let root = TempDir::new().unwrap();
+    let source = "debugger;\n";
+    for (name, rule, marked, unmarked) in [
+        ("never", r#""unicode-bom": "error""#, &["unicode-bom", "no-debugger"][..], &["no-debugger"][..]),
+        ("always", r#""unicode-bom": ["error", "always"]"#, &["no-debugger"], &["unicode-bom", "no-debugger"]),
+        ("off", r#""unicode-bom": "off""#, &["no-debugger"], &["no-debugger"]),
+    ] {
+        write(&root, &format!("{name}/.eslintrc.json"), &format!(r#"{{"root": true, "rules": {{"no-debugger": "error", {rule}}}}}"#));
+        let js_lint = JsLint::new(None, None);
+        let file = write(&root, &format!("{name}/marked.js"), &format!("\u{feff}{source}"));
+        let text = odoo_ls_server::utils::read_source(&file).unwrap();
+        assert_eq!(text, source);
+        let mut found = rules(&lint(&js_lint, &file, &text)).into_iter().map(str::to_string).collect::<Vec<_>>();
+        found.sort_by_key(|rule| rule == "no-debugger");
+        assert_eq!(found, marked, "{name}");
+        let file = write(&root, &format!("{name}/unmarked.js"), source);
+        let mut found = rules(&lint(&js_lint, &file, source)).into_iter().map(str::to_string).collect::<Vec<_>>();
+        found.sort_by_key(|rule| rule == "no-debugger");
+        assert_eq!(found, unmarked, "{name}");
+    }
+    // the mark is at the start of the file: a comment that turns its rule off there turns it off, as ESLint does
+    write(&root, "directives/.eslintrc.json", r#"{"root": true, "rules": {"no-debugger": "error", "unicode-bom": "error"}}"#);
+    let js_lint = JsLint::new(None, None);
+    let mut wrong = vec![];
+    for (index, (text, expected)) in [
+        ("/* eslint-disable */\ndebugger;\n", &[][..]),
+        ("/* eslint-disable unicode-bom */\ndebugger;\n", &["no-debugger"][..]),
+        ("/* eslint-disable no-console, unicode-bom -- marked by the tool */\ndebugger;\n", &["no-debugger"][..]),
+        ("debugger; // eslint-disable-line unicode-bom\n", &["no-debugger"][..]),
+        ("/* eslint-disable no-debugger */\ndebugger;\n", &["unicode-bom"][..]),
+        ("debugger;\n/* eslint-disable unicode-bom */\n", &["unicode-bom", "no-debugger"][..]),
+        // as ESLint reads directives: a name may be quoted, a description follows ` -- ` (spaces around), an
+        // `eslint-disable-line` comment on two lines (also through U+2028) applies to none
+        ("/* eslint-disable \"unicode-bom\" */\ndebugger;\n", &["no-debugger"][..]),
+        ("/* eslint-disable unicode-bom--reason */\ndebugger;\n", &["unicode-bom", "no-debugger"][..]),
+        ("debugger; // eslint-disable-line unicode-bom-- see below\n", &["unicode-bom", "no-debugger"][..]),
+        ("/* eslint-disable-line unicode-bom\n */\ndebugger;\n", &["unicode-bom", "no-debugger"][..]),
+        ("/* eslint-disable-line\u{2028}unicode-bom */\ndebugger;\n", &["unicode-bom", "no-debugger"][..]),
+        // the spaces of JavaScript: U+0085 is none, the byte order mark is one
+        ("/* eslint-disable\u{85}unicode-bom */\ndebugger;\n", &["unicode-bom", "no-debugger"][..]),
+        ("/* eslint-disable \u{feff}unicode-bom */\ndebugger;\n", &["no-debugger"][..]),
+        ("/* eslint-disable unicode-bom\u{feff}--\u{feff}why */\ndebugger;\n", &["no-debugger"][..]),
+    ].into_iter().enumerate() {
+        let file = write(&root, &format!("directives/marked{index}.js"), &format!("\u{feff}{text}"));
+        let text = odoo_ls_server::utils::read_source(&file).unwrap();
+        let mut found = rules(&lint(&js_lint, &file, &text)).into_iter().map(str::to_string).collect::<Vec<_>>();
+        found.sort_by_key(|rule| rule == "no-debugger");
+        if found != expected {
+            wrong.push(format!("{text}: {found:?}"));
+        }
+    }
+    // a config of Prettier turns it off
+    for extended in ["prettier", "plugin:prettier/recommended"] {
+        let dir = extended.replace([':', '/'], "_");
+        write(&root, &format!("{dir}/base.json"), r#"{"rules": {"no-debugger": "error", "unicode-bom": "error"}}"#);
+        write(&root, &format!("{dir}/.eslintrc.json"), &format!(r#"{{"root": true, "extends": ["./base.json", "{extended}"]}}"#));
+        let js_lint = JsLint::new(None, None);
+        let file = write(&root, &format!("{dir}/marked.js"), &format!("\u{feff}{source}"));
+        let text = odoo_ls_server::utils::read_source(&file).unwrap();
+        let found = rules(&lint(&js_lint, &file, &text)).join(", ");
+        if found != "no-debugger" {
+            wrong.push(format!("{extended}: {found}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `root: true` of a config that the config of a directory extends ends the cascade too; a list that has to be tried in
+/// many ways ends.
+#[test]
+fn test_js_lint_root_of_extended_config() {
+    let root = TempDir::new().unwrap();
+    let js_lint = JsLint::new(None, None);
+    write(&root, ".eslintrc.json", r#"{"rules": {"no-console": "error"}}"#);
+    write(&root, "ws/.eslintrc.json", r#"{"extends": "./base.json", "overrides": [{"files": ["+(*|a*|*b).ts"], "rules": {"no-debugger": "off"}}]}"#);
+    write(&root, "ws/base.json", r#"{"root": true, "rules": {"no-debugger": "error"}}"#);
+    let source = "console.log(1);\ndebugger;\n";
+    let file = write(&root, "ws/a_long_name_of_a_file_a_long_name_of_a_file.js", source);
+    assert_eq!(lint(&js_lint, &file, source), [(2, "no-debugger".to_string())]);
 }
 
 /// A byte order mark, trailing commas and a pattern that cannot be read do not discard a config.

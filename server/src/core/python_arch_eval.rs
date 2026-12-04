@@ -212,6 +212,9 @@ impl PythonArchEval {
             },
             Stmt::Assert(assert_stmt) => {
                 self.visit_expr(session, &assert_stmt.test);
+                if let Some(message) = assert_stmt.msg.as_ref() {
+                    self.visit_expr(session, message);
+                }
                 self.resolve_narrowing_at(session, &assert_stmt.test, narrowing_anchor_after(assert_stmt.range().end()), false);
             }
             Stmt::AugAssign(aug_assign_stmt) => {
@@ -224,6 +227,9 @@ impl PythonArchEval {
             },
             Stmt::TypeAlias(stmt_type_alias) => {
                 self.visit_expr(session, &stmt_type_alias.value);
+                // the name is what the value is, as for `Name = value`
+                let assigns = python_utils::unpack_assign(&[*stmt_type_alias.name.clone()], None, Some(&stmt_type_alias.value));
+                self.handle_assigns(session, assigns, &stmt_type_alias.range);
             },
             Stmt::Raise(stmt_raise) => {
                 if let Some(stmt_exc) = stmt_raise.exc.as_ref() { self.visit_expr(session, stmt_exc) }
@@ -313,11 +319,12 @@ impl PythonArchEval {
                 self.type_lambda_parameters(session, expr_call);
                 expr_call.arguments.args.iter().for_each(|arg_expr| self.visit_expr(session, arg_expr));
                 expr_call.arguments.keywords.iter().for_each(|keyword| self.visit_expr(session, &keyword.value));
+                self.type_field_lambdas(session, expr_call);
             },
             Expr::FString(expr_fstring) => {
                 expr_fstring.value.iter().for_each(|fstring_part|{
                     match fstring_part{
-                        FStringPartRef::FString(fstr) => fstr.elements.interpolations().map(|interpolation| &interpolation.expression).for_each(
+                        FStringPartRef::FString(fstr) => python_utils::interpolated(&fstr.elements).into_iter().for_each(
                             |expression| self.visit_expr(session, expression)
                         ),
                         FStringPartRef::Literal(_) => {},
@@ -326,7 +333,7 @@ impl PythonArchEval {
             },
             Expr::TString(expr_tstring) => {
                 expr_tstring.value.iter().for_each(|tstring_part|{
-                    tstring_part.elements.interpolations().map(|interpolation| &interpolation.expression).for_each(
+                    python_utils::interpolated(&tstring_part.elements).into_iter().for_each(
                         |expression| self.visit_expr(session, expression)
                     );
                 });
@@ -348,6 +355,9 @@ impl PythonArchEval {
             },
             // Expressions that cannot contained a named expressions are not traversed
             Expr::Lambda(lambda_expr) => {
+                for default in lambda_expr.parameters.iter().flat_map(|parameters| parameters.iter()).filter_map(|parameter| parameter.default()) {
+                    self.visit_expr(session, default);
+                }
                 let Some(lambda_sym) = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), LAMBDA_NAME, &lambda_expr.range) else {
                     return; // can be not found if AST is incomplete
                 };
@@ -378,6 +388,31 @@ impl PythonArchEval {
             Expr::Starred(expr_starred) => self.visit_expr(session, &expr_starred.value),
             Expr::IpyEscapeCommand(_expr_ipy_escape_command) => {},
             Expr::Name(_expr_name) => {},
+        }
+    }
+
+    /// The records are the parameter of the functions given to a field in the body of a class
+    /// (`default=lambda self: self._get_default()`): Odoo calls them with the model as `self`.
+    fn type_field_lambdas(&mut self, session: &mut SessionInfo, call: &ruff_python_ast::ExprCall) {
+        let Some(&SymbolKey::Class(class)) = self.sym_stack.last() else { return };
+        let Expr::Attribute(field) = call.func.as_ref() else { return };
+        if !matches!(field.value.as_ref(), Expr::Name(module) if module.id == "fields") {
+            return;
+        }
+        let selection = call.arguments.args.first().filter(|_| matches!(field.attr.as_str(), "Selection" | "Reference"));
+        let functions = call.arguments.keywords.iter()
+            .filter(|keyword| keyword.arg.as_ref().is_some_and(|arg| matches!(arg.as_str(), "default" | "domain" | "selection" | "compute" | "inverse" | "search" | "group_expand")))
+            .map(|keyword| &keyword.value)
+            .chain(selection);
+        for function in functions {
+            let Expr::Lambda(lambda) = function else { continue };
+            let Some(SymbolKey::Function(function)) = session.st().get_positioned_symbol(class.into(), LAMBDA_NAME, &lambda.range) else { continue };
+            let parameter = session.st()[function].args.first()
+                .filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
+                .and_then(|arg| arg.symbol.upgrade(session.st()));
+            if let Some(parameter) = parameter {
+                session.st_mut()[parameter].evaluations = vec![Evaluation::new_self(class, Some(true))];
+            }
         }
     }
 
@@ -412,8 +447,47 @@ impl PythonArchEval {
         false
     }
 
+    /// What is imported through other imports (`from .b import x` where b imports x): its value changes with the
+    /// files it is imported through, so the validation of the current file depends on them.
+    fn add_import_chain_dependencies(&mut self, session: &mut SessionInfo, import_sym: SymbolKey) {
+        let mut through = vec![import_sym];
+        let mut next = 0;
+        while let Some(&symbol) = through.get(next) && next < 8 {
+            next += 1;
+            let SymbolKey::Variable(variable) = symbol else { continue };
+            if !session.st()[variable].is_import_variable {
+                continue;
+            }
+            if let Some(file) = session.st().get_file(symbol) && file != self.file {
+                session.st_mut().add_dependency(self.file, file, BuildSteps::VALIDATION, BuildSteps::ARCH_EVAL);
+            }
+            let found: Vec<SymbolKey> = session.st()[variable].evaluations.iter()
+                .filter_map(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st()))
+                .filter(|found| !through.contains(found)).collect();
+            through.extend(found);
+        }
+    }
+
     fn eval_symbols_from_import_stmt(&mut self, session: &mut SessionInfo, from_stmt: Option<&Identifier>, name_aliases: &[Alias], level: u32, _range: &TextRange) {
         if name_aliases.len() == 1 && name_aliases[0].name.as_str() == "*" {
+            // the names it gave (made by the ARCH step at the range of `*`)
+            let range = name_aliases[0].range;
+            let st = session.st();
+            let variables: Vec<VariableKey> = st.iter_symbols(*self.sym_stack.last().unwrap())
+                .flat_map(|(_, sections)| sections.values().flatten().copied())
+                .filter_map(|symbol| match symbol {
+                    SymbolKey::Variable(variable) if st[variable].is_import_variable && st[variable].range == range => Some(variable),
+                    _ => None,
+                })
+                .collect();
+            for variable in variables {
+                let imported: Vec<SymbolKey> = session.st()[variable].evaluations.iter()
+                    .filter_map(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st()))
+                    .collect();
+                for symbol in imported {
+                    self.add_import_chain_dependencies(session, symbol);
+                }
+            }
             return;
         }
         let import_results: Vec<ImportResult> = resolve_import_stmt(
@@ -445,6 +519,7 @@ impl PythonArchEval {
                             && self.file != import_file {
                                 session.st_mut().add_dependency(self.file, import_file, self.current_step, BuildSteps::ARCH);
                             }
+                        self.add_import_chain_dependencies(session, import_sym);
                     } else {
                         let mut file_tree = import_result.file_tree.clone();
                         file_tree.extend(import_result.name.split(".").map(|s| oyarn!("{}", s)));
@@ -529,12 +604,7 @@ impl PythonArchEval {
     }
 
     fn handle_assigns(&mut self, session: &mut SessionInfo, assigns: Vec<Assign>, range: &TextRange){
-        let mut visited_values = HashSet::default();
         for assign in assigns.iter() {
-            if let Some(ref expr) = assign.value
-                && visited_values.insert(expr.range()) {
-                    self.visit_expr(session, expr);
-                }
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
                     // a `:=` in a comprehension binds in the enclosing scope (PEP 572)
@@ -756,8 +826,12 @@ impl PythonArchEval {
                 .iter().any(|followed| followed.has_weak() && followed.get_weak().instance == Some(true))
         });
         // the other values (`is_alive or (lambda: True)`: a callable value, None) are never bound either
-        let functions: Vec<&EvaluationSymbolPtr> = evaluations.iter()
-            .map(|evaluation| evaluation.symbol.get_symbol_ptr())
+        // also through a name (`self.fn = fn`, a parameter with a function as default)
+        let followed: Vec<EvaluationSymbolPtr> = evaluations.iter().flat_map(|evaluation| {
+            let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            SymbolTable::follow_ref(&symbol, session, None, false, false, None, None)
+        }).collect();
+        let functions: Vec<&EvaluationSymbolPtr> = followed.iter()
             .filter(|ptr| ptr.has_weak() && matches!(ptr.get_weak().weak.upgrade(session.st()), Some(SymbolKey::Function(_))))
             .collect();
         let plain_functions = !functions.is_empty() && functions.iter().all(|ptr|
@@ -771,6 +845,10 @@ impl PythonArchEval {
     }
 
     fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &StmtAnnAssign) {
+        self.visit_expr(session, &ann_assign_stmt.target);
+        if let Some(value) = ann_assign_stmt.value.as_ref() {
+            self.visit_expr(session, value);
+        }
         let assigns = match ann_assign_stmt.value.as_ref() {
             Some(value) => python_utils::unpack_assign(&[*ann_assign_stmt.target.clone()], Some(&ann_assign_stmt.annotation), Some(value)),
             None => python_utils::unpack_assign(&[*ann_assign_stmt.target.clone()], Some(&ann_assign_stmt.annotation), None)
@@ -779,11 +857,16 @@ impl PythonArchEval {
     }
 
     fn _visit_assign(&mut self, session: &mut SessionInfo, assign_stmt: &StmtAssign) {
+        for target in assign_stmt.targets.iter() {
+            self.visit_expr(session, target);
+        }
+        self.visit_expr(session, &assign_stmt.value);
         let assigns = python_utils::unpack_assign(&assign_stmt.targets, None, Some(&assign_stmt.value));
         self.handle_assigns(session, assigns, &assign_stmt.range);
     }
 
     fn visit_named_expr(&mut self, session: &mut SessionInfo, named_expr: &ExprNamed) {
+        self.visit_expr(session, &named_expr.value);
         let assigns = python_utils::unpack_assign(&[*named_expr.target.clone()], None, Some(&named_expr.value));
         self.handle_assigns(session, assigns, &named_expr.range);
     }
@@ -851,7 +934,7 @@ impl PythonArchEval {
     /// The items of an iteration whose `__iter__` returns `eval_iter`: what the `__next__` of
     /// that iterator returns, substituted. `None` when `__iter__` is a hook or returns `Self`
     /// (recordsets), or the iterator has no typed `__next__`.
-    fn iteration_items(session: &mut SessionInfo, eval_iter: &Evaluation, iter_bindings: &generics::Bindings, iterable: &EvaluationSymbolPtr) -> Option<Vec<Evaluation>> {
+    fn iteration_items(session: &mut SessionInfo, eval_iter: &Evaluation, iter_bindings: &generics::Bindings, iterable: &EvaluationSymbolPtr, next: &str) -> Option<Vec<Evaluation>> {
         if eval_iter.symbol.get_symbol_hook.is_some() {
             return None;
         }
@@ -865,7 +948,7 @@ impl PythonArchEval {
             _ => return None,
         };
         let iterator_class = iterator.upgrade_weak(session.st()).filter(|class| matches!(class, SymbolKey::Class(_)))?;
-        let (nexts, _) = SymbolTable::get_member_symbol(session, iterator_class, "__next__", None, true, false, false, false, false);
+        let (nexts, _) = SymbolTable::get_member_symbol(session, iterator_class, next, None, true, false, false, false, false);
         let [SymbolKey::Function(next)] = nexts.as_slice() else { return None };
         let next = *next;
         let next_bindings = generics::owner_class(session, next.into())
@@ -876,10 +959,36 @@ impl PythonArchEval {
         }
         let items: Vec<Evaluation> = session.st()[next].evaluations.clone().iter()
             .flat_map(|eval| generics::substitute(session, eval.symbol.get_symbol_ptr(), &next_bindings))
+            .flat_map(|item| Self::awaited(session, item))
             .filter(|item| item.has_weak() && generics::type_var_of(session, item).is_none())
             .map(|item| Evaluation::eval_from_ptr(&item))
             .collect();
         (!items.is_empty()).then_some(items)
+    }
+
+    /// What `await value` gives for an `Awaitable[T]` or a `Coroutine[S, R, T]`: `T`, else the value itself (a call of an
+    /// `async def` evaluates to its result).
+    fn awaited(session: &SessionInfo, value: EvaluationSymbolPtr) -> Vec<EvaluationSymbolPtr> {
+        let is_awaitable = value.upgrade_weak(session.st()).is_some_and(|class| ["Awaitable", "Coroutine"].into_iter()
+            .any(|name| session.sync_odoo.match_tree_from_any_entry(class, (&["typing"], &[name]))));
+        if !is_awaitable {
+            return vec![value];
+        }
+        generics::type_args(&value).and_then(|args| args.last().cloned()).unwrap_or_default()
+    }
+
+    /// The method that gives the iterator of `class`, and that of the iterator that gives its items: those of `async for`
+    /// for a class with no others.
+    fn iteration_methods(session: &mut SessionInfo, class: SymbolKey) -> Option<(FunctionKey, &'static str)> {
+        for (iter, next) in [("__iter__", "__next__"), ("__aiter__", "__anext__")] {
+            let (iters, _) = SymbolTable::get_member_symbol(session, class, iter, None, true, false, false, false, false);
+            match iters.as_slice() {
+                [SymbolKey::Function(iter)] => return Some((*iter, next)),
+                [] => {},
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The items of iterating `iter_expr`, when its type is generic (`list[Item]`,
@@ -934,9 +1043,7 @@ impl PythonArchEval {
     pub(crate) fn iterable_items(session: &mut SessionInfo, iterable: &EvaluationSymbolPtr) -> Option<Vec<Evaluation>> {
         let symbol_type = iterable.upgrade_weak(session.st()).filter(|symbol| matches!(symbol, SymbolKey::Class(_)))?;
         let iterable_args = generics::type_args(iterable).cloned();
-        let (iters, _) = SymbolTable::get_member_symbol(session, symbol_type, "__iter__", None, true, false, false, false, false);
-        let [SymbolKey::Function(iter)] = iters.as_slice() else { return None };
-        let iter = *iter;
+        let (iter, next) = Self::iteration_methods(session, symbol_type)?;
         let iter_bindings = generics::owner_class(session, iter.into())
             .filter(|&owner| generics::may_bind(session, symbol_type, owner, iterable_args.is_some()))
             .map(|owner| generics::bindings_for(session, symbol_type, iterable_args.as_ref(), owner))
@@ -949,10 +1056,10 @@ impl PythonArchEval {
         }
         let [eval_iter] = session.st()[iter].evaluations.clone().try_into().ok()?;
         // An iterator (`Iterator[Item]`): the items are what its `__next__` returns.
-        if let Some(items) = Self::iteration_items(session, &eval_iter, &iter_bindings, iterable) {
+        if let Some(items) = Self::iteration_items(session, &eval_iter, &iter_bindings, iterable, next) {
             return Some(items);
         }
-        if Self::returns_iterator(session, &eval_iter) {
+        if next == "__anext__" || Self::returns_iterator(session, &eval_iter) {
             // An iterator whose items are unknown (`[]`, `list` without type arguments): the iterator is not the item.
             return Some(vec![]);
         }
@@ -969,9 +1076,7 @@ impl PythonArchEval {
         let [resolved] = resolved.as_slice() else { return None };
         let class = resolved.upgrade_weak(session.st()).filter(|class| matches!(class, SymbolKey::Class(_)))?;
         let args = generics::type_args(resolved).cloned();
-        let (iters, _) = SymbolTable::get_member_symbol(session, class, "__iter__", None, true, false, false, false, false);
-        let [SymbolKey::Function(iter)] = iters.as_slice() else { return None };
-        let iter = *iter;
+        let (iter, next) = Self::iteration_methods(session, class)?;
         let bindings = generics::owner_class(session, iter.into())
             .filter(|&owner| generics::may_bind(session, class, owner, args.is_some()))
             .map(|owner| generics::bindings_for(session, class, args.as_ref(), owner))
@@ -981,7 +1086,7 @@ impl PythonArchEval {
         }
         SyncOdoo::ensure_generic_func_evaluations(session, iter);
         let [eval_iter] = session.st()[iter].evaluations.clone().try_into().ok()?;
-        Self::iteration_items(session, &eval_iter, &bindings, resolved)
+        Self::iteration_items(session, &eval_iter, &bindings, resolved, next)
     }
 
     /// Element `index` of `item` when it is a tuple of `len` typed elements (`tuple[int, Item]`),
@@ -995,10 +1100,11 @@ impl PythonArchEval {
         }
         let ellipsis = session.sync_odoo.get_ts_ellipsis();
         let is_ellipsis = |alternatives: &Vec<EvaluationSymbolPtr>| alternatives.iter().all(|a| a.upgrade_weak(session.st()) == ellipsis.upgrade(session.st()));
-        let element = if args.len() == len {
-            &args[index]
-        } else if args.len() == 2 && is_ellipsis(&args[1]) {
+        // `tuple[X, ...]` first: it is of any length, also of two
+        let element = if args.len() == 2 && is_ellipsis(&args[1]) {
             &args[0]
+        } else if args.len() == len {
+            &args[index]
         } else {
             return vec![];
         };
@@ -1204,6 +1310,7 @@ impl PythonArchEval {
             return;
         };
         let c = class_key.unwrap_class_key();
+        python_utils::expressions_of_class(class_stmt).for_each(|expression| self.visit_expr(session, expression));
         self.load_base_classes(session, c, class_stmt);
         let old_noqa = session.current_noqa.clone();
         session.current_noqa = session.st().get_noqas(class_key);
@@ -1234,6 +1341,7 @@ impl PythonArchEval {
             return; // can be not found if AST is incomplete
         };
         let f = function_sym_key.unwrap_function_key();
+        python_utils::expressions_of_def(func_stmt).for_each(|expression| self.visit_expr(session, expression));
         // `def f[T](x: T) -> T`: the annotations see the type parameters, declared in the function.
         self.eval_pep695_bounds(session, f.into(), func_stmt.type_params.as_deref());
         let (annotation_scope, annotation_position) = match Self::pep695_type_params(session, f.into(), func_stmt.type_params.as_deref()) {
@@ -1601,7 +1709,7 @@ impl PythonArchEval {
     /// Whether `class` has every member `protocol` and the protocols it inherits declare, when `protocol` is a
     /// `typing.Protocol` (`isinstance(x, Buffer)` is true for `bytes`, which has `__buffer__`, as for a
     /// `runtime_checkable` protocol at run time).
-    fn implements_protocol(session: &mut SessionInfo, class: ClassKey, protocol: ClassKey) -> bool {
+    pub(crate) fn implements_protocol(session: &mut SessionInfo, class: ClassKey, protocol: ClassKey) -> bool {
         if !session.st()[protocol].is_protocol {
             return false;
         }
@@ -1621,7 +1729,8 @@ impl PythonArchEval {
             let names: Vec<OYarn> = session.st()[protocol].symbols().keys().cloned().collect();
             for name in names.into_iter().filter(|name| !NO_MEMBERS.contains(&name.as_str())) {
                 let symbols = session.st().get_content_symbol(protocol.into(), &name, u32::MAX).symbols;
-                let is_method = symbols.iter().any(|symbol| matches!(symbol, SymbolKey::Function(_)));
+                // a property is an attribute, read only
+                let is_method = symbols.iter().any(|symbol| matches!(symbol, SymbolKey::Function(f) if !session.st()[*f].is_property));
                 let is_data = symbols.iter().any(|symbol| matches!(symbol, SymbolKey::Variable(v) if !session.st()[*v].is_type_param));
                 if is_method || is_data {
                     members.entry(name).or_insert(is_method);
@@ -1630,12 +1739,32 @@ impl PythonArchEval {
         }
         !members.is_empty() && members.into_iter().all(|(name, is_method)| {
             let (found, _) = SymbolTable::get_member_symbol(session, class.into(), &name, None, true, false, false, false, false);
+            if !is_method || found.is_empty() {
+                return !found.is_empty();
+            }
             // `__hash__ = None`: not hashable, whatever `object` has
             let is_none = matches!(found.first(), Some(SymbolKey::Variable(v)) if !session.st()[*v].evaluations.is_empty()
                 && session.st()[*v].evaluations.iter().all(|eval| matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::NONE)));
-            !found.is_empty() && !is_none
-                && (!is_method || !SymbolTable::get_member_symbol(session, class.into(), &name, None, true, false, true, false, false).0.is_empty())
+            !is_none && (!SymbolTable::get_member_symbol(session, class.into(), &name, None, true, false, true, false, false).0.is_empty()
+                || found.into_iter().any(|symbol| Self::is_callable_attribute(session, symbol)))
         })
+    }
+
+    /// Whether the attribute `symbol` of a class holds a function (`keys: Callable[[], list]`).
+    fn is_callable_attribute(session: &mut SessionInfo, symbol: SymbolKey) -> bool {
+        let SymbolKey::Variable(variable) = symbol else { return false };
+        for evaluation in session.st()[variable].evaluations.clone() {
+            let value = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for followed in SymbolTable::follow_ref(&value, session, None, false, false, None, None) {
+                match followed.upgrade_weak(session.st()) {
+                    Some(SymbolKey::Function(_)) => return true,
+                    // `Callable` with parameters, or without (a special form)
+                    Some(class @ SymbolKey::Class(_)) if matches!(session.st().name(class).as_str(), "function" | "_SpecialForm") && session.st().is_external(class) => return true,
+                    _ => {},
+                }
+            }
+        }
+        false
     }
 
     /// Counterpart of `declare_narrowing_at`: resolves what it declared at `anchor`.
@@ -1674,6 +1803,7 @@ impl PythonArchEval {
     }
 
     fn _visit_for(&mut self, session: &mut SessionInfo, for_stmt: &StmtFor) {
+        self.visit_expr(session, &for_stmt.target);
         self.visit_expr(session, &for_stmt.iter);
         let mut deps = vec![vec![], vec![]];
         if !self.file_mode {
@@ -1890,6 +2020,7 @@ impl PythonArchEval {
         for item in with_stmt.items.iter() {
             self.visit_expr(session, &item.context_expr);
             if let Some(var) = item.optional_vars.as_ref() {
+                self.visit_expr(session, var);
                 match var.as_ref() {
                     Expr::Name(expr_name) => {
                         let variable = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &expr_name.id, &expr_name.range());
@@ -2097,7 +2228,7 @@ impl PythonArchEval {
     }
 
     /// A function with `yield` in its own body (not in nested functions) gives a generator, `Generator[Y, Any, R]`:
-    /// `Y` the values of its `yield` (`None` for a bare one; unknown with `yield from`, or when one is), `R` those of its `return`.
+    /// (`AsyncGenerator[Y, Any]` for an `async def`), `Y` the values of its `yield` (`None` for a bare one; unknown with `yield from`, or when one is), `R` those of its `return`.
     /// `return x` is not the result of a call (PEP 255): `gen().one()` is no method of `x`.
     fn handle_generator(&mut self, session: &mut SessionInfo, func_stmt: &StmtFunctionDef, f: FunctionKey) {
         use ruff_python_ast::visitor::{self, Visitor};
@@ -2128,7 +2259,8 @@ impl PythonArchEval {
         if yields.values.is_empty() && !yields.from {
             return;
         }
-        let Some(&SymbolKey::Class(generator)) = session.sync_odoo.get_symbol("", (&["typing"], &["Generator"]), u32::MAX).last() else {
+        let name = if func_stmt.is_async { "AsyncGenerator" } else { "Generator" };
+        let Some(&SymbolKey::Class(generator)) = session.sync_odoo.get_symbol("", (&["typing"], &[name]), u32::MAX).last() else {
             return;
         };
         let mut yielded: Vec<EvaluationSymbolPtr> = vec![];
@@ -2163,7 +2295,8 @@ impl PythonArchEval {
             .filter(|ptr| ptr.has_weak() || matches!(ptr, EvaluationSymbolPtr::NONE))
             .collect();
         let returned = if returned.is_empty() { vec![EvaluationSymbolPtr::NONE] } else { returned };
-        let ptr = generics::with_type_args(generics::weak(generator, Some(true)), vec![yielded, vec![], returned]);
+        let args = if func_stmt.is_async { vec![yielded, vec![]] } else { vec![yielded, vec![], returned] };
+        let ptr = generics::with_type_args(generics::weak(generator, Some(true)), args);
         session.st_mut()[f].evaluations = vec![Evaluation::eval_from_ptr(&ptr)];
     }
 

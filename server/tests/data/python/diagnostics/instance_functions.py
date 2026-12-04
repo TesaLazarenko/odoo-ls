@@ -41,3 +41,20 @@ class Runner:
 
     def alive(self):
         return self._is_alive()
+
+
+class Defaults:
+    def __init__(self, fn=lambda a: a, hl=_plain, *, kw=lambda: 1):
+        self.fn = fn
+        self.hl = hl
+        self.kw = kw
+
+    def use(self, log=lambda a: None):
+        self.fn(1)
+        self.hl(1)
+        self.kw()
+        x = self.fn
+        x(1)
+        self.log = log
+        self.log(2)
+        self.fn()

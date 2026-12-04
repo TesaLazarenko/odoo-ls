@@ -6,7 +6,7 @@ use crate::threads::SessionInfo;
 
 use super::field_paths;
 use super::order;
-use super::special_args::is_base_model_method;
+use super::special_args::{domain_path, is_base_model_method};
 use super::string_resolution::SegmentPick;
 
 /// A string argument of a method of `BaseModel` naming fields of the model it is called on. Only
@@ -20,6 +20,14 @@ pub enum RecordsetArg {
     /// The field specs of the group methods, a string or a list of them: `'total:sum'`,
     /// `'date:month'`, `'partner_id'`
     GroupSpecs,
+    /// The order of the groups: `'total:sum desc, partner_id'`
+    GroupOrder,
+    /// The paths of `export_data` and of `load`: `['partner_id/name']`
+    ExportPaths,
+    /// The domain on the groups of `_read_group`: `[('total:sum', '>', 1)]`
+    Having,
+    /// The names of fields, in a list: `read(['name'])`, `fetch(['name'])`
+    FieldNames,
 }
 
 impl RecordsetArg {
@@ -48,6 +56,15 @@ impl RecordsetArg {
             "grouped" if first("key") => RecordsetArg::FieldPath,
             "sorted" if first("key") => RecordsetArg::Order,
             "read_group" | "_read_group" if matches!(name, Some("fields" | "groupby" | "aggregates")) => RecordsetArg::GroupSpecs,
+            "_read_group" if name == Some("having") => RecordsetArg::Having,
+            "read_group" | "_read_group" if matches!(name, Some("order" | "orderby")) => RecordsetArg::GroupOrder,
+            "export_data" if name == Some("fields_to_export") => RecordsetArg::ExportPaths,
+            "load" if name == Some("fields") => RecordsetArg::ExportPaths,
+            "_has_cycle" if name == Some("field_name") => RecordsetArg::FieldNames,
+            "_check_recursion" if name == Some("parent") => RecordsetArg::FieldNames,
+            "read" | "search_read" | "search_fetch" | "fetch" | "fields_get" | "default_get" | "modified" | "flush_model"
+            | "flush_recordset" | "invalidate_model" | "invalidate_recordset"
+                if matches!(name, Some("fields" | "field_names" | "fnames" | "allfields" | "fields_list")) => RecordsetArg::FieldNames,
             _ => return None,
         };
         is_base_model_method(session, callable_sym, &[method]).then_some(kind)
@@ -57,8 +74,9 @@ impl RecordsetArg {
     pub fn is_in_value(self, value: &Expr, string: &ExprStringLiteral) -> bool {
         let is_string = |expr: &Expr| matches!(expr, Expr::StringLiteral(s) if s.range == string.range);
         match self {
-            RecordsetArg::FieldPath | RecordsetArg::Order => is_string(value),
-            RecordsetArg::GroupSpecs => match value {
+            RecordsetArg::FieldPath | RecordsetArg::Order | RecordsetArg::GroupOrder => is_string(value),
+            RecordsetArg::Having => domain_path(value, string).is_some(),
+            RecordsetArg::GroupSpecs | RecordsetArg::FieldNames | RecordsetArg::ExportPaths => match value {
                 Expr::List(list) => list.elts.iter().any(is_string),
                 Expr::Tuple(tuple) => tuple.elts.iter().any(is_string),
                 _ => is_string(value),
@@ -76,9 +94,26 @@ impl RecordsetArg {
         pick: SegmentPick,
     ) -> Vec<(SymbolKey, TextRange)> {
         match self {
-            RecordsetArg::FieldPath => field_paths::find_nested_fields(session, model, from_module, string, pick),
+            RecordsetArg::FieldPath | RecordsetArg::FieldNames => field_paths::find_nested_fields(session, model, from_module, string, pick),
             RecordsetArg::Order => order::find_order_fields(session, model, from_module, string, pick),
-            RecordsetArg::GroupSpecs => {
+            RecordsetArg::ExportPaths => {
+                let len = string.value.to_str().len();
+                field_paths::find_nested_fields_at(session, model, from_module, string, 0..len, '/', pick)
+            },
+            RecordsetArg::GroupOrder => {
+                let mut found = vec![];
+                let mut start = 0;
+                for item in string.value.to_str().split(',') {
+                    let at = start + item.len() - item.trim_start().len();
+                    let path = item.trim_start().split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or_default();
+                    if !path.is_empty() && !path.starts_with("__") {
+                        found.extend(field_paths::find_nested_fields_at(session, model, from_module, string, at..at + path.len(), '.', pick));
+                    }
+                    start += item.len() + 1;
+                }
+                found
+            },
+            RecordsetArg::GroupSpecs | RecordsetArg::Having => {
                 // `field`, `field:agg`, `field:granularity`, `field.path`; not `__count`, nor the
                 // `alias:agg(field)` of the old `read_group`
                 let spec = string.value.to_str();

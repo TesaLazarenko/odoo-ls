@@ -384,22 +384,43 @@ impl PythonValidator {
     }
 
     fn visit_aug_assign(&mut self, session: &mut SessionInfo, assign: &StmtAugAssign) {
+        self.validate_target(session, &assign.target);
         self.validate_expr(session, &assign.value, &assign.range.start());
     }
 
     fn visit_ann_assign(&mut self, session: &mut SessionInfo, assign: &StmtAnnAssign) {
+        self.validate_target(session, &assign.target);
         if let Some(value) = assign.value.as_ref() {
             self.validate_expr(session, value, &assign.range.start());
         }
     }
 
+    /// What the target of an assignment evaluates: `x.y` in `x.y.z = 1`, `x` and `k` in `x[k] = 1`.
+    fn validate_target(&mut self, session: &mut SessionInfo, target: &Expr) {
+        match target {
+            Expr::Attribute(attribute) => self.validate_expr(session, &attribute.value, &attribute.value.start()),
+            Expr::Subscript(subscript) => {
+                self.validate_expr(session, &subscript.value, &subscript.value.start());
+                self.validate_expr(session, &subscript.slice, &subscript.slice.start());
+            },
+            Expr::Starred(starred) => self.validate_target(session, &starred.value),
+            Expr::Tuple(tuple) => tuple.elts.iter().for_each(|target| self.validate_target(session, target)),
+            Expr::List(list) => list.elts.iter().for_each(|target| self.validate_target(session, target)),
+            _ => {},
+        }
+    }
+
     fn visit_assign(&mut self, session: &mut SessionInfo, assign: &StmtAssign) {
+        assign.targets.iter().for_each(|target| self.validate_target(session, target));
         self.validate_expr(session, &assign.value, &assign.range.start());
     }
 
     fn visit_with(&mut self, session: &mut SessionInfo, stmt_with: &StmtWith) {
         for item in stmt_with.items.iter() {
             self.validate_expr(session, &item.context_expr, &stmt_with.range.start());
+            if let Some(target) = item.optional_vars.as_ref() {
+                self.validate_target(session, target);
+            }
         }
         self.validate_body(session, &stmt_with.body);
     }
@@ -434,7 +455,7 @@ impl PythonValidator {
                             };
                             let syms = PythonArchEval::get_nested_sub_field(session, related_field_name, class, maybe_from_module);
                             if syms.is_empty() {
-                                if crate::core::odoo::path_has_manual_field(session, class.into(), related_field_name) {
+                                if crate::core::odoo::path_has_manual_field(session, class, related_field_name, maybe_from_module) {
                                     break 'related_check;
                                 }
                                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[related_field_name, &model_name], special_arg_range));

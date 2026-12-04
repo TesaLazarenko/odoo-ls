@@ -19,6 +19,8 @@ fn test_ols03011_search_methods() {
         ("self.search_read(domain=[('unknown_read_kwarg_field', '=', 'x')])", Some(("OLS03011", "'unknown_read_kwarg_field'"))),
         // The fields of the model searched, not of the class the call is in
         ("self.env['search_domain.kwargs'].search_count([('parent_id', '=', False)])", Some(("OLS03011", "'parent_id'"))),
+        // A receiver of several values: one finding
+        ("return records.search([('unknown_merged_field', '=', 'x')])", Some(("OLS03011", "'unknown_merged_field'"))),
         // Not a search method
         ("return self.with_context(domain=[('unknown_context_field', '=', 'x')])", None),
         // The other methods taking a domain

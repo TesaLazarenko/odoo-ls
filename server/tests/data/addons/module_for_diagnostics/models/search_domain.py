@@ -24,6 +24,14 @@ class SearchDomainRecord(models.Model):
         # Not a search method
         return self.with_context(domain=[('unknown_context_field', '=', 'x')])
 
+    def search_merged(self, other, flag):
+        records = self
+        if flag:
+            records = records | other.browse(1)
+        elif other:
+            records = records | self.browse(2)
+        return records.search([('unknown_merged_field', '=', 'x')])
+
     def other_domains(self):
         # The other methods taking a domain
         self.filtered_domain([('unknown_filtered_field', '=', 'x')])

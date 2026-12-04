@@ -161,3 +161,21 @@ def after_use(c):
     [(y.one(1, 2), (y := get_b())) for x in c]
     [y.one(1) for x in c if (y := get_a())]
     [y.one(1, 2) for x in c if (y := get_a())]  # OLS01007
+
+
+def lambda_where_it_stands(data):
+    rec = get_a()
+    data.filtered(lambda d: rec.one(1)).name = 1
+    rec = get_b()
+    rec.one(1, 2)
+    later = lambda: after.one(1, 2)
+    after = get_b()
+    return later
+
+
+def lambda_in_a_loop(data):
+    last = None
+    for d in data:
+        if last:
+            sorted(data, key=lambda x: last.one(1))  # OLS01007
+        last = get_b()

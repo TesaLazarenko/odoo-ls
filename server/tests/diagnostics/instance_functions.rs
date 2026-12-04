@@ -12,5 +12,5 @@ pub fn test_instance_functions(mut session: SessionInfo) {
     prepare_custom_entry_point(&mut session, &path);
     let diagnostics = get_diagnostics_for_path(&mut session, &path);
     let codes: Vec<(u32, NumberOrString)> = diagnostics.iter().filter_map(|d| d.code.clone().map(|c| (d.range.start.line, c))).collect();
-    assert_eq!(codes, vec![(26, NumberOrString::String(S!("OLS01007"))), (27, NumberOrString::String(S!("OLS01007")))], "{diagnostics:?}");
+    assert_eq!(codes, vec![(26, NumberOrString::String(S!("OLS01007"))), (27, NumberOrString::String(S!("OLS01007"))), (59, NumberOrString::String(S!("OLS01007")))], "{diagnostics:?}");
 }

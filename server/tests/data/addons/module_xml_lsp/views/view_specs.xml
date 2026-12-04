@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="vs_form" model="ir.ui.view">
+        <field name="name">specs</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="line_ids">
+                    <list><field name="name"/><field name="vs_mark" class="base of lines"/><field name="vs_lmark" class="base of lines"/></list>
+                </field>
+                <sheet><field name="vs_mark" class="base"/></sheet>
+            </form>
+        </field>
+    </record>
+    <record id="vs_form_other_attributes" model="ir.ui.view">
+        <field name="name">other attributes</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_form"/>
+        <field name="arch" type="xml">
+            <field name="vs_mark" invisible="1" position="after"><field name="vs_mark" class="by a spec with other attributes, of lines"/></field>
+            <xpath expr="//field[@name='line_ids']/list/field[@name='name']" position="after"><field name="vs_lmark" position="move"/></xpath>
+        </field>
+    </record>
+    <record id="vs_form_replaced" model="ir.ui.view">
+        <field name="name">replaced</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_form"/>
+        <field name="arch" type="xml">
+            <field name="vs_mark" invisible="1" position="replace"/>
+        </field>
+    </record>
+    <record id="vs_form_after_replaced" model="ir.ui.view">
+        <field name="name">after replaced</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_form_replaced"/>
+        <field name="arch" type="xml">
+            <field name="vs_mark" position="after"><field name="vs_mark" class="by a spec after the replaced one"/></field>
+        </field>
+    </record>
+    <record id="vs_list" model="ir.ui.view">
+        <field name="name">list</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="arch" type="xml">
+            <list><field name="vs_mark" class="of the list"/></list>
+        </field>
+    </record>
+    <record id="vs_list_action" model="ir.ui.view">
+        <field name="name">action</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_list"/>
+        <field name="arch" type="xml">
+            <xpath expr="//list" position="attributes"><attribute name="type">object</attribute><attribute name="action">vs_open</attribute></xpath>
+        </field>
+    </record>
+    <record id="vs_list_two_specs" model="ir.ui.view">
+        <field name="name">two specs</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_list"/>
+        <field name="mode">primary</field>
+        <field name="arch" type="xml">
+            <xpath expr="//list" position="attributes"><attribute name="type">object</attribute></xpath>
+            <xpath expr="//list" position="attributes"><attribute name="action">vs_close</attribute></xpath>
+        </field>
+    </record>
+    <record id="vs_rows" model="ir.ui.view">
+        <field name="name">rows</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="arch" type="xml">
+            <list action="vs_open" type="object" create="0"><field name="vs_mark" class="of the rows"/></list>
+        </field>
+    </record>
+    <record id="vs_rows_located" model="ir.ui.view">
+        <field name="name">rows located</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_rows"/>
+        <field name="mode">primary</field>
+        <field name="arch" type="xml">
+            <list action="vs_open" position="attributes"><attribute name="create">1</attribute></list>
+        </field>
+    </record>
+    <record id="vs_order_form" model="ir.ui.view">
+        <field name="name">order</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="arch" type="xml">
+            <form><sheet><field name="vs_mark" class="order base"/></sheet></form>
+        </field>
+    </record>
+    <record id="vs_order_form_specs" model="ir.ui.view">
+        <field name="name">order specs</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_order_form"/>
+        <field name="arch" type="xml">
+            <field name="vs_mark" position="before"><field name="line_ids"><list><field name="vs_mark" class="order added, of lines"/></list></field></field>
+            <field name="vs_mark" position="attributes"><attribute name="readonly">vs_mark</attribute></field>
+        </field>
+    </record>
+    <record id="vs_group_form" model="ir.ui.view">
+        <field name="name">group</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="arch" type="xml">
+            <form><sheet><group name="vs_g"/><field name="vs_mark" class="group base"/></sheet></form>
+        </field>
+    </record>
+    <record id="vs_group_form_specs" model="ir.ui.view">
+        <field name="name">group specs</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_group_form"/>
+        <field name="arch" type="xml">
+            <data>
+                <group name="vs_g"><field name="line_ids"><list><field name="vs_mark" class="group added, of lines"/></list></field></group>
+                <field name="vs_mark" position="attributes"><attribute name="readonly">1</attribute></field>
+            </data>
+        </field>
+    </record>
+    <record id="vs_later_list" model="ir.ui.view">
+        <field name="name">later list</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="arch" type="xml">
+            <list create="0"><field name="vs_mark" class="of the later list"/></list>
+        </field>
+    </record>
+    <record id="vs_later_list_specs" model="ir.ui.view">
+        <field name="name">later type</field>
+        <field name="model">xml_lsp.vs.doc</field>
+        <field name="inherit_id" ref="vs_later_list"/>
+        <field name="arch" type="xml">
+            <xpath expr="//list" position="attributes"><attribute name="action">vs_later</attribute></xpath>
+            <xpath expr="//list" position="attributes"><attribute name="type">object</attribute></xpath>
+        </field>
+    </record>
+    <record id="vs_doc" model="xml_lsp.vs.doc"><field name="vs_mark">x</field></record>
+    <function model="xml_lsp.vs.doc" name="write">
+        <value model="xml_lsp.vs.doc" eval="obj().search([('vs_mark', '=', 'x')]).ids"/>
+        <value eval="{'vs_mark': 'y'}"/>
+    </function>
+    <function model="xml_lsp.vs.doc" name="unlink">
+        <value model="xml_lsp.vs.doc" eval="obj().with_context(active_test=False).sudo().search([('vs_mark', '=', 'z')]).ids"/>
+    </function>
+    <record id="model_x_vs" model="ir.model">
+        <field name="name">Studio</field>
+        <field name="model">x_vs</field>
+    </record>
+    <record id="vs_studio" model="x_vs"/>
+</odoo>

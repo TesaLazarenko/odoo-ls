@@ -42,6 +42,53 @@ fn block(text: &str) -> Option<&str> {
 }
 
 /// Whether `diag` is of one of the rules `off`, named as in ESLint (`no-console`, `import/named`).
+/// Whether a comment turns off `rule` for a report at the very start of the file (`unicode-bom`), as ESLint reads it:
+/// an `eslint-disable` block comment where the file starts, or an `eslint-disable-line` on the first line, of all the
+/// rules or with `rule` in its list. `content` is the text of the comment, `start` where it is in `text` (oxc reads a
+/// block comment from its end: a report before it is not turned off).
+pub fn disables_at_start(content: &str, is_block: bool, start: u32, text: &str, rule: &str) -> bool {
+    // the line breaks of JavaScript
+    let is_break = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+    let value = without_description(content).trim_matches(is_js_space);
+    let (directive, rest) = value.split_once(is_js_space).unwrap_or((value, ""));
+    let applies = match directive {
+        "eslint-disable" => is_block && start == 0,
+        // on the first line, and on one line
+        "eslint-disable-line" => !text[..start as usize].contains(is_break) && !content.contains(is_break),
+        _ => false,
+    };
+    // a name may be quoted (`"unicode-bom"`)
+    let unquoted = |name: &str| -> String {
+        let name = name.trim_matches(is_js_space);
+        match name.chars().next() {
+            Some(quote @ ('"' | '\'')) if name.len() >= 2 && name.ends_with(quote) => name[1..name.len() - 1].to_string(),
+            _ => name.to_string(),
+        }
+    };
+    let rules: Vec<String> = rest.split(',').map(unquoted).filter(|name| !name.is_empty()).collect();
+    applies && (rules.is_empty() || rules.iter().any(|name| name == rule))
+}
+
+/// A space as `\s` and `trim()` of JavaScript read it: that of Unicode but U+0085, and the byte order mark.
+fn is_js_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+}
+
+/// The text of a directive comment before its description, that ` -- ` starts (two dashes or more, between spaces).
+fn without_description(value: &str) -> &str {
+    let chars: Vec<(usize, char)> = value.char_indices().collect();
+    for (k, &(index, c)) in chars.iter().enumerate() {
+        if !is_js_space(c) {
+            continue;
+        }
+        let dashes = chars[k + 1..].iter().take_while(|(_, c)| *c == '-').count();
+        if dashes >= 2 && chars.get(k + 1 + dashes).is_some_and(|&(_, c)| is_js_space(c)) {
+            return &value[..index];
+        }
+    }
+    value
+}
+
 pub fn is_rule_off(diag: &OxcDiagnostic, off: &crate::utils::HashSet<String>) -> bool {
     let Some(rule) = diag.code.number.as_deref() else { return false };
     let scope = diag.code.scope.as_deref().unwrap_or("eslint");

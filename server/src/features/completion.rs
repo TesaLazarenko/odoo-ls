@@ -678,7 +678,10 @@ fn complete_call(session: &mut SessionInfo, file: SourceFileKey, expr_call: &ruf
         if let Some(recordset_arg) = RecordsetArg::classify(session, callable_sym, param, arg_index, keyword_name)
             && let Some(model) = model
             && let Some(expected) = match recordset_arg {
-                RecordsetArg::FieldPath | RecordsetArg::GroupSpecs => Some(ExpectedType::FIELD_PATH(model.into())),
+                RecordsetArg::FieldPath | RecordsetArg::GroupSpecs | RecordsetArg::FieldNames => Some(ExpectedType::FIELD_PATH(model.into())),
+                // not completed
+                RecordsetArg::GroupOrder | RecordsetArg::ExportPaths => None,
+                RecordsetArg::Having => Some(ExpectedType::DOMAIN(model.into())),
                 RecordsetArg::Order => model.as_class_key().map(ExpectedType::ORDER),
             }
         {
@@ -740,6 +743,11 @@ fn expected_type_of(
             features_utils::field_comodel_name(expr_call)
                 .map(|comodel_name| ExpectedType::EXTERNAL_FIELD(Sy!(comodel_name.to_string())))
         }
+        SpecialArg::Field(FieldParam::ComodelDomain) => {
+            let comodel = session.model_mgr().get_model_key(features_utils::field_comodel_name(expr_call)?)?;
+            session.model_mgr()[comodel].get_main_symbols(session, None).next().map(|model| ExpectedType::DOMAIN(model.into()))
+        }
+        SpecialArg::Field(FieldParam::ModelField) => Some(ExpectedType::NESTED_FIELD(Some(Sy!("Many2one")))),
         SpecialArg::Field(FieldParam::ModelMethod) => Some(ExpectedType::METHOD_NAME),
         SpecialArg::RecordValuesList => model.map(ExpectedType::RECORD_VALUES_LIST),
         SpecialArg::RecordValues => model.map(ExpectedType::RECORD_VALUES),

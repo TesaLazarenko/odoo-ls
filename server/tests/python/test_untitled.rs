@@ -93,4 +93,22 @@ pub fn test_untitled_file_lifecycle(mut session: SessionInfo) {
     // Should point to line 0 (def foo)
     assert_eq!(def_loc.range.start.line, 0, "Definition should start at line 0 (function definition), got: {:?}", def_loc);
     assert_eq!(def_loc.range.end.line, 0, "Definition should end at line 0 (function definition), got: {:?}", def_loc);
+
+    // Its diagnostics go with it when it is closed
+    let published = |session: &mut SessionInfo| std::iter::from_fn(|| session._consume_message()).filter_map(|message| match message {
+        lsp_server::Message::Notification(notification) if notification.method == "textDocument/publishDiagnostics" => {
+            let params: lsp_types::PublishDiagnosticsParams = serde_json::from_value(notification.params).unwrap();
+            (params.uri == FileMgr::pathname2uri("untitled:Untitled-1")).then_some(params.diagnostics.len())
+        },
+        _ => None,
+    }).last();
+    odoo_ls_server::core::odoo::Odoo::handle_did_change(&mut session, lsp_types::DidChangeTextDocumentParams {
+        text_document: lsp_types::VersionedTextDocumentIdentifier { uri: FileMgr::pathname2uri(&untitled_uri), version: 3 },
+        content_changes: vec![TextDocumentContentChangeEvent { range: None, range_length: None, text: "def (:\n".to_string() }],
+    });
+    assert!(published(&mut session).is_some_and(|count| count > 0), "the syntax errors");
+    odoo_ls_server::core::odoo::Odoo::handle_did_close(&mut session, lsp_types::DidCloseTextDocumentParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(&untitled_uri) },
+    });
+    assert_eq!(published(&mut session), Some(0), "closed");
 }

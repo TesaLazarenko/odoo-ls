@@ -297,7 +297,7 @@ impl Model {
         )
     }
 
-    fn get_python_symbols(&self, symbol_table: &SymbolTable) -> std::vec::IntoIter<ClassKey> {
+    pub fn get_python_symbols(&self, symbol_table: &SymbolTable) -> std::vec::IntoIter<ClassKey> {
         self.classes.iter_valid(symbol_table).map(|(class_key, _)| class_key).collect::<Vec<_>>().into_iter()
     }
 
@@ -503,6 +503,7 @@ impl ModelClassesWalker {
             }
         };
         let mut classes = vec![];
+        let mut inherits = vec![];
         for (class_key, model_class) in model_mgr[model_key].classes.iter_valid(st) {
             if !model_class.is_visible_from(st, from_module) {
                 continue;
@@ -513,11 +514,18 @@ impl ModelClassesWalker {
                     self.inherit_queue.push_back(inherit_key);
                 }
             }
-            for &inherits_key in model_class.inherits.iter() {
+            // of the same field of several models, Odoo keeps that of the last one
+            for &inherits_key in model_class.inherits.iter().rev() {
                 if !self.visited.contains(&inherits_key) {
-                    self.inherits_queue.push_back(inherits_key);
+                    inherits.push(inherits_key);
                 }
             }
+        }
+        // the fields of a model are also those it has from its own `_inherits`
+        if self.through_inherits {
+            inherits.into_iter().rev().for_each(|inherits_key| self.inherits_queue.push_front(inherits_key));
+        } else {
+            self.inherits_queue.extend(inherits);
         }
         Some((classes, self.through_inherits))
     }

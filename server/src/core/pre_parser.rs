@@ -336,7 +336,7 @@ fn pre_parse_module(ctx: &WorkerCtx, job: Job) {
 /// Errors are silently ignored — the build thread will parse the file inline.
 fn pre_parse_python(ctx: &WorkerCtx, module_idx: usize, path: &Path) {
     let path_str = path.sanitize();
-    let Ok(contents) = fs::read_to_string(path) else { return };
+    let Ok(contents) = crate::utils::read_source(path) else { return };
     // Matches `FileMgr::update`: build-time files carry version -1.
     let text_document = TextDocument::new(contents, -1);
     let text_hash = hash_text_document(&text_document);
@@ -352,7 +352,7 @@ fn pre_parse_python(ctx: &WorkerCtx, module_idx: usize, path: &Path) {
 /// Errors are silently ignored — the build thread will parse the file inline.
 fn pre_parse_js(ctx: &WorkerCtx, module_idx: usize, path: &Path) {
     let path_str = path.sanitize();
-    let Ok(contents) = fs::read_to_string(path) else { return };
+    let Ok(contents) = crate::utils::read_source(path) else { return };
     // Matches `FileMgr::update`: build-time files carry version -1.
     let text_document = TextDocument::new(contents, -1);
     let text_hash = hash_text_document(&text_document);
@@ -376,7 +376,7 @@ fn pre_load_xml(ctx: &WorkerCtx, module_idx: usize, path: &Path) {
 fn pre_load_data_file(ctx: &WorkerCtx, module_idx: usize, path: &Path, file_type: Ast) {
     let path_str = path.sanitize();
     // read file from disk
-    let Ok(contents) = fs::read_to_string(path) else { return };
+    let Ok(contents) = crate::utils::read_source(path) else { return };
     let text_document = TextDocument::new(contents, -1);
     // compute file hash
     let text_hash = hash_text_document(&text_document);

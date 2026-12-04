@@ -151,10 +151,25 @@ impl ModuleSymbol {
         true
     }
 
+    /// Load the data file `path` again, of a module that is not of the workspace: nothing makes such a module load it again
+    /// (its dependencies are not kept).
+    pub fn load_path_data(session: &mut SessionInfo, path: &Path) {
+        let Some(module) = js_module_scope::owner_of_path(session, path) else { return };
+        // it will load its data itself
+        if session.st().in_workspace(module.into()) || session.st().build_status(BuildableSymbolKey::Module(module), BuildSteps::ARCH_EVAL) != BuildStatus::DONE {
+            return;
+        }
+        let module_path = PathBuf::from(&session.st()[module].path);
+        if path.is_file() && session.st()[module].data.iter().any(|(url, _)| module_path.join(url) == path) {
+            Self::load_data(module, session);
+        }
+    }
+
     fn load_xml_assets(session: &mut SessionInfo, module: ModuleKey, files_to_imports: &[PathBuf]) {
         for file_path in files_to_imports.iter().filter(|p| p.extension().map(|ext| ext == "xml").unwrap_or(false)) {
             let file_path_str = file_path.sanitize_cow();
-            let file_name = file_path.file_name().unwrap().to_str().unwrap().to_string();
+            // a name that is not UTF-8 is no name of a file of the server
+            let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()).map(String::from) else { continue };
             if session.st()[module].data_file_symbols().contains_key(file_path_str.as_ref()) { //already imported. can happen if the file is in multiple bundle or caught by multiple regex
                 continue;
             }
@@ -200,7 +215,8 @@ impl ModuleSymbol {
             if session.st()[module].js_symbols().contains_key(file_path_str.as_ref()) {
                 continue;
             }
-            let file_name = file_path.file_name().unwrap().to_str().unwrap().to_string();
+            // a name that is not UTF-8 is no name of a file of the server
+            let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()).map(String::from) else { continue };
             let js_key = session.sync_odoo.symbol_table.add_new_js_file(&mut session.sync_odoo.entry_point_mgr, module.into(), &file_name, file_path_str.as_ref())
                 .expect("path should not already exist, as checked above");
             FileMgr::update_file_info(session, file_path_str.as_ref(), None, None, false); //create ast if not in cache

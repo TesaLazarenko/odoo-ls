@@ -54,7 +54,7 @@ impl ModelNames {
 /// called on there.
 pub fn names_of(session: &mut SessionInfo, file: SourceFileKey, offset: TextSize, receiver: &Expr) -> Option<ModelNames> {
     let path = records_path(receiver)?;
-    let file_path = session.st().path(file).to_string();
+    let file_path = session.st().file_path(file).to_string();
     let file_info = session.file_mgr().get_file_info(&file_path)?;
     FileMgr::ensure_ast(session, file_info);
     let ast = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned()?;

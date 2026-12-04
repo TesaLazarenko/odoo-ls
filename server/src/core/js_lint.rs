@@ -17,8 +17,9 @@
 //!
 //! An ESLint config is translated in part: `rules` (with their options), `extends`
 //! (`eslint:recommended` of ESLint 8, `prettier` / `plugin:prettier/recommended`, relative paths to
-//! other JSON configs), `env`, `globals`, `plugins` that oxc has built in, `overrides` (`files`,
-//! `excludedFiles`, `rules`, `env`, `globals`) and `ignorePatterns`. Everything else is ignored:
+//! other JSON configs), `env`, `globals`, `plugins` that oxc has built in, `overrides` (`files` and
+//! `excludedFiles` as minimatch reads them, and all the keys of a config), `noInlineConfig` and `ignorePatterns`
+//! (with the files and directories that start with a dot, and `node_modules`). Everything else is ignored:
 //! shared configs in `extends` (`plugin:x/y`, `eslint-config-x`, `eslint:all`), `parser`,
 //! `parserOptions`, `settings`, `.eslintignore`, `package.json#eslintConfig`. A rule oxc does not
 //! have (`no-dupe-args`, `no-restricted-syntax`, `prettier/prettier`...), or whose options it
@@ -27,10 +28,12 @@
 //! (`.eslintrc.js`, `.eslintrc.cjs`, `.eslintrc.yaml`, `.eslintrc.yml`, `eslint.config.*`) are not
 //! read: the file falls back to Odoo's profile.
 //!
-//! A linter is built once per config (cached by the config files it comes from), and the
-//! config of a directory is looked up once; [`JsLint::clear`] forgets both when a config file changes.
+//! A linter is built once per config (cached by the config files it comes from) and, for an ESLint config, per set
+//! of `overrides` that hold for a file; the config of a directory is looked up once. [`JsLint::clear`] forgets all when a
+//! config file changes.
 
 use crate::core::js_import_graph::normalize;
+use crate::core::minimatch::{IgnorePatterns, Minimatch};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -58,12 +61,14 @@ const ESLINT8_RECOMMENDED: &[&str] = &[
     "valid-typeof",
 ];
 
-/// The rules `eslint-config-prettier` (`extends: prettier`, `plugin:prettier/recommended`) turns off that oxc
-/// may run: formatting is Prettier's job.
+/// The rules `eslint-config-prettier` (`extends: prettier`) turns off that oxc may run: formatting is Prettier's job.
 const PRETTIER_OFF: &[&str] = &[
-    "curly", "no-unexpected-multiline", "no-extra-semi", "no-mixed-spaces-and-tabs", "arrow-body-style",
-    "prefer-arrow-callback", "unicorn/empty-brace-spaces", "unicorn/no-nested-ternary", "unicorn/number-literal-case",
+    "curly", "no-unexpected-multiline", "no-extra-semi", "no-mixed-spaces-and-tabs", "unicorn/empty-brace-spaces",
+    "unicorn/no-nested-ternary", "unicorn/number-literal-case", "unicode-bom",
 ];
+
+/// Those `plugin:prettier/recommended` turns off besides.
+const PRETTIER_PLUGIN_OFF: &[&str] = &["arrow-body-style", "prefer-arrow-callback"];
 
 /// ESLint rules the server does not run from an ESLint config, and why.
 const SKIPPED_ESLINT_RULES: &[(&str, &str)] = &[
@@ -92,22 +97,20 @@ pub fn is_lint_config_file(path: &Path) -> bool {
 /// The linter of one config, with the files it ignores.
 pub struct JsLintSetup {
     linter: Linter,
-    ignores: Vec<LintIgnoreMatcher>,
-    /// The config files read besides those `is_lint_config_file` knows by their name (`extends`).
-    files: Vec<PathBuf>,
+    ignores: Ignores,
     /// What the config comes from, for logs and tests.
     pub source: String,
     /// `/* eslint rule: off */` in a file turns the rule off there: with an ESLint config, unless `noInlineConfig`
     /// (oxlint does not read these comments).
     inline_config: bool,
-    /// The files of the overrides with `noInlineConfig`.
-    no_inline_config: Vec<LintIgnoreMatcher>,
+    /// `eslint-disable` comments are respected: unless `noInlineConfig`.
+    pub disable_directives: bool,
 }
 
 impl JsLintSetup {
     /// The rules the `/* eslint rule: off */` comments of a file turn off.
-    pub fn rules_off<'t>(&self, path: &Path, block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
-        if self.inline_config && !self.no_inline_config.iter().any(|files| files.should_ignore(path)) { inline_rules_off(block_comments) } else { HashSet::default() }
+    pub fn rules_off<'t>(&self, block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
+        if self.inline_config { inline_rules_off(block_comments) } else { HashSet::default() }
     }
 
     pub fn linter(&self) -> &Linter {
@@ -116,14 +119,61 @@ impl JsLintSetup {
 
     /// The config's `ignorePatterns` exclude `path` from linting.
     pub fn ignores(&self, path: &Path) -> bool {
-        self.ignores.iter().any(|m| m.should_ignore(path))
+        match &self.ignores {
+            Ignores::None => false,
+            Ignores::Native(matcher) => matcher.should_ignore(path),
+            Ignores::Eslint { root, patterns } => {
+                let relative = relative_to(path, root);
+                let relative: Vec<&str> = relative.iter().map(String::as_str).collect();
+                relative.first().is_some_and(|first| *first != "..") && patterns.ignores(&relative)
+            },
+        }
     }
 }
 
-/// Where the config of a directory comes from.
+/// The files a config ignores.
+enum Ignores {
+    None,
+    Native(LintIgnoreMatcher),
+    /// Patterns relative to `root`.
+    Eslint { root: PathBuf, patterns: IgnorePatterns },
+}
+
+/// A config that has been read.
+enum Config {
+    /// The same for all its files.
+    Native(Arc<JsLintSetup>),
+    Eslint(Box<EslintConfig>),
+}
+
+impl Config {
+    fn setup_for(&self, path: &Path) -> Arc<JsLintSetup> {
+        match self {
+            Config::Native(setup) => setup.clone(),
+            Config::Eslint(config) => config.setup_for(path),
+        }
+    }
+
+    /// The config files read besides those `is_lint_config_file` knows by their name (`extends`).
+    fn files(&self) -> &[PathBuf] {
+        match self {
+            Config::Native(_) => &[],
+            Config::Eslint(config) => &config.files,
+        }
+    }
+}
+
+/// Where the config of a directory comes from, with the workspace folder of the directory (where ESLint would run).
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Source {
-    Explicit(PathBuf),
+struct Source {
+    kind: SourceKind,
+    folder: Option<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SourceKind {
+    /// The file of the `js_lint_config` setting, with the directory that its patterns are relative to.
+    Explicit(PathBuf, PathBuf),
     Oxlintrc(PathBuf),
     /// ESLint configs, nearest first, up to the one with `"root": true`.
     Eslintrc(Vec<PathBuf>),
@@ -131,10 +181,10 @@ enum Source {
 
 #[derive(Default)]
 struct State {
-    by_dir: HashMap<PathBuf, Arc<JsLintSetup>>,
+    by_dir: HashMap<PathBuf, Arc<Config>>,
     /// `None`: the config could not be used (logged), the fallback applies.
-    by_source: HashMap<Source, Option<Arc<JsLintSetup>>>,
-    fallback: Option<Arc<JsLintSetup>>,
+    by_source: HashMap<Source, Option<Arc<Config>>>,
+    fallback: Option<Arc<Config>>,
     /// Unreadable configs already logged.
     logged: HashSet<PathBuf>,
     /// The config files read.
@@ -146,6 +196,8 @@ struct State {
 pub struct JsLint {
     explicit: Option<PathBuf>,
     odoo_path: Option<PathBuf>,
+    /// The workspace folders.
+    folders: Mutex<Vec<PathBuf>>,
     state: Mutex<State>,
     /// The config files given by [`Self::take_unwatched`].
     announced: Mutex<HashSet<PathBuf>>,
@@ -160,7 +212,26 @@ impl std::fmt::Debug for JsLint {
 impl JsLint {
     /// `explicit`: the `js_lint_config` setting; `odoo_path`: where Odoo's profile is looked for.
     pub fn new(explicit: Option<PathBuf>, odoo_path: Option<PathBuf>) -> Self {
-        Self { explicit, odoo_path, state: Mutex::default(), announced: Mutex::default() }
+        Self { explicit, odoo_path, ..Self::default() }
+    }
+
+    /// Sets the workspace folders. Whether they are other ones.
+    pub fn set_folders(&self, folders: impl IntoIterator<Item = PathBuf>) -> bool {
+        let mut folders: Vec<PathBuf> = folders.into_iter().collect();
+        folders.sort();
+        let changed = {
+            let mut known = self.folders.lock().unwrap();
+            std::mem::replace(&mut *known, folders.clone()) != folders
+        };
+        if changed {
+            self.clear();
+        }
+        changed
+    }
+
+    /// The workspace folder of `dir`.
+    fn folder_of(&self, dir: &Path) -> Option<PathBuf> {
+        self.folders.lock().unwrap().iter().filter(|folder| dir.starts_with(folder)).max_by_key(|folder| folder.components().count()).cloned()
     }
 
     /// Whether a change of `path` changes the lint: one of the names of the configs, or a file read for one (the
@@ -176,34 +247,47 @@ impl JsLint {
         state.read.iter().filter(|file| !is_lint_config_file(file) && announced.insert(file.to_path_buf())).cloned().collect()
     }
 
-    /// Forget every config and linter (a lint config file changed).
+    /// Forget every config and linter (a lint config file changed). What was read is known until it is read again, or not.
     pub fn clear(&self) {
-        *self.state.lock().unwrap() = State::default();
+        let mut state = self.state.lock().unwrap();
+        let read = std::mem::take(&mut state.read);
+        *state = State { read, ..State::default() };
     }
 
     /// The linter for the JS file at `path`.
     pub fn setup_for(&self, path: &Path) -> Arc<JsLintSetup> {
+        self.config_for(path).setup_for(path)
+    }
+
+    fn config_for(&self, path: &Path) -> Arc<Config> {
         let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+        let folder = self.folder_of(&dir);
         let mut state = self.state.lock().unwrap();
-        if let Some(setup) = state.by_dir.get(&dir) {
-            return setup.clone();
+        if let Some(config) = state.by_dir.get(&dir) {
+            return config.clone();
         }
-        let source = match &self.explicit {
-            Some(file) => Some(Source::Explicit(file.clone())),
-            None => discover(&dir, &mut state.logged),
+        let kind = match &self.explicit {
+            Some(file) => {
+                // ESLint's `--config` reads them relative to where it runs; a config above the files is as one it finds
+                let config_dir = normalize(file.clone()).parent().unwrap_or(Path::new("")).to_path_buf();
+                let base = if dir.starts_with(&config_dir) { config_dir } else { folder.clone().unwrap_or(config_dir) };
+                Some(SourceKind::Explicit(file.clone(), base))
+            },
+            None => discover(&dir, folder.as_deref(), &mut state.logged),
         };
-        let setup = match source {
+        let source = kind.map(|kind| Source { kind, folder });
+        let config = match source {
             Some(source) => {
                 let built = match state.by_source.get(&source) {
                     Some(built) => built.clone(),
                     None => {
-                        let files = match &source {
-                            Source::Explicit(file) | Source::Oxlintrc(file) => std::slice::from_ref(file),
-                            Source::Eslintrc(chain) => chain,
+                        let files = match &source.kind {
+                            SourceKind::Explicit(file, _) | SourceKind::Oxlintrc(file) => std::slice::from_ref(file),
+                            SourceKind::Eslintrc(chain) => chain,
                         };
                         state.read.extend(files.iter().map(|file| normalize(file.clone())));
                         let built = build_source(&source).map(Arc::new);
-                        state.read.extend(built.iter().flat_map(|setup| setup.files.iter().cloned()));
+                        state.read.extend(built.iter().flat_map(|config| config.files().iter().cloned()));
                         state.by_source.insert(source, built.clone());
                         built
                     }
@@ -212,51 +296,80 @@ impl JsLint {
             }
             None => self.fallback(&mut state),
         };
-        state.by_dir.insert(dir, setup.clone());
-        setup
+        state.by_dir.insert(dir, config.clone());
+        config
     }
 
     /// Odoo's profile, else oxc's default set.
-    fn fallback(&self, state: &mut State) -> Arc<JsLintSetup> {
-        if let Some(setup) = &state.fallback {
-            return setup.clone();
+    fn fallback(&self, state: &mut State) -> Arc<Config> {
+        if let Some(config) = &state.fallback {
+            return config.clone();
         }
         let profile = self.odoo_path.as_ref()
             .map(|odoo| odoo.join(ODOO_PROFILE))
             .filter(|file| file.is_file())
             .and_then(|file| build_odoo_profile(&file, self.odoo_path.as_deref().unwrap_or(Path::new(""))));
-        let setup = Arc::new(profile.unwrap_or_else(oxc_default));
-        info!("JS lint: files without a project config use {}", setup.source);
-        state.fallback = Some(setup.clone());
-        setup
+        let config = Arc::new(profile.map_or_else(|| Config::Native(Arc::new(oxc_default())), |config| Config::Eslint(Box::new(config))));
+        info!("JS lint: files without a project config use {}", match &*config {
+            Config::Native(setup) => &setup.source,
+            Config::Eslint(config) => &config.source,
+        });
+        state.fallback = Some(config.clone());
+        config
     }
 }
 
 /// The nearest project config of `dir`: `.oxlintrc.json`, else the cascade of ESLint configs.
 /// `None`: no config, or one that cannot be read before any readable one.
-fn discover(dir: &Path, logged: &mut HashSet<PathBuf>) -> Option<Source> {
+fn discover(dir: &Path, folder: Option<&Path>, logged: &mut HashSet<PathBuf>) -> Option<SourceKind> {
+    let eslintrc = |dir: &Path| ESLINTRC_FILES.iter().map(|name| dir.join(name)).find(|file| file.is_file());
     let mut chain = vec![];
+    let mut unreadable = false;
     let mut current = Some(dir);
     while let Some(d) = current {
         current = d.parent();
         if chain.is_empty() && d.join(OXLINTRC_FILE).is_file() {
-            return Some(Source::Oxlintrc(d.join(OXLINTRC_FILE)));
+            return Some(SourceKind::Oxlintrc(d.join(OXLINTRC_FILE)));
+        }
+        // the home directory is the root of all the projects in it
+        if folder != Some(d) && std::env::home_dir().is_some_and(|home| d == home) {
+            break;
         }
         if let Some(flat) = ESLINT_FLAT_FILES.iter().map(|name| d.join(name)).find(|file| file.is_file()) {
             log_unsupported(&flat, logged);
+            unreadable = true;
             break;
         }
-        let Some(file) = ESLINTRC_FILES.iter().map(|name| d.join(name)).find(|file| file.is_file()) else { continue };
+        let Some(file) = eslintrc(d) else { continue };
         let Some(config) = read_eslintrc(&file) else {
             log_unsupported(&file, logged);
+            unreadable = true;
             break;
         };
         chain.push(file);
-        if config.get("root").and_then(Value::as_bool) == Some(true) {
+        if is_root(&config, chain.last().map_or(d, PathBuf::as_path), 0) == Some(true) {
             break;
         }
     }
-    (!chain.is_empty()).then_some(Source::Eslintrc(chain))
+    // the personal config, of the projects that have none
+    if chain.is_empty() && !unreadable && let Some(file) = std::env::home_dir().and_then(|home| eslintrc(&home)) && read_eslintrc(&file).is_some() {
+        chain.push(file);
+    }
+    (!chain.is_empty()).then_some(SourceKind::Eslintrc(chain))
+}
+
+/// The `root` of a config, else that of the last config it extends which has one.
+fn is_root(config: &Value, file: &Path, depth: usize) -> Option<bool> {
+    let extended = || string_list(config.get("extends")).into_iter().rev().filter(|path| is_path(path) && depth < 8).find_map(|path| {
+        let extended = normalize(file.parent()?.join(path));
+        is_root(&read_eslintrc(&extended)?, &extended, depth + 1)
+    });
+    config.get("root").and_then(Value::as_bool).or_else(extended)
+}
+
+/// Whether an entry of `extends` is the path of a config.
+fn is_path(extends: &str) -> bool {
+    extends.starts_with("./") || extends.starts_with("../") || Path::new(extends).is_absolute()
 }
 
 fn log_unsupported(file: &Path, logged: &mut HashSet<PathBuf>) {
@@ -275,14 +388,16 @@ fn read_eslintrc(file: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&plain_json(&text)).ok().filter(Value::is_object)
 }
 
-fn build_source(source: &Source) -> Option<JsLintSetup> {
-    match source {
-        Source::Explicit(file) => {
+fn build_source(source: &Source) -> Option<Config> {
+    let native = |file: &Path| build_oxlintrc(file).map(|setup| Config::Native(Arc::new(setup)));
+    let eslint = |chain: &[PathBuf], base: Option<&Path>| build_eslintrc(chain, base, source.folder.as_deref()).map(|config| Config::Eslint(Box::new(config)));
+    match &source.kind {
+        SourceKind::Explicit(file, base) => {
             let is_oxlint = file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("oxlintrc"));
-            if is_oxlint { build_oxlintrc(file) } else { build_eslintrc(std::slice::from_ref(file)) }
+            if is_oxlint { native(file) } else { eslint(std::slice::from_ref(file), Some(base)) }
         }
-        Source::Oxlintrc(file) => build_oxlintrc(file),
-        Source::Eslintrc(chain) => build_eslintrc(chain),
+        SourceKind::Oxlintrc(file) => native(file),
+        SourceKind::Eslintrc(chain) => eslint(chain, None),
     }
 }
 
@@ -292,11 +407,10 @@ fn oxc_default() -> JsLintSetup {
     let config = ConfigStoreBuilder::default().build(&mut store).expect("failed to build linter config");
     JsLintSetup {
         linter: Linter::new(LintOptions::default(), ConfigStore::new(config, Default::default(), store), None),
-        ignores: vec![],
-        files: vec![],
+        ignores: Ignores::None,
         source: "oxc's default rules".to_string(),
         inline_config: true,
-        no_inline_config: vec![],
+        disable_directives: true,
     }
 }
 
@@ -318,63 +432,57 @@ fn build_oxlintrc(file: &Path) -> Option<JsLintSetup> {
             keep_runnable_rules(rules, plugins.as_ref(), &mut skipped);
         }
     }
-    let ignore_patterns = string_list(json.get("ignorePatterns"));
-    let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
-    let setup = build_setup(&json, file, false, vec![(ignore_patterns, dir)], format!("{}", file.display()));
+    drop_unreadable_overrides(&mut json, file);
+    let patterns = string_list(json.get("ignorePatterns"));
+    let ignores = match patterns.is_empty() {
+        true => Ignores::None,
+        false => Ignores::Native(LintIgnoreMatcher::new(&patterns, file.parent().unwrap_or(Path::new("")), vec![])),
+    };
+    let setup = build_setup(&json, file, false, ignores, format!("{}", file.display()));
     log_built(file, &skipped, setup.is_some());
     setup
 }
 
-/// A cascade of ESLint configs (nearest first) translated to oxc.
-fn build_eslintrc(chain: &[PathBuf]) -> Option<JsLintSetup> {
-    let mut translation = Translation::default();
-    let root_dir = chain.last()?.parent().unwrap_or(Path::new("")).to_path_buf();
+/// A cascade of ESLint configs (nearest first), or one whose patterns are relative to `base`. `folder`: the workspace
+/// folder, that the files ESLint ignores by default are of.
+fn build_eslintrc(chain: &[PathBuf], base: Option<&Path>, folder: Option<&Path>) -> Option<EslintConfig> {
+    let farthest = base.or_else(|| chain.last()?.parent())?;
+    let folder = folder.unwrap_or(farthest);
+    let root_dir = common_ancestor(farthest, folder);
+    let source = chain.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + ");
+    let mut config = EslintConfig::new(chain[0].clone(), root_dir, source);
+    let mut dots = folder.to_path_buf();
     for file in chain.iter().rev() {
-        let Some(config) = read_eslintrc(file) else {
+        let Some(json) = read_eslintrc(file) else {
             warn!("JS lint: {} is not a JSON ESLint config, not used", file.display());
             return None;
         };
-        translation.apply(&config, file, file.parent().unwrap_or(Path::new("")), &root_dir, 0);
+        let base_dir = base.or_else(|| file.parent()).unwrap_or(Path::new(""));
+        let before = config.elements.len();
+        config.read(&json, file, base_dir, &[], 0);
+        if config.elements[before..].iter().any(|element| !element.ignore_patterns.is_empty()) {
+            dots = common_ancestor(&dots, base_dir);
+        }
     }
-    let ignores = std::mem::take(&mut translation.ignores);
-    let files = std::mem::take(&mut translation.files);
-    let inline_config = !translation.no_inline_config;
-    let no_inline_config: Vec<LintIgnoreMatcher> = std::mem::take(&mut translation.no_inline_files).iter()
-        .map(|(patterns, root)| LintIgnoreMatcher::new(patterns, root, vec![])).collect();
-    let (json, skipped) = translation.into_oxlintrc();
-    let source = chain.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + ");
-    let setup = build_setup(&json, chain.last().unwrap(), true, ignores, source).map(|setup| JsLintSetup { files, inline_config, no_inline_config, ..setup });
-    log_built(&chain[0], &skipped, setup.is_some());
-    setup
+    let rebased = |patterns: &[&str], base: &Path| patterns.iter().map(|pattern| rebase_ignore(pattern, base, &config.root_dir)).collect::<Vec<String>>();
+    config.ignored = [rebased(ESLINT_DOT_IGNORES, &dots), rebased(ESLINT_IGNORES, folder)].concat();
+    config.prepared()
+}
+
+/// The directory that both are in.
+fn common_ancestor(a: &Path, b: &Path) -> PathBuf {
+    a.components().zip(b.components()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect()
 }
 
 /// Odoo's `_eslintrc.json`, translated, limited to the rules of oxc's default set, at warning severity, ignoring
 /// [`ODOO_PROFILE_IGNORES`] under `odoo_path`.
-fn build_odoo_profile(file: &Path, odoo_path: &Path) -> Option<JsLintSetup> {
-    let config = read_eslintrc(file)?;
-    let mut translation = Translation::default();
-    let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
-    translation.apply(&config, file, &dir, &dir, 0);
-    let (mut json, mut skipped) = translation.into_oxlintrc();
-    let default_rules = default_rule_ids();
-    let plugins = json.get("plugins").cloned();
-    if let Some(rules) = json.get_mut("rules").and_then(Value::as_object_mut) {
-        rules.retain(|name, value| {
-            let enabled = severity(value).is_some_and(|s| s != "off");
-            let keep = enabled && rule_identity(name, value, plugins.as_ref()).ok().flatten()
-                .is_some_and(|id| default_rules.contains(&id));
-            if keep {
-                set_severity(value, "warn");
-            } else if enabled {
-                skipped.push(format!("{name} (not in oxc's default set)"));
-            }
-            keep
-        });
-    }
-    let ignores = vec![(ODOO_PROFILE_IGNORES.iter().map(|p| p.to_string()).collect(), odoo_path.to_path_buf())];
-    let setup = build_setup(&json, file, true, ignores, format!("Odoo's profile {}", file.display()));
-    log_built(file, &skipped, setup.is_some());
-    setup
+fn build_odoo_profile(file: &Path, odoo_path: &Path) -> Option<EslintConfig> {
+    let json = read_eslintrc(file)?;
+    let mut config = EslintConfig::new(file.to_path_buf(), odoo_path.to_path_buf(), format!("Odoo's profile {}", file.display()));
+    config.limited_to = Some(default_rule_ids());
+    config.ignored = ODOO_PROFILE_IGNORES.iter().map(|pattern| pattern.to_string()).collect();
+    config.read(&json, file, file.parent().unwrap_or(Path::new("")), &[], 0);
+    config.prepared()
 }
 
 fn log_built(file: &Path, skipped: &[String], ok: bool) {
@@ -388,28 +496,21 @@ fn log_built(file: &Path, skipped: &[String], ok: bool) {
     }
 }
 
-fn build_setup(json: &Value, path: &Path, start_empty: bool, ignores: Vec<(Vec<String>, PathBuf)>, source: String) -> Option<JsLintSetup> {
-    let mut json = json.clone();
-    drop_unreadable_overrides(&mut json, path);
-    let mut oxlintrc = Oxlintrc::from_json_value(&json)
+fn build_setup(json: &Value, path: &Path, start_empty: bool, ignores: Ignores, source: String) -> Option<JsLintSetup> {
+    let mut oxlintrc = Oxlintrc::from_json_value(json)
         .map_err(|e| warn!("JS lint: {} is not a valid config, not used: {e}", path.display())).ok()?;
     oxlintrc.path = path.to_path_buf();
     let mut store = ExternalPluginStore::default();
     let config = ConfigStoreBuilder::from_oxlintrc(start_empty, oxlintrc, None, &mut store, None)
         .and_then(|builder| builder.build(&mut store))
         .map_err(|e| warn!("JS lint: {} cannot be used: {e}", path.display())).ok()?;
-    let ignores = ignores.into_iter()
-        .filter(|(patterns, _)| !patterns.is_empty())
-        .map(|(patterns, root)| LintIgnoreMatcher::new(&patterns, &root, vec![]))
-        .collect();
     Some(JsLintSetup {
         linter: Linter::new(LintOptions::default(), ConfigStore::new(config, Default::default(), store), None),
         ignores,
-        files: vec![],
         source,
         // those that start from no rule are translated from ESLint
         inline_config: start_empty,
-        no_inline_config: vec![],
+        disable_directives: true,
     })
 }
 
@@ -477,210 +578,230 @@ fn keep_runnable_rules(rules: &mut Map<String, Value>, plugins: Option<&Value>, 
     });
 }
 
-/// An ESLint config cascade being translated to an oxlint config.
+/// The files an `overrides` entry holds for.
+struct Criteria {
+    /// The directory the patterns are relative to.
+    base: PathBuf,
+    files: Vec<Minimatch>,
+    excluded: Vec<Minimatch>,
+}
+
+impl Criteria {
+    fn new(r#override: &Value, base: &Path) -> Option<Self> {
+        let patterns = |key| string_list(r#override.get(key)).iter().map(|pattern| Minimatch::new(pattern)).collect::<Vec<_>>();
+        let criteria = Self { base: base.to_path_buf(), files: patterns("files"), excluded: patterns("excludedFiles") };
+        (!criteria.files.is_empty()).then_some(criteria)
+    }
+
+    fn holds_for(&self, path: &Path) -> bool {
+        let relative = relative_to(path, &self.base);
+        let relative: Vec<&str> = relative.iter().map(String::as_str).collect();
+        self.files.iter().any(|pattern| pattern.matches(&relative)) && !self.excluded.iter().any(|pattern| pattern.matches(&relative))
+    }
+}
+
+/// The segments of `path` relative to the directory `base`.
+fn relative_to(path: &Path, base: &Path) -> Vec<String> {
+    let (path, base): (Vec<_>, Vec<_>) = (path.components().collect(), base.components().collect());
+    let common = path.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    std::iter::repeat_n("..".to_string(), base.len() - common)
+        .chain(path[common..].iter().map(|part| part.as_os_str().to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// A part of an ESLint config that holds for the same files (an element of ESLint's `ConfigArray`).
 #[derive(Default)]
-struct Translation {
+struct Element {
+    /// The files have to satisfy all of them.
+    criteria: Vec<Arc<Criteria>>,
     rules: Map<String, Value>,
     env: Map<String, Value>,
     globals: Map<String, Value>,
     plugins: Vec<String>,
-    overrides: Vec<Value>,
-    /// The `ignorePatterns` of each config, with the directory they are relative to.
-    ignores: Vec<(Vec<String>, PathBuf)>,
-    /// The files extended.
-    files: Vec<PathBuf>,
-    no_inline_config: bool,
-    /// The files of the overrides with `noInlineConfig`, with the directory they are relative to.
-    no_inline_files: Vec<(Vec<String>, PathBuf)>,
-    skipped: Vec<String>,
+    /// Relative to the root directory of the config.
+    ignore_patterns: Vec<String>,
+    no_inline_config: Option<bool>,
 }
 
-/// The files of an override that holds for all.
-const ALL_FILES: &str = "**/*";
+/// A cascade of ESLint configs: the later elements win.
+struct EslintConfig {
+    elements: Vec<Element>,
+    /// The nearest config.
+    path: PathBuf,
+    /// The directory that all the patterns of files to ignore are relative to.
+    root_dir: PathBuf,
+    /// The files ignored before `ignorePatterns`.
+    ignored: Vec<String>,
+    /// The files extended.
+    files: Vec<PathBuf>,
+    source: String,
+    /// Odoo's profile: only these rules, at warning severity.
+    limited_to: Option<HashSet<(&'static str, &'static str)>>,
+    skipped: Vec<String>,
+    /// The linters of the sets of elements asked so far.
+    built: Mutex<HashMap<Vec<usize>, Arc<JsLintSetup>>>,
+    /// Whether oxc can run a rule with its options.
+    runnable: Mutex<HashMap<String, bool>>,
+}
 
-impl Translation {
-    /// Apply one ESLint config, after the ones it extends. `base_dir`: the directory its patterns are relative to, that of
-    /// the config of the cascade that extends it. `root_dir`: the directory the oxlint config is relative to (the
-    /// farthest config of the cascade).
-    fn apply(&mut self, config: &Value, file: &Path, base_dir: &Path, root_dir: &Path, depth: usize) {
+/// What ESLint ignores by default.
+const ESLINT_IGNORES: &[&str] = &["/**/node_modules/*"];
+/// The same, in the directory that the folder and the configs with `ignorePatterns` are in.
+const ESLINT_DOT_IGNORES: &[&str] = &[".*", "!.eslintrc.*"];
+
+impl EslintConfig {
+    fn new(path: PathBuf, root_dir: PathBuf, source: String) -> Self {
+        Self { elements: vec![], path, root_dir, ignored: vec![], files: vec![], source, limited_to: None, skipped: vec![], built: Mutex::default(), runnable: Mutex::default() }
+    }
+
+    /// Read one config, after those it extends. `base_dir`: the directory its patterns are relative to, that of the config
+    /// of the cascade that extends it. `criteria`: the files it is limited to.
+    fn read(&mut self, config: &Value, file: &Path, base_dir: &Path, criteria: &[Arc<Criteria>], depth: usize) {
         let dir = file.parent().unwrap_or(Path::new(""));
-        let ignored = string_list(config.get("ignorePatterns"));
-        if !ignored.is_empty() {
-            self.ignores.push((ignored, base_dir.to_path_buf()));
-        }
+        let of_rules = |rules: Map<String, Value>| Element { criteria: criteria.to_vec(), rules, ..Default::default() };
         for extend in string_list(config.get("extends")) {
             match extend.as_str() {
                 "eslint:recommended" => {
-                    let error = json!("error");
-                    self.add_rules(ESLINT8_RECOMMENDED.iter().map(|rule| (*rule, &error)));
+                    self.elements.push(of_rules(ESLINT8_RECOMMENDED.iter().map(|rule| (rule.to_string(), json!("error"))).collect()));
                 }
-                "prettier" | "plugin:prettier/recommended" => {
-                    let off = json!("off");
-                    self.add_rules(PRETTIER_OFF.iter().map(|rule| (*rule, &off)));
+                "prettier" | "eslint-config-prettier" | "plugin:prettier/recommended" | "plugin:eslint-plugin-prettier/recommended" => {
+                    let of_plugin = if extend.starts_with("plugin:") { PRETTIER_PLUGIN_OFF } else { &[] };
+                    self.elements.push(of_rules(PRETTIER_OFF.iter().chain(of_plugin).map(|rule| (rule.to_string(), json!("off"))).collect()));
                 }
-                path if (path.starts_with("./") || path.starts_with("../") || Path::new(path).is_absolute()) && depth < 8 => {
+                path if is_path(path) && depth < 8 => {
                     let extended = normalize(dir.join(path));
                     self.files.push(extended.clone());
                     match read_eslintrc(&extended) {
-                        Some(extended_config) => self.apply(&extended_config, &extended, base_dir, root_dir, depth + 1),
+                        Some(extended_config) => self.read(&extended_config, &extended, base_dir, criteria, depth + 1),
                         None => self.skipped.push(format!("extends {path} (not a JSON ESLint config)")),
                     }
                 }
                 other => self.skipped.push(format!("extends {other}")),
             }
         }
-        for plugin in string_list(config.get("plugins")) {
-            if LintPlugins::try_from(plugin.as_str()).is_ok() && !self.plugins.contains(&plugin) {
-                self.plugins.push(plugin);
-            }
-        }
-        if let Some(no_inline_config) = config.get("noInlineConfig").and_then(Value::as_bool) {
-            self.no_inline_config = no_inline_config;
-        }
-        merge_object(&mut self.env, config.get("env"), |v| v.is_boolean());
-        merge_object(&mut self.globals, config.get("globals"), valid_global);
-        if let Some(rules) = config.get("rules").and_then(Value::as_object) {
-            self.add_rules(rules.iter().map(|(name, value)| (name.as_str(), value)));
-        }
-        let prefix = base_dir.strip_prefix(root_dir).ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+        let mut element = of_rules(config.get("rules").and_then(Value::as_object).cloned().unwrap_or_default());
+        merge_object(&mut element.env, config.get("env"), |v| v.is_boolean());
+        merge_object(&mut element.globals, config.get("globals"), valid_global);
+        element.plugins = string_list(config.get("plugins")).into_iter().filter(|plugin| LintPlugins::try_from(plugin.as_str()).is_ok()).collect();
+        element.ignore_patterns = string_list(config.get("ignorePatterns")).iter().map(|pattern| rebase_ignore(pattern, base_dir, &self.root_dir)).collect();
+        element.no_inline_config = config.get("noInlineConfig").and_then(Value::as_bool);
+        self.elements.push(element);
         for r#override in config.get("overrides").and_then(Value::as_array).into_iter().flatten() {
-            let files: Vec<String> = string_list(r#override.get("files")).iter().map(|p| rebase_pattern(p, &prefix)).collect();
-            if files.is_empty() {
-                continue;
+            if let Some(own) = Criteria::new(r#override, base_dir) && depth < 8 {
+                let criteria: Vec<_> = criteria.iter().cloned().chain([Arc::new(own)]).collect();
+                self.read(r#override, file, base_dir, &criteria, depth + 1);
             }
-            if r#override.get("noInlineConfig").and_then(Value::as_bool) == Some(true) {
-                let patterns = string_list(r#override.get("files")).iter().map(|p| rebase_pattern(p, ""))
-                    .chain(string_list(r#override.get("excludedFiles")).iter().map(|p| format!("!{}", rebase_pattern(p, "")))).collect();
-                self.no_inline_files.push((patterns, base_dir.to_path_buf()));
-            }
-            let mut translated = Map::new();
-            translated.insert("files".into(), json!(files));
-            let excluded: Vec<String> = string_list(r#override.get("excludedFiles")).iter().map(|p| rebase_pattern(p, &prefix)).collect();
-            if !excluded.is_empty() {
-                translated.insert("excludeFiles".into(), json!(excluded));
-            }
-            let mut rules = Map::new();
-            for (name, value) in r#override.get("rules").and_then(Value::as_object).into_iter().flatten() {
-                self.merge_override_rule(&mut rules, &files, name, value);
-            }
-            translated.insert("rules".into(), Value::Object(rules));
-            let mut env = Map::new();
-            merge_object(&mut env, r#override.get("env"), |v| v.is_boolean());
-            if !env.is_empty() {
-                translated.insert("env".into(), Value::Object(env));
-            }
-            let mut globals = Map::new();
-            merge_object(&mut globals, r#override.get("globals"), valid_global);
-            if !globals.is_empty() {
-                translated.insert("globals".into(), Value::Object(globals));
-            }
-            if r#override.get("extends").is_some() {
-                self.skipped.push(format!("extends of the overrides {files:?}"));
-            }
-            self.overrides.push(Value::Object(translated));
         }
     }
 
-    /// The rules of a config for all its files. After an override of an earlier config they are an override too: the
-    /// later config wins.
-    fn add_rules<'r>(&mut self, rules: impl Iterator<Item = (&'r str, &'r Value)>) {
-        if self.overrides.is_empty() {
-            for (name, value) in rules {
-                merge_rule(&mut self.rules, name, value);
-            }
-            return;
-        }
-        let files = [ALL_FILES.to_string()];
-        let mut later = Map::new();
-        let mut bare: HashSet<String> = HashSet::default();
-        for (name, value) in rules {
-            if value.as_array().is_none_or(|value| value.len() < 2) {
-                bare.insert(name.to_string());
-            } else {
-                bare.remove(name);
-            }
-            self.merge_override_rule(&mut later, &files, name, value);
-        }
-        if later.is_empty() {
-            return;
-        }
-        // the files of an earlier override keep the options it gives to a rule that only gets another severity
-        let mut kept = vec![];
-        for earlier in self.overrides.iter().filter(|earlier| string_list(earlier.get("files")) != files) {
-            let mut rules = Map::new();
-            for (name, value) in earlier.get("rules").and_then(Value::as_object).into_iter().flatten() {
-                if bare.contains(name) && value.as_array().is_some_and(|value| value.len() > 1) {
-                    let mut value = value.clone();
-                    set_severity(&mut value, later.get(name).and_then(severity).unwrap_or("off"));
-                    rules.insert(name.clone(), value);
-                }
-            }
-            if !rules.is_empty() {
-                let mut again = Map::new();
-                for key in ["files", "excludeFiles"] {
-                    if let Some(patterns) = earlier.get(key) {
-                        again.insert(key.into(), patterns.clone());
-                    }
-                }
-                again.insert("rules".into(), Value::Object(rules));
-                kept.push(Value::Object(again));
-            }
-        }
-        self.overrides.push(json!({ "files": files, "rules": later }));
-        self.overrides.extend(kept);
-    }
-
-    /// A rule of an override for `files`: a bare severity keeps the options the rule has before, for all files or in an
-    /// override of the same files.
-    fn merge_override_rule(&self, rules: &mut Map<String, Value>, files: &[String], name: &str, value: &Value) {
-        if !rules.contains_key(name)
-            && let Some(before) = self.overrides.iter().rev()
-                .filter(|earlier| {
-                    let earlier = string_list(earlier.get("files"));
-                    earlier == files || earlier == [ALL_FILES]
-                })
-                .find_map(|earlier| earlier.get("rules").and_then(|rules| rules.get(name)))
-                .or_else(|| self.rules.get(name)) {
-                    rules.insert(name.to_string(), before.clone());
-                }
-        merge_rule(rules, name, value);
-    }
-
-    /// The oxlint config: ESLint's rule semantics made explicit, the rules oxc cannot run dropped; and what was
-    /// not translated.
-    fn into_oxlintrc(mut self) -> (Value, Vec<String>) {
+    /// The config with the linter of the files no override holds for; `None` when oxc cannot read it.
+    fn prepared(mut self) -> Option<Self> {
         let mut skipped = std::mem::take(&mut self.skipped);
+        // all the rules that are not run, those of overrides too
+        for element in &self.elements {
+            self.oxlintrc(&[element], &mut skipped);
+        }
+        let mut seen = HashSet::default();
+        skipped.retain(|rule| seen.insert(rule.clone()));
+        let elements: Vec<usize> = (0..self.elements.len()).filter(|index| self.elements[*index].criteria.is_empty()).collect();
+        let setup = Arc::new(self.build(&elements)?);
+        log_built(&self.path, &skipped, true);
+        self.built.lock().unwrap().insert(elements, setup);
+        Some(self)
+    }
+
+    /// The linter of the file at `path`: of the elements that hold for it.
+    fn setup_for(&self, path: &Path) -> Arc<JsLintSetup> {
+        let elements: Vec<usize> = (0..self.elements.len())
+            .filter(|index| self.elements[*index].criteria.iter().all(|criteria| criteria.holds_for(path)))
+            .collect();
+        let mut built = self.built.lock().unwrap();
+        if let Some(setup) = built.get(&elements) {
+            return setup.clone();
+        }
+        let setup = match self.build(&elements) {
+            Some(setup) => Arc::new(setup),
+            None => Arc::new(oxc_default()),
+        };
+        built.insert(elements, setup.clone());
+        setup
+    }
+
+    fn build(&self, elements: &[usize]) -> Option<JsLintSetup> {
+        let elements: Vec<&Element> = elements.iter().map(|index| &self.elements[*index]).collect();
+        let json = self.oxlintrc(&elements, &mut vec![]);
+        let of_config = elements.iter().filter(|_| self.limited_to.is_none()).flat_map(|element| &element.ignore_patterns);
+        let patterns = IgnorePatterns::new(self.ignored.iter().chain(of_config).map(String::as_str));
+        let no_inline_config = elements.iter().rev().find_map(|element| element.no_inline_config).unwrap_or(false);
+        build_setup(&json, &self.path, true, Ignores::Eslint { root: self.root_dir.clone(), patterns }, self.source.clone())
+            .map(|setup| JsLintSetup { inline_config: !no_inline_config, disable_directives: !no_inline_config, ..setup })
+    }
+
+    /// The oxlint config of `elements`: ESLint's rule semantics made explicit, the rules oxc cannot run dropped and noted
+    /// in `skipped`.
+    fn oxlintrc(&self, elements: &[&Element], skipped: &mut Vec<String>) -> Value {
+        let (mut rules, mut env, mut globals) = (Map::new(), Map::new(), Map::new());
         let mut plugins: Vec<Value> = ["unicorn", "typescript", "oxc"].iter().map(|p| json!(p)).collect();
-        plugins.extend(self.plugins.iter().map(|p| json!(p)));
-        let plugins = Value::Array(plugins);
-        let mut overrides = std::mem::take(&mut self.overrides);
-        for rules in std::iter::once(&mut self.rules)
-            .chain(overrides.iter_mut().filter_map(|o| o.get_mut("rules").and_then(Value::as_object_mut)))
-        {
-            for (rule, reason) in SKIPPED_ESLINT_RULES {
-                if rules.remove(*rule).is_some_and(|v| severity(&v).is_some_and(|s| s != "off")) {
-                    skipped.push(format!("{rule} ({reason})"));
+        for element in elements {
+            for (name, value) in &element.rules {
+                merge_rule(&mut rules, name, value);
+            }
+            env.extend(element.env.clone());
+            globals.extend(element.globals.clone());
+            for plugin in &element.plugins {
+                if !plugins.iter().any(|known| known == plugin) {
+                    plugins.push(json!(plugin));
                 }
             }
-            for value in rules.values_mut() {
-                normalize_severity(value);
-            }
-            if let Some(value) = rules.get_mut("no-unused-vars") {
-                eslint8_no_unused_vars(value);
-            }
-            keep_runnable_rules(rules, Some(&plugins), &mut skipped);
         }
-        let json = json!({
-            "plugins": plugins,
-            "env": Value::Object(self.env),
-            "globals": Value::Object(self.globals),
-            "rules": Value::Object(self.rules),
-            "overrides": overrides,
+        let plugins = Value::Array(plugins);
+        for (rule, reason) in SKIPPED_ESLINT_RULES {
+            if rules.remove(*rule).is_some_and(|v| severity(&v).is_some_and(|s| s != "off")) {
+                skipped.push(format!("{rule} ({reason})"));
+            }
+        }
+        for value in rules.values_mut() {
+            normalize_severity(value);
+        }
+        if let Some(value) = rules.get_mut("no-unused-vars") {
+            eslint8_no_unused_vars(value);
+        }
+        rules.retain(|name, value| {
+            let enabled = severity(value).is_some_and(|s| s != "off");
+            match &self.limited_to {
+                Some(limited_to) => {
+                    let keep = enabled && rule_identity(name, value, Some(&plugins)).ok().flatten().is_some_and(|id| limited_to.contains(&id));
+                    if keep {
+                        set_severity(value, "warn");
+                    } else if enabled {
+                        skipped.push(format!("{name} (not in oxc's default set)"));
+                    }
+                    keep
+                },
+                None => {
+                    let mut runnable = self.runnable.lock().unwrap();
+                    let keep = *runnable.entry(format!("{name} {value} {plugins}")).or_insert_with(|| rule_identity(name, value, Some(&plugins)).is_ok());
+                    if !keep {
+                        skipped.push(name.clone());
+                    }
+                    keep
+                },
+            }
         });
-        (json, skipped)
+        json!({ "plugins": plugins, "env": env, "globals": globals, "rules": rules })
     }
+}
+
+/// A pattern of `ignorePatterns` in `base_dir`, relative to `root_dir`, as ESLint rebases it.
+fn rebase_ignore(pattern: &str, base_dir: &Path, root_dir: &Path) -> String {
+    let Some(prefix) = base_dir.strip_prefix(root_dir).ok().map(|p| p.to_string_lossy().replace('\\', "/")).filter(|prefix| !prefix.is_empty()) else {
+        return pattern.to_string();
+    };
+    let (head, body) = match pattern.strip_prefix('!') {
+        Some(body) => ("!", body),
+        None => ("", pattern),
+    };
+    if body.starts_with('/') { format!("{head}/{prefix}{body}") } else { format!("{head}/{prefix}/**/{body}") }
 }
 
 /// ESLint 8 does not check caught errors unless asked (`caughtErrors: "none"`), oxc does by default.
@@ -695,20 +816,12 @@ fn eslint8_no_unused_vars(value: &mut Value) {
     *value = json!([sev, Value::Object(options)]);
 }
 
-/// A pattern of ESLint `overrides`, relative to the directory `prefix` below the oxlint config: a pattern
-/// without a slash matches the file name in any directory.
-fn rebase_pattern(pattern: &str, prefix: &str) -> String {
-    let pattern = pattern.trim_start_matches("./");
-    let pattern = if pattern.contains('/') { pattern.to_string() } else { format!("**/{pattern}") };
-    if prefix.is_empty() { pattern } else { format!("{prefix}/{pattern}") }
-}
-
 /// ESLint merges the rule of a later config over the earlier one: a bare severity keeps the earlier options.
 fn merge_rule(rules: &mut Map<String, Value>, name: &str, value: &Value) {
     let merged = match (rules.get(name), value) {
-        (Some(Value::Array(old)), Value::String(_) | Value::Number(_)) if old.len() > 1 => {
+        (Some(Value::Array(old)), value) if old.len() > 1 && value.as_array().is_none_or(|value| value.len() == 1) => {
             let mut merged = old.clone();
-            merged[0] = value.clone();
+            merged[0] = value.get(0).unwrap_or(value).clone();
             Value::Array(merged)
         }
         _ => value.clone(),
@@ -774,24 +887,12 @@ fn set_severity(value: &mut Value, sev: &str) {
 /// rule tells. A comment that cannot be read is ignored, as in ESLint.
 fn inline_rules_off<'t>(block_comments: impl Iterator<Item = &'t str>) -> HashSet<String> {
     static DESCRIPTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s-{2,}\s").unwrap());
-    let unquoted = |text: &str| text.trim().trim_matches(['"', '\'']).to_string();
     let mut off = HashSet::default();
     for comment in block_comments {
         let Some(config) = comment.trim_start().strip_prefix("eslint").filter(|config| config.starts_with(char::is_whitespace)) else { continue };
         // `-- why`
         let config = DESCRIPTION.find(config).map_or(config, |end| &config[..end.start()]).trim();
-        let config = config.strip_prefix('{').and_then(|inner| inner.strip_suffix('}')).unwrap_or(config);
-        let Some(entries) = split_entries(config) else { continue };
-        let entries: Vec<&str> = entries.into_iter().filter(|entry| !entry.trim().is_empty()).collect();
-        let settings: Vec<Option<(String, bool)>> = entries.iter().map(|entry| {
-            let (rule, setting) = entry.split_once(':')?;
-            let setting = setting.trim().trim_start_matches('[').split([',', ']']).next().unwrap_or("");
-            Some((unquoted(rule), matches!(unquoted(setting).to_lowercase().as_str(), "off" | "0")))
-        }).collect();
-        if settings.iter().any(Option::is_none) {
-            continue;
-        }
-        for (rule, is_off) in settings.into_iter().flatten() {
+        for (rule, is_off) in inline_settings(config).or_else(|| inline_settings_json(config)).unwrap_or_default() {
             if is_off {
                 off.insert(rule);
             } else {
@@ -800,6 +901,38 @@ fn inline_rules_off<'t>(block_comments: impl Iterator<Item = &'t str>) -> HashSe
         }
     }
     off
+}
+
+/// The rules of a comment, and whether it turns them off; `None` when it cannot be read or a severity is not one.
+fn inline_settings(config: &str) -> Option<Vec<(String, bool)>> {
+    let config = config.strip_prefix('{').and_then(|inner| inner.strip_suffix('}')).unwrap_or(config);
+    split_entries(config)?.into_iter().filter(|entry| !entry.trim().is_empty()).map(|entry| {
+        let (rule, setting) = entry.split_once(':')?;
+        let setting = setting.trim().trim_start_matches('[').split([',', ']']).next()?.trim();
+        let name = setting.trim_matches(['"', '\'']);
+        let severity = match name.to_lowercase().as_str() {
+            "off" => 0.0,
+            "warn" => 1.0,
+            "error" => 2.0,
+            _ => setting.parse::<f64>().ok().filter(|severity| [0.0, 1.0, 2.0].contains(severity))?,
+        };
+        Some((rule.trim().trim_matches(['"', '\'']).to_string(), severity == 0.0))
+    }).collect()
+}
+
+/// The same for a comment that is JSON but for the quotes of its names: only the settings that are not a severity are
+/// ignored.
+fn inline_settings_json(config: &str) -> Option<Vec<(String, bool)>> {
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(^|[^-a-zA-Z0-9/])([-a-zA-Z0-9/]+):"#).unwrap());
+    let json = format!("{{{}}}", NAME.replace_all(config, "${1}\"${2}\":"));
+    let json = serde_json::from_str::<Map<String, Value>>(&json).ok()?;
+    Some(json.into_iter().filter_map(|(rule, value)| {
+        let is_off = match value.get(0).unwrap_or(&value) {
+            Value::String(name) => ["off", "warn", "error"].iter().position(|known| name.eq_ignore_ascii_case(known))? == 0,
+            severity => severity.as_f64().filter(|severity| [0.0, 1.0, 2.0].contains(severity))? == 0.0,
+        };
+        Some((rule, is_off))
+    }).collect())
 }
 
 /// `a: 0, b: [1, {c: 2}]` at the commas that separate the rules; `None` when a bracket or a quote is not closed.
@@ -918,6 +1051,8 @@ mod tests {
         assert_eq!(off(&[" eslint no-debugger: OFF\n-- why, no-console: off"]), ["no-debugger"]);
         assert_eq!(off(&[" eslint no-debugger: off --- why ", " eslint {\"no-var\": \"off\"} "]), ["no-debugger", "no-var"]);
         assert_eq!(off(&[" eslint no-debugger: off, garbage", " eslint a: off ] , b: off", " eslint c: \"off'"]), [""; 0]);
+        assert_eq!(off(&[" eslint no-var: off, no-debugger: 7", " eslint no-debugger: 0, no-console: true "]), ["no-debugger"]);
+        assert_eq!(off(&[" eslint no-debugger: 0.0, no-var: \"0\" ", " eslint no-empty: 0.0 "]), ["no-debugger", "no-empty"]);
         assert_eq!(off(&[" eslint-disable no-console: off", " eslintish no-console: off", " global a: off "]), [""; 0]);
     }
 
@@ -927,11 +1062,14 @@ mod tests {
         merge_rule(&mut rules, "no-unused-vars", &json!(["error", {"args": "none"}]));
         merge_rule(&mut rules, "no-unused-vars", &json!("warn"));
         assert_eq!(rules["no-unused-vars"], json!(["warn", {"args": "none"}]));
+        merge_rule(&mut rules, "no-unused-vars", &json!([0]));
+        assert_eq!(rules["no-unused-vars"], json!([0, {"args": "none"}]));
     }
 
     #[test]
-    fn test_rebase_pattern() {
-        assert_eq!(rebase_pattern("*.test.js", ""), "**/*.test.js");
-        assert_eq!(rebase_pattern("./static/tests/**", "sub"), "sub/static/tests/**");
+    fn test_rebase_ignore() {
+        let rebased = |pattern| rebase_ignore(pattern, Path::new("/repo/sub"), Path::new("/repo"));
+        assert_eq!(["a.js", "/a.js", "!a.js", "!/a.js", "x/a.js"].map(rebased), ["/sub/**/a.js", "/sub/a.js", "!/sub/**/a.js", "!/sub/a.js", "/sub/**/x/a.js"]);
+        assert_eq!(rebase_ignore("x/a.js", Path::new("/repo"), Path::new("/repo")), "x/a.js");
     }
 }

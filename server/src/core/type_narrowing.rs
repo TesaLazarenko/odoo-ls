@@ -285,6 +285,24 @@ pub fn binds_names(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|stmt| stmt_endings(stmt).iter().any(|ending| matches!(ending.effect, Effect::Name(_))))
 }
 
+/// Whether `expr` has several ways through it, or binds a name (`:=`), in its own scope.
+pub fn branches(expr: &Expr) -> bool {
+    struct Branches(bool);
+    impl<'a> Visitor<'a> for Branches {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Named(_) | Expr::If(_) | Expr::BoolOp(_) => self.0 = true,
+                Expr::Lambda(_) => {},
+                _ if !self.0 => visitor::walk_expr(self, expr),
+                _ => {},
+            }
+        }
+    }
+    let mut branches = Branches(false);
+    branches.visit_expr(expr);
+    branches.0
+}
+
 /// Any code may run at `at`.
 pub fn any_ending(at: TextSize) -> Vec<Ending<'static>> {
     vec![Ending { at, effect: Effect::Any }]

@@ -81,7 +81,8 @@ impl ModuleSymbol {
         symbol_table.add_dependency(symbol_key.into(), dependency.into(), BuildSteps::ARCH, BuildSteps::ARCH);
     }
 
-    fn load_tests(module_key: ModuleKey, session: &mut SessionInfo) {
+    /// The `tests` package of the module, which no file of the module imports: when it is not loaded and is on the disk.
+    pub(crate) fn load_tests(module_key: ModuleKey, session: &mut SessionInfo) {
         let symbol_table = &session.sync_odoo.symbol_table;
         let module_symbol = &symbol_table[module_key];
         let root_path = module_symbol.root_path.clone();

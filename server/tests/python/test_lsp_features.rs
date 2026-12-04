@@ -107,6 +107,26 @@ pub fn test_rename(mut session: SessionInfo) {
         work_done_progress_params: WorkDoneProgressParams::default(),
     });
     assert!(invalid.is_none());
+    // a request the client cancelled gives nothing, not a part of it
+    let symbols = odoo_ls_server::core::odoo::SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).expect("the file");
+    let at = position(&content, "def greet", 5);
+    let references = |session: &mut SessionInfo| {
+        let info = session.file_mgr().get_file_info(&path).unwrap();
+        odoo_ls_server::features::references::ReferenceFeature::get_references(session, symbols, info, at.line, at.character)
+    };
+    let request = lsp_server::RequestId::from(7);
+    session.sync_odoo.current_request_id = Some(request.clone());
+    assert!(references(&mut session).is_none());
+    let rename = |session: &mut SessionInfo| odoo_ls_server::features::rename::RenameFeature::rename(session, lsp_types::RenameParams {
+        text_document_position: document_position(&path, position(&content, "def greet", 5)),
+        new_name: "salute".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    });
+    assert!(rename(&mut session).is_none());
+    session.sync_odoo.running_request_ids.lock().unwrap().push(request);
+    assert!(references(&mut session).is_some_and(|locations| locations.len() > 2));
+    assert!(rename(&mut session).is_some());
+    session.sync_odoo.current_request_id = None;
 }
 
 /// The lines of the edits of a rename, and the column of each.
@@ -184,10 +204,7 @@ pub fn test_aug_assign(mut session: SessionInfo) {
     ] {
         for needle in needles {
             let at = position(&content, needle, needle.find(name).unwrap() as u32);
-            // `global VALUE` is not found by the references, with or without `+=`
-            let expected: Vec<(u32, u32)> = uses(name).into_iter()
-                .filter(|&(line, _)| !content.lines().nth(line as usize).unwrap().contains("global")).collect();
-            assert_eq!(renamed(&mut session, &path, at, "renamed"), expected, "rename from {needle}");
+            assert_eq!(renamed(&mut session, &path, at, "renamed"), uses(name), "rename from {needle}");
             let locations = common::get_definition_locs(&mut session, file_symbol, file_info, at.line, at.character + 1);
             let declared = position(&content, &format!("{name} = Plus()"), 0).line;
             assert_eq!(locations.iter().map(|l| l.target_range.start.line).collect::<Vec<_>>(), [declared], "definition of {needle}");
@@ -198,6 +215,101 @@ pub fn test_aug_assign(mut session: SessionInfo) {
         let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, at.line, at.character).unwrap();
         assert!(hover.contains(shown), "hover of {needle}: {hover}");
     }
+}
+
+/// The names bound by targets of every form (a tuple of `with`, `*rest`, `**kw`, `as` and keyword patterns, the PEP 695
+/// type parameters) have their definition, references and hover; a reference is the name, not the expression around it.
+pub fn test_target_names(mut session: SessionInfo) {
+    use odoo_ls_server::core::odoo::SyncOdoo;
+    use odoo_ls_server::features::references::ReferenceFeature;
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/target_names_lsp.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    // the position of `name` in the first line that has `needle`
+    let at = |needle: &str, name: &str| -> (u32, u32) {
+        let p = position(&content, needle, needle.find(name).unwrap() as u32);
+        (p.line, p.character)
+    };
+    // every name is checked before the test fails
+    let mut failures = vec![];
+    for (name, declared, uses) in [
+        ("p1", "(p1, p2)", ["p1.one(1)"].as_slice()),
+        ("p2", "(p1, p2)", ["p2.one(2)"].as_slice()),
+        ("rest", "*rest]", ["or rest:", "            rest"].as_slice()),
+        ("kw", "**kw}", ["va; kw"].as_slice()),
+        ("aa", "x=aa)", ["aa; whole"].as_slice()),
+        ("whole", "as whole", ["aa; whole"].as_slice()),
+        ("T", "[T: A]", ["x: T", "list[T]", "-> T:"].as_slice()),
+        ("U", "[U]", ["list[U]", "u: U", "-> U:", "kept: list[U]"].as_slice()),
+        // PEP 695: the names of the class in the annotations of a method and in the bases of a class that have their
+        // own type parameters; `type` aliases
+        ("M", "Reg[M]", ["a: M", "tuple[M"].as_slice()),
+        ("HKind", "HKind = int", ["k: HKind", "-> HKind"].as_slice()),
+        ("OKind", "OKind = int", ["V, OKind]"].as_slice()),
+        ("W", "Outer[W]", ["-> W"].as_slice()),
+        ("Pair", "type Pair", ["p: Pair", "-> Pair"].as_slice()),
+        ("Maker", "type Maker", ["m: Maker"].as_slice()),
+        // the value of `type` sees the names of the whole scope and its own type parameters; strings of annotations and
+        // bases are read as the names they hold
+        ("Json", "type Json", ["str, Json]"].as_slice()),
+        ("LaterName", "LaterName = A", ["list[LaterName]"].as_slice()),
+        ("C", "Dec[C: A]", ["list[C]"].as_slice()),
+        ("StrTarget", "StrTarget = A", ["\"StrTarget\", V"].as_slice()),
+        ("Ts", "first[Ts]", ["'list[Ts]'", "-> 'Ts'"].as_slice()),
+    ] {
+        let declaration = at(declared, name);
+        let mut expected: Vec<(u32, u32, u32)> = std::iter::once(declaration).chain(uses.iter().map(|needle| at(needle, name)))
+            .map(|(line, column)| (line, column, column + name.len() as u32)).collect();
+        expected.sort();
+        for (line, column, _) in expected.clone() {
+            let locations = common::get_definition_locs(&mut session, file_symbol, file_info, line, column);
+            let found: Vec<(u32, u32)> = locations.iter().map(|l| (l.target_selection_range.start.line, l.target_selection_range.start.character)).collect();
+            if found != [declaration] {
+                failures.push(format!("definition of {name} at {line}:{column}: {found:?}"));
+            }
+            let references = ReferenceFeature::get_references(&mut session, file_symbol, file_info, line, column).unwrap_or_default();
+            let mut found: Vec<(u32, u32, u32)> = references.iter().map(|l| (l.range.start.line, l.range.start.character, l.range.end.character)).collect();
+            found.sort();
+            if found != expected {
+                failures.push(format!("references of {name} from {line}:{column}: {found:?}"));
+            }
+        }
+    }
+    // the second name of `a, b = tup()`, `tup() -> tuple[A, ...]`, is an `A`
+    let (line, column) = at("b.one(3)", "b");
+    let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line, column).unwrap();
+    assert!(hover.contains("b: A"), "{hover}");
+    // `r = a if c else z`: the reference of `z` is the name, not the ternary
+    let (line, column) = at("else z", "z");
+    let references = ReferenceFeature::get_references(&mut session, file_symbol, file_info, line, column).expect("references");
+    let mut found: Vec<(u32, u32, u32)> = references.iter().map(|l| (l.range.start.line, l.range.start.character, l.range.end.character)).collect();
+    found.sort();
+    let declared = at("def targets(xs, c, z)", "z");
+    assert_eq!(found, [(declared.0, declared.1, declared.1 + 1), (line, column, column + 1)]);
+    // the values a name can have at a place, as Python gives them: what is bound before a `raise` does not leave a
+    // loop through a `finally`, what a `continue` carries through it does; a lambda called in a loop sees what the
+    // iteration before bound; the narrowings of a ternary assigned to the name it tests end with the assignment
+    for (needle, name, has, has_not) in [
+        ("return fb", "fb", ["A"].as_slice(), ["B"].as_slice()),
+        ("return fc", "fc", ["A", "B", "None"].as_slice(), [].as_slice()),
+        ("last.one(i)", "last", ["A"].as_slice(), [].as_slice()),
+        ("return nx", "nx", ["D", "A"].as_slice(), ["B"].as_slice()),
+        ("return na", "na", ["A"].as_slice(), ["B"].as_slice()),
+        // loops one after the other, each with a `finally` that a `continue` goes through: read in linear time
+        ("return sx, sy", "sx", ["A"].as_slice(), [].as_slice()),
+    ] {
+        let (line, column) = at(needle, name);
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line, column).unwrap();
+        let prefix = format!("{name}: ");
+        let value = hover.lines().find_map(|l| l.find(&prefix).map(|i| l[i + prefix.len()..].to_string())).unwrap_or_default();
+        let names: Vec<&str> = value.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if has.iter().any(|expected| !names.contains(expected)) || has_not.iter().any(|unexpected| names.contains(unexpected)) {
+            failures.push(format!("{name} at {needle}: {hover}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A client that pulls the diagnostics: those of an open file are not pushed (an empty push

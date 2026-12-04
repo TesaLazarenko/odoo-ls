@@ -162,3 +162,29 @@ fn test_instance_attributes_definition() {
     // on the assignment itself
     assert_eq!(definition_lines(&mut session, file_symbol, file_info, 10, 14), vec![("instance_attr_probe.py".to_string(), 10)]);
 }
+
+/// The PEP 695 type parameters of a class or of a `type X[T] = ...` statement are seen by the
+/// scope's names only: `C.T` is no attribute, so completion does not offer them as members.
+#[test]
+fn test_type_params_are_no_members() {
+    let (mut odoo, config) = crate::common::setup_server(false);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let path = env::current_dir()
+        .unwrap()
+        .join("tests/data/python/expressions/type_params_members.py")
+        .sanitize();
+    crate::common::prepare_custom_entry_point(&mut session, path.as_str());
+
+    let file_info = session.sync_odoo.file_mgr.get_file_info(&path).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path))
+        .expect("Failed to get file symbol");
+
+    for (line, character, member, type_param) in [(7, 13, "m", "V"), (12, 20, "n", "T"), (15, 2, "m", "V")] {
+        let completions = labels(CompletionFeature::autocomplete(&mut session, file_symbol, file_info, None, line, character));
+        assert!(completions.iter().any(|l| l == member), "Expected '{member}' at {line}:{character}, got: {completions:?}");
+        assert!(!completions.iter().any(|l| l == type_param), "No '{type_param}' expected at {line}:{character}, got: {completions:?}");
+    }
+    // the alias itself is an attribute of the class
+    let completions = labels(CompletionFeature::autocomplete(&mut session, file_symbol, file_info, None, 15, 2));
+    assert!(completions.iter().any(|l| l == "Inner"), "Expected 'Inner' after 'C.', got: {completions:?}");
+}

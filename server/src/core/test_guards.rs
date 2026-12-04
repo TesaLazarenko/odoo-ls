@@ -130,7 +130,7 @@ fn guarded(
     failure: Failure,
     unknown: bool,
 ) -> bool {
-    let path = session.st().path(file).to_string();
+    let path = session.st().file_path(file).to_string();
     let in_tests = Path::new(&path)
         .strip_prefix(&session.st()[from_module].path)
         .is_ok_and(|relative| relative.starts_with("tests"));

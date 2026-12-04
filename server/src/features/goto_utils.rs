@@ -55,7 +55,7 @@ fn is_source(sources: &[GotoSource], symbol: SymbolKey) -> bool {
 
 impl GotoUtils {
     fn push_string_sources(session: &mut SessionInfo, resolution: StringResolution, file_symbol: SourceFileKey, string_range: TextRange, sources: &mut Vec<GotoSource>) {
-        let path = session.st().path(file_symbol).to_string();
+        let path = session.st().file_path(file_symbol).to_string();
         match resolution {
             StringResolution::Members(members) => {
                 let from_module = session.st().find_module(file_symbol);
@@ -257,7 +257,7 @@ impl GotoUtils {
             let (xml_ast_results, origin_range) = XmlAstUtils::get_symbols(session, file_symbol, root, offset, true);
             for xml_ast_result in xml_ast_results {
                 sources.push({
-                    let path = session.sync_odoo.symbol_table.path(file_symbol).to_string();
+                    let path = session.file_mgr()[file_info].uri.clone();
                     GotoSource {
                         source: GotoSourceType::SymbolKey(xml_ast_result),
                         origin_selection_range: Some(FileMgr::std_range_to_range(session, &path, origin_range.as_ref().unwrap()))
@@ -275,7 +275,7 @@ impl GotoUtils {
         character: u32
     ) -> Vec<GotoSource> {
         let model_name_pb = Path::new(session.st().path(file_symbol));
-        let model_name = Sy!(model_name_pb.file_stem().unwrap().to_str().unwrap().to_string());
+        let model_name = Sy!(crate::utils::csv_model_name(model_name_pb.file_stem().unwrap().to_str().unwrap()).to_string());
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
         let Some(data) = session.file_mgr()[file_info].text_document().map(|td| td.contents().to_string()) else {
             // File can be invalid (not valid UTF-8 and so text_document is empty)
@@ -305,7 +305,7 @@ impl GotoUtils {
                     },
                     _ => {
                         if let Some(file) = session.st().get_file(*symbol_key) {
-                            let path = session.st().path(file).to_string();
+                            let path = session.st().file_path(file).to_string();
                             let range = if session.st().has_range(*symbol_key) {
                                 let file_mgr = session.file_mgr();
                                 let file_info = file_mgr.get_file_info(&path).map(|fik| &file_mgr[fik]);

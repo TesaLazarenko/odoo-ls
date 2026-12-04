@@ -1,7 +1,7 @@
-use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, semantic::SemanticBuilder, span::SourceType};
-use oxc_linter::{ContextSubHost, ContextSubHostOptions, ModuleRecord};
-use crate::core::js_lint::JsLint;
-use oxc::syntax::module_record::{ExportExportName, ExportImportName, ImportImportName};
+use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, semantic::{Semantic, SemanticBuilder}, span::SourceType};
+use oxc_linter::{ContextSubHost, ContextSubHostOptions, Message, ModuleRecord};
+use crate::core::js_lint::{JsLint, JsLintSetup};
+use oxc::syntax::module_record::{ExportExportName, ExportImportName, ImportImportName, ModuleRecord as JsModuleRecord};
 use ruff_python_ast::{ModModule, PySourceType, token::{Token, TokenKind}};
 use ruff_python_parser::Parsed;
 use lsp_types::{DiagnosticSeverity, MessageType, NumberOrString, Position, PublishDiagnosticsParams, Range, TextDocumentContentChangeEvent, Uri};
@@ -16,7 +16,6 @@ use crate::core::js_arch_builder::ComponentDescriptor;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Arc, OnceLock};
-use std::{fs};
 use std::cell::{Cell, OnceCell};
 use crate::utils::{HashMap, HashSet};
 use crate::core::{config::{DiagnosticFilter, DiagnosticFilterPathType}, js_arch_builder, js_utils};
@@ -208,6 +207,9 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
         .map(|comment| comment.content_span().source_text(contents))
         .filter(|comment| comment.trim_start().starts_with("eslint"))
         .collect();
+    // a report about the mark is at the start of the file: a comment there turns it off
+    let mark_report_off = program.comments.iter().any(|comment| js_utils::disables_at_start(
+        comment.content_span().source_text(contents), comment.is_block(), comment.span.start, contents, "unicode-bom"));
 
     // Collect template references, component descriptors and declarations before
     // semantic analysis
@@ -235,23 +237,38 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     }
     // Look for semantic errors
     let semantic = semantic_ret.semantic;
-    // Build the linter module record and context
-    let module_record = Arc::new(ModuleRecord::new(os_path, &parser_module_record, &semantic));
-    let context_sub_host = ContextSubHost::new(semantic, module_record, 0, ContextSubHostOptions::default());
-
-    // Run the linter of the file's config (built once per config, see `js_lint`)
+    // The linter of the file's config (built once per config, see `js_lint`)
     let setup = lint.setup_for(os_path);
     if setup.ignores(os_path) {
         return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
     }
-    let rules_off = setup.rules_off(os_path, config_comments.into_iter());
-    let messages = setup.linter().run(os_path, vec![context_sub_host], &allocator);
+    let rules_off = setup.rules_off(config_comments.into_iter());
+    let mut messages = lint_js(os_path, &allocator, semantic, &parser_module_record, &setup);
+    if crate::utils::has_byte_order_mark(os_path) {
+        // `contents` is without the mark: the rule about it reads it with the mark
+        let is_about_mark = |message: &Message| message.error.code.number.as_deref() == Some("unicode-bom");
+        messages.retain(|message| !is_about_mark(message));
+        let marked = Parser::new(&allocator, allocator.alloc_str(&format!("\u{feff}{contents}")), source_type).parse();
+        let semantic = SemanticBuilder::new_linter().build(allocator.alloc(marked.program)).semantic;
+        messages.extend(lint_js(os_path, &allocator, semantic, &marked.module_record, &setup).into_iter().filter(is_about_mark));
+    }
+    if mark_report_off && setup.disable_directives {
+        messages.retain(|message| message.error.code.number.as_deref() != Some("unicode-bom"));
+    }
     let lint_diagnostics = messages.into_iter().map(|m| m.error)
         .filter(|diagnostic| !js_utils::is_rule_off(diagnostic, &rules_off))
         .filter(|diagnostic| !js_utils::copies_live_collection(diagnostic, contents) && !js_utils::constructor_returns_object(diagnostic, contents))
         .collect();
 
     ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics, interface }
+}
+
+/// What the linter of `setup` says of a file.
+fn lint_js<'a>(path: &Path, allocator: &'a Allocator, semantic: Semantic<'a>, record: &JsModuleRecord<'a>, setup: &JsLintSetup) -> Vec<Message> {
+    let module_record = Arc::new(ModuleRecord::new(path, record, &semantic));
+    let mut options = ContextSubHostOptions::default();
+    options.respect_eslint_disable_directives = setup.disable_directives;
+    setup.linter().run(path, vec![ContextSubHost::new(semantic, module_record, 0, options)], allocator)
 }
 
 /// One module specifier as written by a JS file, and where it is written. A specifier
@@ -498,7 +515,7 @@ impl FileInfo {
         if self.opened || FileMgr::is_untitled(&self.uri) {
             return None;
         }
-        let content = fs::read_to_string(&self.uri).ok()?;
+        let content = crate::utils::read_source(&self.uri).ok()?;
         let text_document = self.file_info_ast.text_document.get_or_init(|| TextDocument::new(content, self.version.unwrap_or(-1)));
         self.record_loaded_text();
         Some(text_document)
@@ -575,7 +592,7 @@ impl FileInfo {
                 }
                 return true;
             }
-            match fs::read_to_string(path) {
+            match crate::utils::read_source(path) {
                 Ok(content) => {
                     if version == Some(-100) && !session.file_mgr()[key].opened {
                         session.file_mgr_mut()[key].version = Some(-100);
@@ -1026,6 +1043,7 @@ impl FileInfo {
         }
         let file = &session.file_mgr()[key];
         let mut all_diagnostics = Vec::new();
+        let mut seen = HashSet::default();
         let is_js = file.file_info_ast.ast.kind() == AstKind::JsAst;
         let diagnostics = if is_js {
             Self::js_diagnostics(file)
@@ -1096,7 +1114,11 @@ impl FileInfo {
                 }
                 continue 'diagnostics;
             }
-            all_diagnostics.push(lsp_diag);
+            // the same finding on each value an expression may have (`x = x | y` in a branch)
+            let (start, end) = (lsp_diag.range.start, lsp_diag.range.end);
+            if seen.insert((start.line, start.character, end.line, end.character, lsp_diag.code.clone().map(|code| format!("{code:?}")), lsp_diag.message.clone())) {
+                all_diagnostics.push(lsp_diag);
+            }
         }
         Some((uri, all_diagnostics, file.version))
     }
@@ -1400,7 +1422,7 @@ impl FileMgr {
             return Range::default();
         }
         //file not in cache, let's load text_document on the fly
-        match fs::read_to_string(path) {
+        match crate::utils::read_source(path) {
             Ok(content) => {
                 let text_document = TextDocument::new(content, -1);
                 return Range {
@@ -1430,7 +1452,7 @@ impl FileMgr {
             return Range::default();
         }
         //file not in cache, let's load text_document on the fly
-        match fs::read_to_string(path) {
+        match crate::utils::read_source(path) {
             Ok(content) => {
                 let text_document = TextDocument::new(content, -1);
                 return Range {
@@ -1537,14 +1559,15 @@ impl FileMgr {
     ///
     /// Keyed by file_path, and deletes the corresponding FileInfo and clears diagnostics if necessary.
     fn delete_entry(session: &mut SessionInfo, file_path: &str, file_info: FileInfoKey, publish_diagnostics: bool) -> bool{
-        if Self::is_untitled(file_path){
+        let is_untitled = Self::is_untitled(file_path);
+        if is_untitled {
             session.file_mgr_mut().untitled_files.remove(file_path);
         } else {
             session.file_mgr_mut().files.remove(file_path);
-            if publish_diagnostics {
-                session.file_mgr_mut()[file_info].clear_diagnostics();
-                FileInfo::publish_diagnostics(session, file_info);
-            }
+        }
+        if publish_diagnostics || is_untitled {
+            session.file_mgr_mut()[file_info].clear_diagnostics();
+            FileInfo::publish_diagnostics(session, file_info);
         }
         session.file_mgr_mut().drop_file_info(file_info);
         session.sync_odoo.component_mgr.forget_file(file_path);

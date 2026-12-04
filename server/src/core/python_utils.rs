@@ -125,6 +125,26 @@ pub fn unpack_iter_assign(targets: &[Expr], annotation: Option<&Expr>, value: Op
     res
 }
 
+/// The expressions of a `def` evaluated where it stands: its decorators and the defaults of its parameters.
+pub fn expressions_of_def(function: &ruff_python_ast::StmtFunctionDef) -> impl Iterator<Item = &Expr> {
+    function.decorator_list.iter().map(|decorator| &decorator.expression)
+        .chain(function.parameters.iter().filter_map(|parameter| parameter.default()))
+}
+
+/// The expressions of a `class` evaluated where it stands: its decorators and its bases.
+pub fn expressions_of_class(class: &ruff_python_ast::StmtClassDef) -> impl Iterator<Item = &Expr> {
+    class.decorator_list.iter().map(|decorator| &decorator.expression)
+        .chain(class.bases())
+        .chain(class.keywords().iter().map(|keyword| &keyword.value))
+}
+
+/// The expressions of an f-string or a t-string, those of their format specifications too (`{x:>{width}}`).
+pub fn interpolated(elements: &ruff_python_ast::InterpolatedStringElements) -> Vec<&Expr> {
+    elements.interpolations().flat_map(|interpolation| {
+        std::iter::once(interpolation.expression.as_ref()).chain(interpolation.format_spec.iter().flat_map(|spec| interpolated(&spec.elements)))
+    }).collect()
+}
+
 pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<&Expr>) -> Vec<Assign> {
     //Given the target, the annotation and the values, return a list of tuples (variable: ExprName, annotation, value)
     //for each variable, associating annotation and value for the right variable

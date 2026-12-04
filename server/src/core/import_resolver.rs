@@ -40,7 +40,7 @@ pub struct ImportCache {
 /// The attributes of every module object (`__path__` of a package).
 const MODULE_ATTRIBUTES: [&str; 7] = ["__path__", "__file__", "__name__", "__spec__", "__loader__", "__package__", "__doc__"];
 
-fn resolve_import_stmt_hook(alias: &Alias, from_symbols: &Option<Vec<SymbolKey>>, session: &mut SessionInfo, source_file_symbol: SymbolKey, from_stmt: Option<&Identifier>, level: u32, diagnostics: Option<&mut Vec<Diag>>) -> Option<ImportResult>{
+fn resolve_import_stmt_hook(alias: &Alias, from_symbols: &Option<Vec<SymbolKey>>, session: &mut SessionInfo, source_file_symbol: SymbolKey, from_stmt: Option<&Identifier>, diagnostics: Option<&mut Vec<Diag>>) -> Option<ImportResult>{
     // Odoo 20: `odoo.tools.__getattr__` gives `odoo.orm.cache` and its `ormcache`, with a DeprecationWarning
     if session.sync_odoo.version.major >= 20 && matches!(alias.name.as_str(), "ormcache" | "cache") {
         for &from_symbol in from_symbols.iter().flatten() {
@@ -49,7 +49,7 @@ fn resolve_import_stmt_hook(alias: &Alias, from_symbols: &Option<Vec<SymbolKey>>
             }
             let (module, name) = if alias.name.as_str() == "cache" { ("odoo.orm", "cache") } else { ("odoo.orm.cache", "ormcache") };
             let target = Alias { name: Identifier::new(name, alias.name.range), ..alias.clone() };
-            let mut results = resolve_import_stmt(session, source_file_symbol, Some(&Identifier::new(S!(module), from_stmt.unwrap().range)), std::slice::from_ref(&target), level, None);
+            let mut results = resolve_import_stmt(session, source_file_symbol, Some(&Identifier::new(S!(module), from_stmt.map_or(alias.range, |from| from.range))), std::slice::from_ref(&target), 0, None);
             if let Some(diagnostic) = diagnostics
                 && let Some(mut diag) = create_diag(session, DiagnosticCode::OLS03304, &["ormcache"], alias.range) {
                     diag.add_tag(DiagnosticTag::DEPRECATED);
@@ -70,7 +70,7 @@ fn resolve_import_stmt_hook(alias: &Alias, from_symbols: &Option<Vec<SymbolKey>>
         if session.sync_odoo.get_main_entry_tree(from_symbol).0 != ["odoo", "tests", "common"] {
             continue;
         }
-        let mut results = resolve_import_stmt(session, source_file_symbol, Some(&Identifier::new(S!("odoo.tests"), from_stmt.unwrap().range)), std::slice::from_ref(alias), level, None);
+        let mut results = resolve_import_stmt(session, source_file_symbol, Some(&Identifier::new(S!("odoo.tests"), from_stmt.map_or(alias.range, |from| from.range))), std::slice::from_ref(alias), 0, None);
         if let Some(diagnostic) = diagnostics
             && let Some(mut diag) = create_diag(session, DiagnosticCode::OLS03301, &[], alias.range) {
                 diag.add_tag(DiagnosticTag::DEPRECATED);
@@ -152,13 +152,16 @@ pub fn resolve_import_stmt(session: &mut SessionInfo, source_file_symbol: Symbol
     for alias in name_aliases.iter() {
         let name = alias.name.as_str();
         name_index += 1;
-        if let Some(hook_result) = resolve_import_stmt_hook(alias, &from_symbols, session, source_file_symbol, from_stmt, level, diagnostics.as_deref_mut()) {
+        if let Some(hook_result) = resolve_import_stmt_hook(alias, &from_symbols, session, source_file_symbol, from_stmt, diagnostics.as_deref_mut()) {
             result[name_index as usize] = hook_result;
             continue;
         }
         if name == "*" {
-            result[name_index as usize].found = true;
-            result[name_index as usize].symbols = from_symbols.as_ref().unwrap().clone();
+            // no module while it is typed (`from *`)
+            if let Some(from_symbols) = from_symbols.as_ref() {
+                result[name_index as usize].found = true;
+                result[name_index as usize].symbols = from_symbols.clone();
+            }
             continue;
         }
         let name_split: Vec<OYarn> = name.split(".").map(|s| oyarn!("{}", s)).collect();
@@ -363,6 +366,15 @@ fn get_or_create_symbol(
                 last_symbols = Some(next_symbol);
             },
             None => {
+                // A file open in the editor that its module does not import is its own entry, but it is in the tree of
+                // Odoo or in an addons path all the same: Python gives it the `odoo` of the configuration, whose
+                // `odoo.addons` holds the addons paths, as to the files of its module.
+                let for_entry = match level == 0 && session.ep_mgr()[for_entry].typ() == EntryPointType::CUSTOM {
+                    true => session.ep_mgr().main_entry_point()
+                        .filter(|&main| session.ep_mgr()[main].is_valid_for(Path::new(&session.ep_mgr().transform_addon_path(Path::new(from_path)))))
+                        .unwrap_or(for_entry),
+                    false => for_entry,
+                };
                 // Can we have sym None and level != 0 ? maybe on get_all_valid_names? tbc
                 if level == 0
                     && let Some(ref cache) = session.sync_odoo.import_cache {

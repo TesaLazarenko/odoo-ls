@@ -1,11 +1,12 @@
 //! The XML ids that exist without being declared in the data of a module: those a data file or a Python file creates
-//! through `ir.model.data._update_xmlids`, and those of the data files the code of a module loads itself
-//! (`convert_file`). Each is kept for the file that gives it, and goes with it.
+//! through `ir.model.data._update_xmlids`, those of the `ir.model.data` records a Python file creates, and those of the
+//! data files the code of a module loads itself (`convert_file`). Each is kept for the file that gives it, and goes with it.
 
 use std::path::Path;
 
 use crate::constants::{MissingDataSource, OYarn};
 use crate::core::entry_point::EntryPoint;
+use crate::core::symbols::symbol_keys::SourceFileKey;
 use crate::oyarn;
 use crate::threads::SessionInfo;
 use crate::utils::{HashMap, HashSet, PathSanitizer};
@@ -30,6 +31,11 @@ impl DynamicXmlIds {
     /// Whether the qualified XML id is given by a file.
     pub fn contains(&self, xml_id: &str) -> bool {
         self.count.contains_key(xml_id)
+    }
+
+    /// The files that give the qualified XML id.
+    pub fn sources_of(&self, xml_id: &str) -> Vec<String> {
+        self.sources.iter().filter(|(_, (_, ids))| ids.contains(xml_id)).map(|(path, _)| path.clone()).collect()
     }
 
     /// `path` gives `ids`, and nothing else. The ids no file gave before.
@@ -104,12 +110,31 @@ impl DynamicXmlIds {
         }
     }
 
-    /// The XML ids of `file`, read as the client has it, else from disk.
-    fn ids_of_file(session: &SessionInfo, module: &str, file: &str) -> HashSet<OYarn> {
+    /// The data files the code of the modules loads, each with the module that names their ids.
+    pub fn loaded_files(&self) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = self.sources.values().flat_map(|(source, _)| source.files.iter().cloned()).collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// The module whose code loads the data file `path`, that is no data of a module.
+    pub fn loader(session: &SessionInfo, path: &str) -> Option<SourceFileKey> {
+        let (module, _) = session.st().dynamic_xml_ids.loaded_files().into_iter().find(|(_, loaded)| loaded == path)?;
+        session.sync_odoo.modules.get(module.as_str())?.upgrade(session.st()).map(SourceFileKey::Module)
+    }
+
+    /// The text of `file`, as the client has it, else from disk.
+    pub fn text_of_file(session: &SessionInfo, file: &str) -> Option<String> {
         let opened = session.file_mgr().get_file_info(file)
             .filter(|&info| session.file_mgr()[info].opened)
             .and_then(|info| session.file_mgr()[info].text_document().map(|document| document.contents().to_string()));
-        let Some(content) = opened.or_else(|| std::fs::read_to_string(Path::new(file)).ok()) else { return HashSet::default() };
+        opened.or_else(|| crate::utils::read_source(file).ok())
+    }
+
+    /// The XML ids of `file`, read as the client has it, else from disk.
+    fn ids_of_file(session: &SessionInfo, module: &str, file: &str) -> HashSet<OYarn> {
+        let Some(content) = DynamicXmlIds::text_of_file(session, file) else { return HashSet::default() };
         let qualified = |id: &str| if id.contains('.') { oyarn!("{}", id) } else { oyarn!("{}.{}", module, id) };
         if Path::new(file).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("csv")) {
             let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(content.as_bytes());

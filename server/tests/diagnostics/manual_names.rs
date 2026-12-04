@@ -11,6 +11,11 @@ fn test_manual_names() {
         ("manual_link_id = fields.Many2one('x_manual_model')", None),
         ("@api.depends('x_amount', 'name')", None),
         ("@api.onchange('x_flag')", None),
+        // a manual field of another model; what stands before it in the path is checked
+        ("partner_code = fields.Char(related='partner_id.x_code')", None),
+        ("typo_code = fields.Char(related='partnr_id.x_code')", Some(("OLS03014", "related='partnr_id.x_code'"))),
+        ("@api.depends('partner_id.x_amount', 'partner_id.parent_id.x_amount')", None),
+        ("@api.depends('partner_id.parnt_id.x_amount')", Some(("OLS03014", "'partner_id.parnt_id.x_amount'"))),
         ("self.create({'name': 'a', 'x_custom': 1})", None),
         ("self.env['x_custom_model'].search([('x_name', '=', 'a')])", None),
         ("self.search([('x_amount', '>', 0)], order='x_amount desc')", None),

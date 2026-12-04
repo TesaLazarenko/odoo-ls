@@ -270,14 +270,15 @@ fn test_component_index_lifecycle(session: &mut SessionInfo, fixture: &TempDir) 
     );
     assert_eq!(
         template_names(session, &path),
-        [renamed_template],
-        "closing does not reparse, so the index keeps what the last edit built",
+        [template],
+        "the edits were not saved: after the close the file is the one on disk",
     );
+    assert_eq!(components_for_template(session, renamed_template), 0, "the name of the edit must not outlive the close");
 
     fs::remove_file(&path).expect("failed to delete the component file");
     did_delete(session, &path);
     assert!(template_names(session, &path).is_empty(), "a delete must drop the file's entry");
-    assert_eq!(components_for_template(session, renamed_template), 0, "a delete must drop the template lookup too");
+    assert_eq!(components_for_template(session, template), 0, "a delete must drop the template lookup too");
 }
 
 fn messages(session: &SessionInfo, path: &str) -> Vec<String> {
@@ -332,6 +333,16 @@ fn test_open_files_are_linted_again(session: &mut SessionInfo, fixture: &TempDir
     fs::write(&base, r#"{"rules": {"no-debugger": "off"}}"#).unwrap();
     changed(session, &base);
     assert!(messages(session, &file).is_empty(), "{:?}", messages(session, &file));
+    // the folders change: the configs read before are known all the same
+    let folder = lsp_types::WorkspaceFolder { uri: FileMgr::pathname2uri(&module.path().join("static").sanitize()), name: S!("more") };
+    let folders = |session: &mut SessionInfo, added: Vec<lsp_types::WorkspaceFolder>, removed: Vec<lsp_types::WorkspaceFolder>| {
+        Odoo::handle_did_change_workspace_folders(session, lsp_types::DidChangeWorkspaceFoldersParams { event: lsp_types::WorkspaceFoldersChangeEvent { added, removed } });
+    };
+    folders(session, vec![folder.clone()], vec![]);
+    fs::write(&base, r#"{"rules": {"no-debugger": "error"}}"#).unwrap();
+    changed(session, &base);
+    assert_eq!(messages(session, &file).len(), 1, "{:?}", messages(session, &file));
+    folders(session, vec![], vec![folder]);
     Odoo::handle_did_close(session, make_js_close_params(uri));
     for path in [&file, &base, &config] {
         fs::remove_file(path).unwrap();

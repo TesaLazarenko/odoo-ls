@@ -29,6 +29,7 @@ pub mod csv_ast_utils;
 pub mod semantic_tokens;
 pub mod semantic_tokens_delta;
 pub mod pull_diagnostics;
+pub mod python_scopes;
 pub mod formatting;
 pub mod workspace_symbols;
 pub mod xml_ast_utils;

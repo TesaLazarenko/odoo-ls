@@ -1478,7 +1478,7 @@ impl PythonArchEvalHooks {
             let Expr::StringLiteral(expr) = arg else {return diagnostics};
             let field_name = expr.value.to_str();
             let syms = PythonArchEval::get_nested_sub_field(session, field_name, class_key, from_module);
-            if syms.is_empty() && !crate::core::odoo::path_has_manual_field(session, class_key.into(), field_name)
+            if syms.is_empty() && !crate::core::odoo::path_has_manual_field(session, class_key, field_name, from_module)
                 && !crate::core::odoo::is_field_of_some_model(session, class_key.into(), field_name.split('.').next().unwrap_or_default()) {
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[field_name, &model_name], expr.range()));
             }
@@ -1538,14 +1538,9 @@ impl PythonArchEvalHooks {
             let ids: Vec<String> = session.st()[module_key].xml_ids.keys().map(|id| id.to_string()).collect();
             diagnostics.push(diagnostic.with_suggestions(&xml_id, ids));
         }
-        // validated again when the id appears
-        if is_unknown && let Some(file) = scope.and_then(|scope| session.st().get_file(scope)) {
-            let missing = MissingDataSource::XML_ID(oyarn!("{}.{}", module_name, xml_id));
-            if let Some(not_found) = session.st_mut().not_found_data_ids_mut(file) {
-                not_found.insert(missing, BuildSteps::VALIDATION);
-                let main_entry = session.sync_odoo.get_main_entry();
-                session.ep_mgr_mut()[main_entry].not_found_data_ids.insert(file);
-            }
+        // validated again when the id appears, or is no longer there
+        if well_formed && let Some(file) = scope.and_then(|scope| session.st().get_file(scope)) {
+            SyncOdoo::depend_on_xml_id(session, file, module_key, &xml_id, !is_unknown);
         }
         if let Some(scope) = scope && let Some(file) = session.st_mut().get_file(scope)
             && file != module_key.into() {
