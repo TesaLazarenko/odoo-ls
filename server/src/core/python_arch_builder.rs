@@ -226,10 +226,21 @@ impl PythonArchBuilder {
     /// (`'module.id'`). They may exist once the module is installed, without being declared in its data.
     fn created_xml_ids(session: &SessionInfo, file: SourceFileKey, stmts: &[Stmt]) -> HashSet<OYarn> {
         use ruff_python_ast::visitor::{self, Visitor};
-        let Some(module) = session.st().find_module(SymbolKey::from(file)) else { return HashSet::default() };
+        let Some(module) = session.st().find_module(SymbolKey::from(file)) else {
+            return HashSet::default();
+        };
         let path = session.st().file_path(file).to_string();
-        let (updates, creates) = session.file_mgr().get_file_info(&path)
-            .and_then(|info| session.file_mgr()[info].text_document().map(|td| (td.contents().contains("_update_xmlids"), td.contents().contains("ir.model.data"))))
+        let (updates, creates) = session
+            .file_mgr()
+            .get_file_info(&path)
+            .and_then(|info| {
+                session.file_mgr()[info].text_document().map(|td| {
+                    (
+                        td.contents().contains("_update_xmlids"),
+                        td.contents().contains("ir.model.data"),
+                    )
+                })
+            })
             .unwrap_or_default();
         if !updates && !creates {
             return HashSet::default();
@@ -244,35 +255,55 @@ impl PythonArchBuilder {
                 match values {
                     Expr::List(list) => list.elts.iter().for_each(|values| self.add(values)),
                     Expr::Dict(dict) => {
-                        let value = |name: &str| dict.items.iter().find_map(|item| match (item.key.as_ref(), &item.value) {
-                            (Some(Expr::StringLiteral(key)), Expr::StringLiteral(value)) if key.value.to_str() == name => Some(value.value.to_str()),
-                            _ => None,
-                        });
-                        if let (Some(module), Some(name)) = (value("module"), value("name")) && !module.is_empty() {
+                        let value = |name: &str| {
+                            dict.items
+                                .iter()
+                                .find_map(|item| match (item.key.as_ref(), &item.value) {
+                                    (Some(Expr::StringLiteral(key)), Expr::StringLiteral(value))
+                                        if key.value.to_str() == name =>
+                                    {
+                                        Some(value.value.to_str())
+                                    }
+                                    _ => None,
+                                })
+                        };
+                        if let (Some(module), Some(name)) = (value("module"), value("name"))
+                            && !module.is_empty()
+                        {
                             self.ids.push(format!("{module}.{name}"));
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
         }
         impl<'a> Visitor<'a> for Ids {
             fn visit_expr(&mut self, expr: &'a Expr) {
-                if let Expr::StringLiteral(s) = expr && let Some(prefix) = self.prefix.as_ref() {
+                if let Expr::StringLiteral(s) = expr
+                    && let Some(prefix) = self.prefix.as_ref()
+                {
                     let text = s.value.to_str();
                     if let Some(id) = text.strip_prefix(prefix.as_str())
-                        && !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                            self.ids.push(text.to_string());
-                        }
-                }
-                if let Expr::Call(call) = expr && let Expr::Attribute(attribute) = call.func.as_ref() && attribute.attr.as_str() == "create"
-                    && PythonArchBuilder::is_of_model_data(&attribute.value) {
-                        call.arguments.args.iter().for_each(|values| self.add(values));
+                        && !id.is_empty()
+                        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        self.ids.push(text.to_string());
                     }
+                }
+                if let Expr::Call(call) = expr
+                    && let Expr::Attribute(attribute) = call.func.as_ref()
+                    && attribute.attr.as_str() == "create"
+                    && PythonArchBuilder::is_of_model_data(&attribute.value)
+                {
+                    call.arguments.args.iter().for_each(|values| self.add(values));
+                }
                 visitor::walk_expr(self, expr);
             }
         }
-        let mut ids = Ids { prefix: updates.then(|| format!("{}.", session.st()[module].dir_name)), ids: vec![] };
+        let mut ids = Ids {
+            prefix: updates.then(|| format!("{}.", session.st()[module].dir_name)),
+            ids: vec![],
+        };
         for stmt in stmts {
             ids.visit_stmt(stmt);
         }
@@ -282,8 +313,12 @@ impl PythonArchBuilder {
     /// `self.env['ir.model.data']`, also followed by `.sudo()` and the like.
     fn is_of_model_data(expr: &Expr) -> bool {
         match expr {
-            Expr::Subscript(subscript) => matches!(subscript.slice.as_ref(), Expr::StringLiteral(model) if model.value.to_str() == "ir.model.data"),
-            Expr::Call(call) => matches!(call.func.as_ref(), Expr::Attribute(attribute) if PythonArchBuilder::is_of_model_data(&attribute.value)),
+            Expr::Subscript(subscript) => {
+                matches!(subscript.slice.as_ref(), Expr::StringLiteral(model) if model.value.to_str() == "ir.model.data")
+            }
+            Expr::Call(call) => {
+                matches!(call.func.as_ref(), Expr::Attribute(attribute) if PythonArchBuilder::is_of_model_data(&attribute.value))
+            }
             _ => false,
         }
     }
@@ -292,30 +327,44 @@ impl PythonArchBuilder {
     /// the code ran, without being in the data of the module. Each with the module that names its ids.
     fn converted_files(session: &SessionInfo, file: SourceFileKey, stmts: &[Stmt]) -> Vec<(String, String)> {
         let path = session.st().file_path(file).to_string();
-        let converts = session.file_mgr().get_file_info(&path)
-            .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().contains("convert_file")))
+        let converts = session
+            .file_mgr()
+            .get_file_info(&path)
+            .and_then(|info| {
+                session.file_mgr()[info]
+                    .text_document()
+                    .map(|td| td.contents().contains("convert_file"))
+            })
             .unwrap_or(false);
         if !converts {
             return vec![];
         }
-        converted_files::converted_files(stmts).into_iter().filter_map(|converted| {
-            // of the module itself, or from the root of the addons
-            let (holder, filename) = match converted.path.split_once('/') {
-                Some((holder, filename)) if converted.rooted || holder == converted.module => (holder, filename),
-                _ if converted.rooted => return None,
-                _ => (converted.module.as_str(), converted.path.as_str()),
-            };
-            let holder = session.sync_odoo.modules.get(holder).and_then(|module| module.upgrade(session.st()))?;
-            let path = DynamicXmlIds::file_of_module(&session.st()[holder].path, filename);
-            Some((converted.module, path))
-        }).collect()
+        converted_files::converted_files(stmts)
+            .into_iter()
+            .filter_map(|converted| {
+                // of the module itself, or from the root of the addons
+                let (holder, filename) = match converted.path.split_once('/') {
+                    Some((holder, filename)) if converted.rooted || holder == converted.module => (holder, filename),
+                    _ if converted.rooted => return None,
+                    _ => (converted.module.as_str(), converted.path.as_str()),
+                };
+                let holder = session
+                    .sync_odoo
+                    .modules
+                    .get(holder)
+                    .and_then(|module| module.upgrade(session.st()))?;
+                let path = DynamicXmlIds::file_of_module(&session.st()[holder].path, filename);
+                Some((converted.module, path))
+            })
+            .collect()
     }
 
     fn create_local_symbols_from_import_stmt(&mut self, session: &mut SessionInfo, from_stmt: Option<&Identifier>, name_aliases: &[Alias], level: u32, _range: &TextRange) {
         for import_name in name_aliases {
             if import_name.name.as_str() == "*" {
                 // only a module may import it (the body of a method is built with the method alone in the stack)
-                if self.sym_stack.len() != 1 || !matches!(self.sym_stack[0].typ(), SymType::FILE | SymType::PACKAGE(_)) {
+                if self.sym_stack.len() != 1 || !matches!(self.sym_stack[0].typ(), SymType::FILE | SymType::PACKAGE(_))
+                {
                     continue;
                 }
                 let import_result: ImportResult = resolve_import_stmt(
@@ -381,7 +430,11 @@ impl PythonArchBuilder {
                         for (name, loc_syms) in session.st().iter_symbols(import_symbol) {
                             // the type parameters of a `type` statement are no names of the module
                             let st = session.st();
-                            if loc_syms.values().flatten().all(|symbol| matches!(symbol, SymbolKey::Variable(v) if st[*v].is_type_param)) {
+                            if loc_syms
+                                .values()
+                                .flatten()
+                                .all(|symbol| matches!(symbol, SymbolKey::Variable(v) if st[*v].is_type_param))
+                            {
                                 continue;
                             }
                             if (all_name_allowed && !name.contains('.')) || name_filter.contains(name) {
@@ -394,11 +447,19 @@ impl PythonArchBuilder {
                             // end of the module (only assigned in branches that raise, as `msg` in numpy's
                             // `__init__`) has none, and is still a name of the module: its variable is made empty
                             if let Some(first) = evaluations.first() {
-                                let evaluated_type = first.symbol.get_symbol_as_weak(session, None, &mut self.diagnostics, None).weak;
+                                let evaluated_type = first
+                                    .symbol
+                                    .get_symbol_as_weak(session, None, &mut self.diagnostics, None)
+                                    .weak;
                                 if let Some(evaluated_type) = evaluated_type.upgrade(session.st()) {
                                     let evaluated_type_file = session.st().get_file(evaluated_type).unwrap();
                                     if !(self.file == evaluated_type_file) {
-                                        session.st_mut().add_dependency(self.file, evaluated_type_file, self.current_step, BuildSteps::ARCH);
+                                        session.st_mut().add_dependency(
+                                            self.file,
+                                            evaluated_type_file,
+                                            self.current_step,
+                                            BuildSteps::ARCH,
+                                        );
                                     }
                                 }
                             }
@@ -480,12 +541,18 @@ impl PythonArchBuilder {
                         let before = session.st().as_symbol_mgr(scope).get_last_index();
                         let branches = type_narrowing::branches(message);
                         if branches {
-                            session.st_mut().as_mut_symbol_mgr(scope).add_section(message.range().start(), Some(SectionIndex::INDEX(before)));
+                            session
+                                .st_mut()
+                                .as_mut_symbol_mgr(scope)
+                                .add_section(message.range().start(), Some(SectionIndex::INDEX(before)));
                         }
                         self.visit_expr(session, message);
                         if branches {
                             self.end_narrowings(session, || type_narrowing::expr_endings(message));
-                            session.st_mut().as_mut_symbol_mgr(scope).add_section(narrowing_anchor_after(assert_stmt.range().end()), Some(SectionIndex::INDEX(before)));
+                            session.st_mut().as_mut_symbol_mgr(scope).add_section(
+                                narrowing_anchor_after(assert_stmt.range().end()),
+                                Some(SectionIndex::INDEX(before)),
+                            );
                         }
                     }
                     // `assert isinstance(x, T)` narrows the rest of the current block
@@ -519,7 +586,10 @@ impl PythonArchBuilder {
                     self.visit_expr(session, &stmt_type_alias.value);
                     // `type Name = value` binds the name, as `Name = value` would
                     if let Expr::Name(name) = stmt_type_alias.name.as_ref() {
-                        let variable = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name.id, name.range);
+                        let variable =
+                            session
+                                .st_mut()
+                                .add_new_variable(*self.sym_stack.last().unwrap(), &name.id, name.range);
                         session.st_mut()[variable].bound_at = Some(stmt_type_alias.range.end());
                     }
                 },
@@ -552,7 +622,16 @@ impl PythonArchBuilder {
                 Stmt::IpyEscapeCommand(_) => {},
             }
             // the other statements do it where they are visited, part by part
-            if !matches!(stmt, Stmt::If(_) | Stmt::Try(_) | Stmt::For(_) | Stmt::With(_) | Stmt::Match(_) | Stmt::While(_) | Stmt::Assert(_)) {
+            if !matches!(
+                stmt,
+                Stmt::If(_)
+                    | Stmt::Try(_)
+                    | Stmt::For(_)
+                    | Stmt::With(_)
+                    | Stmt::Match(_)
+                    | Stmt::While(_)
+                    | Stmt::Assert(_)
+            ) {
                 self.end_narrowings(session, || type_narrowing::stmt_endings(stmt));
             }
         }
@@ -561,10 +640,16 @@ impl PythonArchBuilder {
     /// Ends the narrowings of attributes (`self.x`) of the current scope that `endings` end, each at its position.
     fn end_narrowings<'e>(&self, session: &mut SessionInfo, endings: impl FnOnce() -> Vec<Ending<'e>>) {
         let scope = *self.sym_stack.last().unwrap();
-        let Some(paths) = self.narrowed_paths.get(&scope) else { return };
+        let Some(paths) = self.narrowed_paths.get(&scope) else {
+            return;
+        };
         let endings = endings();
         for path in paths {
-            let positions: BTreeSet<TextSize> = endings.iter().filter(|ending| ending.ends(path)).map(|ending| ending.at).collect();
+            let positions: BTreeSet<TextSize> = endings
+                .iter()
+                .filter(|ending| ending.ends(path))
+                .map(|ending| ending.at)
+                .collect();
             for at in positions {
                 Self::end_narrowing(session, scope, path, at);
             }
@@ -572,18 +657,36 @@ impl PythonArchBuilder {
     }
 
     /// Like `end_narrowings`, all at `anchor`: the start of a loop, the end of a `with`.
-    fn end_narrowings_at<'e>(&self, session: &mut SessionInfo, anchor: TextSize, endings: impl FnOnce() -> Vec<Ending<'e>>) {
-        self.end_narrowings(session, || endings().into_iter().map(|ending| ending.moved_to(anchor)).collect());
+    fn end_narrowings_at<'e>(
+        &self,
+        session: &mut SessionInfo,
+        anchor: TextSize,
+        endings: impl FnOnce() -> Vec<Ending<'e>>,
+    ) {
+        self.end_narrowings(session, || {
+            endings().into_iter().map(|ending| ending.moved_to(anchor)).collect()
+        });
     }
 
     /// Where a branch of `tests` starts (the last one evaluated to `!want_negated`): the narrowings they end, unless
     /// the last test checks the attribute after that. Their own sections do not all lead here.
-    fn end_narrowings_of_tests(&self, session: &mut SessionInfo, tests: &[&Expr], want_negated: bool, anchor: TextSize) {
+    fn end_narrowings_of_tests(
+        &self,
+        session: &mut SessionInfo,
+        tests: &[&Expr],
+        want_negated: bool,
+        anchor: TextSize,
+    ) {
         let scope = *self.sym_stack.last().unwrap();
-        let Some(paths) = self.narrowed_paths.get(&scope) else { return };
+        let Some(paths) = self.narrowed_paths.get(&scope) else {
+            return;
+        };
         let Some(last) = tests.last() else { return };
         let checks = match_narrowing_checks(last, want_negated);
-        let endings: Vec<Ending> = tests.iter().flat_map(|test| type_narrowing::expr_endings(test)).collect();
+        let endings: Vec<Ending> = tests
+            .iter()
+            .flat_map(|test| type_narrowing::expr_endings(test))
+            .collect();
         for path in paths {
             let mut ends = endings.iter().filter(|ending| ending.ends(path)).peekable();
             if ends.peek().is_none() {
@@ -591,7 +694,8 @@ impl PythonArchBuilder {
             }
             let checked = checks.iter().find(|check| check.target_name == path.as_str());
             // the types of several false checks are excluded together
-            if checked.is_some_and(|check| !check.exclude && ends.all(|ending| ending.at <= check.target_range.start())) {
+            if checked.is_some_and(|check| !check.exclude && ends.all(|ending| ending.at <= check.target_range.start()))
+            {
                 continue;
             }
             Self::end_narrowing(session, scope, path, anchor);
@@ -654,12 +758,23 @@ impl PythonArchBuilder {
         let visited = self.named_exprs;
         let condition_section = self.visit_condition(session, &if_expr.test);
         // what a `:=` of the test binds is bound in the body
-        let bound = if visited < self.named_exprs { self.named_exprs_in(session, if_expr.test.range()) } else { vec![] };
+        let bound = if visited < self.named_exprs {
+            self.named_exprs_in(session, if_expr.test.range())
+        } else {
+            vec![]
+        };
         if !bound.is_empty() {
-            let test_section = condition_section.unwrap_or_else(|| SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
-            session.st_mut().as_mut_symbol_mgr(scope).set_previous_indexes(prefix_index + 1, test_section);
+            let test_section = condition_section
+                .unwrap_or_else(|| SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
+            session
+                .st_mut()
+                .as_mut_symbol_mgr(scope)
+                .set_previous_indexes(prefix_index + 1, test_section);
             for symbol in bound {
-                session.st_mut()[symbol].visibility_mut().also_in.push(if_expr.body.range());
+                session.st_mut()[symbol]
+                    .visibility_mut()
+                    .also_in
+                    .push(if_expr.body.range());
             }
         }
 
@@ -765,13 +880,21 @@ impl PythonArchBuilder {
                 expr_tuple.elts.iter().for_each(|elt_expr| self.visit_expr(session, elt_expr));
             },
             Expr::Slice(expr_slice) => {
-                for bound in [&expr_slice.lower, &expr_slice.upper, &expr_slice.step].into_iter().flatten() {
+                for bound in [&expr_slice.lower, &expr_slice.upper, &expr_slice.step]
+                    .into_iter()
+                    .flatten()
+                {
                     self.visit_expr(session, bound);
                 }
             },
             // Expressions that cannot contained a named expressions are not traversed
             Expr::Lambda(lambda_expr) => {
-                for default in lambda_expr.parameters.iter().flat_map(|parameters| parameters.iter()).filter_map(|parameter| parameter.default()) {
+                for default in lambda_expr
+                    .parameters
+                    .iter()
+                    .flat_map(|parameters| parameters.iter())
+                    .filter_map(|parameter| parameter.default())
+                {
                     self.visit_expr(session, default);
                 }
                 let function_key = session.st_mut().add_new_function(
@@ -872,11 +995,20 @@ impl PythonArchBuilder {
                 AssignTargetType::Name(ref name_expr) => {
                     if let Some(value) = ann_assign_stmt.value.as_ref() {
                         if visited < self.named_exprs {
-                            self.replace_named_exprs(session, &name_expr.id, value.range(), ann_assign_stmt.range.end());
+                            self.replace_named_exprs(
+                                session,
+                                &name_expr.id,
+                                value.range(),
+                                ann_assign_stmt.range.end(),
+                            );
                         }
                         self.replace_narrowings(session, &name_expr.id, value.range(), ann_assign_stmt.range.end());
                     }
-                    let variable_key = session.sync_odoo.symbol_table.add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
+                    let variable_key = session.sync_odoo.symbol_table.add_new_variable(
+                        *self.sym_stack.last().unwrap(),
+                        &name_expr.id,
+                        name_expr.range,
+                    );
                     session.st_mut()[variable_key].bound_at = Some(ann_assign_stmt.range.end());
                 },
                 AssignTargetType::Attribute(ref _attr_expr) => {
@@ -907,7 +1039,12 @@ impl PythonArchBuilder {
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
                     if binds {
-                        self.replace_named_exprs(session, &name_expr.id, assign_stmt.value.range(), assign_stmt.range.end());
+                        self.replace_named_exprs(
+                            session,
+                            &name_expr.id,
+                            assign_stmt.value.range(),
+                            assign_stmt.range.end(),
+                        );
                     }
                     self.replace_narrowings(session, &name_expr.id, assign_stmt.value.range(), assign_stmt.range.end());
                     let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
@@ -947,10 +1084,19 @@ impl PythonArchBuilder {
     /// What the `:=` of `range` bind, in the scope.
     fn named_exprs_in(&self, session: &SessionInfo, range: TextRange) -> Vec<VariableKey> {
         let scope = comprehension_free_scope(session, &self.sym_stack);
-        session.st().all_symbols(scope).into_iter().filter_map(|symbol| match symbol {
-            SymbolKey::Variable(v) if session.st()[v].is_named_expr && range.contains_range(session.st()[v].range) => Some(v),
-            _ => None,
-        }).collect()
+        session
+            .st()
+            .all_symbols(scope)
+            .into_iter()
+            .filter_map(|symbol| match symbol {
+                SymbolKey::Variable(v)
+                    if session.st()[v].is_named_expr && range.contains_range(session.st()[v].range) =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// A `:=` of `value` that binds `name` does so until the statement binds it, at `end`
@@ -959,12 +1105,22 @@ impl PythonArchBuilder {
     /// the assignment of `name` at `end`: they hold in their branches only.
     fn replace_narrowings(&self, session: &mut SessionInfo, name: &str, value: TextRange, end: TextSize) {
         let scope = *self.sym_stack.last().unwrap();
-        let Some(sections) = session.st().as_symbol_mgr(scope).symbols().get(name) else { return };
-        let replaced: Vec<VariableKey> = sections.values().flatten().filter_map(|&symbol| match symbol {
-            SymbolKey::Variable(v) if (session.st()[v].narrowing_check_range.is_some() || session.st()[v].narrowing_reset)
-                && value.contains_range(session.st()[v].range) => Some(v),
-            _ => None,
-        }).collect();
+        let Some(sections) = session.st().as_symbol_mgr(scope).symbols().get(name) else {
+            return;
+        };
+        let replaced: Vec<VariableKey> = sections
+            .values()
+            .flatten()
+            .filter_map(|&symbol| match symbol {
+                SymbolKey::Variable(v)
+                    if (session.st()[v].narrowing_check_range.is_some() || session.st()[v].narrowing_reset)
+                        && value.contains_range(session.st()[v].range) =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            })
+            .collect();
         for variable in replaced {
             session.st_mut()[variable].visibility_mut().until = Some(end);
         }
@@ -972,11 +1128,21 @@ impl PythonArchBuilder {
 
     fn replace_named_exprs(&self, session: &mut SessionInfo, name: &str, value: TextRange, end: TextSize) {
         let scope = comprehension_free_scope(session, &self.sym_stack);
-        let Some(sections) = session.st().as_symbol_mgr(scope).symbols().get(name) else { return };
-        let replaced: Vec<VariableKey> = sections.values().flatten().filter_map(|&symbol| match symbol {
-            SymbolKey::Variable(v) if session.st()[v].is_named_expr && value.contains_range(session.st()[v].range) => Some(v),
-            _ => None,
-        }).collect();
+        let Some(sections) = session.st().as_symbol_mgr(scope).symbols().get(name) else {
+            return;
+        };
+        let replaced: Vec<VariableKey> = sections
+            .values()
+            .flatten()
+            .filter_map(|&symbol| match symbol {
+                SymbolKey::Variable(v)
+                    if session.st()[v].is_named_expr && value.contains_range(session.st()[v].range) =>
+                {
+                    Some(v)
+                }
+                _ => None,
+            })
+            .collect();
         for variable in replaced {
             session.st_mut()[variable].visibility_mut().until = Some(end);
         }
@@ -993,7 +1159,9 @@ impl PythonArchBuilder {
             if binds {
                 self.replace_named_exprs(session, &name_expr.id, named_expr.value.range(), named_expr.range.end());
             }
-            let variable = session.st_mut().add_new_variable(scope, &name_expr.id, named_expr.target.range());
+            let variable = session
+                .st_mut()
+                .add_new_variable(scope, &name_expr.id, named_expr.target.range());
             // its value sees the previous binding, what follows in the same statement sees this one
             session.st_mut()[variable].bound_at = Some(named_expr.range.end());
             session.st_mut()[variable].is_named_expr = true;
@@ -1002,11 +1170,24 @@ impl PythonArchBuilder {
 
     /// The scope of a comprehension (or a generator expression): a function `<comprehension>` holding the names of
     /// its `for` targets, in which its elements are built.
-    fn visit_comprehension(&mut self, session: &mut SessionInfo, range: TextRange, generators: &[ruff_python_ast::Comprehension], elements: &[&Expr]) {
-        let comprehension = session.st_mut().add_new_function(*self.sym_stack.last().unwrap(), COMPREHENSION_NAME, range, range.start());
+    fn visit_comprehension(
+        &mut self,
+        session: &mut SessionInfo,
+        range: TextRange,
+        generators: &[ruff_python_ast::Comprehension],
+        elements: &[&Expr],
+    ) {
+        let comprehension = session.st_mut().add_new_function(
+            *self.sym_stack.last().unwrap(),
+            COMPREHENSION_NAME,
+            range,
+            range.start(),
+        );
         // nothing to build of its own: its names are evaluated by the evaluation of the comprehension
         for step in [BuildSteps::ARCH, BuildSteps::ARCH_EVAL, BuildSteps::VALIDATION] {
-            session.st_mut().set_build_status(comprehension.into(), step, BuildStatus::DONE);
+            session
+                .st_mut()
+                .set_build_status(comprehension.into(), step, BuildStatus::DONE);
         }
         fn targets<'e>(expr: &'e Expr, names: &mut Vec<&'e ruff_python_ast::ExprName>) {
             match expr {
@@ -1023,9 +1204,14 @@ impl PythonArchBuilder {
         }
         let elements_end = generators.first().map(|generator| generator.target.range().start());
         for name in names {
-            let target = session.st_mut().add_new_variable(SymbolKey::Function(comprehension), &name.id, name.range);
+            let target = session
+                .st_mut()
+                .add_new_variable(SymbolKey::Function(comprehension), &name.id, name.range);
             if let Some(end) = elements_end {
-                session.st_mut()[target].visibility_mut().also_in.push(TextRange::up_to(end));
+                session.st_mut()[target]
+                    .visibility_mut()
+                    .also_in
+                    .push(TextRange::up_to(end));
             }
         }
         session.st_mut()[comprehension].enclosing_range = generators.first().map(|generator| generator.iter.range());
@@ -1157,7 +1343,9 @@ impl PythonArchBuilder {
                     "cached_property" | "lazy_property" => func_sym.is_property = true,
                     "overload" => func_sym.is_overloaded = true,
                     // `@x.setter def x`: `x` is still the property, of the getter
-                    "setter" | "deleter" if attr.value.as_name_expr().is_some_and(|n| n.id == func_def.name.id) => func_sym.is_property_accessor = true,
+                    "setter" | "deleter" if attr.value.as_name_expr().is_some_and(|n| n.id == func_def.name.id) => {
+                        func_sym.is_property_accessor = true
+                    }
                     _ => {}
                 }
             }
@@ -1249,7 +1437,15 @@ impl PythonArchBuilder {
 
     /// Declares what `test` implies when it evaluated to `!want_negated`, in a section of its
     /// own. Returns it to chain what follows from, or `None` when there is nothing to narrow.
-    fn declare_narrowing_at(&mut self, session: &mut SessionInfo, scope: SymbolKey, test: &Expr, anchor: TextSize, parent: Option<SectionIndex>, want_negated: bool) -> Option<SectionIndex> {
+    fn declare_narrowing_at(
+        &mut self,
+        session: &mut SessionInfo,
+        scope: SymbolKey,
+        test: &Expr,
+        anchor: TextSize,
+        parent: Option<SectionIndex>,
+        want_negated: bool,
+    ) -> Option<SectionIndex> {
         let test_start = test.range().start();
         let checks: Vec<_> = match_narrowing_checks(test, want_negated).into_iter()
             .filter_map(|check| Self::infer_narrowed_name(session, scope, &check, test_start).map(|shadowed| (check, shadowed)))
@@ -1278,8 +1474,17 @@ impl PythonArchBuilder {
     }
 
     /// `narrowed_from` lets go-to-definition and find-references see the real declaration.
-    fn declare_narrowing_for_check(&mut self, session: &mut SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, shadowed: &[Wk<SymbolKey>], anchor: TextSize) {
-        let variable_key = session.st_mut().add_new_variable(scope, &check.target_name, narrowing_range(anchor));
+    fn declare_narrowing_for_check(
+        &mut self,
+        session: &mut SessionInfo,
+        scope: SymbolKey,
+        check: &IsinstanceCheck,
+        shadowed: &[Wk<SymbolKey>],
+        anchor: TextSize,
+    ) {
+        let variable_key = session
+            .st_mut()
+            .add_new_variable(scope, &check.target_name, narrowing_range(anchor));
         session.st_mut()[variable_key].narrowed_from = shadowed.to_vec();
         session.st_mut()[variable_key].narrowing_check_range = Some(check.target_range);
         if check.is_attribute() {
@@ -1298,7 +1503,10 @@ impl PythonArchBuilder {
         self.break_sections.push((scope, vec![]));
         self.continue_sections.push((scope, vec![]));
         self.visit_node(session, body);
-        (self.break_sections.pop().unwrap().1, self.continue_sections.pop().unwrap().1)
+        (
+            self.break_sections.pop().unwrap().1,
+            self.continue_sections.pop().unwrap().1,
+        )
     }
 
     /// Whether `body` never reaches the statement after it: it returns, raises, leaves the loop
@@ -1317,19 +1525,35 @@ impl PythonArchBuilder {
             Some(Stmt::Raise(_)) => raising,
             Some(Stmt::Assert(a)) => raising && matches!(a.test.as_ref(), Expr::BooleanLiteral(b) if !b.value),
             Some(Stmt::Expr(e)) => raising && self.never_returns(session, &e.value),
-            Some(Stmt::If(i)) => i.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none())
-                && self.exits(session, &i.body, raising)
-                && i.elif_else_clauses.iter().all(|clause| self.exits(session, &clause.body, raising)),
+            Some(Stmt::If(i)) => {
+                i.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none())
+                    && self.exits(session, &i.body, raising)
+                    && i.elif_else_clauses
+                        .iter()
+                        .all(|clause| self.exits(session, &clause.body, raising))
+            }
             Some(Stmt::With(w)) => !Self::swallows_exceptions(w) && self.exits(session, &w.body, false),
-            Some(Stmt::Try(t)) => self.exits(session, &t.finalbody, raising)
-                || ((self.exits(session, &t.body, raising) || self.exits(session, &t.orelse, raising))
-                    && t.handlers.iter().all(|h| h.as_except_handler().is_some_and(|h| self.exits(session, &h.body, raising)))),
-            Some(Stmt::Match(m)) => m.cases.last().is_some_and(Self::matches_anything)
-                && m.cases.iter().all(|case| self.exits(session, &case.body, raising)),
-            Some(Stmt::While(w)) => !Self::breaks_out(&w.body)
-                && (Self::is_always_true(&w.test) || (!w.orelse.is_empty() && self.exits(session, &w.orelse, raising))),
+            Some(Stmt::Try(t)) => {
+                self.exits(session, &t.finalbody, raising)
+                    || ((self.exits(session, &t.body, raising) || self.exits(session, &t.orelse, raising))
+                        && t.handlers.iter().all(|h| {
+                            h.as_except_handler()
+                                .is_some_and(|h| self.exits(session, &h.body, raising))
+                        }))
+            }
+            Some(Stmt::Match(m)) => {
+                m.cases.last().is_some_and(Self::matches_anything)
+                    && m.cases.iter().all(|case| self.exits(session, &case.body, raising))
+            }
+            Some(Stmt::While(w)) => {
+                !Self::breaks_out(&w.body)
+                    && (Self::is_always_true(&w.test)
+                        || (!w.orelse.is_empty() && self.exits(session, &w.orelse, raising)))
+            }
             // without `break`, the `else` of a loop always runs at its end
-            Some(Stmt::For(f)) => !f.orelse.is_empty() && !Self::breaks_out(&f.body) && self.exits(session, &f.orelse, raising),
+            Some(Stmt::For(f)) => {
+                !f.orelse.is_empty() && !Self::breaks_out(&f.body) && self.exits(session, &f.orelse, raising)
+            }
             _ => false,
         }
     }
@@ -1348,14 +1572,16 @@ impl PythonArchBuilder {
 
     /// A `with` that goes on after an exception of its body: what its body leaves with may not be reached.
     fn swallows_exceptions(with: &StmtWith) -> bool {
-        with.items.iter().any(|item| matches!(&item.context_expr, Expr::Call(call) if {
-            let name = match call.func.as_ref() {
-                Expr::Name(name) => name.id.as_str(),
-                Expr::Attribute(attribute) => attribute.attr.as_str(),
-                _ => "",
-            };
-            matches!(name, "suppress" | "subTest" | "raises") || name.starts_with("assertRaises")
-        }))
+        with.items.iter().any(|item| {
+            matches!(&item.context_expr, Expr::Call(call) if {
+                let name = match call.func.as_ref() {
+                    Expr::Name(name) => name.id.as_str(),
+                    Expr::Attribute(attribute) => attribute.attr.as_str(),
+                    _ => "",
+                };
+                matches!(name, "suppress" | "subTest" | "raises") || name.starts_with("assertRaises")
+            })
+        })
     }
 
     /// A call that never returns (`NoReturn`/`Never` in typeshed): `sys.exit()`, `os._exit()`, `os.abort()`,
@@ -1365,9 +1591,16 @@ impl PythonArchBuilder {
         match call.func.as_ref() {
             Expr::Name(name) => matches!(name.id.as_str(), "exit" | "quit" | "assert_never"),
             Expr::Attribute(attribute) => match (attribute.value.as_ref(), attribute.attr.id.as_str()) {
-                (Expr::Name(object), "skipTest" | "fail") if matches!(object.id.as_str(), "self" | "cls") => self.is_in_test_case(session),
-                (Expr::Name(module), name) => matches!((module.id.as_str(), name),
-                    ("sys", "exit") | ("os", "_exit") | ("os", "abort") | ("typing" | "typing_extensions", "assert_never")),
+                (Expr::Name(object), "skipTest" | "fail") if matches!(object.id.as_str(), "self" | "cls") => {
+                    self.is_in_test_case(session)
+                }
+                (Expr::Name(module), name) => matches!(
+                    (module.id.as_str(), name),
+                    ("sys", "exit")
+                        | ("os", "_exit")
+                        | ("os", "abort")
+                        | ("typing" | "typing_extensions", "assert_never")
+                ),
                 _ => false,
             },
             _ => false,
@@ -1376,7 +1609,11 @@ impl PythonArchBuilder {
 
     /// Whether the code is in a method of a `unittest.TestCase`.
     fn is_in_test_case(&self, session: &mut SessionInfo) -> bool {
-        let Some(SymbolKey::Class(class)) = session.st().get_in_parents(*self.sym_stack.last().unwrap(), &[SymType::CLASS], true) else {
+        let Some(SymbolKey::Class(class)) =
+            session
+                .st()
+                .get_in_parents(*self.sym_stack.last().unwrap(), &[SymType::CLASS], true)
+        else {
             return false;
         };
         ClassSymbol::ensure_bases(session, class, self.file, &mut []);
@@ -1387,7 +1624,12 @@ impl PythonArchBuilder {
                 return true;
             }
             if seen.insert(class) {
-                queue.extend(session.st()[class].bases.iter().filter_map(|base| base.upgrade(session.st())));
+                queue.extend(
+                    session.st()[class]
+                        .bases
+                        .iter()
+                        .filter_map(|base| base.upgrade(session.st())),
+                );
             }
         }
         false
@@ -1397,7 +1639,9 @@ impl PythonArchBuilder {
     fn is_always_true(test: &Expr) -> bool {
         match test {
             Expr::BooleanLiteral(b) => b.value,
-            Expr::NumberLiteral(n) => matches!(&n.value, ruff_python_ast::Number::Int(i) if *i != ruff_python_ast::Int::ZERO),
+            Expr::NumberLiteral(n) => {
+                matches!(&n.value, ruff_python_ast::Number::Int(i) if *i != ruff_python_ast::Int::ZERO)
+            }
             _ => false,
         }
     }
@@ -1406,10 +1650,18 @@ impl PythonArchBuilder {
     fn breaks_out(body: &[Stmt]) -> bool {
         body.iter().any(|stmt| match stmt {
             Stmt::Break(_) => true,
-            Stmt::If(i) => Self::breaks_out(&i.body) || i.elif_else_clauses.iter().any(|clause| Self::breaks_out(&clause.body)),
+            Stmt::If(i) => {
+                Self::breaks_out(&i.body) || i.elif_else_clauses.iter().any(|clause| Self::breaks_out(&clause.body))
+            }
             Stmt::With(w) => Self::breaks_out(&w.body),
-            Stmt::Try(t) => Self::breaks_out(&t.body) || Self::breaks_out(&t.orelse) || Self::breaks_out(&t.finalbody)
-                || t.handlers.iter().any(|h| h.as_except_handler().is_some_and(|h| Self::breaks_out(&h.body))),
+            Stmt::Try(t) => {
+                Self::breaks_out(&t.body)
+                    || Self::breaks_out(&t.orelse)
+                    || Self::breaks_out(&t.finalbody)
+                    || t.handlers
+                        .iter()
+                        .any(|h| h.as_except_handler().is_some_and(|h| Self::breaks_out(&h.body)))
+            }
             Stmt::Match(m) => m.cases.iter().any(|case| Self::breaks_out(&case.body)),
             Stmt::For(f) => Self::breaks_out(&f.orelse),
             Stmt::While(w) => Self::breaks_out(&w.orelse),
@@ -1433,11 +1685,19 @@ impl PythonArchBuilder {
     /// before). Its type is known at ARCH_EVAL. Not where the scope does not bind the name itself (`global x`), nor in
     /// the body of a class, whose attributes the hooks read by their values (`_inherit`).
     fn declare_augmented(&mut self, session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign) {
-        let Expr::Name(name) = aug_assign.target.as_ref() else { return };
+        let Expr::Name(name) = aug_assign.target.as_ref() else {
+            return;
+        };
         let scope = *self.sym_stack.last().unwrap();
         let start = aug_assign.range.start().to_u32();
-        if matches!(scope, SymbolKey::Class(_)) || name.id.as_str() == "__all__"
-            || session.st().get_content_symbol(scope, &name.id, start).symbols.is_empty() {
+        if matches!(scope, SymbolKey::Class(_))
+            || name.id.as_str() == "__all__"
+            || session
+                .st()
+                .get_content_symbol(scope, &name.id, start)
+                .symbols
+                .is_empty()
+        {
             return;
         }
         let shadowed = SymbolTable::infer_name(session.sync_odoo, scope, &name.id, Some(start));
@@ -1445,17 +1705,22 @@ impl PythonArchBuilder {
         let mut declared: Vec<SymbolKey> = session.st().declared_symbols(&shadowed.symbols).into_iter().collect();
         declared.sort_by_key(|&symbol| session.st().range(symbol).start());
         let anchor = narrowing_anchor_after(aug_assign.range.end());
-        let variable = session.st_mut().add_new_variable(scope, &name.id, narrowing_range(anchor));
+        let variable = session
+            .st_mut()
+            .add_new_variable(scope, &name.id, narrowing_range(anchor));
         session.st_mut()[variable].narrowed_from = declared.into_iter().map(Wk::from).collect();
-        session.st_mut()[variable].augmented_from = Some(Box::new(shadowed.symbols.into_iter().map(Wk::from).collect()));
+        session.st_mut()[variable].augmented_from =
+            Some(Box::new(shadowed.symbols.into_iter().map(Wk::from).collect()));
         session.st_mut()[variable].narrowing_check_range = Some(name.range);
     }
 
     /// `__all__ += [...]` of a module (`if sys.version_info >= (3, 12): __all__ += ["Buffer"]` in typeshed, in a
     /// branch the interpreter runs): the names are added to the value of `__all__` read by the star imports.
     fn extend_all(&mut self, session: &mut SessionInfo, aug_assign: &ruff_python_ast::StmtAugAssign) {
-        if !self.file_mode || aug_assign.op != ruff_python_ast::Operator::Add
-            || !matches!(aug_assign.target.as_ref(), Expr::Name(name) if name.id.as_str() == "__all__") {
+        if !self.file_mode
+            || aug_assign.op != ruff_python_ast::Operator::Add
+            || !matches!(aug_assign.target.as_ref(), Expr::Name(name) if name.id.as_str() == "__all__")
+        {
             return;
         }
         let added = match aug_assign.value.as_ref() {
@@ -1464,7 +1729,8 @@ impl PythonArchBuilder {
             _ => return,
         };
         let scope = *self.sym_stack.last().unwrap();
-        let Some(&SymbolKey::Variable(all)) = session.st().get_symbol(scope, (&[], &["__all__"]), u32::MAX).last() else {
+        let Some(&SymbolKey::Variable(all)) = session.st().get_symbol(scope, (&[], &["__all__"]), u32::MAX).last()
+        else {
             return;
         };
         if let Some(evaluation) = session.st_mut()[all].evaluations.first_mut()
@@ -1572,7 +1838,8 @@ impl PythonArchBuilder {
         // the code runs the other one (`super()` of a base of the `else` is not checked against the checked one).
         if if_stmt.elif_else_clauses.is_empty()
             && crate::core::static_condition::type_checking_branch(&if_stmt.test) == Some(true)
-            && body_sections > 0 {
+            && body_sections > 0
+        {
             stmt_sections.truncate(body_sections);
         }
         if stmt_sections.is_empty(){
@@ -1597,7 +1864,9 @@ impl PythonArchBuilder {
         let binds = visited < self.named_exprs;
         self.end_narrowings(session, || type_narrowing::expr_endings(&for_stmt.iter));
         // what an iteration ends is ended in the next ones, before the body
-        self.end_narrowings_at(session, for_stmt.iter.range().end(), || type_narrowing::for_endings(for_stmt));
+        self.end_narrowings_at(session, for_stmt.iter.range().end(), || {
+            type_narrowing::for_endings(for_stmt)
+        });
         let unpacked = python_utils::unpack_assign(&[*for_stmt.target.clone()], None, None);
         for assign in unpacked {
             if let Some(ref expr) = assign.value {
@@ -1606,7 +1875,12 @@ impl PythonArchBuilder {
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
                     if binds {
-                        self.replace_named_exprs(session, &name_expr.id, for_stmt.iter.range(), for_stmt.iter.range().end());
+                        self.replace_named_exprs(
+                            session,
+                            &name_expr.id,
+                            for_stmt.iter.range(),
+                            for_stmt.iter.range().end(),
+                        );
                     }
                     session.st_mut().add_new_variable(scope, &name_expr.id, name_expr.range);
                 },
@@ -1621,7 +1895,7 @@ impl PythonArchBuilder {
                 Expr::Tuple(tuple) => tuple.elts.iter().for_each(|elt| nested_names(elt, depth + 1, names)),
                 Expr::List(list) => list.elts.iter().for_each(|elt| nested_names(elt, depth + 1, names)),
                 Expr::Starred(starred) if depth > 1 => nested_names(&starred.value, depth, names),
-                _ => {},
+                _ => {}
             }
         }
         let mut names = vec![];
@@ -1673,14 +1947,25 @@ impl PythonArchBuilder {
     /// The current section leaves the `try` being built.
     fn leave_try(&mut self, session: &SessionInfo, kind: impl Fn(&mut LeaveSections) -> &mut Vec<SectionIndex>) {
         let scope = *self.sym_stack.last().unwrap();
-        if let Some(leaving) = self.leave_sections.last_mut() && leaving.scope == scope {
+        if let Some(leaving) = self.leave_sections.last_mut()
+            && leaving.scope == scope
+        {
             kind(leaving).push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
         }
     }
 
     /// Visits a part of a `try` with `visit`: the sections that leave it.
-    fn visit_leaving(&mut self, session: &mut SessionInfo, scope: SymbolKey, visit: impl FnOnce(&mut Self, &mut SessionInfo)) -> LeaveSections {
-        self.leave_sections.push(LeaveSections { scope, raises: vec![], returns: vec![] });
+    fn visit_leaving(
+        &mut self,
+        session: &mut SessionInfo,
+        scope: SymbolKey,
+        visit: impl FnOnce(&mut Self, &mut SessionInfo),
+    ) -> LeaveSections {
+        self.leave_sections.push(LeaveSections {
+            scope,
+            raises: vec![],
+            returns: vec![],
+        });
         visit(self, session);
         self.leave_sections.pop().unwrap()
     }
@@ -1690,8 +1975,13 @@ impl PythonArchBuilder {
         // try block is always executed, so it has the same section as the one preceding it.
         // Finally is always executed if it exists, so it belongs to the lower section
         let scope = *self.sym_stack.last().unwrap();
-        let leaving = [&self.break_sections, &self.continue_sections].map(|sections| sections.last().map_or(0, |(_, sections)| sections.len()));
-        let LeaveSections { raises, mut returns, .. } = self.visit_leaving(session, scope, |builder, session| builder.visit_node(session, &try_stmt.body));
+        let leaving = [&self.break_sections, &self.continue_sections]
+            .map(|sections| sections.last().map_or(0, |(_, sections)| sections.len()));
+        let LeaveSections {
+            raises, mut returns, ..
+        } = self.visit_leaving(session, scope, |builder, session| {
+            builder.visit_node(session, &try_stmt.body)
+        });
         // the ways that leave the statement, through its `finally`
         let mut left_raises = vec![];
         let mut after_finally = None;
@@ -1707,13 +1997,21 @@ impl PythonArchBuilder {
             // the ways to the `finally`, also those that leave after it
             let mut stmt_sections = vec![previous_section.clone()];
             // the ways to the code after the statement: without an exception, the `else` runs after the body
-            let mut after_sections = if body_exits || !try_stmt.orelse.is_empty() { vec![] } else { vec![previous_section.clone()] };
+            let mut after_sections = if body_exits || !try_stmt.orelse.is_empty() {
+                vec![]
+            } else {
+                vec![previous_section.clone()]
+            };
             let mut catch_all_except_exists = false;
             // what reaches a handler: the body may have left at a `raise`, too
             let handler_section = if raises.is_empty() || raises == [previous_section.clone()] {
                 previous_section.clone()
             } else {
-                SectionIndex::OR(std::iter::once(previous_section.clone()).chain(raises.iter().cloned()).collect())
+                SectionIndex::OR(
+                    std::iter::once(previous_section.clone())
+                        .chain(raises.iter().cloned())
+                        .collect(),
+                )
             };
             for handler in try_stmt.handlers.iter() {
                 match handler {
@@ -1727,15 +2025,18 @@ impl PythonArchBuilder {
                         }
                         // `except E as e`: a name of the handler, whose section starts at it, not of the code before it
                         session.st_mut().as_mut_symbol_mgr(scope).add_section(
-                            h.name.as_ref().map_or(h.body[0].range().start(), |name| name.range.start()),
-                            Some(handler_section.clone())
+                            h.name
+                                .as_ref()
+                                .map_or(h.body[0].range().start(), |name| name.range.start()),
+                            Some(handler_section.clone()),
                         );
                         if let Some(name) = h.name.as_ref() {
                             session.st_mut().add_new_variable(scope, &name.id, name.range);
                         }
                         // the body may have left anywhere, before what it checks
                         self.end_narrowings(session, || type_narrowing::any_ending(h.body[0].range().start()));
-                        let mut leaving = self.visit_leaving(session, scope, |builder, session| builder.visit_node(session, &h.body));
+                        let mut leaving =
+                            self.visit_leaving(session, scope, |builder, session| builder.visit_node(session, &h.body));
                         left_raises.append(&mut leaving.raises);
                         returns.append(&mut leaving.returns);
                         let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
@@ -1780,7 +2081,10 @@ impl PythonArchBuilder {
             );
         }
         // an outer `try` is left too
-        let uncaught = !try_stmt.handlers.iter().any(|h| h.as_except_handler().is_some_and(|h| h.type_.is_none()));
+        let uncaught = !try_stmt
+            .handlers
+            .iter()
+            .any(|h| h.as_except_handler().is_some_and(|h| h.type_.is_none()));
         if let Some(outer) = self.leave_sections.last_mut().filter(|outer| outer.scope == scope) {
             outer.returns.extend(returns.iter().cloned());
             outer.raises.extend(left_raises.iter().cloned());
@@ -1788,7 +2092,9 @@ impl PythonArchBuilder {
                 outer.raises.extend(raises.iter().cloned());
             }
         }
-        let Some(first) = try_stmt.finalbody.first() else { return };
+        let Some(first) = try_stmt.finalbody.first() else {
+            return;
+        };
         // a `return` or a `raise` of the `try` runs the `finally`, not the code after it
         if uncaught && !try_stmt.handlers.is_empty() {
             left_raises.extend(raises);
@@ -1798,7 +2104,9 @@ impl PythonArchBuilder {
         // a `break` or a `continue` of the `try` runs the `finally` first
         let mut left: Vec<SectionIndex> = vec![];
         for (sections, before) in [&self.break_sections, &self.continue_sections].into_iter().zip(leaving) {
-            if let Some((loop_scope, sections)) = sections.last() && *loop_scope == scope {
+            if let Some((loop_scope, sections)) = sections.last()
+                && *loop_scope == scope
+            {
                 left.extend(sections.iter().skip(before).cloned());
             }
         }
@@ -1811,15 +2119,31 @@ impl PythonArchBuilder {
         // the `finally` sees what the ways that leave through it bound
         let start = match paths.is_empty() {
             true => reached_index,
-            false => session.st_mut().as_mut_symbol_mgr(scope).add_section(first.range().start(), Some(SectionIndex::OR(std::iter::once(reached.clone()).chain(paths.iter().cloned()).collect()))).index,
+            false => {
+                session
+                    .st_mut()
+                    .as_mut_symbol_mgr(scope)
+                    .add_section(
+                        first.range().start(),
+                        Some(SectionIndex::OR(
+                            std::iter::once(reached.clone()).chain(paths.iter().cloned()).collect(),
+                        )),
+                    )
+                    .index
+            }
         };
         self.end_narrowings(session, || type_narrowing::any_ending(first.range().start()));
         self.visit_node(session, &try_stmt.finalbody);
         let end = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
         // a `break` or a `continue` goes on after the `finally` with what its own way bound, not what the others did
         if !left.is_empty() {
-            for (sections, before) in [&mut self.break_sections, &mut self.continue_sections].into_iter().zip(leaving) {
-                if let Some((loop_scope, sections)) = sections.last_mut() && *loop_scope == scope {
+            for (sections, before) in [&mut self.break_sections, &mut self.continue_sections]
+                .into_iter()
+                .zip(leaving)
+            {
+                if let Some((loop_scope, sections)) = sections.last_mut()
+                    && *loop_scope == scope
+                {
                     sections.iter_mut().skip(before).for_each(|section| {
                         *section = SectionIndex::THROUGH(Box::new(end.clone()), start, Box::new(section.clone()));
                     });
@@ -1830,8 +2154,15 @@ impl PythonArchBuilder {
         let normal = after_finally.or_else(|| (!paths.is_empty()).then(|| vec![reached]));
         if let Some(normal) = normal {
             let after = narrowing_anchor_after(try_stmt.range().end());
-            let before = if normal.len() == 1 { normal[0].clone() } else { SectionIndex::OR(normal) };
-            session.st_mut().as_mut_symbol_mgr(scope).add_section(after, Some(SectionIndex::THROUGH(Box::new(end), start, Box::new(before))));
+            let before = if normal.len() == 1 {
+                normal[0].clone()
+            } else {
+                SectionIndex::OR(normal)
+            };
+            session.st_mut().as_mut_symbol_mgr(scope).add_section(
+                after,
+                Some(SectionIndex::THROUGH(Box::new(end), start, Box::new(before))),
+            );
             self.end_narrowings(session, || type_narrowing::any_ending(after));
         }
     }
@@ -1848,14 +2179,17 @@ impl PythonArchBuilder {
                         Expr::Tuple(tuple) => tuple.elts.iter().for_each(|element| names(element, found)),
                         Expr::List(list) => list.elts.iter().for_each(|element| names(element, found)),
                         Expr::Starred(starred) => names(&starred.value, found),
-                        _ => {},
+                        _ => {}
                     }
                 }
                 let mut found = vec![];
                 names(var, &mut found);
                 let parent = *self.sym_stack.last().unwrap();
                 for name in found {
-                    session.sync_odoo.symbol_table.add_new_variable(parent, &name.id, name.range());
+                    session
+                        .sync_odoo
+                        .symbol_table
+                        .add_new_variable(parent, &name.id, name.range());
                 }
             }
         }
@@ -1863,7 +2197,9 @@ impl PythonArchBuilder {
             self.end_narrowings(session, || type_narrowing::any_ending(item.range().end()));
         }
         self.visit_node(session, &with_stmt.body);
-        self.end_narrowings(session, || type_narrowing::any_ending(narrowing_anchor_after(with_stmt.range().end())));
+        self.end_narrowings(session, || {
+            type_narrowing::any_ending(narrowing_anchor_after(with_stmt.range().end()))
+        });
     }
 
     fn visit_match(&mut self, session: &mut SessionInfo, match_stmt: &StmtMatch) {
@@ -1913,8 +2249,14 @@ impl PythonArchBuilder {
         let subject_end = match_stmt.subject.range().end();
         self.end_narrowings(session, || type_narrowing::expr_endings(&match_stmt.subject));
         // the guard of a case that does not match runs before the next ones
-        self.end_narrowings_at(session, subject_end, || match_stmt.cases.iter()
-            .filter_map(|case| case.guard.as_deref()).flat_map(type_narrowing::expr_endings).collect());
+        self.end_narrowings_at(session, subject_end, || {
+            match_stmt
+                .cases
+                .iter()
+                .filter_map(|case| case.guard.as_deref())
+                .flat_map(type_narrowing::expr_endings)
+                .collect()
+        });
         for case in match_stmt.cases.iter() {
             if Self::matches_anything(case) && previous_remains {
                 stmt_sections.remove(0); // When we have a wildcard pattern, previous section is shadowed
@@ -1949,7 +2291,9 @@ impl PythonArchBuilder {
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let previous_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
         // what an iteration ends is ended in the next ones, before the test
-        self.end_narrowings_at(session, while_stmt.test.range().start(), || type_narrowing::while_endings(while_stmt));
+        self.end_narrowings_at(session, while_stmt.test.range().start(), || {
+            type_narrowing::while_endings(while_stmt)
+        });
         // The test runs before the body and its sections start earlier, so visit it first
         self.visit_expr(session, &while_stmt.test);
         self.end_narrowings(session, || type_narrowing::expr_endings(&while_stmt.test));
@@ -1968,7 +2312,7 @@ impl PythonArchBuilder {
         if Self::is_always_true(&while_stmt.test) && !breaks.is_empty() {
             session.st_mut().as_mut_symbol_mgr(scope).add_section(
                 while_stmt.range().end() + TextSize::new(1),
-                Some(SectionIndex::OR(breaks))
+                Some(SectionIndex::OR(breaks)),
             );
             return;
         }
@@ -2015,13 +2359,26 @@ impl PythonArchBuilder {
 
 /// The literal prefix of the f-string `_name` of a class with bases (`_name = f'export.{name}'`).
 fn dynamic_name_prefix(class_def: &StmtClassDef) -> Option<OYarn> {
-    class_def.arguments.as_ref().filter(|arguments| !arguments.args.is_empty())?;
-    class_def.body.iter().find_map(|stmt| {
-        let Stmt::Assign(assign) = stmt else { return None };
-        let Expr::FString(fstring) = assign.value.as_ref() else { return None };
-        assign.targets.iter().any(|target| matches!(target, Expr::Name(name) if name.id == "_name"))
-            .then(|| fstring_literal_prefix(fstring)).flatten()
-    }).map(|prefix| oyarn!("{}", prefix))
+    class_def
+        .arguments
+        .as_ref()
+        .filter(|arguments| !arguments.args.is_empty())?;
+    class_def
+        .body
+        .iter()
+        .find_map(|stmt| {
+            let Stmt::Assign(assign) = stmt else { return None };
+            let Expr::FString(fstring) = assign.value.as_ref() else {
+                return None;
+            };
+            assign
+                .targets
+                .iter()
+                .any(|target| matches!(target, Expr::Name(name) if name.id == "_name"))
+                .then(|| fstring_literal_prefix(fstring))
+                .flatten()
+        })
+        .map(|prefix| oyarn!("{}", prefix))
 }
 
 /// The literal text of an f-string before its first interpolation (`'export.'` for `f'export.{name}'`), if any.
@@ -2051,10 +2408,19 @@ fn fstring_literal_prefix(fstring: &ruff_python_ast::ExprFString) -> Option<Stri
 /// functions aside.
 fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
     use ruff_python_ast::visitor::{self, Visitor};
-    let Some(vararg) = func_def.parameters.vararg.as_ref().map(|vararg| vararg.name.id.as_str()) else {
+    let Some(vararg) = func_def
+        .parameters
+        .vararg
+        .as_ref()
+        .map(|vararg| vararg.name.id.as_str())
+    else {
         return false;
     };
-    let own: Vec<&str> = func_def.parameters.posonlyargs.iter().chain(func_def.parameters.args.iter())
+    let own: Vec<&str> = func_def
+        .parameters
+        .posonlyargs
+        .iter()
+        .chain(func_def.parameters.args.iter())
         .map(|param| param.parameter.name.id.as_str())
         .collect();
     struct Calls<'v> {
@@ -2071,17 +2437,27 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::Call(call) = expr {
                 let mentions = |e: &Expr| {
-                    let mut names = NameFinder { name: self.vararg, found: false };
+                    let mut names = NameFinder {
+                        name: self.vararg,
+                        found: false,
+                    };
                     names.visit_expr(e);
                     names.found
                 };
-                let forwards = call.arguments.args.iter().any(|arg| matches!(arg, Expr::Starred(starred) if mentions(&starred.value)));
+                let forwards = call
+                    .arguments
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg, Expr::Starred(starred) if mentions(&starred.value)));
                 if forwards {
                     // its own parameters in order, then `*args`, last
                     let (last, before) = call.arguments.args.split_last().unwrap();
                     let unchanged = matches!(last, Expr::Starred(starred) if matches!(starred.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.vararg))
                         && before.len() == self.own.len()
-                        && before.iter().zip(self.own.iter()).all(|(arg, own)| matches!(arg, Expr::Name(n) if n.id.as_str() == *own));
+                        && before
+                            .iter()
+                            .zip(self.own.iter())
+                            .all(|(arg, own)| matches!(arg, Expr::Name(n) if n.id.as_str() == *own));
                     if !unchanged {
                         self.changes = true;
                     }
@@ -2102,7 +2478,11 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
             visitor::walk_expr(self, expr);
         }
     }
-    let mut calls = Calls { vararg, own, changes: false };
+    let mut calls = Calls {
+        vararg,
+        own,
+        changes: false,
+    };
     for stmt in func_def.body.iter() {
         calls.visit_stmt(stmt);
     }
@@ -2111,7 +2491,9 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
 
 /// The innermost scope of `sym_stack` that is not a comprehension: where a `:=` binds (PEP 572).
 pub fn comprehension_free_scope(session: &SessionInfo, sym_stack: &[SymbolKey]) -> SymbolKey {
-    *sym_stack.iter().rev()
+    *sym_stack
+        .iter()
+        .rev()
         .find(|scope| !matches!(scope, SymbolKey::Function(f) if session.st()[*f].name == COMPREHENSION_NAME))
         .unwrap_or_else(|| sym_stack.last().unwrap())
 }

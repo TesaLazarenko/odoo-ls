@@ -38,8 +38,18 @@ const CACHE_MAX_FILES: usize = 16;
 const TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 /// Directories never scanned for model declarations (same idea as the pre-parser).
 const SKIPPED_DIRS: &[&str] = &[
-    "__pycache__", "static", "node_modules", "i18n", "views", "data", "security",
-    "description", "doc", "docs", "migrations", "upgrades",
+    "__pycache__",
+    "static",
+    "node_modules",
+    "i18n",
+    "views",
+    "data",
+    "security",
+    "description",
+    "doc",
+    "docs",
+    "migrations",
+    "upgrades",
 ];
 
 /// When a module is installed automatically (Odoo `auto_install`).
@@ -173,13 +183,16 @@ impl ModuleIndex {
                 let (file, state) = read_index_file(path);
                 report.cache = state;
                 file
-            },
+            }
         };
         let mut module_dirs = vec![];
         let mut seen_paths = HashSet::new();
         for addons_path in addons_paths.iter().filter(|p| seen_paths.insert(p.as_path())) {
-            let Ok(entries) = fs::read_dir(addons_path) else { continue };
-            let mut dirs: Vec<PathBuf> = entries.flatten()
+            let Ok(entries) = fs::read_dir(addons_path) else {
+                continue;
+            };
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
                 .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
                 .map(|e| e.path())
                 .filter(|p| p.join("__manifest__.py").is_file())
@@ -189,15 +202,21 @@ impl ModuleIndex {
         }
         // Fingerprint every module, rescan the ones that changed (in parallel).
         let signatures: Vec<(PathBuf, u64)> = module_dirs.iter().map(|d| (d.clone(), module_signature(d))).collect();
-        let to_scan: Vec<(PathBuf, u64)> = signatures.iter()
-            .filter(|(dir, sig)| cached.modules.get(&path_key(dir))
-                .is_none_or(|e| e.signature != *sig || files_signature(&e.extra_files) != e.extra_signature))
+        let to_scan: Vec<(PathBuf, u64)> = signatures
+            .iter()
+            .filter(|(dir, sig)| {
+                cached
+                    .modules
+                    .get(&path_key(dir))
+                    .is_none_or(|e| e.signature != *sig || files_signature(&e.extra_files) != e.extra_signature)
+            })
             .cloned()
             .collect();
         report.scanned = to_scan.len();
         let dirs = module_dirs_by_name(&module_dirs);
         let rescanned = scan_modules_parallel(&to_scan, &dirs);
-        let changed = !rescanned.is_empty() || cached.modules.len() != module_dirs.len() || report.cache != CacheState::Valid;
+        let changed =
+            !rescanned.is_empty() || cached.modules.len() != module_dirs.len() || report.cache != CacheState::Valid;
         for entry in rescanned {
             cached.modules.insert(entry.path.clone(), entry);
         }
@@ -210,20 +229,32 @@ impl ModuleIndex {
         if let Some(cache_path) = &cache_path {
             // An unchanged file is not rewritten: its modification time tells when it was used.
             if !report.written {
-                let _ = fs::File::options().append(true).open(cache_path).and_then(|f| f.set_modified(SystemTime::now()));
+                let _ = fs::File::options()
+                    .append(true)
+                    .open(cache_path)
+                    .and_then(|f| f.set_modified(SystemTime::now()));
             }
             report.pruned = prune_cache_dir(cache_path);
             if report.pruned > 0 {
                 info!("Module index: removed {} old cache file(s)", report.pruned);
             }
         }
-        info!("Module index: {} modules, {} rescanned", module_dirs.len(), to_scan.len());
-        let mut index = ModuleIndex { cache_path, report, ..Default::default() };
+        info!(
+            "Module index: {} modules, {} rescanned",
+            module_dirs.len(),
+            to_scan.len()
+        );
+        let mut index = ModuleIndex {
+            cache_path,
+            report,
+            ..Default::default()
+        };
         // Keep the addons-path order: the first module of a given name wins.
         for dir in &module_dirs {
             if let Some(entry) = cached.modules.remove(&path_key(dir))
-                && !index.by_name.contains_key(&entry.name) {
-                    index.insert_entry(entry);
+                && !index.by_name.contains_key(&entry.name)
+            {
+                index.insert_entry(entry);
             }
         }
         index
@@ -284,8 +315,10 @@ impl ModuleIndex {
         let name = dir.file_name()?.to_str()?.to_string();
         let key = path_key(dir);
         if let Some(existing) = self.by_name.get(&name)
-            && existing.path != key && Path::new(&existing.path).join("__manifest__.py").is_file() {
-                return None; // another addons path holds the name, and comes first
+            && existing.path != key
+            && Path::new(&existing.path).join("__manifest__.py").is_file()
+        {
+            return None; // another addons path holds the name, and comes first
         }
         if !dir.join("__manifest__.py").is_file() {
             if self.by_name.get(&name).is_some_and(|e| e.path == key) {
@@ -293,7 +326,11 @@ impl ModuleIndex {
             }
             return None;
         }
-        let mut dirs: HashMap<String, PathBuf> = self.by_name.values().map(|e| (e.name.clone(), PathBuf::from(&e.path))).collect();
+        let mut dirs: HashMap<String, PathBuf> = self
+            .by_name
+            .values()
+            .map(|e| (e.name.clone(), PathBuf::from(&e.path)))
+            .collect();
         dirs.insert(name.clone(), dir.to_path_buf());
         let entry = scan_module(dir, module_signature(dir), &dirs)?;
         self.remove_entry(&name);
@@ -352,23 +389,32 @@ impl ModuleIndex {
         }
         let parts_of = |m: &str| self.parts.get(m).into_iter().flatten();
         // the models whose members include `member`: defined in a part, or inherited (fixpoint)
-        let mut providing: HashSet<&str> = reachable.iter().copied()
+        let mut providing: HashSet<&str> = reachable
+            .iter()
+            .copied()
             .filter(|m| parts_of(m).any(|p| p.members.contains(member)))
             .collect();
         // (`base` is not followed here: what it adds is added to every model, by the modules of `base`)
         loop {
-            let more: Vec<&str> = reachable.iter().copied()
+            let more: Vec<&str> = reachable
+                .iter()
+                .copied()
                 .filter(|m| !providing.contains(m))
-                .filter(|m| parts_of(m).any(|p| p.parents.iter().any(|q| *q != "base" && providing.contains(q.as_str()))))
+                .filter(|m| {
+                    parts_of(m).any(|p| p.parents.iter().any(|q| *q != "base" && providing.contains(q.as_str())))
+                })
                 .collect();
             if more.is_empty() {
                 break;
             }
             providing.extend(more);
         }
-        let mut modules: Vec<String> = reachable.iter()
+        let mut modules: Vec<String> = reachable
+            .iter()
             .flat_map(|m| parts_of(m))
-            .filter(|p| p.members.contains(member) || p.parents.iter().any(|q| *q != "base" && providing.contains(q.as_str())))
+            .filter(|p| {
+                p.members.contains(member) || p.parents.iter().any(|q| *q != "base" && providing.contains(q.as_str()))
+            })
             .map(|p| p.module.clone())
             .collect();
         modules.sort();
@@ -383,17 +429,24 @@ impl ModuleIndex {
 
     /// The templates a module declares.
     pub fn templates_of_module(&self, module: &str) -> Vec<String> {
-        self.by_name.get(module).map(|e| e.templates.clone()).unwrap_or_default()
+        self.by_name
+            .get(module)
+            .map(|e| e.templates.clone())
+            .unwrap_or_default()
     }
 
     /// Every model declared in the index, with the modules that declare it.
     pub fn models(&self) -> impl Iterator<Item = (&str, &[String])> {
-        self.by_model.iter().map(|(model, modules)| (model.as_str(), modules.as_slice()))
+        self.by_model
+            .iter()
+            .map(|(model, modules)| (model.as_str(), modules.as_slice()))
     }
 
     /// The models a module has a class for (declared or inherited).
     pub fn models_of_module(&self, module: &str) -> Vec<String> {
-        let mut models: Vec<String> = self.parts.iter()
+        let mut models: Vec<String> = self
+            .parts
+            .iter()
             .filter(|(_, parts)| parts.iter().any(|p| p.module == module))
             .map(|(model, _)| model.clone())
             .collect();
@@ -416,7 +469,8 @@ impl ModuleIndex {
     /// `node_modules`, dot directories) that contains one of `needles`, or with `js` a JS or XML
     /// file (the frontend: `static/`, not `static/lib`), read from disk now, in parallel. Sorted.
     pub fn modules_mentioning(&self, names: &[String], needles: &[String], js: bool) -> Vec<String> {
-        let dirs: Vec<(String, PathBuf)> = names.iter()
+        let dirs: Vec<(String, PathBuf)> = names
+            .iter()
             .filter_map(|n| self.by_name.get(n).map(|e| (e.name.clone(), PathBuf::from(&e.path))))
             .collect();
         if dirs.is_empty() || needles.is_empty() {
@@ -433,24 +487,44 @@ impl ModuleIndex {
                     if t.is_dir() {
                         let name = e.file_name();
                         let name = name.to_string_lossy();
-                        let skipped = name.starts_with('.') || ["__pycache__", "node_modules", "i18n"].contains(&name.as_ref())
-                            || (name == "static" && !js) || (in_static && name == "lib");
+                        let skipped = name.starts_with('.')
+                            || ["__pycache__", "node_modules", "i18n"].contains(&name.as_ref())
+                            || (name == "static" && !js)
+                            || (in_static && name == "lib");
                         if !skipped {
                             stack.push(p);
                         }
-                    } else if p.extension().is_some_and(|x| if js { x == "js" || x == "xml" } else { x == "py" || x == "xml" || x == "csv" })
-                        && fs::read_to_string(&p).is_ok_and(|text| needles.iter().any(|n| text.contains(n.as_str()))) {
+                    } else if p.extension().is_some_and(|x| {
+                        if js {
+                            x == "js" || x == "xml"
+                        } else {
+                            x == "py" || x == "xml" || x == "csv"
+                        }
+                    }) && fs::read_to_string(&p)
+                        .is_ok_and(|text| needles.iter().any(|n| text.contains(n.as_str())))
+                    {
                         return true;
                     }
                 }
             }
             false
         };
-        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
         let chunk = dirs.len().div_ceil(n).max(1);
         let mut found: Vec<String> = std::thread::scope(|scope| {
-            let handles: Vec<_> = dirs.chunks(chunk)
-                .map(|part| scope.spawn(move || part.iter().filter(|(_, dir)| mentions(dir)).map(|(name, _)| name.clone()).collect::<Vec<_>>()))
+            let handles: Vec<_> = dirs
+                .chunks(chunk)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .filter(|(_, dir)| mentions(dir))
+                            .map(|(name, _)| name.clone())
+                            .collect::<Vec<_>>()
+                    })
+                })
                 .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
@@ -463,13 +537,22 @@ impl ModuleIndex {
     /// always included. Unknown names are ignored. With `skip_country_specific` (Odoo 18.0 and
     /// later), the `auto_install` of a localization (`countries` in its manifest) is not
     /// followed: Odoo installs it only for a company of one of these countries.
-    pub fn install_closure<'a>(&self, roots: impl IntoIterator<Item = &'a str>, skip_country_specific: bool) -> HashSet<String> {
+    pub fn install_closure<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a str>,
+        skip_country_specific: bool,
+    ) -> HashSet<String> {
         self.install_closure_with(roots, skip_country_specific, |_| None)
     }
 
     /// [`ModuleIndex::install_closure`], with the dependencies `depends_of` gives for a module
     /// instead of those of the index (the manifest of a loaded module, as the editor has it).
-    pub fn install_closure_with<'a>(&self, roots: impl IntoIterator<Item = &'a str>, skip_country_specific: bool, depends_of: impl Fn(&str) -> Option<Vec<String>>) -> HashSet<String> {
+    pub fn install_closure_with<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a str>,
+        skip_country_specific: bool,
+        depends_of: impl Fn(&str) -> Option<Vec<String>>,
+    ) -> HashSet<String> {
         let mut closure: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = roots.into_iter().map(str::to_string).collect();
         queue.push_back("base".to_string());
@@ -517,7 +600,9 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 pub fn is_temporary(path: &Path) -> bool {
     let temp = std::env::temp_dir();
     let temp = fs::canonicalize(&temp).unwrap_or(temp);
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).starts_with(temp)
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .starts_with(temp)
 }
 
 fn path_key(path: &Path) -> String {
@@ -540,7 +625,10 @@ fn cache_file_kind(name: &str) -> Option<bool> {
     }
     match ext {
         "json" => Some(true),
-        _ => ext.strip_prefix("tmp").filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).map(|_| false),
+        _ => ext
+            .strip_prefix("tmp")
+            .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            .map(|_| false),
     }
 }
 
@@ -557,8 +645,12 @@ fn prune_cache_dir(current: &Path) -> usize {
     let mut index_files = vec![];
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(is_index) = path.file_name().and_then(|n| n.to_str()).and_then(cache_file_kind) else { continue };
-        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
+        let Some(is_index) = path.file_name().and_then(|n| n.to_str()).and_then(cache_file_kind) else {
+            continue;
+        };
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
         if !is_index {
             if age(modified) > TMP_MAX_AGE && fs::remove_file(&path).is_ok() {
                 removed += 1;
@@ -578,7 +670,9 @@ fn prune_cache_dir(current: &Path) -> usize {
 }
 
 fn read_index_file(path: &Path) -> (IndexFile, CacheState) {
-    let Ok(bytes) = fs::read(path) else { return (IndexFile::default(), CacheState::Missing) };
+    let Ok(bytes) = fs::read(path) else {
+        return (IndexFile::default(), CacheState::Missing);
+    };
     match serde_json::from_slice::<IndexFile>(&bytes) {
         Ok(file) if file.version == INDEX_FORMAT_VERSION => (file, CacheState::Valid),
         Ok(_) => (IndexFile::default(), CacheState::OtherVersion),
@@ -607,7 +701,7 @@ fn write_index_file(cache_path: &Path, file: &IndexFile) -> bool {
             let _ = fs::remove_file(&tmp);
             warn!("Unable to write the module index to {}: {err}", cache_path.display());
             false
-        },
+        }
     }
 }
 
@@ -649,7 +743,10 @@ fn module_xml_files(dir: &Path) -> Vec<PathBuf> {
             if t.is_dir() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if !name.starts_with('.') && !["__pycache__", "node_modules", "i18n"].contains(&name.as_ref()) && !(in_static && name == "lib") {
+                if !name.starts_with('.')
+                    && !["__pycache__", "node_modules", "i18n"].contains(&name.as_ref())
+                    && !(in_static && name == "lib")
+                {
                     stack.push(p);
                 }
             } else if p.extension().is_some_and(|x| x == "xml") {
@@ -664,7 +761,9 @@ fn module_xml_files(dir: &Path) -> Vec<PathBuf> {
 /// The template names declared in an XML file: every element with a `t-name` that is not an
 /// extension (`t-inherit-mode="extension"`), dynamic names (`{{ }}`, `#{ }`) aside.
 fn template_names(source: &str) -> Vec<String> {
-    let Ok(doc) = roxmltree::Document::parse(source) else { return vec![] };
+    let Ok(doc) = roxmltree::Document::parse(source) else {
+        return vec![];
+    };
     doc.descendants()
         .filter(|node| node.is_element() && !crate::features::owl_xml_utils::is_template_extension(*node))
         .filter_map(|node| node.attribute("t-name"))
@@ -681,7 +780,9 @@ fn module_signature(dir: &Path) -> u64 {
         f.hash(&mut hasher);
         if let Ok(meta) = fs::metadata(&f) {
             meta.len().hash(&mut hasher);
-            if let Ok(m) = meta.modified() && let Ok(d) = m.duration_since(UNIX_EPOCH) {
+            if let Ok(m) = meta.modified()
+                && let Ok(d) = m.duration_since(UNIX_EPOCH)
+            {
                 d.as_nanos().hash(&mut hasher);
             }
         }
@@ -707,7 +808,9 @@ fn files_signature(files: &[String]) -> u64 {
         f.hash(&mut hasher);
         if let Ok(meta) = fs::metadata(f) {
             meta.len().hash(&mut hasher);
-            if let Ok(m) = meta.modified() && let Ok(d) = m.duration_since(UNIX_EPOCH) {
+            if let Ok(m) = meta.modified()
+                && let Ok(d) = m.duration_since(UNIX_EPOCH)
+            {
                 d.as_nanos().hash(&mut hasher);
             }
         }
@@ -719,11 +822,21 @@ fn scan_modules_parallel(to_scan: &[(PathBuf, u64)], dirs: &HashMap<String, Path
     if to_scan.is_empty() {
         return vec![];
     }
-    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
     let chunk = to_scan.len().div_ceil(n);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = to_scan.chunks(chunk.max(1))
-            .map(|part| scope.spawn(move || part.iter().filter_map(|(dir, sig)| scan_module(dir, *sig, dirs)).collect::<Vec<_>>()))
+        let handles: Vec<_> = to_scan
+            .chunks(chunk.max(1))
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .filter_map(|(dir, sig)| scan_module(dir, *sig, dirs))
+                        .collect::<Vec<_>>()
+                })
+            })
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     })
@@ -736,7 +849,11 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
     let mut models = vec![];
     let mut parts = vec![];
     let own_files = module_py_files(dir);
-    let mut constants = Constants { dirs, files: HashMap::new(), read: Default::default() };
+    let mut constants = Constants {
+        dirs,
+        files: HashMap::new(),
+        read: Default::default(),
+    };
     for file in own_files.iter() {
         if file.file_name().is_some_and(|n| n == "__manifest__.py") {
             continue;
@@ -763,8 +880,15 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
                 }
             }
             if let Some(name) = &class.name {
-                let line = source.as_bytes()[..class.offset.min(source.len())].iter().filter(|&&b| b == b'\n').count() as u32;
-                models.push(IndexedModel { name: name.clone(), file: file_path.clone(), line });
+                let line = source.as_bytes()[..class.offset.min(source.len())]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count() as u32;
+                models.push(IndexedModel {
+                    name: name.clone(),
+                    file: file_path.clone(),
+                    line,
+                });
             }
             if let Some(part) = class.into_part() {
                 parts.push(part);
@@ -773,16 +897,34 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
     }
     models.sort_by(|a, b| (&a.name, &a.file, a.line).cmp(&(&b.name, &b.file, b.line)));
     models.dedup();
-    let extra_files: Vec<String> = constants.read.into_iter().filter(|f| !own_files.contains(f)).map(|f| path_key(&f)).collect();
+    let extra_files: Vec<String> = constants
+        .read
+        .into_iter()
+        .filter(|f| !own_files.contains(f))
+        .map(|f| path_key(&f))
+        .collect();
     let extra_signature = files_signature(&extra_files);
-    let mut templates: Vec<String> = module_xml_files(dir).iter()
+    let mut templates: Vec<String> = module_xml_files(dir)
+        .iter()
         .filter_map(|f| fs::read_to_string(f).ok())
         .filter(|source| source.contains("t-name"))
         .flat_map(|source| template_names(&source))
         .collect();
     templates.sort();
     templates.dedup();
-    Some(ModuleIndexEntry { name, path: path_key(dir), depends, auto_install, countries, models, parts, signature, extra_files, extra_signature, templates })
+    Some(ModuleIndexEntry {
+        name,
+        path: path_key(dir),
+        depends,
+        auto_install,
+        countries,
+        models,
+        parts,
+        signature,
+        extra_files,
+        extra_signature,
+        templates,
+    })
 }
 
 /// `depends`, `auto_install` and whether `countries` is set.
@@ -790,18 +932,28 @@ fn parse_manifest(source: &str) -> (Vec<String>, AutoInstall, bool) {
     let mut depends = vec![];
     let mut auto_install = AutoInstall::No;
     let mut countries = false;
-    let Ok(parsed) = ruff_python_parser::parse_module(source) else { return (depends, auto_install, countries) };
-    let Some(Stmt::Expr(e)) = parsed.suite().first() else { return (depends, auto_install, countries) };
-    let Expr::Dict(dict) = &*e.value else { return (depends, auto_install, countries) };
+    let Ok(parsed) = ruff_python_parser::parse_module(source) else {
+        return (depends, auto_install, countries);
+    };
+    let Some(Stmt::Expr(e)) = parsed.suite().first() else {
+        return (depends, auto_install, countries);
+    };
+    let Expr::Dict(dict) = &*e.value else {
+        return (depends, auto_install, countries);
+    };
     for item in dict.items.iter() {
-        let Some(Expr::StringLiteral(key)) = item.key.as_ref() else { continue };
+        let Some(Expr::StringLiteral(key)) = item.key.as_ref() else {
+            continue;
+        };
         match key.value.to_str() {
             "depends" => depends = string_list(&item.value),
-            "auto_install" => auto_install = match &item.value {
-                Expr::BooleanLiteral(b) if b.value => AutoInstall::AllDepends,
-                Expr::List(_) | Expr::Tuple(_) => AutoInstall::Modules(string_list(&item.value)),
-                _ => AutoInstall::No,
-            },
+            "auto_install" => {
+                auto_install = match &item.value {
+                    Expr::BooleanLiteral(b) if b.value => AutoInstall::AllDepends,
+                    Expr::List(_) | Expr::Tuple(_) => AutoInstall::Modules(string_list(&item.value)),
+                    _ => AutoInstall::No,
+                }
+            }
             "countries" => countries = !string_list(&item.value).is_empty(),
             _ => {}
         }
@@ -815,10 +967,12 @@ fn string_list(expr: &Expr) -> Vec<String> {
         Expr::Tuple(t) => &t.elts,
         _ => return vec![],
     };
-    elts.iter().filter_map(|e| match e {
-        Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
-        _ => None,
-    }).collect()
+    elts.iter()
+        .filter_map(|e| match e {
+            Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What the scan reads of a class body.
@@ -844,9 +998,18 @@ struct ModelClass {
 impl ModelClass {
     fn into_part(self) -> Option<ModelPart> {
         let model = self.name.clone().or_else(|| self.inherit.first().cloned())?;
-        let mut parents: Vec<String> = self.inherit.into_iter().chain(self.inherits).filter(|m| *m != model).collect();
+        let mut parents: Vec<String> = self
+            .inherit
+            .into_iter()
+            .chain(self.inherits)
+            .filter(|m| *m != model)
+            .collect();
         parents.dedup();
-        Some(ModelPart { model, parents, members: self.members })
+        Some(ModelPart {
+            model,
+            parents,
+            members: self.members,
+        })
     }
 }
 
@@ -940,8 +1103,13 @@ impl Constants<'_> {
     fn file(&mut self, file: &Path) -> &FileConstants {
         if !self.files.contains_key(file) {
             self.read.insert(file.to_path_buf());
-            let constants = fs::read_to_string(file).ok()
-                .and_then(|source| ruff_python_parser::parse_module(&source).ok().map(|p| file_constants(p.suite(), file, self.dirs)))
+            let constants = fs::read_to_string(file)
+                .ok()
+                .and_then(|source| {
+                    ruff_python_parser::parse_module(&source)
+                        .ok()
+                        .map(|p| file_constants(p.suite(), file, self.dirs))
+                })
                 .unwrap_or_default();
             self.files.insert(file.to_path_buf(), constants);
         }
@@ -965,7 +1133,12 @@ fn python_module_file(base: &Path, parts: &[&str]) -> Option<PathBuf> {
 
 /// The directory a module path (`odoo.addons.m.x`, or relative from `file` with `level` dots)
 /// starts from, and the remaining parts.
-fn import_base<'p>(file: &Path, level: u32, module: Option<&'p str>, dirs: &HashMap<String, PathBuf>) -> Option<(PathBuf, Vec<&'p str>)> {
+fn import_base<'p>(
+    file: &Path,
+    level: u32,
+    module: Option<&'p str>,
+    dirs: &HashMap<String, PathBuf>,
+) -> Option<(PathBuf, Vec<&'p str>)> {
     let parts: Vec<&str> = module.map(|m| m.split('.').collect()).unwrap_or_default();
     if level > 0 {
         let mut base = file.parent()?.to_path_buf();
@@ -985,18 +1158,24 @@ fn file_constants(stmts: &[Stmt], file: &Path, dirs: &HashMap<String, PathBuf>) 
     let visit = |stmts: &[Stmt], out: &mut FileConstants| {
         for stmt in stmts {
             match stmt {
-                Stmt::Assign(a) => if let Expr::StringLiteral(s) = &*a.value {
-                    for target in a.targets.iter() {
-                        if let Expr::Name(n) = target {
-                            out.strings.insert(n.id.to_string(), s.value.to_str().to_string());
+                Stmt::Assign(a) => {
+                    if let Expr::StringLiteral(s) = &*a.value {
+                        for target in a.targets.iter() {
+                            if let Expr::Name(n) = target {
+                                out.strings.insert(n.id.to_string(), s.value.to_str().to_string());
+                            }
                         }
                     }
-                },
-                Stmt::AnnAssign(a) => if let (Expr::Name(n), Some(Expr::StringLiteral(s))) = (&*a.target, a.value.as_deref()) {
-                    out.strings.insert(n.id.to_string(), s.value.to_str().to_string());
-                },
+                }
+                Stmt::AnnAssign(a) => {
+                    if let (Expr::Name(n), Some(Expr::StringLiteral(s))) = (&*a.target, a.value.as_deref()) {
+                        out.strings.insert(n.id.to_string(), s.value.to_str().to_string());
+                    }
+                }
                 Stmt::ImportFrom(i) => {
-                    let Some((base, parts)) = import_base(file, i.level, i.module.as_deref(), dirs) else { continue };
+                    let Some((base, parts)) = import_base(file, i.level, i.module.as_deref(), dirs) else {
+                        continue;
+                    };
                     for alias in i.names.iter() {
                         let local = alias.asname.as_ref().unwrap_or(&alias.name).to_string();
                         let name = alias.name.to_string();
@@ -1009,14 +1188,17 @@ fn file_constants(stmts: &[Stmt], file: &Path, dirs: &HashMap<String, PathBuf>) 
                             out.imports.insert(local, Imported::Name(module, name));
                         }
                     }
-                },
-                Stmt::Import(i) => for alias in i.names.iter() {
-                    let Some(asname) = alias.asname.as_ref() else { continue };
-                    if let Some((base, parts)) = import_base(file, 0, Some(alias.name.as_str()), dirs)
-                        && let Some(module) = python_module_file(&base, &parts) {
-                        out.imports.insert(asname.to_string(), Imported::Module(module));
+                }
+                Stmt::Import(i) => {
+                    for alias in i.names.iter() {
+                        let Some(asname) = alias.asname.as_ref() else { continue };
+                        if let Some((base, parts)) = import_base(file, 0, Some(alias.name.as_str()), dirs)
+                            && let Some(module) = python_module_file(&base, &parts)
+                        {
+                            out.imports.insert(asname.to_string(), Imported::Module(module));
+                        }
                     }
-                },
+                }
                 _ => {}
             }
         }
@@ -1043,7 +1225,10 @@ fn collect_model_classes(stmts: &[Stmt], out: &mut Vec<ModelClass>) {
     for stmt in stmts {
         match stmt {
             Stmt::ClassDef(class) => {
-                let mut found = ModelClass { offset: class.range.start().to_usize(), ..Default::default() };
+                let mut found = ModelClass {
+                    offset: class.range.start().to_usize(),
+                    ..Default::default()
+                };
                 let mut is_model = false;
                 for s in class.body.iter() {
                     let (targets, value): (Vec<&Expr>, Option<&Expr>) = match s {
@@ -1052,7 +1237,7 @@ fn collect_model_classes(stmts: &[Stmt], out: &mut Vec<ModelClass>) {
                         Stmt::FunctionDef(f) => {
                             found.members.push(f.name.id.to_string());
                             continue;
-                        },
+                        }
                         _ => continue,
                     };
                     for target in &targets {
@@ -1087,14 +1272,25 @@ fn collect_model_classes(stmts: &[Stmt], out: &mut Vec<ModelClass>) {
                         }
                     }
                     // `_inherits = {'res.partner': 'partner_id'}`: the fields of the parent are fields of the model.
-                    if targets.iter().any(|t| is_name(t, "_inherits")) && let Some(Expr::Dict(dict)) = value {
-                        found.inherits = dict.items.iter().filter_map(|item| match item.key.as_ref() {
-                            Some(Expr::StringLiteral(key)) => Some(key.value.to_str().to_string()),
-                            _ => None,
-                        }).collect();
+                    if targets.iter().any(|t| is_name(t, "_inherits"))
+                        && let Some(Expr::Dict(dict)) = value
+                    {
+                        found.inherits = dict
+                            .items
+                            .iter()
+                            .filter_map(|item| match item.key.as_ref() {
+                                Some(Expr::StringLiteral(key)) => Some(key.value.to_str().to_string()),
+                                _ => None,
+                            })
+                            .collect();
                     }
                 }
-                if is_model && (found.name.is_some() || found.name_ref.is_some() || !found.inherit.is_empty() || !found.inherit_refs.is_empty()) {
+                if is_model
+                    && (found.name.is_some()
+                        || found.name_ref.is_some()
+                        || !found.inherit.is_empty()
+                        || !found.inherit_refs.is_empty())
+                {
                     found.members.sort();
                     found.members.dedup();
                     out.push(found);
@@ -1120,21 +1316,36 @@ mod tests {
 
     #[test]
     fn manifest_is_parsed() {
-        let (deps, auto, countries) = parse_manifest("{'name': 'x', 'depends': ['base', 'mail'], 'auto_install': True}");
+        let (deps, auto, countries) =
+            parse_manifest("{'name': 'x', 'depends': ['base', 'mail'], 'auto_install': True}");
         assert_eq!(deps, vec!["base", "mail"]);
         assert_eq!(auto, AutoInstall::AllDepends);
         assert!(!countries);
         let (_, auto, _) = parse_manifest("{'depends': ['a', 'b'], 'auto_install': ['a']}");
         assert_eq!(auto, AutoInstall::Modules(vec!["a".to_string()]));
-        let (_, auto, countries) = parse_manifest("{'depends': ['account'], 'auto_install': ['account'], 'countries': ['be']}");
-        assert_eq!(auto, AutoInstall::Modules(vec!["account".to_string()]), "the rule is kept, the closure decides");
+        let (_, auto, countries) =
+            parse_manifest("{'depends': ['account'], 'auto_install': ['account'], 'countries': ['be']}");
+        assert_eq!(
+            auto,
+            AutoInstall::Modules(vec!["account".to_string()]),
+            "the rule is kept, the closure decides"
+        );
         assert!(countries);
     }
 
     fn mk(name: &str, deps: &[&str], auto: AutoInstall) -> ModuleIndexEntry {
         ModuleIndexEntry {
-            name: name.to_string(), path: name.to_string(), depends: deps.iter().map(|s| s.to_string()).collect(),
-            auto_install: auto, countries: false, models: vec![], parts: vec![], signature: 0, extra_files: vec![], extra_signature: 0, templates: vec![],
+            name: name.to_string(),
+            path: name.to_string(),
+            depends: deps.iter().map(|s| s.to_string()).collect(),
+            auto_install: auto,
+            countries: false,
+            models: vec![],
+            parts: vec![],
+            signature: 0,
+            extra_files: vec![],
+            extra_signature: 0,
+            templates: vec![],
         }
     }
 
@@ -1168,8 +1379,14 @@ mod tests {
         let mut l10n = mk("l10n_be_extra", &["account"], AutoInstall::AllDepends);
         l10n.countries = true;
         index.insert_entry(l10n);
-        assert!(index.install_closure(["account"], false).contains("l10n_be_extra"), "17.0: followed");
-        assert!(!index.install_closure(["account"], true).contains("l10n_be_extra"), "18.0: not followed");
+        assert!(
+            index.install_closure(["account"], false).contains("l10n_be_extra"),
+            "17.0: followed"
+        );
+        assert!(
+            !index.install_closure(["account"], true).contains("l10n_be_extra"),
+            "18.0: not followed"
+        );
     }
 
     fn classes(source: &str) -> Vec<ModelClass> {
@@ -1192,12 +1409,23 @@ mod tests {
         assert_eq!(names, vec![Some("a.b"), Some("d"), Some("chain"), None]);
         assert_eq!(found[0].offset, 0);
         let parts: Vec<ModelPart> = found.into_iter().filter_map(ModelClass::into_part).collect();
-        assert_eq!(parts[0], ModelPart { model: "a.b".into(), parents: vec!["c".into()], members: vec!["_inherit".into(), "_name".into()] });
+        assert_eq!(
+            parts[0],
+            ModelPart {
+                model: "a.b".into(),
+                parents: vec!["c".into()],
+                members: vec!["_inherit".into(), "_name".into()]
+            }
+        );
         assert_eq!(parts[2].model, "chain");
-        assert_eq!(parts[3], ModelPart {
-            model: "sale.order".into(), parents: vec!["mail.thread".into()],
-            members: vec!["_inherit".into(), "f".into(), "x".into(), "y".into()],
-        });
+        assert_eq!(
+            parts[3],
+            ModelPart {
+                model: "sale.order".into(),
+                parents: vec!["mail.thread".into()],
+                members: vec!["_inherit".into(), "f".into(), "x".into(), "y".into()],
+            }
+        );
     }
 
     // --- persistence ---
@@ -1215,7 +1443,11 @@ mod tests {
         for (name, model) in [("mod_a", "a.a"), ("mod_b", "b.b")] {
             write_module(&addons, name, model);
         }
-        Fx { _temp: temp, addons, cache }
+        Fx {
+            _temp: temp,
+            addons,
+            cache,
+        }
     }
 
     fn write_module(addons: &Path, name: &str, model: &str) {
@@ -1223,7 +1455,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("__manifest__.py"), "{'depends': ['base']}\n").unwrap();
         fs::write(dir.join("__init__.py"), "from . import models\n").unwrap();
-        fs::write(dir.join("models.py"), format!("class M(models.Model):\n    _name = '{model}'\n")).unwrap();
+        fs::write(
+            dir.join("models.py"),
+            format!("class M(models.Model):\n    _name = '{model}'\n"),
+        )
+        .unwrap();
     }
 
     fn load(fx: &Fx) -> ModuleIndex {
@@ -1231,26 +1467,45 @@ mod tests {
     }
 
     fn cache_files(fx: &Fx) -> Vec<String> {
-        let mut files: Vec<String> = fs::read_dir(&fx.cache).unwrap().flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let mut files: Vec<String> = fs::read_dir(&fx.cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
         files.sort();
         files
     }
 
     fn file_version(path: &Path) -> u32 {
-        serde_json::from_slice::<IndexFileVersion>(&fs::read(path).unwrap()).unwrap().version
+        serde_json::from_slice::<IndexFileVersion>(&fs::read(path).unwrap())
+            .unwrap()
+            .version
     }
 
     #[test]
     fn index_is_written_and_read_back() {
         let fx = fx();
         let first = load(&fx);
-        assert_eq!((first.load_report().scanned, first.load_report().cache, first.load_report().written), (2, CacheState::Missing, true));
+        assert_eq!(
+            (
+                first.load_report().scanned,
+                first.load_report().cache,
+                first.load_report().written
+            ),
+            (2, CacheState::Missing, true)
+        );
         let file = first.cache_file().unwrap().to_path_buf();
         assert!(file.is_file());
         assert_eq!(file_version(&file), INDEX_FORMAT_VERSION);
         let second = load(&fx);
-        assert_eq!((second.load_report().scanned, second.load_report().cache, second.load_report().written), (0, CacheState::Valid, false));
+        assert_eq!(
+            (
+                second.load_report().scanned,
+                second.load_report().cache,
+                second.load_report().written
+            ),
+            (0, CacheState::Valid, false)
+        );
         assert_eq!(second.modules_declaring_model("a.a"), ["mod_a"]);
         assert_eq!(second.modules_declaring_model("b.b"), ["mod_b"]);
     }
@@ -1268,7 +1523,8 @@ mod tests {
         assert_eq!(index.modules_declaring_model("a.new"), ["mod_a"]);
         // same size, new modification time
         let file = fs::File::options().write(true).open(&models).unwrap();
-        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
         drop(file);
         let index = load(&fx);
         assert_eq!(index.load_report().scanned, 1);
@@ -1283,7 +1539,14 @@ mod tests {
         json["version"] = 999.into();
         fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
         let index = load(&fx);
-        assert_eq!((index.load_report().cache, index.load_report().scanned, index.load_report().written), (CacheState::OtherVersion, 2, true));
+        assert_eq!(
+            (
+                index.load_report().cache,
+                index.load_report().scanned,
+                index.load_report().written
+            ),
+            (CacheState::OtherVersion, 2, true)
+        );
         assert_eq!(file_version(&file), INDEX_FORMAT_VERSION);
         // an older format whose entries do not even deserialize
         fs::write(&file, br#"{"version": 3, "modules": {"x": {"name": 1}}}"#).unwrap();
@@ -1298,9 +1561,16 @@ mod tests {
         for garbage in [b"not json at all".to_vec(), valid[..valid.len() / 2].to_vec()] {
             fs::write(&file, garbage).unwrap();
             let index = load(&fx);
-            assert_eq!((index.load_report().cache, index.load_report().scanned), (CacheState::Corrupt, 2));
+            assert_eq!(
+                (index.load_report().cache, index.load_report().scanned),
+                (CacheState::Corrupt, 2)
+            );
             assert_eq!(index.modules_declaring_model("a.a"), ["mod_a"]);
-            assert_eq!(load(&fx).load_report().cache, CacheState::Valid, "a valid file is written back");
+            assert_eq!(
+                load(&fx).load_report().cache,
+                CacheState::Valid,
+                "a valid file is written back"
+            );
         }
     }
 
@@ -1320,13 +1590,19 @@ mod tests {
     fn no_tmp_file_left() {
         let fx = fx();
         let file = load(&fx).cache_file().unwrap().to_path_buf();
-        assert_eq!(cache_files(&fx), vec![file.file_name().unwrap().to_string_lossy().to_string()]);
+        assert_eq!(
+            cache_files(&fx),
+            vec![file.file_name().unwrap().to_string_lossy().to_string()]
+        );
         // a failed rename (the target is a directory) leaves no tmp file either
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
         let index = load(&fx);
         assert!(!index.load_report().written);
-        assert_eq!(cache_files(&fx), vec![file.file_name().unwrap().to_string_lossy().to_string()]);
+        assert_eq!(
+            cache_files(&fx),
+            vec![file.file_name().unwrap().to_string_lossy().to_string()]
+        );
     }
 
     #[test]
@@ -1336,7 +1612,8 @@ mod tests {
         let current = fx.cache.join(&cache_files(&fx)[0]);
         let set_age = |path: &Path, secs: u64| {
             let file = fs::File::options().append(true).open(path).unwrap();
-            file.set_modified(SystemTime::now() - Duration::from_secs(secs)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
         };
         let old = fx.cache.join("00000000000000aa.json");
         let recent = fx.cache.join("00000000000000bb.json");
@@ -1354,7 +1631,9 @@ mod tests {
         assert_eq!(index.load_report().pruned, 2);
         assert!(!old.exists() && !old_tmp.exists());
         assert!(current.exists() && recent.exists() && fresh_tmp.exists() && other.exists());
-        let age = SystemTime::now().duration_since(fs::metadata(&current).unwrap().modified().unwrap()).unwrap();
+        let age = SystemTime::now()
+            .duration_since(fs::metadata(&current).unwrap().modified().unwrap())
+            .unwrap();
         assert!(age < Duration::from_secs(3600), "the current file is touched when used");
         // beyond CACHE_MAX_FILES: the least recently used go, the current file stays
         for i in 0..CACHE_MAX_FILES + 3 {
@@ -1366,7 +1645,12 @@ mod tests {
         let index_files: Vec<String> = cache_files(&fx).into_iter().filter(|n| n.ends_with(".json")).collect();
         assert_eq!(index_files.len(), CACHE_MAX_FILES);
         assert!(current.exists());
-        assert!(!fx.cache.join(format!("{:016x}.json", 0x1000 + CACHE_MAX_FILES + 2)).exists(), "the oldest is removed");
+        assert!(
+            !fx.cache
+                .join(format!("{:016x}.json", 0x1000 + CACHE_MAX_FILES + 2))
+                .exists(),
+            "the oldest is removed"
+        );
     }
 
     #[test]
@@ -1379,18 +1663,27 @@ mod tests {
             fs::write(path, content).unwrap();
         };
         write("cst/__manifest__.py", "{'depends': ['base']}\n");
-        write("cst/models/consts.py", "IMPORTED = 'cst.imported'\nATTR = 'cst.attr'\nCROSS: str = 'cst.cross'\n");
-        write("cst/models/models.py", concat!(
-            "from odoo import models\nfrom .consts import IMPORTED as IMP\nfrom . import consts\n",
-            "LOCAL = 'cst.local'\n",
-            "class A(models.Model):\n    _name = LOCAL\n",
-            "class B(models.Model):\n    _name = IMP\n",
-            "class C(models.Model):\n    _name = consts.ATTR\n",
-            "class D(models.Model):\n    _inherit = [LOCAL, 'cst.other']\n    d = 1\n",
-            "class E(models.Model):\n    _name = UNKNOWN\n",
-        ));
+        write(
+            "cst/models/consts.py",
+            "IMPORTED = 'cst.imported'\nATTR = 'cst.attr'\nCROSS: str = 'cst.cross'\n",
+        );
+        write(
+            "cst/models/models.py",
+            concat!(
+                "from odoo import models\nfrom .consts import IMPORTED as IMP\nfrom . import consts\n",
+                "LOCAL = 'cst.local'\n",
+                "class A(models.Model):\n    _name = LOCAL\n",
+                "class B(models.Model):\n    _name = IMP\n",
+                "class C(models.Model):\n    _name = consts.ATTR\n",
+                "class D(models.Model):\n    _inherit = [LOCAL, 'cst.other']\n    d = 1\n",
+                "class E(models.Model):\n    _name = UNKNOWN\n",
+            ),
+        );
         write("cst2/__manifest__.py", "{'depends': ['cst']}\n");
-        write("cst2/models.py", "from odoo import models\nfrom odoo.addons.cst.models.consts import CROSS\nclass X(models.Model):\n    _name = CROSS\n");
+        write(
+            "cst2/models.py",
+            "from odoo import models\nfrom odoo.addons.cst.models.consts import CROSS\nclass X(models.Model):\n    _name = CROSS\n",
+        );
         let cache = addons.join(".cache");
         let index = ModuleIndex::load_or_build(std::slice::from_ref(&addons), Some(&cache));
         let declared = |m: &str| index.modules_declaring_model(m).to_vec();
@@ -1398,12 +1691,23 @@ mod tests {
         assert_eq!(declared("cst.imported"), ["cst"]);
         assert_eq!(declared("cst.attr"), ["cst"]);
         assert_eq!(declared("cst.cross"), ["cst2"], "a constant of another module");
-        assert_eq!(index.modules_adding_member("cst.local", "d"), ["cst"], "_inherit = [LOCAL, ...]");
+        assert_eq!(
+            index.modules_adding_member("cst.local", "d"),
+            ["cst"],
+            "_inherit = [LOCAL, ...]"
+        );
         assert_eq!(index.models_of_module("cst"), ["cst.attr", "cst.imported", "cst.local"]);
         // a change in the file of another module the constant comes from rescans the module
-        write("cst/models/consts.py", "IMPORTED = 'cst.imported'\nATTR = 'cst.attr'\nCROSS: str = 'cst.cross2'\n");
+        write(
+            "cst/models/consts.py",
+            "IMPORTED = 'cst.imported'\nATTR = 'cst.attr'\nCROSS: str = 'cst.cross2'\n",
+        );
         let index = ModuleIndex::load_or_build(std::slice::from_ref(&addons), Some(&cache));
-        assert_eq!(index.load_report().scanned, 2, "cst (its own file) and cst2 (its constant)");
+        assert_eq!(
+            index.load_report().scanned,
+            2,
+            "cst (its own file) and cst2 (its constant)"
+        );
         assert_eq!(index.modules_declaring_model("cst.cross2"), ["cst2"]);
     }
 
@@ -1416,16 +1720,31 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         };
-        write("views/templates.xml", "<odoo><template id=\"t\" t-name=\"mod_a.Data\"><div/></template></odoo>\n");
-        write("static/src/owl.xml", concat!(
-            "<templates><t t-name=\"Plain\"><div/></t><t t-name=\"other.Prefixed\"/>",
-            "<t t-name=\"web.X\" t-inherit=\"web.X\" t-inherit-mode=\"extension\"/><t t-name=\"{{ dyn }}\"/></templates>\n",
-        ));
-        write("static/lib/vendor.xml", "<templates><t t-name=\"Vendor\"/></templates>\n");
+        write(
+            "views/templates.xml",
+            "<odoo><template id=\"t\" t-name=\"mod_a.Data\"><div/></template></odoo>\n",
+        );
+        write(
+            "static/src/owl.xml",
+            concat!(
+                "<templates><t t-name=\"Plain\"><div/></t><t t-name=\"other.Prefixed\"/>",
+                "<t t-name=\"web.X\" t-inherit=\"web.X\" t-inherit-mode=\"extension\"/><t t-name=\"{{ dyn }}\"/></templates>\n",
+            ),
+        );
+        write(
+            "static/lib/vendor.xml",
+            "<templates><t t-name=\"Vendor\"/></templates>\n",
+        );
         let index = load(&fx);
-        assert_eq!(index.templates_of_module("mod_a"), ["Plain", "mod_a.Data", "other.Prefixed"]);
+        assert_eq!(
+            index.templates_of_module("mod_a"),
+            ["Plain", "mod_a.Data", "other.Prefixed"]
+        );
         assert_eq!(index.modules_declaring_template("other.Prefixed"), ["mod_a"]);
-        assert!(index.modules_declaring_template("Vendor").is_empty() && index.modules_declaring_template("web.X").is_empty());
+        assert!(
+            index.modules_declaring_template("Vendor").is_empty()
+                && index.modules_declaring_template("web.X").is_empty()
+        );
         // a changed template file rescans the module
         write("static/src/owl.xml", "<templates><t t-name=\"Plain2\"/></templates>\n");
         let index = load(&fx);
@@ -1444,25 +1763,64 @@ mod tests {
             fs::write(dir.join("__manifest__.py"), "{'depends': ['base']}\n").unwrap();
             fs::write(dir.join("models.py"), models).unwrap();
         };
-        write("m_order", "class O(models.Model):\n    _name = 'x.order'\n    name = fields.Char()\n");
-        write("m_ext", "class O(models.Model):\n    _inherit = 'x.order'\n    ext = fields.Char()\n");
-        write("m_mixin", "class Mx(models.AbstractModel):\n    _name = 'x.mixin'\n    mixed = fields.Char()\n");
-        write("m_link", "class O(models.Model):\n    _inherit = ['x.order', 'x.mixin']\n");
-        write("m_partner", "class P(models.Model):\n    _name = 'x.partner'\n    delegated = fields.Char()\n");
-        write("m_inherits", "class O(models.Model):\n    _inherit = 'x.order'\n    _inherits = {'x.partner': 'partner_id'}\n");
-        write("m_base", "class B(models.AbstractModel):\n    _inherit = 'base'\n    everywhere = fields.Char()\n");
+        write(
+            "m_order",
+            "class O(models.Model):\n    _name = 'x.order'\n    name = fields.Char()\n",
+        );
+        write(
+            "m_ext",
+            "class O(models.Model):\n    _inherit = 'x.order'\n    ext = fields.Char()\n",
+        );
+        write(
+            "m_mixin",
+            "class Mx(models.AbstractModel):\n    _name = 'x.mixin'\n    mixed = fields.Char()\n",
+        );
+        write(
+            "m_link",
+            "class O(models.Model):\n    _inherit = ['x.order', 'x.mixin']\n",
+        );
+        write(
+            "m_partner",
+            "class P(models.Model):\n    _name = 'x.partner'\n    delegated = fields.Char()\n",
+        );
+        write(
+            "m_inherits",
+            "class O(models.Model):\n    _inherit = 'x.order'\n    _inherits = {'x.partner': 'partner_id'}\n",
+        );
+        write(
+            "m_base",
+            "class B(models.AbstractModel):\n    _inherit = 'base'\n    everywhere = fields.Char()\n",
+        );
         let mut index = ModuleIndex::load_or_build(std::slice::from_ref(&addons), None);
         assert_eq!(index.load_report().cache, CacheState::Disabled);
         assert_eq!(index.modules_adding_member("x.order", "ext"), ["m_ext"]);
-        assert_eq!(index.modules_adding_member("x.order", "mixed"), ["m_link", "m_mixin"], "the module linking the mixin too");
-        assert_eq!(index.modules_adding_member("x.order", "delegated"), ["m_inherits", "m_partner"], "through _inherits");
-        assert_eq!(index.modules_adding_member("x.order", "everywhere"), ["m_base"], "a member added to base");
+        assert_eq!(
+            index.modules_adding_member("x.order", "mixed"),
+            ["m_link", "m_mixin"],
+            "the module linking the mixin too"
+        );
+        assert_eq!(
+            index.modules_adding_member("x.order", "delegated"),
+            ["m_inherits", "m_partner"],
+            "through _inherits"
+        );
+        assert_eq!(
+            index.modules_adding_member("x.order", "everywhere"),
+            ["m_base"],
+            "a member added to base"
+        );
         assert!(index.modules_adding_member("x.order", "nope").is_empty());
         assert_eq!(index.models_of_module("m_link"), ["x.order"]);
         // a module created while the server runs
-        write("m_late", "class O(models.Model):\n    _inherit = 'x.order'\n    late = fields.Char()\n");
+        write(
+            "m_late",
+            "class O(models.Model):\n    _inherit = 'x.order'\n    late = fields.Char()\n",
+        );
         assert!(index.modules_adding_member("x.order", "late").is_empty());
-        assert_eq!(index.refresh_module(&addons.join("m_late")).map(|e| e.name.as_str()), Some("m_late"));
+        assert_eq!(
+            index.refresh_module(&addons.join("m_late")).map(|e| e.name.as_str()),
+            Some("m_late")
+        );
         assert_eq!(index.modules_adding_member("x.order", "late"), ["m_late"]);
         fs::remove_dir_all(addons.join("m_late")).unwrap();
         assert!(index.refresh_module(&addons.join("m_late")).is_none());
