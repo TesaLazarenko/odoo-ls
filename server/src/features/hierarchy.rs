@@ -34,6 +34,7 @@ use crate::features::goto_utils::GotoSourceType;
 use crate::features::lsp_requests::opened_file;
 use crate::features::references::ReferenceFeature;
 use crate::threads::SessionInfo;
+use crate::utils::word_indices;
 
 pub struct HierarchyFeature;
 
@@ -62,22 +63,28 @@ impl HierarchyFeature {
             other => session.st().range(other),
         };
         let name = session.st().name(symbol).to_string();
-        let text = session.file_mgr().get_file_info(&path)
-            .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().to_string()))
-            .or_else(|| crate::utils::read_source(&path).ok())?;
+        let text = Self::text_of(session, &path)?;
         let name_start = text.get(range.start().to_usize()..range.end().to_usize())
             .and_then(|declaration| {
                 let of_definition = match symbol {
                     SymbolKey::Class(_) | SymbolKey::Function(_) => Self::name_of_definition(declaration).filter(|&start| declaration[start..].starts_with(name.as_str())),
                     _ => None,
                 };
-                of_definition.or_else(|| Self::find_word(declaration, &name)).map(|start| range.start().to_usize() + start)
+                of_definition.or_else(|| word_indices(declaration, &name).next())
+                    .map(|start| range.start().to_usize() + start)
             })
             .unwrap_or(range.start().to_usize());
         let name_range = TextRange::at(TextSize::new(name_start as u32), TextSize::new(name.len() as u32));
         let full = FileMgr::text_range_to_range(session, &path, range);
         let selection = FileMgr::text_range_to_range(session, &path, name_range);
         Some((FileMgr::pathname2uri(&path), full, selection))
+    }
+
+    /// The text of the file at `path`: of its document, or of the disk.
+    pub(crate) fn text_of(session: &SessionInfo, path: &str) -> Option<String> {
+        session.file_mgr().get_file_info(path)
+            .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().to_string()))
+            .or_else(|| crate::utils::read_source(path).ok())
     }
 
     /// The index of the name in a `def` or a `class`, after its decorators.
@@ -96,13 +103,6 @@ impl HierarchyFeature {
         };
         let start = after(declaration, "async").unwrap_or(0);
         ["def", "class"].into_iter().find_map(|keyword| after(&declaration[start..], keyword)).map(|index| start + index)
-    }
-
-    /// The index of `name` in `text`, as a word of its own.
-    fn find_word(text: &str, name: &str) -> Option<usize> {
-        let is_name = |c: char| c.is_alphanumeric() || c == '_';
-        text.match_indices(name).map(|(index, _)| index)
-            .find(|&index| !text[..index].ends_with(is_name) && !text[index + name.len()..].starts_with(is_name))
     }
 
     /// The class `symbol` is declared in, or the class itself.

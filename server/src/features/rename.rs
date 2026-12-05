@@ -28,7 +28,7 @@ use crate::features::references::ReferenceFeature;
 use crate::features::xml_ast_utils::XmlAstUtils;
 use crate::oyarn;
 use crate::threads::SessionInfo;
-use crate::utils::csv_model_name;
+use crate::utils::{csv_model_name, is_name_char, word_around, word_indices};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Pattern, Stmt};
 use ruff_source_file::{LineIndex, PositionEncoding};
@@ -153,28 +153,16 @@ impl<'a> Visitor<'a> for KeywordNames<'_> {
     }
 }
 
-/// A file a rename edits.
-struct EditedFile {
+/// A text with the index of its lines.
+struct IndexedText {
     text: String,
     index: LineIndex,
-    scopes: PythonScopes,
-    /// the scopes whose name is the renamed one
-    roots: HashSet<usize>,
-    /// the imports (`from m import name`) of what is renamed
-    imports: HashSet<TextSize>,
 }
 
-impl EditedFile {
+impl IndexedText {
     fn of(text: String) -> Self {
         let index = LineIndex::from_source_text(&text);
-        let scopes = PythonScopes::of_text(&text);
-        Self {
-            text,
-            index,
-            scopes,
-            roots: HashSet::new(),
-            imports: HashSet::new(),
-        }
+        Self { text, index }
     }
 
     fn offset(&self, position: lsp_types::Position, encoding: PositionEncoding) -> TextSize {
@@ -195,10 +183,42 @@ impl EditedFile {
     }
 }
 
+/// A Python file a rename edits.
+struct EditedFile {
+    content: IndexedText,
+    scopes: PythonScopes,
+    /// the scopes whose name is the renamed one
+    roots: HashSet<usize>,
+    /// the imports (`from m import name`) of what is renamed
+    imports: HashSet<TextSize>,
+}
+
+impl EditedFile {
+    fn of(text: String) -> Self {
+        let scopes = PythonScopes::of_text(&text);
+        Self {
+            content: IndexedText::of(text),
+            scopes,
+            roots: HashSet::new(),
+            imports: HashSet::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for EditedFile {
+    type Target = IndexedText;
+
+    fn deref(&self) -> &IndexedText {
+        &self.content
+    }
+}
+
 /// The edits of a rename, per file.
 #[derive(Default)]
 struct Edits {
     changes: HashMap<Uri, Vec<TextEdit>>,
+    /// the texts of the files that references are replaced in, `None` for one that cannot be read
+    texts: HashMap<Uri, Option<IndexedText>>,
     /// an edit cannot be made: nothing is renamed
     refused: bool,
 }
@@ -265,7 +285,9 @@ impl RenameFeature {
             declarations.extend(other_declarations);
         }
         // the type parameters of a `type` statement are names of the statement only, not of the scope that holds them
-        let is_type_param = |session: &SessionInfo, declaration: &SymbolKey| matches!(declaration, SymbolKey::Variable(variable) if session.st()[*variable].is_type_param);
+        fn is_type_param(session: &SessionInfo, declaration: &SymbolKey) -> bool {
+            matches!(declaration, SymbolKey::Variable(variable) if session.st()[*variable].is_type_param)
+        }
         if declarations
             .iter()
             .any(|declaration| !is_type_param(session, declaration))
@@ -320,7 +342,7 @@ impl RenameFeature {
             .collect();
         // a string spelled as the model, that is not its name
         if target.model
-            && Self::is_python_path(&FileMgr::uri2pathname(position.text_document.uri.as_str()))
+            && Self::is_python_source(&FileMgr::uri2pathname(position.text_document.uri.as_str()))
             && !locations.iter().any(|location| {
                 location.uri == position.text_document.uri
                     && !wholes.contains(location)
@@ -373,7 +395,10 @@ impl RenameFeature {
                     edited.offset(location.range.end, encoding),
                 );
                 // only an import of the class body gives it the alias
-                let imports = edited.scopes.aliases(&target.name).any(|(alias, _)| range.contains_range(alias))
+                let imports = edited
+                    .scopes
+                    .aliases(&target.name)
+                    .any(|(alias, _)| range.contains_range(alias))
                     || edited.scopes.at(range.start()).is_some_and(|occurrence| {
                         occurrence.name == target.name && occurrence.kind.is_unaliased_import()
                     });
@@ -608,16 +633,16 @@ impl RenameFeature {
         for location in locations {
             let path = FileMgr::uri2pathname(location.uri.as_str());
             if !files.contains_key(&location.uri)
-                && Self::is_python_path(&path)
-                && let Some(text) = Self::text_of(session, &path)
+                && Self::is_python_source(&path)
+                && let Some(text) = HierarchyFeature::text_of(session, &path)
             {
                 files.insert(location.uri.clone(), EditedFile::of(text));
             }
         }
     }
 
-    /// The rename of a name of a function, and, when it is a parameter, of the same parameter of the overrides and of the
-    /// arguments of the calls that name it.
+    /// The rename of a name of a function, and, when it is a parameter, of the same parameter of the overrides and of
+    /// the arguments of the calls that name it.
     fn rename_local(session: &mut SessionInfo, target: &Target, scope: usize, new_name: &str) -> Option<WorkspaceEdit> {
         let encoding = session.sync_odoo.encoding;
         let uri = &target.position.text_document.uri;
@@ -698,7 +723,7 @@ impl RenameFeature {
                     continue;
                 };
                 if !files.contains_key(&uri) {
-                    let Some(text) = Self::text_of(session, &FileMgr::uri2pathname(uri.as_str())) else {
+                    let Some(text) = HierarchyFeature::text_of(session, &FileMgr::uri2pathname(uri.as_str())) else {
                         continue;
                     };
                     files.insert(uri.clone(), EditedFile::of(text));
@@ -768,7 +793,8 @@ impl RenameFeature {
     }
 
     /// The file whose import gives the name `alias` that `file` has at its top level, or that the import `variable`
-    /// gives: the first of the chain of imports (`from .b import X` of `from .a import X`) that does not import it again.
+    /// gives: the first of the chain of imports (`from .b import X` of `from .a import X`) that does not import it
+    /// again.
     fn alias_origin(
         session: &SessionInfo,
         file: SourceFileKey,
@@ -785,12 +811,7 @@ impl RenameFeature {
                 .into_iter()
                 .chain(st.get_content_symbol(file.into(), alias, u32::MAX).symbols)
                 .find(|symbol| matches!(symbol, SymbolKey::Variable(variable) if st[*variable].is_import_variable));
-            let imported = import.and_then(|import| {
-                st[import.unwrap_variable_key()]
-                    .evaluations
-                    .iter()
-                    .find_map(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(st))
-            });
+            let imported = import.and_then(|import| ReferenceFeature::imported_by(st, import.unwrap_variable_key()));
             match imported {
                 Some(SymbolKey::Variable(variable))
                     if st[variable].is_import_variable && st[variable].name == alias =>
@@ -806,8 +827,8 @@ impl RenameFeature {
         file
     }
 
-    /// The files whose imports give the name `alias` that `variables` (the bindings of a name, in `file`) hold. A binding
-    /// that is no import is the file's own name.
+    /// The files whose imports give the name `alias` that `variables` (the bindings of a name, in `file`) hold. A
+    /// binding that is no import is the file's own name.
     fn alias_origins_of(
         session: &SessionInfo,
         file: SourceFileKey,
@@ -834,11 +855,11 @@ impl RenameFeature {
     }
 
     /// The files whose imports give the alias `name` at `location`: those of the binding the name has there (in a
-    /// function, a class body, at the top level), of the import it stands in (`from .b import name as other`), or of the
-    /// module or the class before it (`module.name`, `self.name`). Empty when that is not known.
+    /// function, a class body, at the top level), of the import it stands in (`from .b import name as other`), or of
+    /// the module or the class before it (`module.name`, `self.name`). Empty when that is not known.
     fn alias_origins_at(session: &mut SessionInfo, location: &Location, name: &str) -> HashSet<SourceFileKey> {
         let path = FileMgr::uri2pathname(location.uri.as_str());
-        if !Self::is_python_path(&path) {
+        if !Self::is_python_source(&path) {
             return HashSet::new();
         }
         let Some(file) = SyncOdoo::get_symbol_of_opened_file(session, std::path::Path::new(&path)) else {
@@ -862,20 +883,19 @@ impl RenameFeature {
         let Some(ast) = session.file_mgr()[info].file_info_ast.ast.as_py_ast().cloned() else {
             return HashSet::new();
         };
-        let text = session.file_mgr()[info]
-            .text_document()
-            .map(|text| text.contents().to_string())
-            .unwrap_or_default();
         /// What stands at the name: the value of an attribute, or the range of an alias of an import (and its name).
         enum At {
             Receiver(Expr),
             Import(TextRange, String),
         }
-        /// The name `.2` at `.0..=.1`: the location may be of the whole alias (`name as other`). `.4`: the text, for the
-        /// annotations written as strings (`"module.name"`).
+        /// The name `.2` at `.0..=.1`: the location may be of the whole alias (`name as other`). `.4`: the text, for
+        /// the annotations written as strings (`"module.name"`).
         struct Find<'a>(TextSize, TextSize, &'a str, Option<At>, &'a str);
         impl<'a> Visitor<'a> for Find<'_> {
             fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                if !stmt.range().contains_range(TextRange::new(self.0, self.1)) {
+                    return;
+                }
                 if let Stmt::ImportFrom(import) = stmt {
                     for alias in import.names.iter() {
                         let at = |identifier: &ruff_python_ast::Identifier| {
@@ -909,9 +929,15 @@ impl RenameFeature {
                 visitor::walk_expr(self, expr);
             }
         }
-        let mut find = Find(start, end, name, None, &text);
-        find.visit_body(ast.get_stmts());
-        match find.3 {
+        let found = {
+            let text = session.file_mgr()[info]
+                .text_document()
+                .map_or("", |text| text.contents());
+            let mut find = Find(start, end, name, None, text);
+            find.visit_body(ast.get_stmts());
+            find.3
+        };
+        match found {
             Some(At::Receiver(receiver)) => {
                 let mut origins = HashSet::new();
                 for (symbol, _) in Self::evaluated(session, file, &receiver) {
@@ -1159,7 +1185,11 @@ impl RenameFeature {
         for evaluation in evaluations {
             let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
             for followed in SymbolTable::follow_ref(&symbol, session, None, false, false, None, None) {
-                let is_instance = matches!(&followed, EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) if weak.is_instance() == Some(true));
+                let is_instance = matches!(
+                    &followed,
+                    EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak)
+                        if weak.is_instance() == Some(true)
+                );
                 if let Some(symbol) = followed.upgrade_weak(session.st()) {
                     found.push((symbol, is_instance));
                 }
@@ -1368,7 +1398,8 @@ impl RenameFeature {
         Some(None)
     }
 
-    fn is_python_path(path: &str) -> bool {
+    /// Whether a file at `path` holds Python code.
+    fn is_python_source(path: &str) -> bool {
         path.ends_with(".py") || path.ends_with(".pyi") || FileMgr::is_untitled(path)
     }
 
@@ -1385,16 +1416,20 @@ impl RenameFeature {
         from: &Uri,
     ) {
         let path = FileMgr::uri2pathname(location.uri.as_str());
-        let Some(text) = Self::text_of(session, &path) else {
+        let text = edits
+            .texts
+            .entry(location.uri.clone())
+            .or_insert_with(|| HierarchyFeature::text_of(session, &path).map(IndexedText::of));
+        let Some(text) = text.as_ref() else {
             return;
         };
         if !model
             && let Some(models) = &target.class_models
-            && Self::names_model(&text, location.range, name, models, &path, session.sync_odoo.encoding)
+            && Self::names_model(text, location.range, name, models, &path, session.sync_odoo.encoding)
         {
             return;
         }
-        let Some(range) = Self::name_range(&text, location.range, name, model, session.sync_odoo.encoding) else {
+        let Some(range) = Self::name_range(text, location.range, name, model, session.sync_odoo.encoding) else {
             return;
         };
         // no edit of a file that is not the user's, whatever leads to it
@@ -1419,8 +1454,7 @@ impl RenameFeature {
         let encoding = session.sync_odoo.encoding;
         let range = TextRange::new(
             file.offset(location.range.start, encoding),
-            file.offset(location.range.end, encoding)
-                .min(TextSize::of(file.text.as_str())),
+            file.offset(location.range.end, encoding),
         );
         let Some(slice) = file.text.get(range.start().to_usize()..range.end().to_usize()) else {
             return;
@@ -1428,8 +1462,7 @@ impl RenameFeature {
         if let Some(occurrence) = file.scopes.at(range.start())
             && occurrence.name == target.name
         {
-            // those of the scopes follow all together
-            // read in a class before the class binds it, or what a star import binds
+            // none for a name read in a class before the class binds it, or for what a star import binds
             let bound = file
                 .scopes
                 .binding(occurrence)
@@ -1440,6 +1473,7 @@ impl RenameFeature {
             if bound.is_none() && occurrence.range == range {
                 Self::edit_at(session, edits, target, location, &target.name, new_name, false, from);
             }
+            // those of the scopes follow all together
             if occurrence.range == range || bound.is_some() {
                 return;
             }
@@ -1506,18 +1540,8 @@ impl RenameFeature {
     /// The uses of the XML id `xml_id` (`model_<name>`) of the model `model_name` in each module
     /// that has a class of the model.
     fn model_xml_id_references(session: &mut SessionInfo, model_name: &str, xml_id: &str) -> Vec<Location> {
-        let Some(model) = session.model_mgr().get_model_key(model_name) else {
-            return vec![];
-        };
-        let mut modules: Vec<_> = session.model_mgr()[model]
-            .get_model_symbols(session.st(), None)
-            .filter_map(|symbol| symbol.as_class_key())
-            .filter_map(|class| session.st().find_module(class))
-            .collect();
-        modules.sort();
-        modules.dedup();
         let mut locations = vec![];
-        for module in modules {
+        for module in Self::modules_of(session, &[oyarn!("{}", model_name)]) {
             // only where the module has the id (a class of the model registers it)
             if ModuleSymbol::get_xml_id(session.st(), module, xml_id).is_some_and(|ids| !ids.is_empty(session.st())) {
                 locations.extend(ReferenceFeature::xml_id_references(session, module, xml_id));
@@ -1545,8 +1569,8 @@ impl RenameFeature {
     }
 
     /// The XML ids that Odoo gives to the fields of the models (`field_<model>__<field>`) and to the values of their
-    /// selections (`selection__<model>__<field>__<value>`), that are spelled in a file: those of the model that is renamed,
-    /// or those of `fields` in all the models that have them. With the models they are of and the new id.
+    /// selections (`selection__<model>__<field>__<value>`), that are spelled in a file: those of the model that is
+    /// renamed, or those of `fields` in all the models that have them. With the models they are of and the new id.
     fn generated_ids(
         session: &mut SessionInfo,
         target: &Target,
@@ -1652,7 +1676,7 @@ impl RenameFeature {
 
     fn is_identifier(name: &str) -> bool {
         let mut chars = name.chars();
-        chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(|c| c.is_alphanumeric() || c == '_')
+        chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(is_name_char)
     }
 
     /// The name at the position, if it is a symbol of the workspace: an identifier, or the model
@@ -1666,19 +1690,7 @@ impl RenameFeature {
             params.position.character,
             session.sync_odoo.encoding,
         );
-        let is_name = |c: char| c.is_alphanumeric() || c == '_';
-        let start = text[..offset.min(text.len())]
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| is_name(*c))
-            .last()
-            .map_or(offset, |(i, _)| i);
-        let end = offset
-            + text[offset.min(text.len())..]
-                .chars()
-                .take_while(|c| is_name(*c))
-                .map(char::len_utf8)
-                .sum::<usize>();
+        let (start, end) = word_around(&text, offset, is_name_char);
         let identifier = text.get(start..end)?.to_string();
         let is_python = session.file_mgr()[file.info].file_info_ast.ast.as_py_ast().is_some();
         // the cursor at the end of the name is on it
@@ -1788,16 +1800,14 @@ impl RenameFeature {
         let model_names: Vec<String> = symbols
             .iter()
             .filter_map(|&symbol| match symbol {
-                SymbolKey::Class(class) if symbol.typ() == SymType::CLASS => {
-                    session.st()[class]._model.as_ref().map(|m| m.name.to_string())
-                }
+                SymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|m| m.name.to_string()),
                 SymbolKey::XmlRecord(record) => session.st().get_declared_model(record).map(|name| name.to_string()),
                 _ => None,
             })
             .collect();
         let model_range = Self::quoted_around(&text, offset)
             .into_iter()
-            .chain((!is_python).then(|| Self::dotted_around(&text, offset)))
+            .chain((!is_python).then(|| word_around(&text, offset, |c| is_name_char(c) || c == '.')))
             .find(|&(from, to)| {
                 model_names
                     .iter()
@@ -1853,7 +1863,8 @@ impl RenameFeature {
             if is_xml_id && text[end..].starts_with('.') {
                 return None;
             }
-            // Python names an XML id with its module: another string that is spelled alike is none (`values['group_x']`)
+            // Python names an XML id with its module: another string that is spelled alike is none
+            // (`values['group_x']`)
             if is_xml_id && is_python && !text[..start].ends_with('.') {
                 return None;
             }
@@ -1892,11 +1903,8 @@ impl RenameFeature {
     /// A CSV file in the data or the demo data of a loaded module that loads records of `model`.
     fn csv_of_model(session: &SessionInfo, model: &str) -> Option<String> {
         let st = session.st();
-        session
-            .sync_odoo
-            .modules
-            .values()
-            .filter_map(|module| module.upgrade(st))
+        ReferenceFeature::loaded_modules(session)
+            .into_iter()
             .flat_map(|module| st[module].data_file_symbols().keys())
             .find(|path| {
                 let path = std::path::Path::new(path.as_str());
@@ -1909,8 +1917,9 @@ impl RenameFeature {
             .cloned()
     }
 
-    /// Whether the attribute is one set on a value of a class that is not of the workspace: all values of the class have
-    /// it then, also those that are something else (`Any`) or that give it to another object (a `Form` of Odoo's tests).
+    /// Whether the attribute is one set on a value of a class that is not of the workspace: all values of the class
+    /// have it then, also those that are something else (`Any`) or that give it to another object (a `Form` of Odoo's
+    /// tests).
     fn is_attribute_of_other(session: &SessionInfo, symbol: SymbolKey) -> bool {
         let SymbolKey::Variable(variable) = symbol else {
             return false;
@@ -1949,10 +1958,10 @@ impl RenameFeature {
                 .any(|&entry| session.ep_mgr()[entry].path() == path)
     }
 
-    /// Whether the reference of a class named `name` at `range` is another name of it: its model in a string, an XML or a
-    /// CSV value, also inside an expression (`self.env['note.note']`).
+    /// Whether the reference of a class named `name` at `range` is another name of it: its model in a string, an XML or
+    /// a CSV value, also inside an expression (`self.env['note.note']`).
     fn names_model(
-        text: &str,
+        file: &IndexedText,
         range: Range,
         name: &str,
         models: &[String],
@@ -1962,14 +1971,12 @@ impl RenameFeature {
         if models.is_empty() {
             return false;
         }
-        if !(path.ends_with(".py") || path.ends_with(".pyi") || FileMgr::is_untitled(path)) {
+        if !Self::is_python_source(path) {
             return true;
         }
-        let index = LineIndex::from_source_text(text);
-        let offset = |position: lsp_types::Position| {
-            position_to_offset_with_line_index(&index, text, position.line, position.character, encoding)
-        };
-        let (from, to) = (offset(range.start), offset(range.end).min(text.len()));
+        let text = file.text.as_str();
+        let offset = |position| file.offset(position, encoding).to_usize();
+        let (from, to) = (offset(range.start), offset(range.end));
         let Some(slice) = text.get(from..to) else { return false };
         let is_quote = |c: char| c == '\'' || c == '"';
         let quoted =
@@ -1979,25 +1986,6 @@ impl RenameFeature {
         }
         // the name itself, or the last of a dotted one
         slice != name && !slice.strip_suffix(name).is_some_and(|before| before.ends_with('.'))
-    }
-
-    /// The dotted name around `offset`.
-    fn dotted_around(text: &str, offset: usize) -> (usize, usize) {
-        let offset = offset.min(text.len());
-        let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
-        let start = text[..offset]
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| is_part(*c))
-            .last()
-            .map_or(offset, |(i, _)| i);
-        let end = offset
-            + text[offset..]
-                .chars()
-                .take_while(|c| is_part(*c))
-                .map(char::len_utf8)
-                .sum::<usize>();
-        (start, end)
     }
 
     /// The content of the string literal around `offset`, on its line.
@@ -2017,31 +2005,22 @@ impl RenameFeature {
             .collect()
     }
 
-    fn text_of(session: &SessionInfo, path: &str) -> Option<String> {
-        session
-            .file_mgr()
-            .get_file_info(path)
-            .and_then(|info| {
-                session.file_mgr()[info]
-                    .text_document()
-                    .map(|td| td.contents().to_string())
-            })
-            .or_else(|| crate::utils::read_source(path).ok())
-    }
-
     /// The range of `name` in the reference at `range`: the reference itself, the inside of its
     /// quotes, or the segment of a dotted path (`'partner_id.name'`). `None` when it is not there. Positions are
     /// counted in the units the client asked for (`encoding`), the text searched in bytes.
-    fn name_range(text: &str, range: Range, name: &str, model: bool, encoding: PositionEncoding) -> Option<Range> {
-        let index = LineIndex::from_source_text(text);
-        let offset = |position: lsp_types::Position| {
-            position_to_offset_with_line_index(&index, text, position.line, position.character, encoding)
-        };
-        let (from, to) = (offset(range.start), offset(range.end).min(text.len()));
-        let slice = text.get(from..to)?;
-        let at = |start: usize| Range {
-            start: offset_to_position_with_line_index(&index, text, from + start, encoding),
-            end: offset_to_position_with_line_index(&index, text, from + start + name.len(), encoding),
+    fn name_range(
+        file: &IndexedText,
+        range: Range,
+        name: &str,
+        model: bool,
+        encoding: PositionEncoding,
+    ) -> Option<Range> {
+        let offset = |position| file.offset(position, encoding).to_usize();
+        let (from, to) = (offset(range.start), offset(range.end));
+        let slice = file.text.get(from..to)?;
+        let at = |start: usize| {
+            let start = TextSize::new((from + start) as u32);
+            file.range(TextRange::at(start, TextSize::of(name)), encoding)
         };
         if slice == name {
             return Some(range);
@@ -2062,15 +2041,7 @@ impl RenameFeature {
         if !model {
             // `obj.name` (an attribute expression), `'partner_id.name'` (a field path): the last
             // whole-word occurrence
-            let is_name = |c: char| c.is_alphanumeric() || c == '_';
-            let found = slice
-                .match_indices(name)
-                .filter(|(index, _)| {
-                    !slice[..*index].chars().next_back().is_some_and(is_name)
-                        && !slice[index + name.len()..].chars().next().is_some_and(is_name)
-                })
-                .last();
-            if let Some((index, _)) = found {
+            if let Some(index) = word_indices(slice, name).last() {
                 return Some(at(index));
             }
         }

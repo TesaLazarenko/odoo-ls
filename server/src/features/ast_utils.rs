@@ -274,10 +274,15 @@ impl AstUtils {
 
     /// The last word of the function that is called.
     pub fn callee_name(call: &ExprCall) -> &str {
-        match call.func.as_ref() {
-            Expr::Name(name) => name.id.as_str(),
-            Expr::Attribute(attribute) => attribute.attr.as_str(),
-            _ => "",
+        Self::last_name(&call.func).unwrap_or_default()
+    }
+
+    /// The last word of a name or of an attribute (`c` of `a.b.c`).
+    pub fn last_name(expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Name(name) => Some(name.id.as_str()),
+            Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+            _ => None,
         }
     }
 

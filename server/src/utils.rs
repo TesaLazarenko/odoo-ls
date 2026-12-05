@@ -91,6 +91,15 @@ pub fn word_around(text: &str, offset: usize, is_part: impl Fn(char) -> bool) ->
     (offset - length(&mut text[..offset].chars().rev()), offset + length(&mut text[offset..].chars()))
 }
 
+/// Where `name` stands in `text` as a word of its own.
+pub fn word_indices<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    text.match_indices(name)
+        .map(|(index, _)| index)
+        .filter(move |&index| {
+            !text[..index].ends_with(is_name_char) && !text[index + name.len()..].starts_with(is_name_char)
+        })
+}
+
 pub fn get_python_command() -> Option<String> {
     for cmd in &["python3", "python"] {
         if let Ok(output) = Command::new(cmd).arg("--version").output()
