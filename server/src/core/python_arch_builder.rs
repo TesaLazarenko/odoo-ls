@@ -26,6 +26,7 @@ use crate::core::static_condition::StaticTarget;
 use crate::core::symbols::ClassSymbol;
 use crate::core::symbols::symbol_keys::ClassKey;
 use crate::core::symbols::symbol_table_impl::MemberCache;
+use crate::core::symbols::storage::variable_symbol::VariableSymbol;
 use crate::utils::{HashMap, HashSet};
 use crate::core::type_narrowing::{self, loop_exit_anchor, match_narrowing_checks, narrowing_anchor_after, narrowing_range, Ending, IsinstanceCheck};
 use crate::core::symbols::Buildable;
@@ -314,10 +315,16 @@ impl PythonArchBuilder {
     fn is_of_model_data(expr: &Expr) -> bool {
         match expr {
             Expr::Subscript(subscript) => {
-                matches!(subscript.slice.as_ref(), Expr::StringLiteral(model) if model.value.to_str() == "ir.model.data")
+                matches!(
+                    subscript.slice.as_ref(),
+                    Expr::StringLiteral(model) if model.value.to_str() == "ir.model.data"
+                )
             }
             Expr::Call(call) => {
-                matches!(call.func.as_ref(), Expr::Attribute(attribute) if PythonArchBuilder::is_of_model_data(&attribute.value))
+                matches!(
+                    call.func.as_ref(),
+                    Expr::Attribute(attribute) if PythonArchBuilder::is_of_model_data(&attribute.value)
+                )
             }
             _ => false,
         }
@@ -824,10 +831,20 @@ impl PythonArchBuilder {
                 );
             },
             Expr::ListComp(expr_list_comp) => {
-                self.visit_comprehension(session, expr_list_comp.range, &expr_list_comp.generators, &[&expr_list_comp.elt]);
+                self.visit_comprehension(
+                    session,
+                    expr_list_comp.range,
+                    &expr_list_comp.generators,
+                    &[&expr_list_comp.elt],
+                );
             },
             Expr::SetComp(expr_set_comp) => {
-                self.visit_comprehension(session, expr_set_comp.range, &expr_set_comp.generators, &[&expr_set_comp.elt]);
+                self.visit_comprehension(
+                    session,
+                    expr_set_comp.range,
+                    &expr_set_comp.generators,
+                    &[&expr_set_comp.elt],
+                );
             },
             Expr::DictComp(expr_dict_comp) => {
                 let mut elements: Vec<&Expr> = expr_dict_comp.key.iter().map(|key| key.as_ref()).collect();
@@ -855,9 +872,11 @@ impl PythonArchBuilder {
             Expr::FString(expr_fstring) => {
                 expr_fstring.value.iter().for_each(|fstring_part|{
                     match fstring_part{
-                        FStringPartRef::FString(fstr) => python_utils::interpolated(&fstr.elements).into_iter().for_each(
-                            |expression| self.visit_expr(session, expression)
-                        ),
+                        FStringPartRef::FString(fstr) => {
+                            python_utils::interpolated(&fstr.elements)
+                                .into_iter()
+                                .for_each(|expression| self.visit_expr(session, expression))
+                        }
                         FStringPartRef::Literal(_) => {},
                     }
                 });
@@ -913,7 +932,12 @@ impl PythonArchBuilder {
             },
             Expr::Generator(generator_expr) => {
                 // lazily evaluated, but its targets are its own names as in the other comprehensions
-                self.visit_comprehension(session, generator_expr.range, &generator_expr.generators, &[&generator_expr.elt]);
+                self.visit_comprehension(
+                    session,
+                    generator_expr.range,
+                    &generator_expr.generators,
+                    &[&generator_expr.elt],
+                );
             },
             Expr::StringLiteral(_expr_string_literal) => {},
             Expr::BytesLiteral(_expr_bytes_literal) => {},
@@ -1099,53 +1123,20 @@ impl PythonArchBuilder {
             .collect()
     }
 
-    /// A `:=` of `value` that binds `name` does so until the statement binds it, at `end`
-    /// (`v = a if (v := b) else c`): they are of other sections, the ways through which lead to it first.
-    /// The narrowings of `name` by the tests of the ternaries of `value` (`x = x.a if isinstance(x, A) else b`) end with
-    /// the assignment of `name` at `end`: they hold in their branches only.
+    /// The narrowings of `name` by the tests of the ternaries of `value` (`x = x.a if isinstance(x, A) else b`) end
+    /// with the assignment of `name` at `end`: they hold in their branches only.
     fn replace_narrowings(&self, session: &mut SessionInfo, name: &str, value: TextRange, end: TextSize) {
         let scope = *self.sym_stack.last().unwrap();
-        let Some(sections) = session.st().as_symbol_mgr(scope).symbols().get(name) else {
-            return;
-        };
-        let replaced: Vec<VariableKey> = sections
-            .values()
-            .flatten()
-            .filter_map(|&symbol| match symbol {
-                SymbolKey::Variable(v)
-                    if (session.st()[v].narrowing_check_range.is_some() || session.st()[v].narrowing_reset)
-                        && value.contains_range(session.st()[v].range) =>
-                {
-                    Some(v)
-                }
-                _ => None,
-            })
-            .collect();
-        for variable in replaced {
-            session.st_mut()[variable].visibility_mut().until = Some(end);
-        }
+        end_bindings(session, scope, name, value, end, |variable| {
+            variable.narrowing_check_range.is_some() || variable.narrowing_reset
+        });
     }
 
+    /// A `:=` of `value` that binds `name` does so until the statement binds it, at `end`
+    /// (`v = a if (v := b) else c`): they are of other sections, the ways through which lead to it first.
     fn replace_named_exprs(&self, session: &mut SessionInfo, name: &str, value: TextRange, end: TextSize) {
         let scope = comprehension_free_scope(session, &self.sym_stack);
-        let Some(sections) = session.st().as_symbol_mgr(scope).symbols().get(name) else {
-            return;
-        };
-        let replaced: Vec<VariableKey> = sections
-            .values()
-            .flatten()
-            .filter_map(|&symbol| match symbol {
-                SymbolKey::Variable(v)
-                    if session.st()[v].is_named_expr && value.contains_range(session.st()[v].range) =>
-                {
-                    Some(v)
-                }
-                _ => None,
-            })
-            .collect();
-        for variable in replaced {
-            session.st_mut()[variable].visibility_mut().until = Some(end);
-        }
+        end_bindings(session, scope, name, value, end, |variable| variable.is_named_expr);
     }
 
     fn visit_named_expr(&mut self, session: &mut SessionInfo, named_expr: &ExprNamed) {
@@ -2055,7 +2046,9 @@ impl PythonArchBuilder {
                     try_stmt.orelse[0].range().start(),
                     Some(previous_section.clone())
                 );
-                let mut leaving = self.visit_leaving(session, scope, |builder, session| builder.visit_node(session, &try_stmt.orelse));
+                let mut leaving = self.visit_leaving(session, scope, |builder, session| {
+                    builder.visit_node(session, &try_stmt.orelse)
+                });
                 left_raises.append(&mut leaving.raises);
                 returns.append(&mut leaving.returns);
                 let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
@@ -2219,7 +2212,11 @@ impl PythonArchBuilder {
                 },
                 Pattern::MatchClass(match_class) => {
                     match_class.arguments.patterns.iter().for_each(|class_arg_pattern| traverse_match(class_arg_pattern, symbol_table, scope));
-                    match_class.arguments.keywords.iter().for_each(|keyword| traverse_match(&keyword.pattern, symbol_table, scope));
+                    match_class
+                        .arguments
+                        .keywords
+                        .iter()
+                        .for_each(|keyword| traverse_match(&keyword.pattern, symbol_table, scope));
                 },
                 Pattern::MatchStar(pattern_match_star) => {
                     if let Some(name) = &pattern_match_star.name { //if name is None, this is a wildcard pattern (*_)
@@ -2452,7 +2449,8 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
                 if forwards {
                     // its own parameters in order, then `*args`, last
                     let (last, before) = call.arguments.args.split_last().unwrap();
-                    let unchanged = matches!(last, Expr::Starred(starred) if matches!(starred.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.vararg))
+                    let is_vararg = |expr: &Expr| matches!(expr, Expr::Name(n) if n.id.as_str() == self.vararg);
+                    let unchanged = matches!(last, Expr::Starred(starred) if is_vararg(&starred.value))
                         && before.len() == self.own.len()
                         && before
                             .iter()
@@ -2496,4 +2494,29 @@ pub fn comprehension_free_scope(session: &SessionInfo, sym_stack: &[SymbolKey]) 
         .rev()
         .find(|scope| !matches!(scope, SymbolKey::Function(f) if session.st()[*f].name == COMPREHENSION_NAME))
         .unwrap_or_else(|| sym_stack.last().unwrap())
+}
+
+/// The bindings of `name` in `scope` that lie in `value` and that `ends` accepts hold until `end`.
+fn end_bindings(
+    session: &mut SessionInfo,
+    scope: SymbolKey,
+    name: &str,
+    value: TextRange,
+    end: TextSize,
+    ends: impl Fn(&VariableSymbol) -> bool,
+) {
+    let Some(sections) = session.st().as_symbol_mgr(scope).symbols().get(name) else {
+        return;
+    };
+    let ended: Vec<VariableKey> = sections
+        .values()
+        .flatten()
+        .filter_map(|&symbol| match symbol {
+            SymbolKey::Variable(v) if value.contains_range(session.st()[v].range) && ends(&session.st()[v]) => Some(v),
+            _ => None,
+        })
+        .collect();
+    for variable in ended {
+        session.st_mut()[variable].visibility_mut().until = Some(end);
+    }
 }
