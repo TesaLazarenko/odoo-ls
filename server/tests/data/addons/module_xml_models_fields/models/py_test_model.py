@@ -15,6 +15,13 @@ class DemoModel(models.Model):
         self.env["x_delegating_model"].write({"unknown_field": "x"}) # OLS03014
 
 
+    def checked_model_values(self, flag):
+        # A check of `_name` excludes a model defined in XML as it does a model of a class
+        records = self.env["x_test_model_m2o"] if flag else self.env["x_delegating_model"]
+        if records._name == "x_delegating_model":
+            records.write({"own_field": "x"})
+        records.write({"own_field": "x"}) # OLS03014
+
     def magic_fields(self):
         # A model defined in XML has the magic fields the registry gives every model
         self.env["x_test_model_m2o"].search([("create_uid", "=", 1), ("write_date", "<", False), ("id", "=", 1), ("display_name", "=", "x")])

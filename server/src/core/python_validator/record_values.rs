@@ -125,16 +125,11 @@ fn taken_by_override(
             if base_model == Some(class.into()) {
                 continue;
             }
-            let Some(keys) = session.st()[class].values_keys.as_ref() else {
-                continue;
-            };
-            let read = match overridden {
-                "create" => &keys.create,
-                "write" => &keys.write,
-                "new" => &keys.new,
-                _ => &keys.copy,
-            };
-            if read.contains(key) || keys.lists.contains(key) {
+            let keys = session.st()[class].values_keys.as_ref();
+            if keys
+                .and_then(|keys| keys.read_by(overridden))
+                .is_some_and(|read| read.contains(key))
+            {
                 return true;
             }
         }
@@ -142,12 +137,12 @@ fn taken_by_override(
     false
 }
 
-/// The `_name` of `model`, for a model of a Python class: `None` for a model of an XML record, unlike
-/// `value_types::model_name`.
+/// The name of `model`: the `_name` of a model of a Python class, or the model an XML record declares.
 fn model_name_of(session: &SessionInfo<'_>, model: ModelSymbolKey) -> Option<OYarn> {
-    model
-        .as_class_key()
-        .and_then(|class| session.st()[class]._model.as_ref().map(|m| m.name.clone()))
+    match model {
+        ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|data| data.name.clone()),
+        ModelSymbolKey::XmlRecord(record) => session.st().get_declared_model(record).cloned(),
+    }
 }
 
 /// What a check before the code at `offset` (`if records._name == 'other'`) tells of the model of the records `call` is
@@ -170,12 +165,11 @@ fn defer_member(session: &mut SessionInfo<'_>, model: &str, name: &str, file: So
 }
 
 /// Where the code at `offset` is behind a check of the model of the records (`if records._name == 'other'`) that
-/// excludes `model`: whether `name` may be a field of a model the check tells, or a key its `method` takes. `None`
-/// when no check excludes `model`.
+/// excludes `model`: whether `name` may be a field of a model the check tells, or a key its `method` takes, both from
+/// any module, as the model itself. `None` when no check excludes `model`.
 fn field_of_checked_model(
     session: &mut SessionInfo<'_>,
     model: &str,
-    from_module: Option<ModuleKey>,
     call: CallSite,
     method: Option<&str>,
     name: &str,
@@ -198,7 +192,7 @@ fn field_of_checked_model(
                 !SymbolTable::get_member_symbol(session, symbol.into(), name, None, false, true, false, false, false)
                     .0
                     .is_empty()
-                    || method.is_some_and(|method| taken_by_override(session, symbol, from_module, method, name))
+                    || method.is_some_and(|method| taken_by_override(session, symbol, None, method, name))
                     || defer_member(session, checked, name, file)
             }),
     )
@@ -230,7 +224,7 @@ pub(crate) fn guarded_field(
 ) -> bool {
     let model_name = model_name_of(session, model);
     if let Some(model_name) = &model_name
-        && field_of_checked_model(session, model_name, from_module, call, method, name, offset) == Some(true)
+        && field_of_checked_model(session, model_name, call, method, name, offset) == Some(true)
     {
         return true;
     }

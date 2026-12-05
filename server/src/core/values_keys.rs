@@ -8,62 +8,81 @@ use crate::constants::OYarn;
 use crate::oyarn;
 use crate::utils::HashSet;
 
-/// The keys a class takes, see [`of_class`].
+/// The overrides that share their keys.
+#[derive(Clone, Copy)]
+enum Group {
+    Create,
+    Write,
+    /// `copy` and `copy_data`, whose `default` goes to `create`.
+    Copy,
+    New,
+}
+
+impl Group {
+    const COUNT: usize = 4;
+
+    fn of(method: &str) -> Option<Group> {
+        match method {
+            "create" => Some(Group::Create),
+            "write" => Some(Group::Write),
+            "copy" | "copy_data" => Some(Group::Copy),
+            "new" => Some(Group::New),
+            _ => None,
+        }
+    }
+}
+
+/// The keys a class takes, by [`Group`], see [`of_class`].
 #[derive(Clone, Debug, Default)]
-pub struct ValuesKeys {
-    /// Read by the body of `create`.
-    pub create: HashSet<OYarn>,
-    /// Read by the body of `write`.
-    pub write: HashSet<OYarn>,
-    /// Read by the bodies of `copy` and `copy_data` (`default`), which give it to `create`.
-    pub copy: HashSet<OYarn>,
-    /// Read by the body of `new`.
-    pub new: HashSet<OYarn>,
-    /// The strings of the lists of the class that `create` or `write` uses
-    /// (`ALIAS_WRITEABLE_FIELDS = ['alias_contact', ...]`): the code they are given to does the reading, for both.
-    pub lists: HashSet<OYarn>,
+pub struct ValuesKeys([HashSet<OYarn>; Group::COUNT]);
+
+impl ValuesKeys {
+    /// The keys the override of `method` takes: `None` for a method given no values.
+    pub fn read_by(&self, method: &str) -> Option<&HashSet<OYarn>> {
+        Group::of(method).map(|group| &self.0[group as usize])
+    }
 }
 
 /// The keys a class overriding `create`, `write`, `copy`, `copy_data` or `new` reads itself: in each body `vals.pop('k')`, `vals.get('k')`,
 /// `vals['k']`, `del vals['k']` and `'k' in vals`, `vals` being the parameter, one of its items or a copy; and the
-/// strings of the lists of the class it uses. `None` for a class that overrides neither, or takes nothing.
+/// strings of the lists of the class the method uses (`ALIAS_WRITEABLE_FIELDS = ['alias_contact', ...]`): the code
+/// they are given to does the reading. A list `create` or `write` uses is for both.
+/// `None` for a class that overrides none of them, or takes nothing.
 pub fn of_class(class_def: &StmtClassDef) -> Option<ValuesKeys> {
     let mut keys = ValuesKeys::default();
-    let mut used = HashSet::default();
+    // the names and attributes the methods of each group use
+    let mut used: [HashSet<String>; Group::COUNT] = Default::default();
     let mut overrides = false;
     for stmt in class_def.body.iter() {
         let Stmt::FunctionDef(function) = stmt else { continue };
-        let read = match function.name.id.as_str() {
-            "create" => &mut keys.create,
-            "write" => &mut keys.write,
-            "copy" | "copy_data" => &mut keys.copy,
-            "new" => &mut keys.new,
-            _ => continue,
-        };
+        let Some(group) = Group::of(function.name.id.as_str()) else { continue };
         overrides = true;
         let mut reads = Reads::new(function);
         reads.visit_body(&function.body);
-        read.extend(reads.keys);
-        used.extend(reads.used);
+        keys.0[group as usize].extend(reads.keys);
+        used[group as usize].extend(reads.used);
     }
     if !overrides {
         return None;
     }
+    let [create, write, ..] = &mut used;
+    create.extend(write.iter().cloned());
+    write.clone_from(create);
     for stmt in class_def.body.iter() {
         let Stmt::Assign(assign) = stmt else { continue };
-        if !assign.targets.iter().any(|target| matches!(target, Expr::Name(name) if used.contains(name.id.as_str()))) {
-            continue;
-        }
         let elements = match assign.value.as_ref() {
             Expr::List(list) => &list.elts,
             Expr::Tuple(tuple) => &tuple.elts,
             Expr::Set(set) => &set.elts,
             _ => continue,
         };
-        keys.lists.extend(elements.iter().filter_map(|element| element.as_string_literal_expr().map(|key| oyarn!("{}", key.value.to_str()))));
+        for (keys, used) in keys.0.iter_mut().zip(used.iter()) {
+            if assign.targets.iter().any(|target| matches!(target, Expr::Name(name) if used.contains(name.id.as_str()))) {
+                keys.extend(elements.iter().filter_map(|element| element.as_string_literal_expr().map(|key| oyarn!("{}", key.value.to_str()))));
+            }
+        }
     }
-    let read = [&keys.create, &keys.write, &keys.copy, &keys.new, &keys.lists];
-    read.iter().any(|keys| !keys.is_empty()).then_some(keys)
+    keys.0.iter().any(|keys| !keys.is_empty()).then_some(keys)
 }
 
 /// The reads of the values given to a `create` or a `write`.

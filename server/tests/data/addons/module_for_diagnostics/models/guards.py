@@ -145,6 +145,8 @@ class GuardsKeys(models.Model):
     _rec_names_search = ['guards_not_used']
 
     GUARDS_HELPER_KEYS = ['guards_listed']
+    GUARDS_COPY_KEYS = ['guards_copy_listed']
+    GUARDS_NEW_KEYS = ['guards_new_listed']
 
     name = fields.Char()
 
@@ -174,11 +176,13 @@ class GuardsKeys(models.Model):
     def copy_data(self, default=None):
         default = dict(default or {})
         default.pop('guards_copy_data', None)
+        default = self._guards_filter(default, self.GUARDS_COPY_KEYS)
         return super().copy_data(default)
 
     def new(self, values=None, origin=None, ref=None):
         values = dict(values or {})
         values.pop('guards_new', None)
+        values = self._guards_filter(values, self.GUARDS_NEW_KEYS)
         return super().new(values, origin, ref)
 
     def use_copies(self):
@@ -187,6 +191,18 @@ class GuardsKeys(models.Model):
         self.new({'guards_new': 1})
         self.copy({'guards_new': 1})  # OLS03014
         self.new({'guards_copy_data': 1})  # OLS03014
+
+    def use_lists(self):
+        # a list is for the methods that use it, one of `create` or `write` for both
+        self.copy({'guards_copy_listed': 1, 'guards_listed': 1})
+        self.copy_data({'guards_copy_listed': 1})
+        self.new({'guards_new_listed': 1})
+        self.write({'guards_copy_listed': 1})  # OLS03014
+        self.create({'guards_copy_listed': 1})  # OLS03014
+        self.new({'guards_copy_listed': 1})  # OLS03014
+        self.new({'guards_listed': 1})  # OLS03014
+        self.write({'guards_new_listed': 1})  # OLS03014
+        self.copy({'guards_new_listed': 1})  # OLS03014
 
     def use_keys(self):
         self.create({'guards_taken': 1, 'guards_tested': 1, 'guards_item': 1, 'guards_first_item': 1})
@@ -202,6 +218,19 @@ class GuardsKeys(models.Model):
         self.create({'record': 1})  # OLS03014
         self.create({'stored': 1})  # OLS03014
         self.env['guards.second'].create({'inherited': 1})  # OLS03014
+
+
+class GuardsOutsideDependencies(models.Model):
+    _name = 'guards.outside_user'
+    _description = 'Guards Outside User'
+
+    def checked_override(self):
+        # the model and the override that takes the key are of a module outside the dependencies
+        if self._name == 'guards.outside':
+            self.write({'guards_outside_key': 1})
+            self.write({'guards_tpyo': 1})  # OLS03014
+            self.create({'guards_outside_key': 1})  # OLS03014
+        self.write({'guards_outside_key': 1})  # OLS03014
 
 
 class GuardsAbstract(models.AbstractModel):
