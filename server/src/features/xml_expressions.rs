@@ -84,7 +84,8 @@ pub fn element_mentions(
         return mentions;
     }
     // a search view evaluates its expressions on the context, not on a record
-    let in_search = node.ancestors().any(|ancestor| ancestor.has_tag_name("search"));
+    let in_search = scope.view_base().root.as_deref() == Some("search")
+        || node.ancestors().any(|ancestor| ancestor.has_tag_name("search"));
     let tag = node.tag_name().name();
     for attr in node.attributes() {
         if !spelled(&attr) {
@@ -815,48 +816,67 @@ fn without_format_ids(value: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(read)
 }
 
-/// The file offsets of the bytes of the decoded `text` of a text node whose raw range is `raw`
-/// (entities and `\r\n`), and of its end.
+/// The offset in the file of each byte of `decoded`, and of its end, from `raw`, what the file writes at `at`: an entity
+/// or a character reference (`&gt;`, `&#39;`), read where `entities`, is one character of `decoded` and several of the
+/// file; an end of line is read as `newline`, and where that is a space (an attribute value) so is a tab.
+/// `None` when `raw` does not decode to `decoded`.
+pub(crate) fn decoded_offsets(raw: &str, at: usize, decoded: &str, newline: char, entities: bool) -> Option<Vec<usize>> {
+    let mut read = String::with_capacity(raw.len());
+    let mut offsets = Vec::with_capacity(raw.len() + 1);
+    let mut index = 0;
+    while index < raw.len() {
+        let rest = &raw[index..];
+        let (character, raw_len) = if entities && let Some(entity) = rest.strip_prefix('&') {
+            let end = entity.find(';')?;
+            (referenced_character(&entity[..end])?, end + 2)
+        } else if rest.starts_with("\r\n") {
+            (newline, 2)
+        } else {
+            let character = rest.chars().next()?;
+            let normalized = match character {
+                '\r' | '\n' => newline,
+                '\t' if newline == ' ' => ' ',
+                _ => character,
+            };
+            (normalized, character.len_utf8())
+        };
+        offsets.extend(std::iter::repeat_n(at + index, character.len_utf8()));
+        read.push(character);
+        index += raw_len;
+    }
+    offsets.push(at + raw.len());
+    (read == decoded).then_some(offsets)
+}
+
+/// The character of the reference `&name;`.
+fn referenced_character(name: &str) -> Option<char> {
+    Some(match name {
+        "lt" => '<',
+        "gt" => '>',
+        "amp" => '&',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => {
+            let code = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => name.strip_prefix('#')?.parse().ok()?,
+            };
+            char::from_u32(code)?
+        }
+    })
+}
+
+/// The file offsets of the bytes of the decoded `text` of a text node whose raw range is `raw`, and of its end.
 pub(crate) fn text_offsets(doc_text: &str, raw: Range<usize>, text: &str) -> Option<Vec<usize>> {
     let raw_text = doc_text.get(raw.clone())?;
     // what is in a CDATA section is written as is, but for the end of the lines
-    if let Some(inner) = raw_text
+    match raw_text
         .strip_prefix("<![CDATA[")
         .and_then(|inner| inner.strip_suffix("]]>"))
     {
-        let start = raw.start + "<![CDATA[".len();
-        return (inner == text).then(|| (start..=start + inner.len()).collect());
+        Some(inner) => decoded_offsets(inner, raw.start + "<![CDATA[".len(), text, '\n', false),
+        None => decoded_offsets(raw_text, raw.start, text, '\n', true),
     }
-    let mut decoded = String::with_capacity(raw_text.len());
-    let mut offsets = Vec::with_capacity(raw_text.len() + 1);
-    let mut index = 0;
-    while index < raw_text.len() {
-        let rest = &raw_text[index..];
-        let (character, raw_len) = if let Some(entity) = rest.strip_prefix('&') {
-            let end = entity.find(';')?;
-            let character = match &entity[..end] {
-                "lt" => '<',
-                "gt" => '>',
-                "amp" => '&',
-                "quot" => '"',
-                "apos" => '\'',
-                _ => return None,
-            };
-            (character, end + 2)
-        } else if rest.starts_with("\r\n") {
-            ('\n', 2)
-        } else {
-            let character = rest.chars().next()?;
-            (character, character.len_utf8())
-        };
-        for _ in 0..character.len_utf8() {
-            offsets.push(raw.start + index);
-        }
-        decoded.push(character);
-        index += raw_len;
-    }
-    offsets.push(raw.end);
-    (decoded == text).then_some(offsets)
 }
 
 /// The file range of the bytes `range` of the decoded value.
@@ -974,7 +994,8 @@ fn path_mention(
     if inner.contains(['\\', '\'', '"']) {
         return None;
     }
-    let path = &inner[..path_len.unwrap_or(inner.len()).min(inner.len())];
+    // `path_len` is that of the first word, which blanks may come before: it may end inside a character
+    let path = inner.get(..path_len.unwrap_or(inner.len()).min(inner.len()))?;
     let mut segments = vec![];
     let mut start = literal.start + 1;
     for name in path.split('.') {
@@ -994,7 +1015,7 @@ fn path_mention(
 /// The paths of the leaves of a domain: the first item of each `(path, operator, value)`, also of the sub-domains of
 /// `any`, on the model its field leads to.
 fn leaf_mentions(expr: &Expr, value: &str, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
-    for (path, literal) in domain_leaves(expr) {
+    'leaves: for (path, literal) in domain_leaves(expr) {
         let literal = literal.range.start().to_usize()..literal.range.end().to_usize();
         let Some(mut mention) = path_mention(value, literal, offsets, model, None) else {
             continue;
@@ -1002,16 +1023,12 @@ fn leaf_mentions(expr: &Expr, value: &str, offsets: &[usize], model: &OYarn, men
         // from the model of the domain, through the fields of `any`
         let mut segments = vec![];
         for field in path {
-            match path_mention(
-                value,
-                field.range.start().to_usize()..field.range.end().to_usize(),
-                offsets,
-                model,
-                None,
-            ) {
-                Some(through) => segments.extend(through.segments),
-                None => break,
-            }
+            let literal = field.range.start().to_usize()..field.range.end().to_usize();
+            // the model of the leaf is unknown without it
+            let Some(through) = path_mention(value, literal, offsets, model, None) else {
+                continue 'leaves;
+            };
+            segments.extend(through.segments);
         }
         segments.append(&mut mention.segments);
         mention.segments = segments;
@@ -1988,6 +2005,48 @@ mod tests {
                 assert_eq!(&predicates[range], name);
             }
         }
+    }
+
+    #[test]
+    fn the_offsets_of_a_text_with_references_and_ends_of_lines() {
+        for (document, expected) in [
+            ("<f>a&#39;b&#x26;</f>", vec![3, 4, 9, 10, 16]),
+            ("<f>a\r\nb\rc</f>", vec![3, 4, 6, 7, 8, 9]),
+            ("<f><![CDATA[a\r\nb\rc]]></f>", vec![12, 13, 15, 16, 17, 18]),
+        ] {
+            let parsed = roxmltree::Document::parse(document).unwrap();
+            let node = parsed.root_element().first_child().unwrap();
+            let offsets = text_offsets(document, node.range(), node.text().unwrap());
+            assert_eq!(offsets, Some(expected), "{document:?}");
+        }
+    }
+
+    #[test]
+    fn a_leaf_under_an_any_that_cannot_be_read_names_nothing() {
+        let named = |domain: &str| {
+            let offsets: Vec<usize> = (0..=domain.len()).collect();
+            let mut paths: Vec<String> = domain_mentions(domain, &offsets, &oyarn!("a.model"), None)
+                .into_iter()
+                .map(|mention| {
+                    let names: Vec<String> = mention.segments.into_iter().map(|(name, _)| name).collect();
+                    names.join(".")
+                })
+                .collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(
+            named("[('line_ids', 'any', [('name', '=', 1)])]"),
+            ["line_ids", "line_ids.name"]
+        );
+        assert_eq!(named("[('line_' 'ids', 'any', [('name', '=', 1)])]"), [""; 0]);
+    }
+
+    #[test]
+    fn a_path_cut_inside_a_character_is_not_read() {
+        // an item of `sort`, `" aé"`: its first word is 3 bytes long
+        let offsets: Vec<usize> = (0..=6).collect();
+        assert!(path_mention("' aé'", 0..6, &offsets, &oyarn!("a.model"), Some(3)).is_none());
     }
 
     #[test]

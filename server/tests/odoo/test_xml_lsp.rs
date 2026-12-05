@@ -1829,3 +1829,37 @@ pub fn test_references_everywhere(mut session: SessionInfo) {
         assert_eq!(found, &expected, "from {needle}");
     }
 }
+
+/// An extension of a search view evaluates its expressions as the search view does: on the context, not on a record.
+pub fn test_search_view_extension(mut session: SessionInfo) {
+    let views = module_file("views/xml_lsp_views.xml");
+    let content = std::fs::read_to_string(&views).unwrap();
+    let extension = r#"<record id="thing_search_inherit" model="ir.ui.view">
+        <field name="name">xml_lsp.thing.search.inherit</field>
+        <field name="model">xml_lsp.thing</field>
+        <field name="inherit_id" ref="thing_search"/>
+        <field name="arch" type="xml">
+            <xpath expr="//filter[@name='positive']" position="after">
+                <filter name="added" invisible="total" context="{'of_added': name}" domain="[('line_ids', '!=', False)]"/>
+            </xpath>
+        </field>
+    </record>
+    <menuitem id="menu_root""#;
+    let extended = content.replacen(r#"<menuitem id="menu_root""#, extension, 1);
+    let uri = FileMgr::pathname2uri(&views);
+    Odoo::handle_did_open(&mut session, lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem { uri: uri.clone(), language_id: S!("xml"), version: 1, text: extended.clone() },
+    });
+    BuildScheduler::process_rebuilds(&mut session, false);
+    let of_domain = definition_targets(&mut session, &views, position_of(&extended, "[('line_ids', '!=', False)]", 0, 4));
+    let wrong: Vec<_> = [("invisible=\"total", 12), ("'of_added': name", 13)]
+        .into_iter()
+        .map(|(needle, delta)| (needle, definition_targets(&mut session, &views, position_of(&extended, needle, 0, delta))))
+        .filter(|(_, targets)| !targets.is_empty())
+        .collect();
+    Odoo::handle_did_close(&mut session, lsp_types::DidCloseTextDocumentParams { text_document: lsp_types::TextDocumentIdentifier { uri } });
+    BuildScheduler::process_rebuilds(&mut session, false);
+    // the extension is read: the paths of its domains are on the model
+    assert_eq!(of_domain.len(), 1, "{of_domain:?}");
+    assert!(wrong.is_empty(), "taken for fields: {wrong:?}");
+}

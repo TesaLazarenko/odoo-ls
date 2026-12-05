@@ -432,6 +432,7 @@ fn test_js_lint_patterns_of_extended_config() {
         "ignorePatterns": ["static/src/ign*.js"]
     }"#).unwrap();
     let js_lint = JsLint::new(None, None);
+    js_lint.set_folders([root.child("repo").path().to_path_buf()]);
     let source = "debugger;\n";
     for (name, expected) in [("a.js", 0), ("ign.js", 0), ("control.js", 1)] {
         let file = write(&root, &format!("repo/static/src/{name}"), source);
@@ -497,6 +498,71 @@ fn test_js_lint_skips_vendored_and_generated_files() {
     let spreadsheet = odoo_path().join("addons/spreadsheet/static/src/o_spreadsheet");
     assert_eq!(lint(&js_lint, &spreadsheet.join("o_spreadsheet.js"), NOT_IN_ODOO_CONFIG), []);
     assert_eq!(lint(&js_lint, &spreadsheet.join("not_generated.js"), NOT_IN_ODOO_CONFIG), [(13, "no-debugger".to_string())]);
+}
+
+/// ESLint reads a severity in any case; a rule with a severity that ESLint, or oxlint for its own config, does not read
+/// is skipped alone.
+#[test]
+fn test_js_lint_unknown_severity() {
+    let root = TempDir::new().unwrap();
+    root.child("eslint/.eslintrc.json").write_str(r#"{"root": true, "extends": "eslint:recommended",
+        "rules": {"no-console": "error", "no-alert": "Error", "no-debugger": "OFF", "no-var": true}}"#).unwrap();
+    root.child("native/.oxlintrc.json").write_str(r#"{
+        "rules": {"no-console": "error", "no-alert": "Error", "no-var": true, "no-debugger": "off"}}"#).unwrap();
+    let js_lint = JsLint::new(None, None);
+    let source = "export function f() { var a = 1; console.log(a); alert(a); debugger; }\n";
+    let found = |name: &str| {
+        let file = write(&root, name, source);
+        lint(&js_lint, &file, source).into_iter().map(|(_, rule)| rule).collect::<Vec<_>>()
+    };
+    assert_eq!(found("eslint/a.js"), ["no-alert", "no-console"]);
+    assert_eq!(found("native/a.js"), ["no-console"]);
+}
+
+/// The client is asked to watch what a config extends: an `.oxlintrc.json`, also one that cannot be used, and Odoo's
+/// profile, with the profile itself where the workspace does not hold it.
+#[test]
+fn test_js_lint_watches_extended_configs() {
+    let root = TempDir::new().unwrap();
+    let file = |relative: &str, source: &str| write(&root, relative, source);
+    file("repo/.oxlintrc.json", r#"{"extends": ["./config/base.json"]}"#);
+    let base = file("repo/config/base.json", r#"{"extends": ["./deeper.json"], "rules": {"no-console": "error"}}"#);
+    let deeper = file("repo/config/deeper.json", "{}");
+    file("repo/broken/.oxlintrc.json", r#"{"extends": ["./bad.json"]}"#);
+    let bad = file("repo/broken/bad.json", "{");
+    let profile = file("odoo/addons/web/tooling/_eslintrc.json", r#"{"extends": "./shared.json"}"#);
+    let shared = file("odoo/addons/web/tooling/shared.json", "{}");
+    let js_lint = JsLint::new(None, Some(root.child("odoo").path().to_path_buf()));
+    js_lint.set_folders([root.child("repo").path().to_path_buf()]);
+    let watched = || {
+        let mut files = js_lint.take_unwatched();
+        files.sort();
+        files
+    };
+
+    let source = "console.log(1);\n";
+    let linted = file("repo/static/src/a.js", source);
+    assert_eq!(lint(&js_lint, &linted, source), [(1, "no-console".to_string())]);
+    assert_eq!(watched(), [base.clone(), deeper.clone()]);
+    assert!(js_lint.is_config(&base) && js_lint.is_config(&deeper));
+
+    // the broken one falls back to Odoo's profile
+    let linted = file("repo/broken/a.js", source);
+    assert!(js_lint.setup_for(&linted).source.starts_with("Odoo's profile"));
+    assert_eq!(watched(), [profile, shared, bad.clone()]);
+    assert!(js_lint.is_config(&bad));
+}
+
+/// The names of the configs are watched by the client in the workspace folders only: the others are asked for.
+#[test]
+fn test_js_lint_watches_configs_outside_the_workspace() {
+    let root = TempDir::new().unwrap();
+    let above = write(&root, ".eslintrc.json", r#"{"root": true}"#);
+    write(&root, "repo/.eslintrc.json", r#"{"rules": {"no-debugger": "error"}}"#);
+    let js_lint = JsLint::new(None, None);
+    js_lint.set_folders([root.child("repo").path().to_path_buf()]);
+    js_lint.setup_for(&write(&root, "repo/a.js", ""));
+    assert_eq!(js_lint.take_unwatched(), [above]);
 }
 
 /// The session builds its lint configs from its config: Odoo's files, which have no project config, get Odoo's profile.

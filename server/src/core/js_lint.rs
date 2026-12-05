@@ -231,14 +231,6 @@ impl Config {
             Config::Eslint(config) => config.setup_for(path),
         }
     }
-
-    /// The config files read besides those `is_lint_config_file` knows by their name (`extends`).
-    fn files(&self) -> &[PathBuf] {
-        match self {
-            Config::Native(_) => &[],
-            Config::Eslint(config) => &config.files,
-        }
-    }
 }
 
 /// Where the config of a directory comes from, with the workspace folder of the directory (where ESLint would run).
@@ -331,14 +323,17 @@ impl JsLint {
         is_lint_config_file(path) || self.state.lock().unwrap().read.contains(path)
     }
 
-    /// The config files read of another name than those the client is asked to watch, each given once.
+    /// The config files read that the client is not asked to watch by their names (another name, or outside the
+    /// workspace folders), each given once.
     pub fn take_unwatched(&self) -> Vec<PathBuf> {
         let state = self.state.lock().unwrap();
         let mut announced = self.announced.lock().unwrap();
+        let watched =
+            |file: &Path| is_lint_config_file(file) && file.parent().and_then(|dir| self.folder_of(dir)).is_some();
         state
             .read
             .iter()
-            .filter(|file| !is_lint_config_file(file) && announced.insert(file.to_path_buf()))
+            .filter(|file| !watched(file) && announced.insert(file.to_path_buf()))
             .cloned()
             .collect()
     }
@@ -389,10 +384,7 @@ impl JsLint {
                             SourceKind::Eslintrc(chain) => chain,
                         };
                         state.read.extend(files.iter().map(|file| normalize(file.clone())));
-                        let built = build_source(&source).map(Arc::new);
-                        state
-                            .read
-                            .extend(built.iter().flat_map(|config| config.files().iter().cloned()));
+                        let built = build_source(&source, &mut state.read).map(Arc::new);
                         state.by_source.insert(source, built.clone());
                         built
                     }
@@ -410,12 +402,14 @@ impl JsLint {
         if let Some(config) = &state.fallback {
             return config.clone();
         }
-        let profile = self
-            .odoo_path
-            .as_ref()
-            .map(|odoo| odoo.join(ODOO_PROFILE))
-            .filter(|file| file.is_file())
-            .and_then(|file| build_odoo_profile(&file, self.odoo_path.as_deref().unwrap_or(Path::new(""))));
+        let profile = self.odoo_path.as_deref().and_then(|odoo| {
+            let file = odoo.join(ODOO_PROFILE);
+            if !file.is_file() {
+                return None;
+            }
+            state.read.insert(normalize(file.clone()));
+            build_odoo_profile(&file, odoo, &mut state.read)
+        });
         let config = Arc::new(profile.map_or_else(
             || Config::Native(Arc::new(oxc_default())),
             |config| Config::Eslint(Box::new(config)),
@@ -519,16 +513,37 @@ fn read_eslintrc(file: &Path) -> Option<Value> {
     if !(name.ends_with(".json") || name == ".eslintrc") {
         return None;
     }
-    let text = std::fs::read_to_string(file).ok()?;
-    serde_json::from_str::<Value>(&plain_json(&text))
-        .ok()
-        .filter(Value::is_object)
+    read_json(file).filter(Value::is_object)
 }
 
-fn build_source(source: &Source) -> Option<Config> {
-    let native = |file: &Path| build_oxlintrc(file).map(|setup| Config::Native(Arc::new(setup)));
-    let eslint = |chain: &[PathBuf], base: Option<&Path>| {
-        build_eslintrc(chain, base, source.folder.as_deref()).map(|config| Config::Eslint(Box::new(config)))
+fn read_json(file: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    serde_json::from_str(&plain_json(&text)).ok()
+}
+
+/// Add to `read` the files that an `.oxlintrc.json` extends, and those they extend, as oxlint finds them: also when the
+/// config cannot be used, as a change of one of them may make it usable.
+fn read_oxlint_extends(file: &Path, depth: usize, read: &mut HashSet<PathBuf>) {
+    let Some(config) = read_json(file) else { return };
+    let dir = file.parent().unwrap_or(Path::new(""));
+    // without a `.` it is the name of a shared config, which oxlint does not read
+    for path in string_list(config.get("extends")).iter().filter(|path| path.contains('.')) {
+        let extended = normalize(dir.join(path));
+        if depth < 8 {
+            read_oxlint_extends(&extended, depth + 1, read);
+        }
+        read.insert(extended);
+    }
+}
+
+/// The config of `source`. The files it extends are added to `read`.
+fn build_source(source: &Source, read: &mut HashSet<PathBuf>) -> Option<Config> {
+    let native = |file: &Path, read: &mut HashSet<PathBuf>| {
+        read_oxlint_extends(file, 0, read);
+        build_oxlintrc(file).map(|setup| Config::Native(Arc::new(setup)))
+    };
+    let eslint = |chain: &[PathBuf], base: Option<&Path>, read: &mut HashSet<PathBuf>| {
+        build_eslintrc(chain, base, source.folder.as_deref(), read).map(|config| Config::Eslint(Box::new(config)))
     };
     match &source.kind {
         SourceKind::Explicit(file, base) => {
@@ -537,13 +552,13 @@ fn build_source(source: &Source) -> Option<Config> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.contains("oxlintrc"));
             if is_oxlint {
-                native(file)
+                native(file, read)
             } else {
-                eslint(std::slice::from_ref(file), Some(base))
+                eslint(std::slice::from_ref(file), Some(base), read)
             }
         }
-        SourceKind::Oxlintrc(file) => native(file),
-        SourceKind::Eslintrc(chain) => eslint(chain, None),
+        SourceKind::Oxlintrc(file) => native(file, read),
+        SourceKind::Eslintrc(chain) => eslint(chain, None, read),
     }
 }
 
@@ -607,8 +622,13 @@ fn build_oxlintrc(file: &Path) -> Option<JsLintSetup> {
 }
 
 /// A cascade of ESLint configs (nearest first), or one whose patterns are relative to `base`. `folder`: the workspace
-/// folder, that the files ESLint ignores by default are of.
-fn build_eslintrc(chain: &[PathBuf], base: Option<&Path>, folder: Option<&Path>) -> Option<EslintConfig> {
+/// folder, that the files ESLint ignores by default are of. The files extended are added to `read`.
+fn build_eslintrc(
+    chain: &[PathBuf],
+    base: Option<&Path>,
+    folder: Option<&Path>,
+    read: &mut HashSet<PathBuf>,
+) -> Option<EslintConfig> {
     let farthest = base.or_else(|| chain.last()?.parent())?;
     let folder = folder.unwrap_or(farthest);
     let root_dir = common_ancestor(farthest, folder);
@@ -619,10 +639,12 @@ fn build_eslintrc(chain: &[PathBuf], base: Option<&Path>, folder: Option<&Path>)
         .join(" + ");
     let mut config = EslintConfig::new(chain[0].clone(), root_dir, source);
     let mut dots = folder.to_path_buf();
+    let mut readable = true;
     for file in chain.iter().rev() {
         let Some(json) = read_eslintrc(file) else {
             warn!("JS lint: {} is not a JSON ESLint config, not used", file.display());
-            return None;
+            readable = false;
+            continue;
         };
         let base_dir = base.or_else(|| file.parent()).unwrap_or(Path::new(""));
         let before = config.elements.len();
@@ -633,6 +655,11 @@ fn build_eslintrc(chain: &[PathBuf], base: Option<&Path>, folder: Option<&Path>)
         {
             dots = common_ancestor(&dots, base_dir);
         }
+    }
+    // watched also when the config cannot be used
+    read.extend(std::mem::take(&mut config.files));
+    if !readable {
+        return None;
     }
     let rebased = |patterns: &[&str], base: &Path| {
         patterns
@@ -655,7 +682,7 @@ fn common_ancestor(a: &Path, b: &Path) -> PathBuf {
 
 /// Odoo's `_eslintrc.json`, translated, limited to the rules of oxc's default set, at warning severity, ignoring
 /// [`ODOO_PROFILE_IGNORES`] under `odoo_path`.
-fn build_odoo_profile(file: &Path, odoo_path: &Path) -> Option<EslintConfig> {
+fn build_odoo_profile(file: &Path, odoo_path: &Path, read: &mut HashSet<PathBuf>) -> Option<EslintConfig> {
     let json = read_eslintrc(file)?;
     let mut config = EslintConfig::new(
         file.to_path_buf(),
@@ -665,6 +692,7 @@ fn build_odoo_profile(file: &Path, odoo_path: &Path) -> Option<EslintConfig> {
     config.limited_to = Some(default_rule_ids());
     config.ignored = ODOO_PROFILE_IGNORES.iter().map(|pattern| pattern.to_string()).collect();
     config.read(&json, file, file.parent().unwrap_or(Path::new("")), &[], 0);
+    read.extend(std::mem::take(&mut config.files));
     config.prepared()
 }
 
@@ -766,6 +794,8 @@ fn rule_identity(
     value: &Value,
     plugins: Option<&Value>,
 ) -> Result<Option<(&'static str, &'static str)>, String> {
+    // the severity is replaced below: whether oxc reads the one given
+    Oxlintrc::from_json_value(&json!({ "rules": { name: value } })).map_err(|e| e.to_string())?;
     let mut value = value.clone();
     set_severity(&mut value, "warn");
     let mut json = json!({ "rules": { name: value } });
@@ -1185,7 +1215,8 @@ fn severity(value: &Value) -> Option<&'static str> {
             2 => Some("error"),
             _ => None,
         },
-        Value::String(s) => match s.as_str() {
+        // ESLint reads them in any case
+        Value::String(s) => match s.to_ascii_lowercase().as_str() {
             "off" | "0" | "allow" => Some("off"),
             "warn" | "1" => Some("warn"),
             "error" | "2" | "deny" => Some("error"),

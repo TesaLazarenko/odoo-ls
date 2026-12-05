@@ -817,47 +817,9 @@ impl XmlAstUtils {
     /// its end: an entity or a character reference (`&gt;`) is one character of the value, several
     /// of the file. `None` when the text of the file does not decode to the value.
     pub fn attr_value_offsets(attr: &Attribute, doc_text: &str) -> Option<Vec<usize>> {
-        let raw_range = attr.range_value();
-        let raw = doc_text.get(raw_range.clone())?;
-        let mut decoded = String::with_capacity(raw.len());
-        let mut offsets = Vec::with_capacity(raw.len() + 1);
-        let mut index = 0;
-        while index < raw.len() {
-            let rest = &raw[index..];
-            let (character, raw_len) = if let Some(entity) = rest.strip_prefix('&') {
-                let end = entity.find(';')?;
-                let name = &entity[..end];
-                let character = match name {
-                    "lt" => '<',
-                    "gt" => '>',
-                    "amp" => '&',
-                    "quot" => '"',
-                    "apos" => '\'',
-                    _ => {
-                        let code = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-                            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                            None => name.strip_prefix('#')?.parse().ok()?,
-                        };
-                        char::from_u32(code)?
-                    }
-                };
-                (character, end + 2)
-            } else if rest.starts_with("\r\n") {
-                // the end of line is normalized to `\n`, then to a space in an attribute value
-                (' ', 2)
-            } else {
-                let character = rest.chars().next()?;
-                let normalized = if matches!(character, '\n' | '\t' | '\r') { ' ' } else { character };
-                (normalized, character.len_utf8())
-            };
-            for _ in 0..character.len_utf8() {
-                offsets.push(raw_range.start + index);
-            }
-            decoded.push(character);
-            index += raw_len;
-        }
-        offsets.push(raw_range.end);
-        (decoded == attr.value()).then_some(offsets)
+        let raw = attr.range_value();
+        // the end of a line is normalized to `\n`, then to a space in an attribute value
+        xml_expressions::decoded_offsets(doc_text.get(raw.clone())?, raw.start, attr.value(), ' ', true)
     }
 
     /// Whether a `t-call` value is a template XML id, not an expression (`{{ … }}`, `#{ … }`).
