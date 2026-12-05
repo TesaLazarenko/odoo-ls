@@ -138,6 +138,13 @@ class ValueTypesOverride(models.Model):
         vals.update({'amount': 'merged'})
         vals.update(day='keyword')
         vals.setdefault('moment', 'default')
+        first = vals.setdefault('sequence', 'assigned')
+        second: object = vals.setdefault('sequence', 'annotated assignment')
+        vals['sequence'], vals['name'] = ['from a list', 'x']
+        [vals['amount'], vals['name']] = 'into a list', 'x'
+        vals['sequence'], *others = 'before a star', 1
+        if first or second or others:
+            return vals.update(sequence='returned')
         return super().write(vals)
 
     @api.model_create_multi
@@ -176,6 +183,20 @@ class ValueTypesRebound(models.Model):
     def _prepared(self, vals):
         vals["sequence"] = "other method"
         return vals
+
+
+class ValueTypesRelisted(models.Model):
+    _inherit = 'value_types.other'
+
+    @api.model_create_multi
+    def create(self, vals_list: "list[ValuesType]"):
+        vals_list = self._relisted(vals_list)
+        for vals in vals_list:
+            vals['other_count'] = 'relisted'
+        return super().create(vals_list)
+
+    def _relisted(self, values_list):
+        return values_list
 
 
 class ValueTypesPlain:

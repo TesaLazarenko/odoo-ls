@@ -247,10 +247,7 @@ impl PythonValidator {
                 },
                 Stmt::Expr(e) => {
                     self.validate_expr(session, &e.value, &e.value.start());
-                    if let Some(values) = &self.values {
-                        let scope = *self.sym_stack.last().unwrap();
-                        self.diagnostics.extend(values.check_call(session, &e.value, scope, e.value.start()));
-                    }
+                    self.check_values_call(session, &e.value, e.value.start());
                 },
                 Stmt::If(i) => {
                     // a branch the interpreter rules out is not run: nothing in it is reported
@@ -413,6 +410,7 @@ impl PythonValidator {
         if let Some(value) = assign.value.as_ref() {
             self.validate_expr(session, value, &assign.range.start());
             self.check_stored_value(session, &assign.target, value, assign.range.start());
+            self.check_values_call(session, value, assign.range.start());
         }
     }
 
@@ -422,6 +420,15 @@ impl PythonValidator {
         self.diagnostics.extend(value_types::check_attribute_assignment(session, target, value, scope, self.current_module, max_infer));
         if let Some(values) = &self.values {
             self.diagnostics.extend(values.check_assignment(session, target, value, scope, max_infer));
+        }
+    }
+
+    /// The checks of the values a call sets in values given to the ORM: `vals.update(...)`,
+    /// `vals.setdefault(...)`, as a statement, an assigned value or a returned one.
+    fn check_values_call(&mut self, session: &mut SessionInfo, expr: &Expr, max_infer: TextSize) {
+        if let Some(values) = &self.values {
+            let scope = *self.sym_stack.last().unwrap();
+            self.diagnostics.extend(values.check_call(session, expr, scope, max_infer));
         }
     }
 
@@ -446,6 +453,7 @@ impl PythonValidator {
         for target in assign.targets.iter() {
             self.check_stored_value(session, target, &assign.value, assign.range.start());
         }
+        self.check_values_call(session, &assign.value, assign.range.start());
     }
 
     fn visit_with(&mut self, session: &mut SessionInfo, stmt_with: &StmtWith) {
@@ -889,6 +897,7 @@ impl PythonValidator {
     fn visit_return_stmt(&mut self, session: &mut SessionInfo<'_>, stmt_return: &ruff_python_ast::StmtReturn) {
         if let Some(value) = stmt_return.value.as_ref() {
             self.validate_expr(session, value, &stmt_return.range.start());
+            self.check_values_call(session, value, stmt_return.range.start());
         }
     }
 

@@ -97,13 +97,9 @@ pub(super) fn check_attribute_assignment(
     max_infer: TextSize,
 ) -> Vec<Diag> {
     // `a.x, a.y = 1, "s"`
-    if let (Some(targets), Some(values)) = (elements(target), elements(value)) {
-        if targets.len() != values.len() || targets.iter().chain(values).any(Expr::is_starred_expr) {
-            return vec![];
-        }
-        return targets
-            .iter()
-            .zip(values)
+    if let Some(pairs) = unpacked(target, value) {
+        return pairs
+            .into_iter()
             .flat_map(|(target, value)| {
                 check_attribute_assignment(session, target, value, scope, from_module, max_infer)
             })
@@ -162,8 +158,8 @@ const VALUES_PARAMETERS: &[(&str, &str)] = &[
 ];
 
 /// The values of the method `function`, when it overrides one of the ORM that is given values, and
-/// their type is known to be that of values: annotated with `ValuesType`, or not annotated and
-/// annotated by a method it overrides.
+/// their parameter is annotated with `ValuesType`, or is not annotated and takes its type from a method
+/// it overrides, whatever annotation that one has.
 pub(super) fn values_variables(
     session: &mut SessionInfo,
     function: FunctionKey,
@@ -205,10 +201,12 @@ pub(super) fn values_variables(
     let list = (method == "create").then(|| name.clone());
     let mut dicts: HashSet<String> = HashSet::default();
     dicts.insert(name);
+    let mut elements_of_list = vec![];
     if let Some(list) = &list {
         let mut loops = ElementLoops { list, names: vec![] };
         definition.body.iter().for_each(|statement| loops.visit_stmt(statement));
-        dicts.extend(loops.names);
+        elements_of_list = loops.names;
+        dicts.extend(elements_of_list.iter().cloned());
     }
     // a variable bound to anything else than values made of itself may hold something else
     let mut bindings = OtherBindings {
@@ -220,7 +218,11 @@ pub(super) fn values_variables(
         .body
         .iter()
         .for_each(|statement| bindings.visit_stmt(statement));
-    let other = bindings.found;
+    let mut other = bindings.found;
+    // the loops over a list bound to something else may be over anything
+    if list.as_ref().is_some_and(|list| other.contains(list)) {
+        other.extend(elements_of_list);
+    }
     let list = list.filter(|list| !other.contains(list));
     dicts.retain(|name| !other.contains(name));
     Some(ValuesVariables {
@@ -242,26 +244,24 @@ impl ValuesVariables {
         scope: SymbolKey,
         max_infer: TextSize,
     ) -> Vec<Diag> {
-        match target {
-            Expr::Subscript(subscript) if self.holds_values(&subscript.value) => {
-                let Expr::StringLiteral(key) = subscript.slice.as_ref() else {
-                    return vec![];
-                };
-                self.check_item(session, key.value.to_str(), value, scope, max_infer)
-                    .into_iter()
-                    .collect()
-            }
-            Expr::Tuple(tuple) => match value {
-                Expr::Tuple(values) if values.elts.len() == tuple.elts.len() => tuple
-                    .elts
-                    .iter()
-                    .zip(&values.elts)
-                    .flat_map(|(target, value)| self.check_assignment(session, target, value, scope, max_infer))
-                    .collect(),
-                _ => vec![],
-            },
-            _ => vec![],
+        if let Some(pairs) = unpacked(target, value) {
+            return pairs
+                .into_iter()
+                .flat_map(|(target, value)| self.check_assignment(session, target, value, scope, max_infer))
+                .collect();
         }
+        let Expr::Subscript(subscript) = target else {
+            return vec![];
+        };
+        let Expr::StringLiteral(key) = subscript.slice.as_ref() else {
+            return vec![];
+        };
+        if !self.holds_values(&subscript.value) {
+            return vec![];
+        }
+        self.check_item(session, key.value.to_str(), value, scope, max_infer)
+            .into_iter()
+            .collect()
     }
 
     /// The diagnostics of `vals.update({"field": value}, other=value)` and `vals.setdefault("field", value)`.
@@ -354,6 +354,16 @@ fn elements(expr: &Expr) -> Option<&[Expr]> {
         Expr::List(list) => Some(&list.elts),
         _ => None,
     }
+}
+
+/// What each target of `a, b = x, y` is given. `None` unless both sides are tuples or lists; no pair
+/// when the positions do not tell it, with a starred item or sides of different lengths.
+fn unpacked<'a>(target: &'a Expr, value: &'a Expr) -> Option<Vec<(&'a Expr, &'a Expr)>> {
+    let (targets, values) = (elements(target)?, elements(value)?);
+    if targets.len() != values.len() || targets.iter().chain(values).any(Expr::is_starred_expr) {
+        return Some(vec![]);
+    }
+    Some(targets.iter().zip(values).collect())
 }
 
 /// The models of the records `expr` is. `None` when it may be something else.

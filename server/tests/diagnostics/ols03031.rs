@@ -106,6 +106,25 @@ fn test_ols03031_value_types() {
         ("vals.update({'amount': 'merged'})", inherited("'merged'")),
         ("vals.update(day='keyword')", inherited("'keyword'")),
         ("vals.setdefault('moment', 'default')", inherited("'default'")),
+        (
+            "first = vals.setdefault('sequence', 'assigned')",
+            inherited("'assigned'"),
+        ),
+        (
+            "second: object = vals.setdefault('sequence', 'annotated assignment')",
+            inherited("'annotated assignment'"),
+        ),
+        ("return vals.update(sequence='returned')", inherited("'returned'")),
+        (
+            "vals['sequence'], vals['name'] = ['from a list', 'x']",
+            inherited("'from a list'"),
+        ),
+        (
+            "[vals['amount'], vals['name']] = 'into a list', 'x'",
+            inherited("'into a list'"),
+        ),
+        // which value a target is given is not told past a starred one
+        ("vals['sequence'], *others = 'before a star', 1", None),
         ("vals['parent_id'] = 'looped'", inherited("'looped'")),
         ("vals_list[0]['sequence'] = 'first'", inherited("'first'")),
         ("default['sequence'] = 'duplicated'", inherited("'duplicated'")),
@@ -114,6 +133,8 @@ fn test_ols03031_value_types() {
         ("default[\"other_count\"] = \"own dict\"", None),
         // bound to what another method returns
         ("vals[\"sequence\"] = \"rebound\"", None),
+        // the elements of a list bound to what another method returns
+        ("vals['other_count'] = 'relisted'", None),
         // not a method of the ORM, nor a model
         ("vals[\"sequence\"] = \"other method\"", None),
         ("vals[\"sequence\"] = \"plain class\"", None),
