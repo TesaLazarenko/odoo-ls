@@ -10,8 +10,11 @@ fn test_ols03031_value_types() {
     let mut session = create_init_session(&mut odoo, config);
     // `BaseModel` annotates the values of its methods from 18.0
     let annotated = session.sync_odoo.version >= (18, 0);
+    // from 20.0, `new` refuses what is falsy too in an x2many, but `False` and `None`
+    let strict_new = session.sync_odoo.version >= (20, 0);
     let refused = |value: &'static str| Some(("OLS03031", value));
     let inherited = |value: &'static str| if annotated { refused(value) } else { None };
+    let refused_by_new = |value: &'static str| if strict_new { refused(value) } else { None };
     let cases: &[(&str, Option<(&str, &str)>)] = &[
         ("records.sequence = \"dfgh\"", refused("\"dfgh\"")),
         // a string of digits, or of unknown content, may be a number
@@ -84,8 +87,22 @@ fn test_ols03031_value_types() {
         ("self.copy({'amount': 'copied'})", refused("'copied'")),
         ("self.update({'parent_id': 'updated'})", refused("'updated'")),
         ("self.new({'line_ids': False})", None),
-        // `new` only fills the cache, which takes what is falsy
-        ("self.new({'line_ids': \"\"})", None),
+        // `new` only fills the cache, which takes what is falsy before 20.0
+        ("self.new({'line_ids': \"\"})", refused_by_new("\"\"")),
+        ("self.new({'tag_ids': 0})", refused_by_new("0")),
+        ("self.new({'tag_ids': {}})", refused_by_new("{}")),
+        ("self.new({'tag_ids': []})", None),
+        ("self.new({'tag_ids': None})", None),
+        // a column does not take the dict whose `id` the cache takes
+        ("self.create({'sequence': {'id': 1}})", refused("{'id': 1}")),
+        ("self.create({'sequence': {}})", None),
+        ("self.copy({'sequence': {'id': 2}})", refused("{'id': 2}")),
+        ("self.copy_data({'sequence': {'id': 3}})", refused("{'id': 3}")),
+        ("self.write({'sequence': {'id': 4}})", None),
+        ("self.new({'sequence': {'id': 5}})", None),
+        // a computed field may have no column
+        ("self.create({'total': {'id': 6}})", None),
+        ("self.create({'total': 'computed'})", refused("'computed'")),
         ("self.write({'line_ids': \"\"})", refused("\"\"")),
         // nor does `new` check the model of records
         ("self.new({'parent_id': self.env['value_types.other']})", None),
@@ -127,6 +144,8 @@ fn test_ols03031_value_types() {
         ("vals['sequence'], *others = 'before a star', 1", None),
         ("vals['parent_id'] = 'looped'", inherited("'looped'")),
         ("vals_list[0]['sequence'] = 'first'", inherited("'first'")),
+        ("vals_list[0]['sequence'] = {'id': 7}", inherited("{'id': 7}")),
+        ("vals[\"sequence\"] = {'id': 8}", None),
         ("default['sequence'] = 'duplicated'", inherited("'duplicated'")),
         ("vals[\"other_count\"] = \"annotated\"", refused("\"annotated\"")),
         // an annotation of its own that does not name `ValuesType`

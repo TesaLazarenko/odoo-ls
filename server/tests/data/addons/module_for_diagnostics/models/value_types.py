@@ -48,6 +48,13 @@ class ValueTypesRecord(models.Model):
     tag_ids = fields.Many2many('value_types.other')
     code = CheckedCode()
     counter = PlainCounter()
+    total = fields.Integer(compute='_compute_total', inverse='_inverse_total')
+
+    def _compute_total(self):
+        self.total = 0
+
+    def _inverse_total(self):
+        pass
 
     def assignments(self, text: str, number: int, unknown, items: list, flag: bool):
         records = self.search([])
@@ -121,6 +128,18 @@ class ValueTypesRecord(models.Model):
         self.new({'tag_ids': self})
         self.new({'price': self})
         self.write({'parent_id': self.env['value_types.other']})
+        self.create({'sequence': {'id': 1}})
+        self.create({'sequence': {}})
+        self.copy({'sequence': {'id': 2}})
+        self.copy_data({'sequence': {'id': 3}})
+        self.write({'sequence': {'id': 4}})
+        self.new({'sequence': {'id': 5}})
+        self.create({'total': {'id': 6}})
+        self.create({'total': 'computed'})
+        self.new({'tag_ids': 0})
+        self.new({'tag_ids': {}})
+        self.new({'tag_ids': []})
+        self.new({'tag_ids': None})
         self.env['value_types.other'].write({'other_name': 'x'})
         self.write({'parent_id': other.id, 'sequence': other})
         self.write(vals={'moment': 'by keyword'})
@@ -135,6 +154,7 @@ class ValueTypesOverride(models.Model):
         vals["sequence"] = "sdf"
         vals["name"] = "sdf"
         vals["unknown_key"] = "sdf"
+        vals["sequence"] = {'id': 8}
         vals.update({'amount': 'merged'})
         vals.update(day='keyword')
         vals.setdefault('moment', 'default')
@@ -152,6 +172,7 @@ class ValueTypesOverride(models.Model):
         for vals in vals_list:
             vals['parent_id'] = 'looped'
         vals_list[0]['sequence'] = 'first'
+        vals_list[0]['sequence'] = {'id': 7}
         return super().create(vals_list)
 
     def copy(self, default=None):

@@ -20,13 +20,17 @@ use crate::core::inherited_parameters::find_declaration;
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SymbolKey};
+use crate::odoo_version::OdooVersion;
 use crate::threads::SessionInfo;
 use crate::utils::{HashMap, HashSet};
 
 /// How a value reaches the field.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Access {
-    /// `create`, `write`, `copy`: the values go to the database.
+    /// `create`, and `copy` and `copy_data`, whose values go to `create`: the values are converted to
+    /// those of the columns.
+    Create,
+    /// `write`: the values are converted to those of the cache, and go to the database.
     Write,
     /// `record.field = value`, and `update`, which does that.
     Assign,
@@ -38,6 +42,7 @@ impl Access {
     /// How the method `name` of the ORM stores the values it is given.
     pub(crate) fn of_method(name: &str) -> Access {
         match name {
+            "create" | "copy" | "copy_data" => Access::Create,
             "update" => Access::Assign,
             "new" => Access::New,
             _ => Access::Write,
@@ -64,6 +69,7 @@ pub(crate) fn check_field_value(
     if !givens_of(session, value, scope, max_infer, &mut givens) || givens.is_empty() {
         return None;
     }
+    let version = session.sync_odoo.version;
     let comodels: Vec<&str> = fields.iter().filter_map(|field| field.comodel.as_deref()).collect();
     for given in &givens {
         let other_model = match &given.type_ {
@@ -72,7 +78,7 @@ pub(crate) fn check_field_value(
         };
         if !fields
             .iter()
-            .all(|field| refuses(field.kind, given, access, other_model))
+            .all(|field| refuses(field, given, access, other_model, version))
         {
             return None;
         }
@@ -539,6 +545,8 @@ struct FieldDefinition {
     kind: FieldKind,
     class_name: String,
     comodel: Option<String>,
+    /// Related, or computed by a method named by a string: it may have no column.
+    computed: bool,
 }
 
 fn model_name(session: &SessionInfo, model: ModelSymbolKey) -> Option<String> {
@@ -598,10 +606,13 @@ fn field_definitions(
                     .get(ContextKey::ComodelName)
                     .filter(|value| matches!(value, ContextValue::STRING(_)))
                     .map(|value| value.as_str().to_string());
+                let context = &target.get_weak().context;
+                let computed = context.get(ContextKey::Compute).is_some() || context.get(ContextKey::Related).is_some();
                 definitions.push(FieldDefinition {
                     kind,
                     class_name: session.st()[class_key].name.to_string(),
                     comodel,
+                    computed,
                 });
             }
         }
@@ -946,11 +957,12 @@ fn is_other_model(session: &SessionInfo, model: &str, comodels: &[&str]) -> bool
     true
 }
 
-/// Whether Odoo raises on `given` stored in a field of `kind`, or empties the field instead.
-fn refuses(kind: FieldKind, given: &Given, access: Access, other_model: bool) -> bool {
+/// Whether Odoo `version` raises on `given` stored in `field`, or empties it instead.
+fn refuses(field: &FieldDefinition, given: &Given, access: Access, other_model: bool, version: OdooVersion) -> bool {
     let may_be_true = given.truth != Truth::False;
-    match (kind, &given.type_) {
-        // `int(value or 0)`, and the `id` of a dict
+    match (field.kind, &given.type_) {
+        // `int(value or 0)`; the cache takes the `id` of a dict, a column does not
+        (FieldKind::Integer, Type::Dict) => access == Access::Create && !field.computed && may_be_true,
         (FieldKind::Integer, Type::Str) => unreadable(given, is_python_int),
         (FieldKind::Integer, Type::List | Type::Tuple | Type::Set) => may_be_true,
         (FieldKind::Integer, Type::Date | Type::Datetime) => true,
@@ -971,9 +983,10 @@ fn refuses(kind: FieldKind, given: &Given, access: Access, other_model: bool) ->
         (FieldKind::Many2one, Type::Str | Type::Float | Type::List | Type::Set | Type::Date | Type::Datetime) => {
             may_be_true
         }
-        // a list of commands or ids, a tuple of ids, records, `False` or `None`; `new` also takes what is falsy
+        // a list of commands or ids, a tuple of ids, records, `False` or `None`; before 20.0, `new` also takes
+        // what is falsy
         (FieldKind::X2many, Type::Str | Type::Int | Type::Float | Type::Set | Type::Dict) => {
-            access != Access::New || may_be_true
+            access != Access::New || may_be_true || version >= (20, 0)
         }
         (FieldKind::X2many, Type::Date | Type::Datetime) => true,
         (FieldKind::X2many, Type::Bool) => given.truth == Truth::True,
