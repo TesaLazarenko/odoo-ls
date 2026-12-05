@@ -68,6 +68,14 @@ fn test_ols03031_value_types() {
         ("self.sequence, self.name = \"pair\", \"x\"", refused("\"pair\"")),
         ("self.parent_id = empty", None),
         ("unknown.sequence = \"x\"", None),
+        // `%d` takes a space before a digit, `%m` does not; there is no second 60
+        ("self.day = \"2024-01- 5\"", None),
+        ("self.day = \"2024- 1-31\"", refused("\"2024- 1-31\"")),
+        ("self.moment = \"2024-01- 5 10:00:59\"", None),
+        ("self.moment = \"2024-01-31 10:00:60\"", refused("\"2024-01-31 10:00:60\"")),
+        // Python reads the digits of other scripts
+        ("self.sequence = \"\\u0661\\u0662\"", None),
+        ("self.amount = \"\\u0661\\u0662\"", None),
         ("self.parent_id = \"raised\"", None),
         // the values given to the methods of the ORM
         ("self.write({'sequence': \"written\"})", refused("\"written\"")),
@@ -79,6 +87,14 @@ fn test_ols03031_value_types() {
         // `new` only fills the cache, which takes what is falsy
         ("self.new({'line_ids': \"\"})", None),
         ("self.write({'line_ids': \"\"})", refused("\"\"")),
+        // nor does `new` check the model of records
+        ("self.new({'parent_id': self.env['value_types.other']})", None),
+        ("self.new({'tag_ids': self})", None),
+        ("self.new({'price': self})", refused("self")),
+        (
+            "self.write({'parent_id': self.env['value_types.other']})",
+            refused("self.env['value_types.other']"),
+        ),
         ("self.env['value_types.other'].write({'other_name': 'x'})", None),
         ("self.write({'parent_id': other.id, 'sequence': other})", None),
         ("self.write(vals={'moment': 'by keyword'})", refused("'by keyword'")),

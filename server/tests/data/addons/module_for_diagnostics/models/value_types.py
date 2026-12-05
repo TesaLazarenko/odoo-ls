@@ -99,6 +99,12 @@ class ValueTypesRecord(models.Model):
         empty = ""
         self.parent_id = empty
         unknown.sequence = "x"
+        self.day = "2024-01- 5"
+        self.day = "2024- 1-31"
+        self.moment = "2024-01- 5 10:00:59"
+        self.moment = "2024-01-31 10:00:60"
+        self.sequence = "\u0661\u0662"
+        self.amount = "\u0661\u0662"
         with self.assertRaises(ValueError):
             self.parent_id = "raised"
 
@@ -111,6 +117,10 @@ class ValueTypesRecord(models.Model):
         self.new({'line_ids': False})
         self.new({'line_ids': ""})
         self.write({'line_ids': ""})
+        self.new({'parent_id': self.env['value_types.other']})
+        self.new({'tag_ids': self})
+        self.new({'price': self})
+        self.write({'parent_id': self.env['value_types.other']})
         self.env['value_types.other'].write({'other_name': 'x'})
         self.write({'parent_id': other.id, 'sequence': other})
         self.write(vals={'moment': 'by keyword'})

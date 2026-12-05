@@ -30,7 +30,7 @@ pub(crate) enum Access {
     Write,
     /// `record.field = value`, and `update`, which does that.
     Assign,
-    /// `new`: the values only go to the cache.
+    /// `new`: the values only go to the cache, and the model of records is not checked.
     New,
 }
 
@@ -563,9 +563,17 @@ fn field_definitions(
         let SymbolKey::Variable(variable) = symbol else {
             return None;
         };
-        for evaluation in session.st()[variable].evaluations.clone() {
+        let evaluations = session.st()[variable].evaluations.clone();
+        if evaluations.is_empty() {
+            return None;
+        }
+        for evaluation in evaluations {
             let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
-            for target in SymbolTable::follow_ref(&ptr, session, None, true, false, None, None) {
+            let targets = SymbolTable::follow_ref(&ptr, session, None, true, false, None, None);
+            if targets.is_empty() {
+                return None;
+            }
+            for target in targets {
                 let class = target.upgrade_weak(session.st())?;
                 let SymbolKey::Class(class_key) = class else {
                     return None;
@@ -953,14 +961,13 @@ fn refuses(kind: FieldKind, given: &Given, access: Access, other_model: bool) ->
         (FieldKind::Many2one, Type::Str | Type::Float | Type::List | Type::Set | Type::Date | Type::Datetime) => {
             may_be_true
         }
-        (FieldKind::Many2one, Type::Record(_)) => other_model,
         // a list of commands or ids, a tuple of ids, records, `False` or `None`; `new` also takes what is falsy
         (FieldKind::X2many, Type::Str | Type::Int | Type::Float | Type::Set | Type::Dict) => {
             access != Access::New || may_be_true
         }
         (FieldKind::X2many, Type::Date | Type::Datetime) => true,
         (FieldKind::X2many, Type::Bool) => given.truth == Truth::True,
-        (FieldKind::X2many, Type::Record(_)) => other_model,
+        (FieldKind::Many2one | FieldKind::X2many, Type::Record(_)) => other_model && access != Access::New,
         _ => false,
     }
 }
@@ -974,23 +981,30 @@ fn unreadable(given: &Given, reads: fn(&str) -> bool) -> bool {
         .is_some_and(|text| !text.is_empty() && !reads(text))
 }
 
-/// Numeric characters (`char::is_numeric`), with single underscores between them.
+/// ASCII digits, with single underscores between them.
 fn digits(text: &str) -> bool {
     text.split('_')
-        .all(|group| !group.is_empty() && group.chars().all(char::is_numeric))
+        .all(|group| !group.is_empty() && group.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Whether `int(text)` reads `text`, as far as it is told by numeric characters with an optional sign: this accepts
-/// some that `int` refuses (`½`).
+/// Whether `text` has numeric characters beyond ASCII. `int` and `float` read the decimal digits of any
+/// script (`float('١٢')` is 12.0), which are not told apart here: such a string may be a number.
+fn has_other_numerals(text: &str) -> bool {
+    text.chars().any(|c| !c.is_ascii() && c.is_numeric())
+}
+
+/// Whether `int(text)` may read `text`: digits with an optional sign, or `has_other_numerals`.
 fn is_python_int(text: &str) -> bool {
     let text = text.trim();
-    digits(text.strip_prefix(['+', '-']).unwrap_or(text))
+    has_other_numerals(text) || digits(text.strip_prefix(['+', '-']).unwrap_or(text))
 }
 
-/// Whether `float(text)` reads `text`, as far as it is told by what Rust parses as `f64`: this refuses the non-ASCII
-/// decimal digits that `float` reads (`١٢`).
+/// Whether `float(text)` may read `text`: what Rust parses as `f64`, or `has_other_numerals`.
 fn is_python_float(text: &str) -> bool {
     let text = text.trim();
+    if has_other_numerals(text) {
+        return true;
+    }
     let misplaced_underscore = text.char_indices().any(|(index, character)| {
         character == '_'
             && !(text[..index].ends_with(|c: char| c.is_ascii_digit())
@@ -1009,7 +1023,19 @@ fn matches_format(value: &str, format: &str) -> bool {
             let Some(directive) = format.next() else {
                 return false;
             };
-            let width = if directive == 'Y' { 4 } else { 2 };
+            // `%d` also takes a space before a digit other than zero
+            let padded = directive == 'd'
+                && rest
+                    .strip_prefix(' ')
+                    .is_some_and(|after| after.starts_with(|c: char| matches!(c, '1'..='9')));
+            if padded {
+                rest = &rest[1..];
+            }
+            let width = match directive {
+                'Y' => 4,
+                _ if padded => 1,
+                _ => 2,
+            };
             let length = rest.bytes().take(width).take_while(u8::is_ascii_digit).count();
             if length == 0 || (directive == 'Y' && length != 4) {
                 return false;
@@ -1031,8 +1057,8 @@ fn matches_format(value: &str, format: &str) -> bool {
                     (1..=31).contains(&number)
                 }
                 'H' => number <= 23,
-                'M' => number <= 59,
-                'S' => number <= 61,
+                // `strptime` matches the seconds 60 and 61, and `datetime` refuses them
+                'M' | 'S' => number <= 59,
                 _ => false,
             };
             if !in_range {
@@ -1130,13 +1156,14 @@ mod tests {
 
     #[test]
     fn numbers_as_python_reads_them() {
-        for text in ["1", " -12 ", "+1_000"] {
+        // the digits of other scripts are not told apart from other numerals
+        for text in ["1", " -12 ", "+1_000", "١٢", "½"] {
             assert!(is_python_int(text), "{text}");
         }
         for text in ["", "a", "1.5", "1__0", "_1", "0x10"] {
             assert!(!is_python_int(text), "{text}");
         }
-        for text in ["1.5", " -2e3 ", "inf", "1_000.5", "7"] {
+        for text in ["1.5", " -2e3 ", "inf", "1_000.5", "7", "١٢", "-١.٥"] {
             assert!(is_python_float(text), "{text}");
         }
         for text in ["a", "1,5", "1__0", "_1", "1_"] {
@@ -1146,19 +1173,41 @@ mod tests {
 
     #[test]
     fn dates_as_odoo_reads_them() {
-        for text in ["2024-02-29", "2024-1-5", "2024-01-05 10:00:00", "2024-01-05T10:00"] {
+        for text in [
+            "2024-02-29",
+            "2024-1-5",
+            "2024-01- 5",
+            "2024-01-05 10:00:00",
+            "2024-01-05T10:00",
+        ] {
             assert!(is_date(text), "{text}");
         }
-        for text in ["2023-02-29", "05/01/2024", "2024-13-01", "today"] {
+        for text in [
+            "2023-02-29",
+            "05/01/2024",
+            "2024-13-01",
+            "2024- 1-05",
+            "2024-01- 0",
+            "today",
+        ] {
             assert!(!is_date(text), "{text}");
         }
-        for text in ["2024-01-05", "2024-01-05 10:00", "2024-01-05 10:00:30"] {
+        for text in [
+            "2024-01-05",
+            "2024-01-05 10:00",
+            "2024-01-05 10:00:30",
+            "2024-01- 5 10:00:59",
+        ] {
             assert!(is_datetime(text), "{text}");
         }
         for text in [
             "2024-01-05T10:00:30",
             "2024-01-05 10:00:30.5",
             "2024-01-05 25:00:00",
+            "2024-01-05 10:00:60",
+            "2024-01-05 10:00:61",
+            "2024-01-05 10: 5:00",
+            "2024-01-05 10:00: 5",
             "now",
             "x",
         ] {
