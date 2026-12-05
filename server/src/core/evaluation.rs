@@ -1109,7 +1109,7 @@ impl Evaluation {
     }
 
     /// Whether `eval` is `typing.Self` (or `typing_extensions.Self`).
-    fn names_typing_self(session: &mut SessionInfo, eval: &Evaluation) -> bool {
+    pub(crate) fn names_typing_self(session: &mut SessionInfo, eval: &Evaluation) -> bool {
         let symbol = eval.symbol.get_symbol(session, None, &mut vec![], None);
         [&["typing"], &["typing_extensions"]].iter().any(|module| !SymbolTable::follow_ref(&symbol, session, None, false, false, Some((*module, &["Self"])), None).is_empty())
     }

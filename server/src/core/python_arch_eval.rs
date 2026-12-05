@@ -1331,6 +1331,10 @@ impl PythonArchEval {
                 self.diagnostics.extend(odoo_builder_diags);
             }
         }
+        // once the model is registered: the overrides of its other classes are known
+        if !session.st().is_external(self.sym_stack[0]) {
+            crate::core::inherited_parameters::inherit_parameter_types(session, c, self.file, self.current_step);
+        }
         session.current_noqa = old_noqa;
     }
 

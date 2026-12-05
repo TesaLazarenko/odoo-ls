@@ -15,6 +15,7 @@ mod test_delete_dir_while_open;
 mod test_document_symbols;
 mod test_follow_ref;
 mod test_generics;
+mod test_inherited_parameters;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
 mod test_static_conditions;
@@ -51,6 +52,7 @@ use crate::{
         test_feature_request_on_deleted_open_file_does_not_resurrect_a_phantom_entry,
     },
     test_follow_ref::test_follow_ref,
+    test_inherited_parameters::test_override_parameters_have_the_declared_types,
     test_standalone_file_lifecycle::{
         test_did_delete_on_never_opened_standalone_file_is_a_noop,
         test_hover_on_unopened_standalone_file_builds_lazily,
@@ -69,6 +71,7 @@ fn test_expressions() {
     build_once_run_isolated(odoo, config, &[
         &test_cached_and_lazy_property_are_properties,
         &test_follow_ref,
+        &test_override_parameters_have_the_declared_types,
         &test_function_return_type_hint,
         &test_with_statement_type_from_enter,
         &test_unpack,

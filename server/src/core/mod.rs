@@ -14,6 +14,7 @@ pub mod decorators;
 pub mod generics;
 pub mod flow_checks;
 pub mod import_resolver;
+pub mod inherited_parameters;
 pub mod js_arch_builder;
 pub mod js_import_graph;
 pub mod converted_files;

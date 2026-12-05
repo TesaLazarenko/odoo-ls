@@ -483,3 +483,29 @@ pub fn test_hover_names_records_by_model(mut session: SessionInfo) {
         assert!(hover.contains(&expected), "hover on `{word}` in `{line_text}` should show `{expected}`, got: {hover:?}");
     }
 }
+
+/// A parameter without annotation of an override of a method of a model: the type declared by
+/// another class of the model, or by `BaseModel` above the other overrides.
+pub fn test_override_parameters_of_model_methods(mut session: SessionInfo) {
+    let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let test_file = test_addons_path.join("module_1").join("models").join("arch_eval_hooks_model.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let Some(file_symbol) = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)) else {
+        panic!("Failed to get file symbol for {}", test_file);
+    };
+
+    let mut cases = vec![("taken = payload", "payload: list[pygls.tests.arch_eval_hooks_model]")];
+    // `BaseModel.write` declares its values from 18.0
+    if session.sync_odoo.version.major >= 18 {
+        cases.push(("written = vals", "vals: dict[str, Any]"));
+    }
+    for (line_text, expected) in cases {
+        let (line, text) = content.lines().enumerate().find(|(_, l)| l.trim() == line_text)
+            .unwrap_or_else(|| panic!("no line `{line_text}`"));
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, (text.len() - 1) as u32)
+            .unwrap_or_default();
+        assert!(hover.contains(expected), "hover at the end of `{line_text}` should show `{expected}`, got: {hover:?}");
+    }
+}

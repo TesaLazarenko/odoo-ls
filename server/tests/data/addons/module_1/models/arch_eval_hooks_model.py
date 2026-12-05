@@ -114,3 +114,29 @@ class ArchEvalNaming(models.Model):
 
 class ArchEvalPlain:
     pass
+
+
+class ArchEvalDeclaringParameters(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    def declared_payload(self, payload: list[ArchEvalHooksModel]):
+        return payload
+
+
+class ArchEvalOverridingParameters(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    def declared_payload(self, payload):
+        taken = payload
+        return taken
+
+    def write(self, vals):
+        return super().write(vals)
+
+
+class ArchEvalOverridingAgain(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    def write(self, vals):
+        written = vals
+        return super().write(written)
