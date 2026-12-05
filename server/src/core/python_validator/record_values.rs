@@ -138,7 +138,7 @@ fn taken_by_override(
 }
 
 /// The name of `model`: the `_name` of a model of a Python class, or the model an XML record declares.
-fn model_name_of(session: &SessionInfo<'_>, model: ModelSymbolKey) -> Option<OYarn> {
+pub(super) fn model_name_of(session: &SessionInfo<'_>, model: ModelSymbolKey) -> Option<OYarn> {
     match model {
         ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|data| data.name.clone()),
         ModelSymbolKey::XmlRecord(record) => session.st().get_declared_model(record).cloned(),

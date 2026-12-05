@@ -14,10 +14,12 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Number, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_text_size::{Ranged, TextSize};
 
+use crate::constants::OYarn;
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationValue};
 use crate::core::evaluation_context::{ContextKey, ContextValue};
 use crate::core::inherited_parameters::find_declaration;
+use crate::core::python_validator::record_values::model_name_of;
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SymbolKey, VariableKey};
@@ -65,7 +67,7 @@ pub(crate) fn check_field_value(
     max_infer: TextSize,
     access: Access,
 ) -> Option<Diag> {
-    let model_name = model_name(session, model)?;
+    let model_name = model_name_of(session, model)?;
     let fields = field_definitions(session, model, from_module, name)?;
     let mut givens = vec![];
     if !givens_of(session, value, scope, max_infer, &mut givens) || givens.is_empty() {
@@ -392,7 +394,7 @@ fn record_models(
         false,
         &mut vec![vec![], vec![], vec![]],
     );
-    let mut models: HashMap<String, ModelSymbolKey> = HashMap::default();
+    let mut models: HashMap<OYarn, ModelSymbolKey> = HashMap::default();
     for evaluation in evaluations {
         let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], Some(scope));
         for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
@@ -403,7 +405,7 @@ fn record_models(
                 return None;
             }
             let model = weak.weak.upgrade(session.st())?.as_model_symbol_key()?;
-            models.entry(model_name(session, model)?).or_insert(model);
+            models.entry(model_name_of(session, model)?).or_insert(model);
         }
     }
     (!models.is_empty()).then(|| models.into_values().collect())
@@ -556,13 +558,6 @@ struct FieldDefinition {
     owner: Option<ClassKey>,
 }
 
-fn model_name(session: &SessionInfo, model: ModelSymbolKey) -> Option<String> {
-    match model {
-        ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|data| data.name.to_string()),
-        ModelSymbolKey::XmlRecord(record) => session.st().get_declared_model(record).map(|name| name.to_string()),
-    }
-}
-
 /// The definitions of the field `name` of `model`. `None` when there is none, or when one of them is
 /// of a field that takes any value, or of which this is not known.
 fn field_definitions(
@@ -646,12 +641,12 @@ fn may_be_redefined(
     name: &str,
     fields: &[FieldDefinition],
 ) -> bool {
-    let mut classes: Vec<(String, SymbolKey)> = vec![];
+    let mut classes: Vec<(OYarn, SymbolKey)> = vec![];
     let owners = fields
         .iter()
         .filter_map(|field| Some(ModelSymbolKey::Class(field.owner?)));
     for class in std::iter::once(model).chain(owners) {
-        let Some(model_name) = model_name(session, class) else {
+        let Some(model_name) = model_name_of(session, class) else {
             continue;
         };
         if classes.iter().all(|(other, _)| *other != model_name) {
