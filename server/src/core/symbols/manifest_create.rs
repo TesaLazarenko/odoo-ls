@@ -98,7 +98,9 @@ impl ModuleSymbol {
             AutoInstall::No => None,
             _ if has_countries && session.sync_odoo.version >= (18, 0) => None,
             AutoInstall::Modules(modules) => Some(modules.iter().map(|module| oyarn!("{}", module)).collect()),
-            AutoInstall::AllDepends => Some(session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect()),
+            AutoInstall::AllDepends => {
+                Some(session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect())
+            }
         };
         let depends: Vec<OYarn> = session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect();
         let st = session.st_mut();

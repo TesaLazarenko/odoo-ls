@@ -25,6 +25,9 @@ use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::core::pre_parser::SKIPPED_DIRS;
+use crate::core::python_env::write_atomic;
+
 /// Bump when the format or the scanning rules change: older cache files are ignored.
 /// 4: model parts with their members, chained `_name = _description = ...`, `countries` flag.
 /// 5: `_name`/`_inherit` constants, `_inherits` parents, template names.
@@ -36,22 +39,6 @@ const CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 3600);
 const CACHE_MAX_FILES: usize = 16;
 /// A temporary file older than this is left by a server that stopped while writing.
 const TMP_MAX_AGE: Duration = Duration::from_secs(3600);
-/// Directories never scanned for model declarations (same idea as the pre-parser).
-const SKIPPED_DIRS: &[&str] = &[
-    "__pycache__",
-    "static",
-    "node_modules",
-    "i18n",
-    "views",
-    "data",
-    "security",
-    "description",
-    "doc",
-    "docs",
-    "migrations",
-    "upgrades",
-];
-
 /// When a module is installed automatically (Odoo `auto_install`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AutoInstall {
@@ -484,57 +471,18 @@ impl ModuleIndex {
             return vec![];
         }
         let mentions = |dir: &Path| -> bool {
-            let mut stack = vec![dir.to_path_buf()];
-            while let Some(d) = stack.pop() {
-                let Ok(entries) = fs::read_dir(&d) else { continue };
-                let in_static = d.file_name().is_some_and(|n| n == "static");
-                for e in entries.flatten() {
-                    let p = e.path();
-                    let Ok(t) = e.file_type() else { continue };
-                    if t.is_dir() {
-                        let name = e.file_name();
-                        let name = name.to_string_lossy();
-                        let skipped = name.starts_with('.')
-                            || ["__pycache__", "node_modules", "i18n"].contains(&name.as_ref())
-                            || (name == "static" && !js)
-                            || (in_static && name == "lib");
-                        if !skipped {
-                            stack.push(p);
-                        }
-                    } else if p.extension().is_some_and(|x| {
-                        if js {
-                            x == "js" || x == "xml"
-                        } else {
-                            x == "py" || x == "xml" || x == "csv"
-                        }
-                    }) && fs::read_to_string(&p)
-                        .is_ok_and(|text| needles.iter().any(|n| text.contains(n.as_str())))
-                    {
-                        return true;
+            let enter = |parent: &Path, name: &str| (js || name != "static") && may_hold_templates(parent, name);
+            walk_files(dir, enter, |file| {
+                file.extension().is_some_and(|x| {
+                    if js {
+                        x == "js" || x == "xml"
+                    } else {
+                        x == "py" || x == "xml" || x == "csv"
                     }
-                }
-            }
-            false
+                }) && fs::read_to_string(&file).is_ok_and(|text| needles.iter().any(|n| text.contains(n.as_str())))
+            })
         };
-        let n = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
-        let chunk = dirs.len().div_ceil(n).max(1);
-        let mut found: Vec<String> = std::thread::scope(|scope| {
-            let handles: Vec<_> = dirs
-                .chunks(chunk)
-                .map(|part| {
-                    scope.spawn(move || {
-                        part.iter()
-                            .filter(|(_, dir)| mentions(dir))
-                            .map(|(name, _)| name.clone())
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        });
+        let mut found = par_filter_map(&dirs, |(name, dir)| mentions(dir).then(|| name.clone()));
         found.sort();
         found
     }
@@ -697,72 +645,71 @@ fn write_index_file(cache_path: &Path, file: &IndexFile) -> bool {
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = cache_path.with_extension(format!("tmp{}", std::process::id()));
     let result = serde_json::to_vec(file)
         .map_err(std::io::Error::other)
-        .and_then(|bytes| fs::write(&tmp, bytes))
-        .and_then(|()| fs::rename(&tmp, cache_path));
+        .and_then(|bytes| write_atomic(cache_path, &bytes));
     match result {
         Ok(()) => true,
         Err(err) => {
-            let _ = fs::remove_file(&tmp);
             warn!("Unable to write the module index to {}: {err}", cache_path.display());
             false
         }
     }
 }
 
-/// Walk the module's Python files (same skip rules as the scan) and the manifest.
-fn module_py_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
+/// Calls `found` with the files of `dir` and of the directories below it that `enter` accepts
+/// (the parent and the name; dot directories are never entered) until it returns true: whether
+/// it did.
+fn walk_files(dir: &Path, enter: impl Fn(&Path, &str) -> bool, mut found: impl FnMut(PathBuf) -> bool) -> bool {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(entries) = fs::read_dir(&d) else { continue };
         for e in entries.flatten() {
-            let p = e.path();
             let Ok(t) = e.file_type() else { continue };
             if t.is_dir() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_ref()) {
-                    stack.push(p);
+                if !name.starts_with('.') && enter(&d, &name) {
+                    stack.push(e.path());
                 }
-            } else if p.extension().is_some_and(|x| x == "py") {
-                out.push(p);
+            } else if found(e.path()) {
+                return true;
             }
         }
     }
+    false
+}
+
+/// The files of `dir` with the extension `extension`, in the directories `enter` accepts
+/// (`walk_files`), sorted.
+fn files_with_extension(dir: &Path, extension: &str, enter: impl Fn(&Path, &str) -> bool) -> Vec<PathBuf> {
+    let mut out = vec![];
+    walk_files(dir, enter, |file| {
+        if file.extension().is_some_and(|x| x == extension) {
+            out.push(file);
+        }
+        false
+    });
     out.sort();
     out
 }
 
-/// The XML files of a module that may declare templates: data files and `static/` (not
-/// `static/lib`, `node_modules`, `i18n`, dot directories).
+/// Whether the directory `name` of `parent` may hold XML templates: not `static/lib`,
+/// `node_modules`, `i18n` or bytecode.
+fn may_hold_templates(parent: &Path, name: &str) -> bool {
+    !["__pycache__", "node_modules", "i18n"].contains(&name)
+        && !(name == "lib" && parent.file_name().is_some_and(|n| n == "static"))
+}
+
+/// Walk the module's Python files (same skip rules as the scan) and the manifest.
+fn module_py_files(dir: &Path) -> Vec<PathBuf> {
+    files_with_extension(dir, "py", |_, name| !SKIPPED_DIRS.contains(&name))
+}
+
+/// The XML files of a module that may declare templates: data files and `static/`
+/// (`may_hold_templates`, no dot directories).
 fn module_xml_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else { continue };
-        let in_static = d.file_name().is_some_and(|n| n == "static");
-        for e in entries.flatten() {
-            let p = e.path();
-            let Ok(t) = e.file_type() else { continue };
-            if t.is_dir() {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if !name.starts_with('.')
-                    && !["__pycache__", "node_modules", "i18n"].contains(&name.as_ref())
-                    && !(in_static && name == "lib")
-                {
-                    stack.push(p);
-                }
-            } else if p.extension().is_some_and(|x| x == "xml") {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
+    files_with_extension(dir, "xml", may_hold_templates)
 }
 
 /// The template names declared in an XML file: every element with a `t-name` that is not an
@@ -785,16 +732,21 @@ fn module_signature(dir: &Path) -> u64 {
     let mut hasher = FxHasher::default();
     for f in module_py_files(dir).into_iter().chain(module_xml_files(dir)) {
         f.hash(&mut hasher);
-        if let Ok(meta) = fs::metadata(&f) {
-            meta.len().hash(&mut hasher);
-            if let Ok(m) = meta.modified()
-                && let Ok(d) = m.duration_since(UNIX_EPOCH)
-            {
-                d.as_nanos().hash(&mut hasher);
-            }
-        }
+        hash_stamp(&mut hasher, &f);
     }
     hasher.finish()
+}
+
+/// Hashes the size and the modification time of `file`, when it is there.
+fn hash_stamp(hasher: &mut FxHasher, file: &Path) {
+    if let Ok(meta) = fs::metadata(file) {
+        meta.len().hash(hasher);
+        if let Ok(m) = meta.modified()
+            && let Ok(d) = m.duration_since(UNIX_EPOCH)
+        {
+            d.as_nanos().hash(hasher);
+        }
+    }
 }
 
 /// Module name -> its directory; the first addons path wins.
@@ -813,37 +765,27 @@ fn files_signature(files: &[String]) -> u64 {
     let mut hasher = FxHasher::default();
     for f in files {
         f.hash(&mut hasher);
-        if let Ok(meta) = fs::metadata(f) {
-            meta.len().hash(&mut hasher);
-            if let Ok(m) = meta.modified()
-                && let Ok(d) = m.duration_since(UNIX_EPOCH)
-            {
-                d.as_nanos().hash(&mut hasher);
-            }
-        }
+        hash_stamp(&mut hasher, Path::new(f));
     }
     hasher.finish()
 }
 
 fn scan_modules_parallel(to_scan: &[(PathBuf, u64)], dirs: &HashMap<String, PathBuf>) -> Vec<ModuleIndexEntry> {
-    if to_scan.is_empty() {
-        return vec![];
-    }
+    par_filter_map(to_scan, |(dir, signature)| scan_module(dir, *signature, dirs))
+}
+
+/// `filter_map` of `items` in up to 8 threads, the results in the order of the items.
+fn par_filter_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
     let n = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
-    let chunk = to_scan.len().div_ceil(n);
+    let chunk = items.len().div_ceil(n).max(1);
+    let f = &f;
     std::thread::scope(|scope| {
-        let handles: Vec<_> = to_scan
-            .chunks(chunk.max(1))
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .filter_map(|(dir, sig)| scan_module(dir, *sig, dirs))
-                        .collect::<Vec<_>>()
-                })
-            })
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().filter_map(f).collect::<Vec<_>>()))
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     })
@@ -1419,7 +1361,8 @@ mod tests {
             "class A(models.Model):\n    _name = 'a.b'\n    _inherit = 'c'\n",
             "class B:\n    _name: str = 'd'\n",
             "class C(models.Model):\n    _name = _description = 'chain'\n",
-            "class D(models.Model):\n    _inherit = ['sale.order', 'mail.thread']\n    x = fields.Char()\n    y: int = 1\n    def f(self):\n        pass\n",
+            "class D(models.Model):\n    _inherit = ['sale.order', 'mail.thread']\n",
+            "    x = fields.Char()\n    y: int = 1\n    def f(self):\n        pass\n",
             "class E:\n    x = 1\n",
         ));
         let names: Vec<_> = found.iter().map(|c| c.name.as_deref()).collect();
@@ -1699,7 +1642,8 @@ mod tests {
         write("cst2/__manifest__.py", "{'depends': ['cst']}\n");
         write(
             "cst2/models.py",
-            "from odoo import models\nfrom odoo.addons.cst.models.consts import CROSS\nclass X(models.Model):\n    _name = CROSS\n",
+            "from odoo import models\nfrom odoo.addons.cst.models.consts import CROSS\n\
+             class X(models.Model):\n    _name = CROSS\n",
         );
         let cache = addons.join(".cache");
         let index = ModuleIndex::load_or_build(std::slice::from_ref(&addons), Some(&cache));
@@ -1745,7 +1689,8 @@ mod tests {
             "static/src/owl.xml",
             concat!(
                 "<templates><t t-name=\"Plain\"><div/></t><t t-name=\"other.Prefixed\"/>",
-                "<t t-name=\"web.X\" t-inherit=\"web.X\" t-inherit-mode=\"extension\"/><t t-name=\"{{ dyn }}\"/></templates>\n",
+                "<t t-name=\"web.X\" t-inherit=\"web.X\" t-inherit-mode=\"extension\"/>",
+                "<t t-name=\"{{ dyn }}\"/></templates>\n",
             ),
         );
         write(

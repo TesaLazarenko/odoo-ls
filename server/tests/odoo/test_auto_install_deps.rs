@@ -107,14 +107,21 @@ fn test_auto_install_manifest_forms() {
         let temp = TempDir::new().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let (lib, ws) = (root.join("lib"), root.join("ws"));
-        let model = |name: &str| format!("from odoo import models\n\n\nclass M(models.Model):\n    _name = '{name}'\n    _description = '{name}'\n");
+        let model = |name: &str| {
+            format!("from odoo import models\n\n\nclass M(models.Model):\n    _name = '{name}'\n    \
+                _description = '{name}'\n")
+        };
         module(&lib, "lib_a", "{'name': 'lib_a', 'depends': ['base']}\n", &model("lib.a"));
         module(&lib, "lib_t", "{'name': 'lib_t', 'depends': ['base']}\n", &model("lib.t"));
-        module(&lib, "lib_t_auto", "{'name': 'lib_t_auto', 'depends': ['lib_a', 'lib_t'], 'auto_install': ('lib_a',)}\n", "");
+        let tuple = "{'name': 'lib_t_auto', 'depends': ['lib_a', 'lib_t'], 'auto_install': ('lib_a',)}\n";
+        module(&lib, "lib_t_auto", tuple, "");
         module(&lib, "lib_c", "{'name': 'lib_c', 'depends': ['base']}\n", &model("lib.c"));
-        module(&lib, "lib_c_auto", "{'name': 'lib_c_auto', 'depends': ['lib_a', 'lib_c'], 'auto_install': ['lib_a'], 'countries': []}\n", "");
-        module(&ws, "ws_forms", "{'name': 'ws_forms', 'depends': ['lib_a']}\n",
-            "from odoo import models\n\n\nclass U(models.Model):\n    _inherit = 'lib.a'\n\n    def f(self):\n        self.env['lib.t']\n        return self.env['lib.c']\n");
+        let no_countries = "{'name': 'lib_c_auto', 'depends': ['lib_a', 'lib_c'], 'auto_install': ['lib_a'], \
+            'countries': []}\n";
+        module(&lib, "lib_c_auto", no_countries, "");
+        let user = "from odoo import models\n\n\nclass U(models.Model):\n    _inherit = 'lib.a'\n\n    \
+            def f(self):\n        self.env['lib.t']\n        return self.env['lib.c']\n";
+        module(&ws, "ws_forms", "{'name': 'ws_forms', 'depends': ['lib_a']}\n", user);
         let (mut odoo, mut config) = crate::common::setup_server(true);
         config.set_string_list(ConfigKey::AddonsPaths, [lib.sanitize(), ws.sanitize()]);
         config.set_str(ConfigKey::ModulesScope, S!(scope));

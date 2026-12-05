@@ -65,7 +65,7 @@ fn n_workers() -> usize {
 }
 
 /// Directory names skipped when walking a module for Python sources.
-const SKIPPED_DIRS: &[&str] = &[
+pub(crate) const SKIPPED_DIRS: &[&str] = &[
     "__pycache__", "static", "node_modules", "migrations", "upgrades",
     "i18n", "views", "data", "security", "description", "doc", "docs",
 ];
