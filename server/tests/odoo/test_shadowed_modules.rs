@@ -84,3 +84,45 @@ fn test_shadowed_modules() {
         }
     }
 }
+
+/// `<odoo>/addons` that is a symlink and that the configuration lists too (resolved, as it resolves the addons paths):
+/// the same folder, added once, no module of it shadows itself.
+#[cfg(unix)]
+#[test]
+fn test_symlinked_odoo_addons_listed() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (community, addons) = (root.join("community"), root.join("addons"));
+    write_module(&addons, "listed", "listed.model");
+    fs::create_dir_all(&community).unwrap();
+    let odoo_path = Path::new(&std::env::var("COMMUNITY_PATH").unwrap()).to_path_buf();
+    std::os::unix::fs::symlink(odoo_path.join("odoo"), community.join("odoo")).unwrap();
+    std::os::unix::fs::symlink(&addons, community.join("addons")).unwrap();
+
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    odoo.load_odoo_addons = true;
+    config.set_str(ConfigKey::OdooPath, community.sanitize());
+    config.set_string_list(ConfigKey::AddonsPaths, [addons.sanitize()]);
+    config.set_str(ConfigKey::ModulesScope, S!("dependencies"));
+    {
+        let file_mgr = &mut odoo.file_mgr;
+        let test_addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+        file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
+        file_mgr.add_workspace_folder(S!("addons"), FileMgr::pathname2uri(&addons.sanitize()));
+    }
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+
+    assert!(session.sync_odoo.model_mgr.get_model("listed.model").is_some_and(|m| m.has_symbols(session.st())));
+    let manifests = [addons.clone(), community.join("addons")]
+        .map(|folder| folder.join("listed").join("__manifest__.py").sanitize());
+    let published = crate::common::get_diagnostics_for_paths(&mut session, &manifests);
+    let codes: Vec<_> = published.values().flatten().filter_map(|d| d.code.clone()).collect();
+    assert_eq!(codes, vec![], "the module is not shadowed by itself");
+    for manifest in &manifests {
+        let reported = session
+            .file_mgr()
+            .get_file_info(manifest)
+            .and_then(|info| odoo_ls_server::core::file_mgr::FileInfo::lsp_diagnostics(&session, info));
+        assert!(reported.is_none_or(|(_, diagnostics, _)| diagnostics.is_empty()), "{manifest}");
+    }
+}

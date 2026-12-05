@@ -7,7 +7,7 @@ use crate::core::file_mgr::{AstKind, FileInfo, PreloadedFile};
 use crate::core::js_module_scope;
 use crate::core::dynamic_xml_ids::DynamicXmlIds;
 use crate::core::js_lint::JsLint;
-use crate::core::module_load_order::sort_by_load_order;
+use crate::core::module_load_order::{drop_loaded_dependencies, sort_by_load_order};
 use crate::core::pre_parser::{PreParseCache, PreParser};
 use crate::core::symbols::{ClassSymbol, ModuleSymbol};
 use crate::core::symbols::storage::{FileSystemSymbolParent, JsFileParent, SymbolTable};
@@ -1004,9 +1004,12 @@ impl SyncOdoo {
         // name wins: `odoo/addons` (the package itself), the addons paths of the configuration,
         // then the `addons` folder of Odoo if they do not list it.
         let addons_paths = session.sync_odoo.config.addons_paths().clone();
+        // the configuration resolves the symlinks of the addons paths: `<odoo>/addons` is compared resolved too
+        let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let odoo_addons_resolved = resolved(&odoo_addon_path);
         let odoo_addons_listed = addons_paths
             .iter()
-            .any(|addon| Path::new(addon).sanitize() == odoo_addon_path.sanitize());
+            .any(|addon| resolved(Path::new(addon)) == odoo_addons_resolved);
         for addon in addons_paths {
             let addon_path = Path::new(&addon);
             if addon_path.exists() {
@@ -1097,7 +1100,9 @@ impl SyncOdoo {
                 }
             }
         }
-        let sorted_modules = SyncOdoo::sort_modules(session.st(), modules);
+        let sorted_modules = SyncOdoo::sort_modules(session.st(), modules, |name| {
+            SyncOdoo::is_module_loaded(session, addons_symbol, name)
+        });
         let n_modules = sorted_modules.len();
         let main_entry = session.sync_odoo.get_main_entry();
         session.sync_odoo.import_cache = Some(ImportCache::default());
@@ -1540,7 +1545,10 @@ impl SyncOdoo {
         // reading a constant of another one (`from odoo.addons.cst.models.consts import NAME`)
         // finds it evaluated. Validation is left to the scheduler.
         let main_entry = session.sync_odoo.get_main_entry();
-        for module in SyncOdoo::sort_modules(session.st(), created_keys) {
+        let sorted = SyncOdoo::sort_modules(session.st(), created_keys, |name| {
+            SyncOdoo::is_module_loaded(session, addons, name)
+        });
+        for module in sorted {
             match PythonArchBuilder::new(session.st(), main_entry, module.into()) {
                 Some(mut builder) => BuildScheduler::defer_invalidations(session, |session| builder.load_arch(session)),
                 None => BuildScheduler::queue(session, BuildableSymbolKey::Module(module)),
@@ -1649,6 +1657,10 @@ impl SyncOdoo {
             return false;
         }
         let workspace_modules = SyncOdoo::workspace_modules(session, index);
+        // no module left in the workspace: a start would load all of them (`modules_to_load`), none is unneeded
+        if workspace_modules.is_empty() {
+            return false;
+        }
         let depends: HashMap<String, Vec<String>> = workspace_modules
             .iter()
             .filter_map(|name| match session.st()[addons].get_child(name) {
@@ -1713,6 +1725,8 @@ impl SyncOdoo {
             }
         }
         for (_, path) in unneeded.iter() {
+            // the XML ids their code creates go with them
+            session.st_mut().dynamic_xml_ids.forget(path);
             SyncOdoo::unload_path(session, Path::new(path));
         }
         // those of the unloaded modules are gone
@@ -1757,6 +1771,8 @@ impl SyncOdoo {
         let Some(name) = index.refresh_module(dir).map(|e| e.name.clone()) else {
             return true;
         };
+        // it may be loaded now, if it could not be before
+        session.sync_odoo.unloadable_modules.remove(name.as_str());
         let Some(addons) = session.sync_odoo.addons_namespace() else {
             return true;
         };
@@ -1810,6 +1826,7 @@ impl SyncOdoo {
         let Some(name) = index.refresh_module(&dir).map(|e| e.name.clone()) else {
             return;
         };
+        session.sync_odoo.unloadable_modules.remove(name.as_str());
         let models = index.models_of_module(&name);
         let templates = index.templates_of_module(&name);
         SyncOdoo::rebuild_waiters_of(session, models, templates);
@@ -1830,8 +1847,12 @@ impl SyncOdoo {
         }
     }
 
-    /// Sort modules by load order
-    fn sort_modules(symbol_table: &SymbolTable, modules: Vec<ModuleKey>) -> Vec<ModuleKey> {
+    /// Sort modules by load order. A dependency that is not one of them and `is_loaded` before them is satisfied.
+    fn sort_modules(
+        symbol_table: &SymbolTable,
+        modules: Vec<ModuleKey>,
+        is_loaded: impl Fn(&str) -> bool,
+    ) -> Vec<ModuleKey> {
         // Build name -> (symbol, dependencies) lookup
         let module_info: HashMap<OYarn, (ModuleKey, Vec<OYarn>)> = modules
             .into_iter()
@@ -1847,11 +1868,12 @@ impl SyncOdoo {
             .collect();
 
         // Build nodes for graph in (name, dependencies[]) format
-        let nodes: Vec<(&str, Vec<&str>)> = module_info
+        let mut nodes: Vec<(&str, Vec<&str>)> = module_info
             .iter()
             .map(|(name, (_, deps))| (name.as_str(), deps.iter().map(|s| s.as_str()).collect()))
             .chain([("base", vec![])]) // Include "base" for proper dependency resolution
             .collect();
+        drop_loaded_dependencies(&mut nodes, is_loaded);
 
         let sort_result = sort_by_load_order(nodes);
         debug_assert!(sort_result.sorted.first() == Some(&"base"), "The first module after sorting should be 'base'");
@@ -2003,6 +2025,13 @@ impl SyncOdoo {
                     && Self::is_at_path(session, copy, path)
                     && let Some(file) = copy.as_source_file_key()
                 {
+                    // deleted: what imports it looks for it again
+                    if !path.exists()
+                        && let Ok(copy) = FileSystemSymbolKey::try_from(copy)
+                    {
+                        SymbolTable::unload(session, copy);
+                        continue;
+                    }
                     let text_hash = session
                         .file_mgr()
                         .get_file_info(&path.sanitize())
@@ -2294,6 +2323,12 @@ impl SyncOdoo {
      * due to an inclusion in main entry then removed)
      */
     pub fn get_symbol_of_opened_file(session: &mut SessionInfo, path: &Path) -> Option<SourceFileKey> {
+        SyncOdoo::symbol_of_file(session, path, true)
+    }
+
+    /// The symbol of the file `path` in the entry that holds it. When none does, with `create`, the file is made its
+    /// own entry, built at once: not from within a build.
+    fn symbol_of_file(session: &mut SessionInfo, path: &Path, create: bool) -> Option<SourceFileKey> {
         let path_str = path.sanitize_cow();
         // the URI of no file (`gitlens://...`)
         if !path.is_absolute() && !FileMgr::is_untitled(&path_str) {
@@ -2361,7 +2396,7 @@ impl SyncOdoo {
                 return Some(file.into());
             }
         }
-        if !found_an_entry {
+        if create && !found_an_entry {
             info!("Path {} not found. Creating new entry", path.to_str().expect("unable to stringify path"));
             if EntryPointMgr::create_new_custom_entry_for_path(session, &path_in_tree.sanitize_cow(), &path_str) {
                 BuildScheduler::process_rebuilds(session, false);
@@ -2599,7 +2634,7 @@ impl SyncOdoo {
             // created by code
             let qualified = crate::oyarn!("{}.{}", session.st()[module].dir_name, xml_id);
             for source in session.st().dynamic_xml_ids.sources_of(&qualified) {
-                if let Some(giving) = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&source)) {
+                if let Some(giving) = SyncOdoo::symbol_of_file(session, Path::new(&source), false) {
                     session
                         .st_mut()
                         .add_dependency(file, giving, BuildSteps::VALIDATION, BuildSteps::ARCH);
@@ -3723,6 +3758,21 @@ impl Odoo {
         }
     }
 
+    /// Whether the main entry holds the file at `path`.
+    fn is_in_main_entry(session: &SessionInfo, path: &Path) -> bool {
+        let Some(tree) = session.sync_odoo.path_to_main_entry_tree(path) else {
+            return false;
+        };
+        let main_entry = &session.ep_mgr()[session.sync_odoo.get_main_entry()];
+        let sanitized_path = path.sanitize_cow();
+        !session
+            .st()
+            .get_symbol(main_entry.root().into(), tree.as_slice(), u32::MAX)
+            .is_empty()
+            || main_entry.data_file_symbols.contains_key(sanitized_path.as_ref())
+            || main_entry.js_symbols.contains_key(sanitized_path.as_ref())
+    }
+
     pub fn handle_did_open(session: &mut SessionInfo, params: DidOpenTextDocumentParams) {
         //to implement Incremental update of file caches, we have to handle DidOpen notification, to be sure
         // that we use the same base version of the file for future incrementation.
@@ -3771,34 +3821,18 @@ impl Odoo {
                             if session.sync_odoo.state_init == InitState::NOT_READY {
                                 return
                             }
-                            let tree = session.sync_odoo.path_to_main_entry_tree(&path);
                             let tree_path = path.to_tree_path();
 
-                            let needs_custom_entry = tree.is_none_or(|tree| {
-                                let main_entry_key = session.sync_odoo.get_main_entry();
-                                let main_entry = &session.ep_mgr()[main_entry_key];
-                                session
-                                    .st()
-                                    .get_symbol(
-                                        main_entry.root().into(),
-                                        tree.as_slice(),
-                                        u32::MAX,
-                                    )
-                                    .is_empty()
-                                    && !main_entry
-                                        .data_file_symbols
-                                        .contains_key(sanitized_path.as_ref())
-                                    && !main_entry
-                                        .js_symbols
-                                        .contains_key(sanitized_path.as_ref())
-                            });
-                            if needs_custom_entry {
+                            if !Odoo::is_in_main_entry(session, &path) {
                                 // modules_scope = "dependencies": a file of a module that is not
                                 // loaded (outside the dependencies of the workspace). Load the
                                 // module rather than making the file a custom entry point.
                                 if SyncOdoo::load_module_of_path(session, &path) {
                                     BuildScheduler::process_rebuilds(session, false);
-                                    return;
+                                    // a file that its module does not import (a script) is its own entry, as below
+                                    if Odoo::is_in_main_entry(session, &path) {
+                                        return;
+                                    }
                                 }
                                 // A didOpen can arrive before didCreate. If path is a new asset,
                                 // load it here so it doesn't become a custom entry point
@@ -4002,7 +4036,9 @@ impl Odoo {
             }
         let entries: Vec<EntryPointKey> = session.sync_odoo.entry_point_mgr.iter_all_but_main().collect();
         for entry in entries {
-            if session.ep_mgr()[entry].is_valid_for(Path::new(path)) {
+            // a custom entry also has copies of the files beside its own that it imports (`from .lib import x`)
+            let custom = session.ep_mgr()[entry].typ() == EntryPointType::CUSTOM;
+            if custom || session.ep_mgr()[entry].is_valid_for(Path::new(path)) {
                 let tree = session.ep_mgr()[entry].get_tree_for_entry(Path::new(path));
                 EntryPoint::search_symbols_to_rebuild(session, entry, path, tree);
             }

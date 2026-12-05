@@ -1,4 +1,4 @@
-use crate::utils::HashMap;
+use crate::utils::{HashMap, HashSet};
 
 pub struct SortResult<'a> {
     pub sorted: Vec<&'a str>,
@@ -30,6 +30,15 @@ pub fn sort_by_load_order<'a>(modules: Vec<(&'a str, Vec<&'a str>)>) -> SortResu
         invalid,
         missing,
         cycles,
+    }
+}
+
+/// Drops from `modules` the dependencies that are satisfied already: those that are not one of them and that
+/// `is_loaded` has loaded before. A dependency that is neither stays missing.
+pub fn drop_loaded_dependencies<'a>(modules: &mut [(&'a str, Vec<&'a str>)], is_loaded: impl Fn(&str) -> bool) {
+    let sorted: HashSet<&str> = modules.iter().map(|(name, _)| *name).collect();
+    for (_, dependencies) in modules.iter_mut() {
+        dependencies.retain(|dependency| sorted.contains(dependency) || !is_loaded(dependency));
     }
 }
 
@@ -220,6 +229,21 @@ impl<'a> ValidationError<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_loaded_dependencies_are_satisfied() {
+        // `x` was loaded before, `nowhere` is missing: only `c` stays at the tail
+        let mut nodes = vec![
+            ("base", vec![]),
+            ("a", vec!["b"]),
+            ("b", vec!["x"]),
+            ("c", vec!["nowhere"]),
+        ];
+        drop_loaded_dependencies(&mut nodes, |name| name == "x" || name == "b");
+        let result = sort_by_load_order(nodes);
+        assert_eq!(result.sorted, vec!["base", "b", "a"]);
+        assert_eq!(result.invalid, vec!["c"]);
+    }
 
     #[test]
     fn test_simple_linear_dependency() {

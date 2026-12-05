@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
 use lsp_types::{
-    CompletionResponse, DidChangeTextDocumentParams, DidChangeWorkspaceFoldersParams, DidOpenTextDocumentParams,
-    TextDocumentContentChangeEvent, TextDocumentItem, VersionedTextDocumentIdentifier, WorkspaceFolder,
+    CompletionResponse, CreateFilesParams, DidChangeTextDocumentParams, DidChangeWorkspaceFoldersParams,
+    DidOpenTextDocumentParams, FileCreate, TextDocumentContentChangeEvent, TextDocumentItem,
+    VersionedTextDocumentIdentifier, WorkspaceFolder,
     WorkspaceFoldersChangeEvent, WorkspaceSymbolResponse,
 };
 use odoo_ls_server::S;
@@ -854,4 +855,106 @@ fn test_modules_scope_template_highlight() {
         partial_result_params: Default::default(),
     });
     assert!(loaded(&session, "tpl_user"), "Find References loads the module that spells the template: {references:?}");
+}
+
+/// A file that its module does not import (a script) is its own entry also when opening it loads the module.
+#[test]
+fn test_modules_scope_opened_script_of_unloaded_module() {
+    let fx = fixture();
+    let script = fx.lib.join("lib_c").join("scripts").join("check.py");
+    let text = "def one(a):\n    return a\n\n\none()\n";
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, text).unwrap();
+    let (mut odoo, config) = server(&fx);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    assert!(!loaded(&session, "lib_c"));
+    while session._consume_message().is_some() {}
+
+    open(&mut session, &script, text);
+
+    assert!(loaded(&session, "lib_c"), "opening a file of lib_c should load lib_c");
+    assert_eq!(session.sync_odoo.entry_point_mgr.custom_entry_points().len(), 1, "the script is its own entry");
+    let path = script.sanitize();
+    let published = crate::common::get_diagnostics_for_paths(&mut session, std::slice::from_ref(&path));
+    let codes: Vec<_> = published.get(&path).into_iter().flatten().filter_map(|d| d.code.clone()).collect();
+    assert_eq!(codes, vec![lsp_types::NumberOrString::String(S!("OLS01007"))], "the script is analysed");
+}
+
+/// A module that could not be loaded (its folder was away) is asked for again once it is indexed again.
+#[test]
+fn test_modules_scope_module_back_on_disk() {
+    let fx = fixture();
+    let (mut odoo, config) = server(&fx);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let lib_b = fx.lib.join("lib_b");
+    let away = fx.lib.parent().unwrap().join("away");
+    fs::rename(&lib_b, &away).unwrap();
+    // ws_mod refers to the model of lib_b while its folder is away
+    let models = fx.ws.join("ws_mod").join("models.py");
+    open(&mut session, &models, WS_MOD_MODELS);
+    Odoo::handle_did_change(&mut session, DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier { uri: FileMgr::pathname2uri(&models.sanitize()), version: 2 },
+        content_changes: vec![TextDocumentContentChangeEvent {
+            range: None,
+            range_length: None,
+            text: WS_MOD_MODELS.replace("'lib.e'", "'lib.b'"),
+        }],
+    });
+    BuildScheduler::process_rebuilds(&mut session, false);
+    assert!(!loaded(&session, "lib_b"));
+
+    fs::rename(&away, &lib_b).unwrap();
+    let uri = FileMgr::pathname2uri(&lib_b.sanitize()).to_string();
+    Odoo::handle_did_create(&mut session, CreateFilesParams { files: vec![FileCreate { uri }] });
+
+    assert!(loaded(&session, "lib_b"), "lib_b is back: the model ws_mod refers to loads it");
+}
+
+/// The last module of the workspace is removed: none is unneeded, as a start without one loads all of them.
+#[test]
+fn test_modules_scope_last_workspace_folder_removed() {
+    let fx = fixture();
+    let (mut odoo, config) = server(&fx);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+
+    Odoo::handle_did_change_workspace_folders(&mut session, DidChangeWorkspaceFoldersParams {
+        event: WorkspaceFoldersChangeEvent {
+            added: vec![],
+            removed: vec![WorkspaceFolder { uri: FileMgr::pathname2uri(&fx.ws.sanitize()), name: S!("ws") }],
+        },
+    });
+
+    for name in ["ws_mod", "lib_a", "lib_e"] {
+        assert!(loaded(&session, name), "{name} should stay loaded");
+    }
+}
+
+/// The XML ids that the code of a module creates go with the module when it is unloaded.
+#[test]
+fn test_modules_scope_unloaded_xml_ids() {
+    let fx = fixture();
+    let code = "from odoo import models\n\n\nclass Base(models.AbstractModel):\n    _inherit = 'base'\n\n\
+                \x20   def _make(self):\n        self.env['ir.model.data'].create(\n\
+                \x20           {'module': 'base', 'name': 'x_dyn', 'model': 'res.partner', 'res_id': 1})\n";
+    write_module(&fx.lib, "lib_dyn", "{'name': 'lib_dyn', 'depends': ['base']}\n", code);
+    let manifest = fx.ws2.join("ws_other").join("__manifest__.py");
+    fs::write(manifest, "{'name': 'ws_other', 'depends': ['lib_c', 'lib_dyn']}\n").unwrap();
+    let (mut odoo, config) = server(&fx);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let known = |session: &SessionInfo| {
+        let base = session.sync_odoo.modules.get("base").and_then(|m| m.upgrade(session.st())).expect("base is loaded");
+        SyncOdoo::xml_id_is_known(session, base, "x_dyn")
+    };
+    added_workspace_folder_loads_its_closure(&mut session, &fx);
+    assert!(loaded(&session, "lib_dyn") && known(&session), "the code of lib_dyn creates base.x_dyn");
+
+    Odoo::handle_did_change_workspace_folders(&mut session, DidChangeWorkspaceFoldersParams {
+        event: WorkspaceFoldersChangeEvent {
+            added: vec![],
+            removed: vec![WorkspaceFolder { uri: FileMgr::pathname2uri(&fx.ws2.sanitize()), name: S!("ws2") }],
+        },
+    });
+
+    assert!(!loaded(&session, "lib_dyn"));
+    assert!(!known(&session), "base.x_dyn went with lib_dyn");
 }

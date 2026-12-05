@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use assert_fs::TempDir;
-use lsp_types::{DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, FileChangeType, FileEvent, NumberOrString, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem, VersionedTextDocumentIdentifier};
+use lsp_types::{CreateFilesParams, DeleteFilesParams, FileCreate, FileDelete, DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, FileChangeType, FileEvent, NumberOrString, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem, VersionedTextDocumentIdentifier};
 use odoo_ls_server::S;
 use odoo_ls_server::core::build_scheduler::BuildScheduler;
 use odoo_ls_server::core::config::ConfigKey;
@@ -872,4 +872,81 @@ fn test_open_file_its_module_does_not_import_imports_addons() {
     });
     BuildScheduler::process_rebuilds(&mut session, false);
     assert_eq!(codes(&session, &n), [(3, S!("OLS01007")), (4, S!("OLS01007"))]);
+}
+
+/// A script has its own copy of what it imports from beside it: a file deleted is gone for the script too.
+#[test]
+fn test_deleted_import_of_a_script() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (script, lib) = (root.join("script.py"), root.join("lib.py"));
+    let text = "from .lib import helper\n\nhelper()\n";
+    fs::write(&script, text).unwrap();
+    fs::write(&lib, "def helper():\n    pass\n").unwrap();
+    let (mut odoo, config) = crate::common::setup_server(true);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    Odoo::handle_did_open(&mut session, DidOpenTextDocumentParams {
+        text_document: TextDocumentItem {
+            uri: FileMgr::pathname2uri(&script.sanitize()),
+            language_id: S!("python"),
+            version: 1,
+            text: S!(text),
+        },
+    });
+    assert_eq!(codes(&session, &script), [], "at start");
+
+    fs::remove_file(&lib).unwrap();
+    let uri = FileMgr::pathname2uri(&lib.sanitize()).to_string();
+    Odoo::handle_did_delete(&mut session, DeleteFilesParams { files: vec![FileDelete { uri: uri.clone() }] });
+
+    let lines: Vec<u32> = codes(&session, &script).into_iter().map(|(line, _)| line).collect();
+    assert_eq!(lines, [1], "the import is not found anymore");
+
+    fs::write(&lib, "def helper():\n    pass\n").unwrap();
+    Odoo::handle_did_create(&mut session, CreateFilesParams { files: vec![FileCreate { uri }] });
+    assert_eq!(codes(&session, &script), [], "created again");
+}
+
+/// The XML ids that Python code creates are still listed when its package stops importing it (the file is there): the
+/// file that names one of them is validated without making the dropped file an entry of its own, from within the build.
+#[test]
+fn test_created_xml_id_of_a_file_no_longer_imported() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let module = root.join("dmod");
+    let init = "from . import gen\n";
+    let files = [
+        ("__manifest__.py", "{'name': 'dmod', 'depends': ['base'], 'data': ['v.xml']}\n"),
+        ("__init__.py", init),
+        (
+            "gen.py",
+            "def f(self):\n    self.env['ir.model.data']._update_xmlids([{'xml_id': 'dmod.made', 'record': self}])\n",
+        ),
+        (
+            "v.xml",
+            "<odoo>\n<record id=\"x\" model=\"res.partner\">\
+             <field name=\"parent_id\" ref=\"dmod.made\"/></record>\n</odoo>\n",
+        ),
+    ];
+    fs::create_dir_all(&module).unwrap();
+    for (file, content) in files {
+        fs::write(module.join(file), content).unwrap();
+    }
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    assert_eq!(codes(&session, &module.join("v.xml")), [], "at start");
+    let uri = FileMgr::pathname2uri(&module.join("__init__.py").sanitize());
+    Odoo::handle_did_open(&mut session, DidOpenTextDocumentParams {
+        text_document: TextDocumentItem { uri: uri.clone(), language_id: S!("python"), version: 1, text: S!(init) },
+    });
+
+    Odoo::handle_did_change(&mut session, DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier { uri, version: 2 },
+        content_changes: vec![TextDocumentContentChangeEvent { range: None, range_length: None, text: S!("") }],
+    });
+    BuildScheduler::process_rebuilds(&mut session, false);
+
+    assert!(session.sync_odoo.entry_point_mgr.custom_entry_points().is_empty(), "no entry is made for gen.py");
 }
