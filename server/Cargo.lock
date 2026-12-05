@@ -1363,6 +1363,7 @@ dependencies = [
  "glob",
  "gungraun",
  "itertools 0.14.0",
+ "json-strip-comments",
  "lsp-server",
  "lsp-types",
  "nix 0.29.0",

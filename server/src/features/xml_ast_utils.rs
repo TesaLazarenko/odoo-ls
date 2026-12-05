@@ -10,7 +10,7 @@ use crate::{
             symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlId},
         },
     },
-    features::xml_expressions,
+    features::{ast_utils::AstUtils, xml_expressions},
     threads::SessionInfo, utils::{HashMap, range_to_text_range},
 };
 use roxmltree::{Attribute, Node};
@@ -232,7 +232,10 @@ impl<'a> XmlScope<'a> {
                 let walk = crate::features::xml_expressions::walk_xpath(session, expr, None, &model, &base);
                 let key = |session: &SessionInfo, model: Option<OYarn>| model.and_then(|model| session.model_mgr().get_model_key(&model));
                 // a subview put inside the field the xpath selects, or what is put inside a `groupby`
-                let in_groupby = expr.rsplit('/').next().is_some_and(|step| step.split('[').next().unwrap_or_default().trim() == "groupby");
+                let in_groupby = expr
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|step| xml_expressions::split_step(step).0.trim() == "groupby");
                 let holds_subview = matches!(node.attribute("position"), None | Some("inside"))
                     && (in_groupby || node.children().any(|child| child.is_element() && SUBVIEW_TAGS.contains(&child.tag_name().name())));
                 match walk.subview_model.filter(|_| holds_subview) {
@@ -651,9 +654,9 @@ impl XmlAstUtils {
         let from_module = if on_dep_only { from_module } else { None };
         for mention in mentions {
             let Some(index) = mention.segments.iter().position(|(_, range)| range.start <= offset && offset <= range.end) else { continue };
-            let resolved = xml_expressions::resolve_mention(session, mention, index, from_module);
-            if let Some((_, symbols)) = resolved.get(index).filter(|(_, symbols)| !symbols.is_empty()) {
-                results.0.extend(symbols.iter().copied());
+            let symbols = xml_expressions::resolve_mention(session, mention, index, from_module);
+            if !symbols.is_empty() {
+                results.0.extend(symbols);
                 results.1 = Some(mention.segments[index].1.clone());
             }
             return;
@@ -771,45 +774,19 @@ impl XmlAstUtils {
     }
 
     fn for_each_ref(attr: &Attribute, node: &Node, f: &mut impl FnMut(&str, Range<usize>)) {
-        use ruff_python_ast::visitor::{self, Visitor};
-        use ruff_text_size::Ranged;
         let value = attr.value();
         if !value.contains("ref") {
             return;
         }
         let Some(offsets) = XmlAstUtils::attr_value_offsets(attr, node.document().input_text()) else { return };
-        let Some(xml_expressions::Parsed { expr, value, offsets }) = xml_expressions::parse(value, &offsets) else { return };
-        struct Refs(Vec<Range<usize>>);
-        impl<'a> Visitor<'a> for Refs {
-            fn visit_expr(&mut self, expr: &'a ruff_python_ast::Expr) {
-                if let ruff_python_ast::Expr::Call(call) = expr
-                    // `ref('x')`, `obj().env.ref('x')`
-                    && match call.func.as_ref() {
-                        ruff_python_ast::Expr::Name(name) => name.id == "ref",
-                        ruff_python_ast::Expr::Attribute(attribute) => attribute.attr.as_str() == "ref",
-                        _ => false,
-                    }
-                    && let Some(ruff_python_ast::Expr::StringLiteral(id)) = call.arguments.args.first() {
-                        self.0.push(id.range().start().to_usize()..id.range().end().to_usize());
-                    }
-                visitor::walk_expr(self, expr);
+        let Some(xml_expressions::Parsed { expr, offsets, .. }) = xml_expressions::parse(value, &offsets) else {
+            return;
+        };
+        // `ref('x')`, `obj().env.ref('x')`
+        for id in xml_expressions::first_string_arguments(&expr, &["ref"]) {
+            if let Some(range) = AstUtils::plain_content_range(id) {
+                f(id.value.to_str(), offsets[range.start]..offsets[range.end]);
             }
-        }
-        let mut refs = Refs(vec![]);
-        refs.visit_expr(&expr);
-        for literal in refs.0 {
-            // a plain one-part string: `'id'` or `"id"`, the id without quote nor escape
-            let Some(text) = value.get(literal.clone()) else { continue };
-            let bytes = text.as_bytes();
-            if bytes.len() < 3 || !matches!(bytes[0], b'\'' | b'"') || bytes[bytes.len() - 1] != bytes[0] {
-                continue;
-            }
-            let inner = literal.start + 1..literal.end - 1;
-            let inner_text = &value[inner.clone()];
-            if inner_text.contains(['\\', '\'', '"']) {
-                continue;
-            }
-            f(inner_text, offsets[inner.start]..offsets[inner.end]);
         }
     }
 

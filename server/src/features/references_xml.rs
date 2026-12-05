@@ -260,10 +260,12 @@ impl XmlAstReferenceVisitor {
                 if !names.contains(name) {
                     continue;
                 }
-                let resolved = xml_expressions::resolve_mention(session, mention, index, None);
-                let Some((_, symbols)) = resolved.get(index) else { break };
-                let found = symbols.iter().any(|symbol| targets.contains(symbol));
-                if found {
+                let symbols = xml_expressions::resolve_mention(session, mention, index, None);
+                // nothing is reached through it either
+                if symbols.is_empty() {
+                    break;
+                }
+                if symbols.iter().any(|symbol| targets.contains(symbol)) {
                     results.push(range.clone());
                 }
             }

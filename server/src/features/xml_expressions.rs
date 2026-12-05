@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use roxmltree::{Attribute, Node};
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, ExprContext};
+use ruff_python_ast::{Expr, ExprContext, ExprStringLiteral};
 
 use crate::constants::{OYarn, SymType};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
@@ -22,11 +22,37 @@ use crate::threads::SessionInfo;
 
 /// A field path (or a method) named in an expression, with the model its first segment is on and
 /// the range in the file of each segment.
+#[derive(Clone)]
 pub struct FieldMention {
     pub model: OYarn,
     pub segments: Vec<(String, Range<usize>)>,
     /// `//button[@name='x']`: a method of the model, not a field
     pub method: bool,
+}
+
+impl FieldMention {
+    /// The mention of one name.
+    fn single(model: &OYarn, name: impl Into<String>, range: Range<usize>, method: bool) -> Self {
+        Self {
+            model: model.clone(),
+            segments: vec![(name.into(), range)],
+            method,
+        }
+    }
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether `name` can be that of a field or of a method.
+fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(is_name_char)
+}
+
+/// A step of an xpath: its tag, and its predicates.
+pub(crate) fn split_step(step: &str) -> (&str, &str) {
+    step.split_at(step.find('[').unwrap_or(step.len()))
 }
 
 /// The names of the evaluation context of the view modifiers and domains that are not fields.
@@ -101,22 +127,12 @@ pub fn element_mentions(
                 mentions.extend(walk_xpath(session, value, Some(&offsets), &model, &base).mentions);
             }
             // `<a type="object" name="method">`
-            ("a", "name")
-                if node
-                    .attribute("type")
-                    .or(scope.view_base_at(node).located_attribute(node, "type").as_deref())
-                    == Some("object") =>
-            {
+            ("a", "name") if is_of_type_object(node, scope) => {
                 mentions.extend(name_mention(attr.value(), &offsets, &model, true));
             }
-            // `<list action="method" type="object">`, and a spec that locates it (`<list action="method" position=...>`)
-            (tag, "action")
-                if SUBVIEW_TAGS.contains(&tag)
-                    && node
-                        .attribute("type")
-                        .or(scope.view_base_at(node).located_attribute(node, "type").as_deref())
-                        == Some("object") =>
-            {
+            // `<list action="method" type="object">`, and a spec that locates it
+            // (`<list action="method" position=...>`)
+            (tag, "action") if SUBVIEW_TAGS.contains(&tag) && is_of_type_object(node, scope) => {
                 mentions.extend(name_mention(attr.value(), &offsets, &model, true));
             }
             // the record of a kanban card
@@ -130,9 +146,8 @@ pub fn element_mentions(
             // a field of the model that the field is grouped by, of the users of a calendar
             ("field", "groupby" | "avatar_field") => {
                 if let Some(field) = node.attribute("name")
-                    && let Some(comodel) = XmlAstUtils::field_comodel(session, &model, field)
+                    && let Some(comodel) = comodel_name(session, &model, field)
                 {
-                    let comodel = session.model_mgr()[comodel].name().clone();
                     items_mentions(value, &offsets, &comodel, &mut mentions);
                 }
             }
@@ -142,10 +157,11 @@ pub fn element_mentions(
                 }
             }
             ("field", "options") => {
+                // only the options that name fields are read
                 let comodel = node
                     .attribute("name")
-                    .and_then(|field| XmlAstUtils::field_comodel(session, &model, field))
-                    .map(|comodel| session.model_mgr()[comodel].name().clone());
+                    .filter(|_| value.contains("_field"))
+                    .and_then(|field| comodel_name(session, &model, field));
                 option_mentions(session, value, &offsets, &model, comodel.as_ref(), &mut mentions);
             }
             (tag, name) => {
@@ -167,6 +183,20 @@ pub fn element_mentions(
         }
     }
     mentions
+}
+
+/// Whether `node`, else the element it locates in the base view, is of type object: it calls methods.
+fn is_of_type_object(node: &Node, scope: &XmlScope) -> bool {
+    match node.attribute("type") {
+        Some(of) => of == "object",
+        None => scope.view_base_at(node).located_attribute(node, "type").as_deref() == Some("object"),
+    }
+}
+
+/// The name of the comodel of the field `field` of `model`.
+fn comodel_name(session: &mut SessionInfo, model: &str, field: &str) -> Option<OYarn> {
+    let comodel = XmlAstUtils::field_comodel(session, model, field)?;
+    Some(session.model_mgr()[comodel].name().clone())
 }
 
 /// What an expression is evaluated on: the model of the record, and that of the record the list it is in belongs to
@@ -228,25 +258,22 @@ fn expression_mentions(
     if !read {
         return;
     }
-    let Some(Parsed { expr, value, offsets }) = parse(value, offsets) else {
+    let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) else {
         return;
     };
     match (tag, attr) {
         ("field", "domain") => {
-            let comodel = name
-                .and_then(|field| XmlAstUtils::field_comodel(session, on.model, field))
-                .map(|comodel| session.model_mgr()[comodel].name().clone());
-            if let Some(comodel) = comodel {
-                leaf_mentions(&expr, &value, &offsets, &comodel, mentions);
+            if let Some(comodel) = name.and_then(|field| comodel_name(session, on.model, field)) {
+                leaf_mentions(&expr, &offsets, &comodel, mentions);
             }
             if !in_search {
                 name_mentions(&expr, &offsets, on, mentions);
             }
         }
-        (_, "domain" | "filter_domain") => leaf_mentions(&expr, &value, &offsets, on.model, mentions),
+        (_, "domain" | "filter_domain") => leaf_mentions(&expr, &offsets, on.model, mentions),
         (_, "context") => {
             if tag == "filter" {
-                group_by_mentions(&expr, &value, &offsets, on.model, mentions);
+                group_by_mentions(&expr, &offsets, on.model, mentions);
             }
             if !in_search {
                 name_mentions(&expr, &offsets, on, mentions);
@@ -261,19 +288,15 @@ fn expression_mentions(
 fn name_mention(value: &str, offsets: &[usize], model: &OYarn, method: bool) -> Option<FieldMention> {
     let name = value.trim();
     let start = value.len() - value.trim_start().len();
-    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    if !is_name(name) {
         return None;
     }
     let range = file_range(offsets, start..start + name.len())?;
-    Some(FieldMention {
-        model: model.clone(),
-        segments: vec![(name.to_string(), range)],
-        method,
-    })
+    Some(FieldMention::single(model, name, range, method))
 }
 
-/// The fields that the options of a widget name (`options="{'currency_field': 'currency_id'}"`): of the record, or of the
-/// comodel of the field of the widget.
+/// The fields that the options of a widget name (`options="{'currency_field': 'currency_id'}"`): of the record, or of
+/// the comodel of the field of the widget.
 fn option_mentions(
     session: &mut SessionInfo,
     value: &str,
@@ -285,7 +308,7 @@ fn option_mentions(
     if !value.contains("_field") {
         return;
     }
-    let Some(Parsed { expr, value, offsets }) = parse(value, offsets) else {
+    let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) else {
         return;
     };
     let Expr::Dict(dict) = &expr else { return };
@@ -301,24 +324,25 @@ fn option_mentions(
             matches!(key, "color_field" | "fold_field" | "create_name_field")
                 && !XmlAstUtils::resolve_member_on_model(session, comodel, field.value.to_str(), None, false).is_empty()
         });
-        let range = field.range.start().to_usize()..field.range.end().to_usize();
-        mentions.extend(path_mention(&value, range, &offsets, of_comodel.unwrap_or(model), None));
+        mentions.extend(path_mention(field, &offsets, of_comodel.unwrap_or(model), None));
     }
 }
 
 /// The fields of `record.name.value`, in the expressions of the templates of a kanban.
 fn record_mentions(value: &str, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
-    let is_name = |c: char| c.is_alphanumeric() || c == '_';
     let records = value
         .match_indices("record.")
         .chain(value.match_indices("record['"))
         .chain(value.match_indices("record[\""));
     for (index, record) in records {
-        if value[..index].ends_with(|c: char| is_name(c) || c == '.') {
+        if value[..index].ends_with(|c: char| is_name_char(c) || c == '.') {
             continue;
         }
         let start = index + record.len();
-        let name = value[start..].split(|c: char| !is_name(c)).next().unwrap_or_default();
+        let name = value[start..]
+            .split(|c: char| !is_name_char(c))
+            .next()
+            .unwrap_or_default();
         // a field has `value` and `raw_value`
         let read = &value[start + name.len()..];
         let read = match &record["record".len()..] {
@@ -327,16 +351,13 @@ fn record_mentions(value: &str, offsets: &[usize], model: &OYarn, mentions: &mut
             _ => read,
         };
         if !name.is_empty()
-            && [".value", ".raw_value"]
-                .iter()
-                .any(|of| read.strip_prefix(of).is_some_and(|rest| !rest.starts_with(is_name)))
+            && [".value", ".raw_value"].iter().any(|of| {
+                read.strip_prefix(of)
+                    .is_some_and(|rest| !rest.starts_with(is_name_char))
+            })
             && let Some(range) = file_range(offsets, start..start + name.len())
         {
-            mentions.push(FieldMention {
-                model: model.clone(),
-                segments: vec![(name.to_string(), range)],
-                method: false,
-            });
+            mentions.push(FieldMention::single(model, name, range, false));
         }
     }
 }
@@ -352,22 +373,7 @@ fn items_mentions(value: &str, offsets: &[usize], model: &OYarn, mentions: &mut 
             .split(|c: char| c.is_whitespace() || c == ':')
             .next()
             .unwrap_or_default();
-        let mut at = start + blank;
-        let mut segments = vec![];
-        for name in path.split('.') {
-            let range = file_range(offsets, at..at + name.len());
-            match range {
-                Some(range) if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') => {
-                    segments.push((name.to_string(), range))
-                }
-                _ => {
-                    segments.clear();
-                    break;
-                }
-            }
-            at += name.len() + 1;
-        }
-        if !segments.is_empty() {
+        if let Some(segments) = path_segments(path, start + blank, offsets) {
             mentions.push(FieldMention {
                 model: model.clone(),
                 segments,
@@ -442,22 +448,14 @@ fn record_field_mentions(
         // `<field name="model_id" ref="model_res_partner"/>`
         ("ir.rule", "domain_force") | ("ir.access", "domain") => sibling("model_id")
             .and_then(|field| field.attribute("ref"))
-            .and_then(|id| {
-                let id = id.rsplit('.').next().unwrap_or(id).strip_prefix("model_")?;
-                session
-                    .model_mgr()
-                    .iter_models()
-                    .map(|(model, _)| model)
-                    .find(|model| model.replace('.', "_") == id)
-                    .cloned()
-            }),
+            .and_then(|id| session.model_mgr().model_of_xml_id(id)),
         _ => None,
     };
     if let Some(model) = model
-        && let Some(Parsed { expr, value, offsets }) = parse(value, offsets)
+        && let Some(Parsed { expr, offsets, .. }) = parse(value, offsets)
     {
         if field == "context" {
-            group_by_mentions(&expr, &value, &offsets, &model, &mut mentions);
+            group_by_mentions(&expr, &offsets, &model, &mut mentions);
         } else if field == "sort" {
             // `["date desc", "name"]`
             let items = match &expr {
@@ -466,16 +464,10 @@ fn record_field_mentions(
             };
             for item in items.iter().filter_map(Expr::as_string_literal_expr) {
                 let len = item.value.to_str().split_whitespace().next().unwrap_or_default().len();
-                mentions.extend(path_mention(
-                    &value,
-                    item.range.start().to_usize()..item.range.end().to_usize(),
-                    &offsets,
-                    &model,
-                    Some(len),
-                ));
+                mentions.extend(path_mention(item, &offsets, &model, Some(len)));
             }
         } else {
-            leaf_mentions(&expr, &value, &offsets, &model, &mut mentions);
+            leaf_mentions(&expr, &offsets, &model, &mut mentions);
         }
     }
     mentions
@@ -509,10 +501,10 @@ pub fn data_mentions(
             }
             ("field" | "value" | "delete", "search") => {
                 // of the model given, or of the comodel of the field
-                let model = node.attribute("model").map(|model| oyarn!("{}", model)).or_else(|| {
-                    let comodel = XmlAstUtils::field_comodel(session, scope.record_model?, node.attribute("name")?)?;
-                    Some(session.model_mgr()[comodel].name().clone())
-                });
+                let model = node
+                    .attribute("model")
+                    .map(|model| oyarn!("{}", model))
+                    .or_else(|| comodel_name(session, scope.record_model?, node.attribute("name")?));
                 if let Some(model) = model {
                     mentions.extend(domain_mentions(attr.value(), &offsets, &model, None));
                 }
@@ -528,8 +520,9 @@ pub fn data_mentions(
                         &offsets,
                     ));
                     // `[(0, 0, {'name': 'x'})]`
-                    if let Some(comodel) = XmlAstUtils::field_comodel(session, record_model, field) {
-                        let comodel = session.model_mgr()[comodel].name().clone();
+                    if attr.value().contains('{')
+                        && let Some(comodel) = comodel_name(session, record_model, field)
+                    {
                         key_mentions(attr.value(), &offsets, &comodel, true, &mut mentions);
                     }
                 }
@@ -560,25 +553,19 @@ pub fn data_mentions(
     mentions
 }
 
-/// The keys of the values of records of `model` in `value`: of commands (`[(0, 0, {'name': 'x'})]`), or of a dict, alone or in a
-/// list.
+/// The keys of the values of records of `model` in `value`: of commands (`[(0, 0, {'name': 'x'})]`), or of a dict,
+/// alone or in a list.
 fn key_mentions(value: &str, offsets: &[usize], model: &OYarn, commands: bool, mentions: &mut Vec<FieldMention>) {
     if !value.contains('{') {
         return;
     }
-    let Some(Parsed { expr, value, offsets }) = parse(value, offsets) else {
+    let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) else {
         return;
     };
     for (path, key) in values_keys(&expr, commands) {
         let mut segments = vec![];
         for name in path.into_iter().chain(std::iter::once(key)) {
-            match path_mention(
-                &value,
-                name.range.start().to_usize()..name.range.end().to_usize(),
-                &offsets,
-                model,
-                None,
-            ) {
+            match path_mention(name, &offsets, model, None) {
                 Some(mention) if mention.segments.len() == 1 => segments.extend(mention.segments),
                 _ => {
                     segments.clear();
@@ -629,13 +616,13 @@ fn obj_mentions(value: &str, offsets: &[usize], model: &OYarn, mentions: &mut Ve
     if !value.contains("obj(") {
         return;
     }
-    let Some(Parsed { expr, value, offsets }) = parse(value, offsets) else {
+    let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) else {
         return;
     };
     let mut domains = Domains(vec![]);
     domains.visit_expr(&expr);
     for domain in domains.0 {
-        leaf_mentions(&domain, &value, &offsets, model, mentions);
+        leaf_mentions(&domain, &offsets, model, mentions);
     }
 }
 
@@ -669,7 +656,7 @@ fn attribute_mentions(
             return mentions;
         };
         let Some((_, step)) = steps.last() else { return mentions };
-        let (tag, predicates) = step.split_at(step.find('[').unwrap_or(step.len()));
+        let (tag, predicates) = split_step(step);
         (tag.trim(), name_predicate(predicates, "name").map(|(name, _)| name))
     } else {
         (target.tag_name().name(), target.attribute("name"))
@@ -735,46 +722,38 @@ fn attribute_mentions(
     mentions
 }
 
-/// For the segments of `mention` up to `last` (included): the model each is looked up on and
-/// the symbols it names.
+/// The symbols that the segment `last` of `mention` names, looked up on the model that the segments before it lead to.
 pub fn resolve_mention(
     session: &mut SessionInfo,
     mention: &FieldMention,
     last: usize,
     from_module: Option<ModuleKey>,
-) -> Vec<(OYarn, Vec<SymbolKey>)> {
-    let mut resolved = vec![];
+) -> Vec<SymbolKey> {
     if mention.method {
         let (name, _) = &mention.segments[0];
-        let methods =
-            XmlAstUtils::resolve_member_on_model(session, &mention.model, name, from_module, from_module.is_some())
-                .into_iter()
-                .filter(|symbol| symbol.typ() == SymType::FUNCTION)
-                .collect();
-        resolved.push((mention.model.clone(), methods));
-        return resolved;
+        return XmlAstUtils::resolve_member_on_model(session, &mention.model, name, from_module, from_module.is_some())
+            .into_iter()
+            .filter(|symbol| symbol.typ() == SymType::FUNCTION)
+            .collect();
     }
+    let Some(segments) = mention.segments.get(..=last) else {
+        return vec![];
+    };
     let Some(model) = session.model_mgr().get_model_key(&mention.model) else {
-        return resolved;
+        return vec![];
     };
     let Some(base) = session.model_mgr()[model].get_main_symbols(session, from_module).next() else {
-        return resolved;
+        return vec![];
     };
     let mut walker = DeepFieldEvalWalker::new(base.into(), from_module);
-    for (name, _) in mention.segments.iter().take(last + 1) {
+    let mut fields = vec![];
+    for (name, _) in segments {
         let Some(model_symbol) = walker.get_model_symbol(session) else {
-            break;
+            return vec![];
         };
-        let model_name = match model_symbol {
-            SymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|m| m.name.clone()),
-            SymbolKey::XmlRecord(record) => session.st().get_declared_model(record).cloned(),
-            _ => None,
-        };
-        let Some(model_name) = model_name else { break };
-        let fields = walker.get_model_fields(session, model_symbol, name);
-        resolved.push((model_name, fields));
+        fields = walker.get_model_fields(session, model_symbol, name);
     }
-    resolved
+    fields
 }
 
 /// An expression as it is read: between parentheses, so that it may start with blanks and span several lines, as the
@@ -816,11 +795,17 @@ fn without_format_ids(value: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(read)
 }
 
-/// The offset in the file of each byte of `decoded`, and of its end, from `raw`, what the file writes at `at`: an entity
-/// or a character reference (`&gt;`, `&#39;`), read where `entities`, is one character of `decoded` and several of the
-/// file; an end of line is read as `newline`, and where that is a space (an attribute value) so is a tab.
-/// `None` when `raw` does not decode to `decoded`.
-pub(crate) fn decoded_offsets(raw: &str, at: usize, decoded: &str, newline: char, entities: bool) -> Option<Vec<usize>> {
+/// The offset in the file of each byte of `decoded`, and of its end, from `raw`, what the file writes at `at`: an
+/// entity or a character reference (`&gt;`, `&#39;`), read where `entities`, is one character of `decoded` and several
+/// of the file; an end of line is read as `newline`, and where that is a space (an attribute value) so is a tab. `None`
+/// when `raw` does not decode to `decoded`.
+pub(crate) fn decoded_offsets(
+    raw: &str,
+    at: usize,
+    decoded: &str,
+    newline: char,
+    entities: bool,
+) -> Option<Vec<usize>> {
     let mut read = String::with_capacity(raw.len());
     let mut offsets = Vec::with_capacity(raw.len() + 1);
     let mut index = 0;
@@ -887,8 +872,8 @@ fn file_range(offsets: &[usize], range: Range<usize>) -> Option<Range<usize>> {
 /// The mentions of a domain on `comodel` written in the text `value`, evaluated on a record of `model`.
 pub fn domain_mentions(value: &str, offsets: &[usize], comodel: &OYarn, model: Option<&OYarn>) -> Vec<FieldMention> {
     let mut mentions = vec![];
-    if let Some(Parsed { expr, value, offsets }) = parse(value, offsets) {
-        leaf_mentions(&expr, &value, &offsets, comodel, &mut mentions);
+    if let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) {
+        leaf_mentions(&expr, &offsets, comodel, &mut mentions);
         if let Some(model) = model {
             name_mentions(&expr, &offsets, &On { model, parent: None }, &mut mentions);
         }
@@ -904,10 +889,8 @@ fn parent_mentions(expr: &Expr, offsets: &[usize], on: &On, mentions: &mut Vec<F
             if let Expr::Attribute(attribute) = expr
                 && matches!(attribute.value.as_ref(), Expr::Name(name) if name.id == "parent")
             {
-                self.0.push((
-                    attribute.attr.to_string(),
-                    attribute.attr.range.start().to_usize()..attribute.attr.range.end().to_usize(),
-                ));
+                self.0
+                    .push((attribute.attr.to_string(), attribute.attr.range.to_std_range()));
             }
             visitor::walk_expr(self, expr);
         }
@@ -917,11 +900,7 @@ fn parent_mentions(expr: &Expr, offsets: &[usize], on: &On, mentions: &mut Vec<F
     parents.visit_expr(expr);
     for (name, range) in parents.0 {
         if let Some(range) = file_range(offsets, range) {
-            mentions.push(FieldMention {
-                model: parent.clone(),
-                segments: vec![(name, range)],
-                method: false,
-            });
+            mentions.push(FieldMention::single(parent, name, range, false));
         }
     }
 }
@@ -941,10 +920,7 @@ fn name_mentions(expr: &Expr, offsets: &[usize], on: &On, mentions: &mut Vec<Fie
         fn visit_expr(&mut self, expr: &'a Expr) {
             match expr {
                 Expr::Name(name) if name.ctx == ExprContext::Load => {
-                    self.free.push((
-                        name.id.to_string(),
-                        name.range.start().to_usize()..name.range.end().to_usize(),
-                    ));
+                    self.free.push((name.id.to_string(), name.range.to_std_range()));
                 }
                 Expr::Name(name) => self.bound.push(name.id.to_string()),
                 Expr::Call(call) => {
@@ -966,66 +942,54 @@ fn name_mentions(expr: &Expr, offsets: &[usize], on: &On, mentions: &mut Vec<Fie
             continue;
         }
         if let Some(range) = file_range(offsets, range) {
-            mentions.push(FieldMention {
-                model: model.clone(),
-                segments: vec![(name, range)],
-                method: false,
-            });
+            mentions.push(FieldMention::single(model, name, range, false));
         }
     }
 }
 
-/// The field path of the string literal `literal` of `value`, when it is a plain one-part
-/// string, split into its segments. `path_len` limits it to its first bytes (`total` of
-/// `total:sum`).
+/// The segments of the dotted `path` written at the byte `at` of a value whose bytes are at `offsets`, with their
+/// ranges in the file. `None` when one of them is not a name.
+fn path_segments(path: &str, mut at: usize, offsets: &[usize]) -> Option<Vec<(String, Range<usize>)>> {
+    path.split('.')
+        .map(|name| {
+            let range = file_range(offsets, at..at + name.len()).filter(|_| is_name(name))?;
+            at += name.len() + 1;
+            Some((name.to_string(), range))
+        })
+        .collect()
+}
+
+/// The field path of the string `literal`, when it is written plainly, split into its segments. `path_len` limits it to
+/// its first bytes (`total` of `total:sum`).
 fn path_mention(
-    value: &str,
-    literal: Range<usize>,
+    literal: &ExprStringLiteral,
     offsets: &[usize],
     model: &OYarn,
     path_len: Option<usize>,
 ) -> Option<FieldMention> {
-    let text = value.get(literal.clone())?;
-    let bytes = text.as_bytes();
-    if bytes.len() < 3 || !matches!(bytes[0], b'\'' | b'"') || bytes[bytes.len() - 1] != bytes[0] {
-        return None;
-    }
-    let inner = &text[1..text.len() - 1];
-    if inner.contains(['\\', '\'', '"']) {
-        return None;
-    }
+    let content = AstUtils::plain_content_range(literal)?;
+    let text = literal.value.to_str();
     // `path_len` is that of the first word, which blanks may come before: it may end inside a character
-    let path = inner.get(..path_len.unwrap_or(inner.len()).min(inner.len()))?;
-    let mut segments = vec![];
-    let mut start = literal.start + 1;
-    for name in path.split('.') {
-        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return None;
-        }
-        segments.push((name.to_string(), file_range(offsets, start..start + name.len())?));
-        start += name.len() + 1;
-    }
+    let path = text.get(..path_len.unwrap_or(text.len()).min(text.len()))?;
     Some(FieldMention {
         model: model.clone(),
-        segments,
+        segments: path_segments(path, content.start, offsets)?,
         method: false,
     })
 }
 
 /// The paths of the leaves of a domain: the first item of each `(path, operator, value)`, also of the sub-domains of
 /// `any`, on the model its field leads to.
-fn leaf_mentions(expr: &Expr, value: &str, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
+fn leaf_mentions(expr: &Expr, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
     'leaves: for (path, literal) in domain_leaves(expr) {
-        let literal = literal.range.start().to_usize()..literal.range.end().to_usize();
-        let Some(mut mention) = path_mention(value, literal, offsets, model, None) else {
+        let Some(mut mention) = path_mention(literal, offsets, model, None) else {
             continue;
         };
         // from the model of the domain, through the fields of `any`
         let mut segments = vec![];
         for field in path {
-            let literal = field.range.start().to_usize()..field.range.end().to_usize();
             // the model of the leaf is unknown without it
-            let Some(through) = path_mention(value, literal, offsets, model, None) else {
+            let Some(through) = path_mention(field, offsets, model, None) else {
                 continue 'leaves;
             };
             segments.extend(through.segments);
@@ -1038,7 +1002,7 @@ fn leaf_mentions(expr: &Expr, value: &str, offsets: &[usize], model: &OYarn, men
 
 /// The `group_by` of the context of a search filter: a field (or a list of them), with an
 /// optional granularity (`date:month`).
-fn group_by_mentions(expr: &Expr, value: &str, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
+fn group_by_mentions(expr: &Expr, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
     let Expr::Dict(dict) = expr else { return };
     for item in dict.items.iter() {
         if !matches!(&item.key, Some(Expr::StringLiteral(key)) if key.value.to_str() == "group_by") {
@@ -1052,27 +1016,19 @@ fn group_by_mentions(expr: &Expr, value: &str, offsets: &[usize], model: &OYarn,
         for spec in specs {
             if let Expr::StringLiteral(string) = spec {
                 let path_len = string.value.to_str().find(':');
-                if let Some(mention) = path_mention(
-                    value,
-                    string.range.start().to_usize()..string.range.end().to_usize(),
-                    offsets,
-                    model,
-                    path_len,
-                ) {
-                    mentions.push(mention);
-                }
+                mentions.extend(path_mention(string, offsets, model, path_len));
             }
         }
     }
 }
 
-/// The strings of `value` (a context) that are XML ids, the views of `'form_view_ref': 'module.view'`, with their range in
-/// the file.
+/// The strings of `value` (a context) that are XML ids, the views of `'form_view_ref': 'module.view'`, with their range
+/// in the file.
 pub fn view_refs(value: &str, offsets: &[usize]) -> Vec<(String, Range<usize>)> {
     if !value.contains("_view_ref") {
         return vec![];
     }
-    let Some(Parsed { expr, value, offsets }) = parse(value, offsets) else {
+    let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) else {
         return vec![];
     };
     let Expr::Dict(dict) = &expr else { return vec![] };
@@ -1085,49 +1041,51 @@ pub fn view_refs(value: &str, offsets: &[usize]) -> Vec<(String, Range<usize>)> 
             if !key.value.to_str().ends_with("_view_ref") {
                 return None;
             }
-            let text = id.value.to_str();
-            let start = id.range.start().to_usize() + 1;
-            (value.get(start..start + text.len()) == Some(text))
-                .then(|| file_range(&offsets, start..start + text.len()).map(|range| (text.to_string(), range)))?
+            let range = file_range(&offsets, AstUtils::plain_content_range(id)?)?;
+            Some((id.value.to_str().to_string(), range))
         })
         .collect()
 }
 
-/// The strings of `value`, an expression of a template, that are XML ids: of `env.ref('module.id')` and of the groups of
-/// `has_group('module.group')`, with their range in the file.
+/// The strings of `value`, an expression of a template, that are XML ids: of `env.ref('module.id')` and of the groups
+/// of `has_group('module.group')`, with their range in the file.
 pub fn expression_xml_ids(value: &str, offsets: &[usize]) -> Vec<(String, Range<usize>)> {
-    struct Ids(Vec<Range<usize>>);
-    impl<'a> Visitor<'a> for Ids {
+    let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) else {
+        return vec![];
+    };
+    first_string_arguments(&expr, &["has_group", "has_groups", "user_has_groups", "ref"])
+        .into_iter()
+        .filter_map(|literal| {
+            let id = literal.value.to_str();
+            let listed = id
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ',' | '!' | ' '));
+            let range = AstUtils::plain_content_range(literal).filter(|_| listed)?;
+            Some((id.to_string(), file_range(&offsets, range)?))
+        })
+        .collect()
+}
+
+/// The first argument, when it is a string, of the calls in `expr` of a function or a method named in `callees`.
+pub fn first_string_arguments<'a>(expr: &'a Expr, callees: &[&str]) -> Vec<&'a ExprStringLiteral> {
+    struct Calls<'a, 'c> {
+        callees: &'c [&'c str],
+        found: Vec<&'a ExprStringLiteral>,
+    }
+    impl<'a> Visitor<'a> for Calls<'a, '_> {
         fn visit_expr(&mut self, expr: &'a Expr) {
             if let Expr::Call(call) = expr
-                && matches!(
-                    AstUtils::callee_name(call),
-                    "has_group" | "has_groups" | "user_has_groups" | "ref"
-                )
-                && let Some(Expr::StringLiteral(id)) = call.arguments.args.first()
+                && self.callees.contains(&AstUtils::callee_name(call))
+                && let Some(Expr::StringLiteral(first)) = call.arguments.args.first()
             {
-                self.0
-                    .push(id.range.start().to_usize() + 1..id.range.end().to_usize() - 1);
+                self.found.push(first);
             }
             visitor::walk_expr(self, expr);
         }
     }
-    let Some(Parsed { expr, value, offsets }) = parse(value, offsets) else {
-        return vec![];
-    };
-    let mut ids = Ids(vec![]);
-    ids.visit_expr(&expr);
-    ids.0
-        .into_iter()
-        .filter_map(|range| {
-            let id = value.get(range.clone())?;
-            let plain = !id.is_empty()
-                && id
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ',' | '!' | ' '));
-            plain.then_some((id.to_string(), file_range(&offsets, range)?))
-        })
-        .collect()
+    let mut calls = Calls { callees, found: vec![] };
+    calls.visit_expr(expr);
+    calls.found
 }
 
 /// The values that the predicates of the xpath `value` compare `@t-call` and `@groups` with, XML ids or lists of them,
@@ -1189,8 +1147,9 @@ fn xpath_steps(value: &str) -> Option<Vec<(usize, &str)>> {
     Some(steps.into_iter().filter(|(_, step)| !step.trim().is_empty()).collect())
 }
 
-/// The name the element must have in `attribute` (`name`) by `predicates` (`[@name='x']`, `[@name='x' and not(@invisible)]`, `[@name='x'][1]`),
-/// with its range in them. `None` for another name or an alternative (`or`).
+/// The name the element must have in `attribute` (`name`) by `predicates` (`[@name='x']`,
+/// `[@name='x' and not(@invisible)]`, `[@name='x'][1]`), with its range in them. `None` for another name or an
+/// alternative (`or`).
 fn name_predicate<'p>(predicates: &'p str, attribute: &str) -> Option<(&'p str, Range<usize>)> {
     let mut found = None;
     let mut quote = None;
@@ -1227,10 +1186,7 @@ fn name_predicate<'p>(predicates: &'p str, attribute: &str) -> Option<(&'p str, 
                 let start = predicates.len() - rest.len() + 1;
                 // what follows the string may go on (`@name='a' or ...` is seen above, `concat`...)
                 let after = rest[1 + end + 1..].trim_start();
-                if (after.starts_with(']') || after.starts_with("and"))
-                    && !name.is_empty()
-                    && name.chars().all(|c| c.is_alphanumeric() || c == '_')
-                {
+                if (after.starts_with(']') || after.starts_with("and")) && is_name(name) {
                     found = Some((name, start..start + name.len()));
                 }
             }
@@ -1241,7 +1197,7 @@ fn name_predicate<'p>(predicates: &'p str, attribute: &str) -> Option<(&'p str, 
 }
 
 /// What the server knows of the view that a view extends.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ViewBase {
     /// its root element (`form`, `list`...)
     pub root: Option<String>,
@@ -1302,7 +1258,8 @@ impl ViewBase {
         base
     }
 
-    /// The elements in `node`, under the element `parent` and in the subviews of `depth` fields. `replaced`: what `$0` means.
+    /// The elements in `node`, under the element `parent` and in the subviews of `depth` fields. `replaced`: what `$0`
+    /// means.
     fn add(&mut self, node: &Node, parent: Option<usize>, depth: usize, replaced: &[BaseElement]) {
         for child in node.children().filter(|child| child.is_element()) {
             self.add_element(&child, parent, depth, replaced);
@@ -1333,22 +1290,16 @@ impl ViewBase {
         matches!(tag, "field" | "groupby")
     }
 
-    /// The view with what the extension `arch` makes of it.
     /// The view with the spec `spec` of an extension applied.
     pub fn with_spec(&self, spec: &Node) -> Self {
-        let mut extended = Self {
-            root: self.root.clone(),
-            elements: self.elements.clone(),
-        };
+        let mut extended = self.clone();
         extended.apply(spec);
         extended
     }
 
+    /// The view with what the extension `arch` makes of it.
     pub fn extended(&self, arch: &Node) -> Self {
-        let mut extended = Self {
-            root: self.root.clone(),
-            elements: self.elements.clone(),
-        };
+        let mut extended = self.clone();
         let mut specs: Vec<Node> = arch.children().filter(|child| child.is_element()).collect();
         if let [data] = specs.as_slice()
             && data.has_tag_name("data")
@@ -1493,7 +1444,8 @@ impl ViewBase {
         }
     }
 
-    /// The element that `node` (`<field name="x" position="after">`) selects: the first one with its tag and its attributes.
+    /// The element that `node` (`<field name="x" position="after">`) selects: the first one with its tag and its
+    /// attributes.
     fn located(&self, node: &Node) -> Option<usize> {
         // as Odoo locates it: a field by its name only, another element by all its attributes
         let compared = |name: &str| match node.tag_name().name() {
@@ -1519,7 +1471,8 @@ impl ViewBase {
             .map(str::to_string)
     }
 
-    /// The model of the element that `node` selects and that of its `parent`, when it is in a subview of a view of `model`.
+    /// The model of the element that `node` selects and that of its `parent`, when it is in a subview of a view of
+    /// `model`.
     pub fn located_in_subview(
         &self,
         session: &mut SessionInfo,
@@ -1544,8 +1497,7 @@ impl ViewBase {
         let (mut current, mut parent) = (Some(model.clone()), None);
         for field in fields.into_iter().rev() {
             let comodel = match (&current, field) {
-                (Some(on), Some(field)) => XmlAstUtils::field_comodel(session, on, field)
-                    .map(|comodel| session.model_mgr()[comodel].name().clone()),
+                (Some(on), Some(field)) => comodel_name(session, on, field),
                 _ => None,
             };
             parent = current.take().filter(|_| comodel.is_some());
@@ -1559,9 +1511,7 @@ impl ViewBase {
         let mut elements = vec![index];
         for position in (1..steps.len()).rev() {
             let mut above = self.elements[*elements.last()?].parent;
-            let (tag, predicates) = steps[position - 1]
-                .1
-                .split_at(steps[position - 1].1.find('[').unwrap_or(steps[position - 1].1.len()));
+            let (tag, predicates) = split_step(steps[position - 1].1);
             let tests = xpath_predicates(predicates)?;
             let is_step = |element: &BaseElement| matches!(tag.trim(), "*") || element.tag == tag.trim();
             if value[..steps[position].0].trim_end().ends_with("//") {
@@ -1577,12 +1527,13 @@ impl ViewBase {
         Some(elements)
     }
 
-    /// The first element that the xpath `value` selects. `None` when it selects none, or when it is none the server reads.
+    /// The first element that the xpath `value` selects. `None` when it selects none, or when it is none the server
+    /// reads.
     fn selected(&self, value: &str) -> Option<usize> {
         let steps = xpath_steps(value)?;
         let mut current: Option<Vec<usize>> = None;
         for (start, step) in steps {
-            let (tag, predicates) = step.split_at(step.find('[').unwrap_or(step.len()));
+            let (tag, predicates) = split_step(step);
             let tag = tag.trim();
             if tag.is_empty()
                 || !tag
@@ -1831,12 +1782,13 @@ fn xpath_predicates(predicates: &str) -> Option<Vec<XpathTest>> {
     reader.rest.trim().is_empty().then_some(tests)
 }
 
-/// The steps of the xpath `value` of a view of `model`: a `field[@name='x']` or `button[@name='x']` (`a`) step names a field
-/// or a method of the model the step is on. What is under a field is in its subview, on its comodel; a subview element
-/// (`list`, `form`...) that follows no field is the view itself only as the first step, when it is the root of the view
-/// (`root_tag`; of an extension whose base is not known, `form` only). Where the server cannot tell (a field named no
-/// plain way, `*`, an axis, a predicate in a predicate, a subview of no known field), the model is unknown from there
-/// on: nothing is named, rather than a field of another model.
+/// The steps of the xpath `value` of a view of `model`: a `field[@name='x']` or `button[@name='x']` (`a`) step names a
+/// field or a method of the model the step is on. What is under a field is in its subview, on its comodel; a subview
+/// element (`list`, `form`...) that follows no field is the view itself only as the first step, when it is the root of
+/// the view (`root_tag`; of an extension whose base is not known, `form` only). Where the server cannot tell (a field
+/// named no plain way, an axis, a predicate in a predicate, a subview of no known field), the model is unknown from
+/// there on: nothing is named, rather than a field of another model. The same for the steps after a `*` that selects
+/// nothing in the base view; the element such a `*` selects itself is left on the model of the step before it.
 pub fn walk_xpath(
     session: &mut SessionInfo,
     value: &str,
@@ -1864,7 +1816,7 @@ pub fn walk_xpath(
         .selected(value)
         .and_then(|index| base.elements_of_steps(value, &steps, index));
     for (position, (start, step)) in steps.iter().enumerate() {
-        let (tag, predicates) = step.split_at(step.find('[').unwrap_or(step.len()));
+        let (tag, predicates) = split_step(step);
         let tag = tag.trim();
         let nested = predicates.matches('[').count() > 1
             && predicates
@@ -1897,28 +1849,17 @@ pub fn walk_xpath(
                 (Some((name, name_range)), Some(on)) => {
                     let known = !XmlAstUtils::resolve_member_on_model(session, &on, name, None, false).is_empty();
                     if known && let Some(range) = range(&name_range) {
-                        walk.mentions.push(FieldMention {
-                            model: on.clone(),
-                            segments: vec![(name.to_string(), range)],
-                            method: false,
-                        });
+                        walk.mentions.push(FieldMention::single(&on, name, range, false));
                     }
                     // of a subview: what it is on is not known
                     if !known {
                         current = None;
                     }
-                    let comodel = if known {
-                        XmlAstUtils::field_comodel(session, &on, name)
-                    } else {
-                        None
-                    };
-                    subview = Some(comodel.map(|comodel| session.model_mgr()[comodel].name().clone()));
+                    subview = Some(if known { comodel_name(session, &on, name) } else { None });
                 }
                 (None, Some(on)) => {
-                    let comodel = element
-                        .and_then(|element| base.elements[element].attribute("name"))
-                        .and_then(|name| XmlAstUtils::field_comodel(session, &on, name));
-                    subview = Some(comodel.map(|comodel| session.model_mgr()[comodel].name().clone()));
+                    let name = element.and_then(|element| base.elements[element].attribute("name"));
+                    subview = Some(name.and_then(|name| comodel_name(session, &on, name)));
                 }
                 _ => subview = Some(None),
             },
@@ -1933,11 +1874,7 @@ pub fn walk_xpath(
                         // of a subview that another extension adds
                         current = None;
                     } else if let Some(range) = range(&name_range) {
-                        walk.mentions.push(FieldMention {
-                            model: on,
-                            segments: vec![(name.to_string(), range)],
-                            method: true,
-                        });
+                        walk.mentions.push(FieldMention::single(&on, name, range, true));
                     }
                 }
             }
@@ -1946,11 +1883,7 @@ pub fn walk_xpath(
                 if let (Some((name, name_range)), Some(on)) = (name_predicate(predicates, "for"), current.clone())
                     && let Some(range) = range(&name_range)
                 {
-                    walk.mentions.push(FieldMention {
-                        model: on,
-                        segments: vec![(name.to_string(), range)],
-                        method: false,
-                    });
+                    walk.mentions.push(FieldMention::single(&on, name, range, false));
                 }
             }
             "*" => subview = element.is_none().then_some(None),
@@ -2045,8 +1978,9 @@ mod tests {
     #[test]
     fn a_path_cut_inside_a_character_is_not_read() {
         // an item of `sort`, `" aé"`: its first word is 3 bytes long
-        let offsets: Vec<usize> = (0..=6).collect();
-        assert!(path_mention("' aé'", 0..6, &offsets, &oyarn!("a.model"), Some(3)).is_none());
+        let Parsed { expr, offsets, .. } = parse("' aé'", &(0..=6).collect::<Vec<_>>()).unwrap();
+        let literal = expr.as_string_literal_expr().unwrap();
+        assert!(path_mention(literal, &offsets, &oyarn!("a.model"), Some(3)).is_none());
     }
 
     #[test]

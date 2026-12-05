@@ -3176,7 +3176,7 @@ impl Odoo {
                     },
                     // JS lint configs (see `js_lint`)
                     FileSystemWatcher {
-                        glob_pattern: GlobPattern::String("**/{.oxlintrc.json,.eslintrc,.eslintrc.json,.eslintrc.cjs,.eslintrc.yaml,.eslintrc.yml,eslint.config.mjs,eslint.config.cjs,_eslintrc.json}".to_string()),
+                        glob_pattern: GlobPattern::String(crate::core::js_lint::watch_glob()),
                         kind: Some(WatchKind::Change | WatchKind::Create | WatchKind::Delete),
                     },
                 ],

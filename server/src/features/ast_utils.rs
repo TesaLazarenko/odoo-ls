@@ -354,6 +354,20 @@ impl AstUtils {
         None
     }
 
+    /// The range of the text of `literal`, when it is written plainly: one part between one quote on each side, not
+    /// empty, with neither escape nor quote in it, so that what the file writes there is the value.
+    pub fn plain_content_range(literal: &ExprStringLiteral) -> Option<std::ops::Range<usize>> {
+        let part = literal.as_single_part_string()?;
+        let content = part.content_range();
+        let one_quote = TextSize::new(1);
+        let plain = content.start() - literal.range.start() == one_quote
+            && literal.range.end() - content.end() == one_quote
+            && !content.is_empty()
+            && Self::is_written_as_is(part)
+            && !part.as_str().contains(['\\', '\'', '"']);
+        plain.then(|| content.to_std_range())
+    }
+
     /// Where each byte of the value of `string` is in `text`, the text of its file, and where its end is. `None` for an
     /// escape that is not of one character (`\x41`).
     pub fn offsets_in_file(string: &ExprStringLiteral, text: &str) -> Option<Vec<usize>> {

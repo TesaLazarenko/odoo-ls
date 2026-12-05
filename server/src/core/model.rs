@@ -63,6 +63,16 @@ impl ModelMgr {
         self.models_index.iter()
     }
 
+    /// The model that the XML id of an `ir.model` record is of (`model_res_partner`, `base.model_res_partner`).
+    pub fn model_of_xml_id(&self, xml_id: &str) -> Option<OYarn> {
+        let table = xml_id.rsplit('.').next()?.strip_prefix("model_")?;
+        let dotless = |c: char| if c == '.' { '_' } else { c };
+        self.models_index
+            .keys()
+            .find(|model| model.chars().map(dotless).eq(table.chars()))
+            .cloned()
+    }
+
     pub fn get_model_key(&self, name: &str) -> Option<ModelKey> {
         self.models_index.get(name).copied()
     }

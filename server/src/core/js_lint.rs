@@ -29,8 +29,8 @@
 //! read: the file falls back to Odoo's profile.
 //!
 //! A linter is built once per config (cached by the config files it comes from) and, for an ESLint config, per set
-//! of `overrides` that hold for a file; the config of a directory is looked up once. [`JsLint::clear`] forgets all when a
-//! config file changes.
+//! of `overrides` that hold for a file; the config of a directory is looked up once. [`JsLint::clear`] forgets all when
+//! a config file changes.
 
 use crate::core::js_import_graph::normalize;
 use crate::core::minimatch::{IgnorePatterns, Minimatch};
@@ -148,6 +148,8 @@ const ESLINT_FLAT_FILES: &[&str] = &[
 ];
 /// Where Odoo keeps its ESLint config (copied to the repository root as `.eslintrc.json` by `enable.sh`).
 const ODOO_PROFILE: &str = "addons/web/tooling/_eslintrc.json";
+/// The name of that file.
+const ODOO_PROFILE_NAME: &str = "_eslintrc.json";
 /// Generated files Odoo's `addons/web/tooling/_eslintignore` excludes by name ("blacklist o-spreadsheet lib"), relative
 /// to the Odoo root. The rest of that file is a whitelist of the modules Odoo lints (everything else ignored) and the
 /// `static/lib` directories, which the server never lints: it is not read.
@@ -156,13 +158,25 @@ const ODOO_PROFILE_IGNORES: &[&str] = &["addons/spreadsheet/static/src/o_spreads
 /// Whether a file name is one of the lint configs read here, or one that makes the server fall back:
 /// a change of such a file has to drop the cached linters.
 pub fn is_lint_config_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name == OXLINTRC_FILE
-        || ESLINTRC_FILES.contains(&name)
-        || ESLINT_FLAT_FILES.contains(&name)
-        || name == "_eslintrc.json"
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| lint_config_names().any(|known| known == name))
+}
+
+/// The names of [`is_lint_config_file`].
+fn lint_config_names() -> impl Iterator<Item = &'static str> {
+    [OXLINTRC_FILE, ODOO_PROFILE_NAME]
+        .into_iter()
+        .chain(ESLINTRC_FILES.iter().copied())
+        .chain(ESLINT_FLAT_FILES.iter().copied())
+}
+
+/// The glob of these names, for the client to watch; but for those ending in `.js` or `.ts`, watched with the sources.
+pub fn watch_glob() -> String {
+    let names: Vec<&str> = lint_config_names()
+        .filter(|name| !name.ends_with(".js") && !name.ends_with(".ts"))
+        .collect();
+    format!("**/{{{}}}", names.join(","))
 }
 
 /// The linter of one config, with the files it ignores.
@@ -171,8 +185,8 @@ pub struct JsLintSetup {
     ignores: Ignores,
     /// What the config comes from, for logs and tests.
     pub source: String,
-    /// `/* eslint rule: off */` in a file turns the rule off there: with an ESLint config, unless `noInlineConfig`
-    /// (oxlint does not read these comments).
+    /// `/* eslint rule: off */` in a file turns the rule off there: with an ESLint config, unless `noInlineConfig`,
+    /// and with oxc's default rules; not with an `.oxlintrc.json` (oxlint does not read these comments).
     inline_config: bool,
     /// `eslint-disable` comments are respected: unless `noInlineConfig`.
     pub disable_directives: bool,
@@ -338,7 +352,8 @@ impl JsLint {
             .collect()
     }
 
-    /// Forget every config and linter (a lint config file changed). What was read is known until it is read again, or not.
+    /// Forget every config and linter (a lint config file changed). What was read is known until it is read again, or
+    /// not.
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
         let read = std::mem::take(&mut state.read);
@@ -462,8 +477,9 @@ fn discover(dir: &Path, folder: Option<&Path>, logged: &mut HashSet<PathBuf>) ->
             unreadable = true;
             break;
         };
+        let root = is_root(&config, &file, 0) == Some(true);
         chain.push(file);
-        if is_root(&config, chain.last().map_or(d, PathBuf::as_path), 0) == Some(true) {
+        if root {
             break;
         }
     }
@@ -517,8 +533,7 @@ fn read_eslintrc(file: &Path) -> Option<Value> {
 }
 
 fn read_json(file: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(file).ok()?;
-    serde_json::from_str(&plain_json(&text)).ok()
+    parse_json(&std::fs::read_to_string(file).ok()?)
 }
 
 /// Add to `read` the files that an `.oxlintrc.json` extends, and those they extend, as oxlint finds them: also when the
@@ -527,7 +542,10 @@ fn read_oxlint_extends(file: &Path, depth: usize, read: &mut HashSet<PathBuf>) {
     let Some(config) = read_json(file) else { return };
     let dir = file.parent().unwrap_or(Path::new(""));
     // without a `.` it is the name of a shared config, which oxlint does not read
-    for path in string_list(config.get("extends")).iter().filter(|path| path.contains('.')) {
+    for path in string_list(config.get("extends"))
+        .iter()
+        .filter(|path| path.contains('.'))
+    {
         let extended = normalize(dir.join(path));
         if depth < 8 {
             read_oxlint_extends(&extended, depth + 1, read);
@@ -586,7 +604,7 @@ fn build_oxlintrc(file: &Path) -> Option<JsLintSetup> {
     let text = std::fs::read_to_string(file)
         .map_err(|e| warn!("JS lint: cannot read {}: {e}", file.display()))
         .ok()?;
-    let Ok(mut json) = serde_json::from_str::<Value>(&plain_json(&text)) else {
+    let Some(mut json) = parse_json(&text) else {
         warn!("JS lint: {} is not valid JSON, not used", file.display());
         return None;
     };
@@ -616,9 +634,9 @@ fn build_oxlintrc(file: &Path) -> Option<JsLintSetup> {
             vec![],
         )),
     };
-    let setup = build_setup(&json, file, false, ignores, format!("{}", file.display()));
-    log_built(file, &skipped, setup.is_some());
-    setup
+    let setup = build_setup(&json, file, false, ignores, format!("{}", file.display()))?;
+    log_built(file, &skipped);
+    Some(setup)
 }
 
 /// A cascade of ESLint configs (nearest first), or one whose patterns are relative to `base`. `folder`: the workspace
@@ -696,10 +714,7 @@ fn build_odoo_profile(file: &Path, odoo_path: &Path, read: &mut HashSet<PathBuf>
     config.prepared()
 }
 
-fn log_built(file: &Path, skipped: &[String], ok: bool) {
-    if !ok {
-        return;
-    }
+fn log_built(file: &Path, skipped: &[String]) {
     if skipped.is_empty() {
         info!("JS lint: using {}", file.display());
     } else {
@@ -925,8 +940,8 @@ impl EslintConfig {
         }
     }
 
-    /// Read one config, after those it extends. `base_dir`: the directory its patterns are relative to, that of the config
-    /// of the cascade that extends it. `criteria`: the files it is limited to.
+    /// Read one config, after those it extends. `base_dir`: the directory its patterns are relative to, that of the
+    /// config of the cascade that extends it. `criteria`: the files it is limited to.
     fn read(&mut self, config: &Value, file: &Path, base_dir: &Path, criteria: &[Arc<Criteria>], depth: usize) {
         let dir = file.parent().unwrap_or(Path::new(""));
         let of_rules = |rules: Map<String, Value>| Element {
@@ -1014,7 +1029,7 @@ impl EslintConfig {
             .filter(|index| self.elements[*index].criteria.is_empty())
             .collect();
         let setup = Arc::new(self.build(&elements)?);
-        log_built(&self.path, &skipped, true);
+        log_built(&self.path, &skipped);
         self.built.lock().unwrap().insert(elements, setup);
         Some(self)
     }
@@ -1071,8 +1086,8 @@ impl EslintConfig {
         })
     }
 
-    /// The oxlint config of `elements`: ESLint's rule semantics made explicit, the rules oxc cannot run dropped and noted
-    /// in `skipped`.
+    /// The oxlint config of `elements`: ESLint's rule semantics made explicit, the rules oxc cannot run dropped and
+    /// noted in `skipped`.
     fn oxlintrc(&self, elements: &[&Element], skipped: &mut Vec<String>) -> Value {
         let (mut rules, mut env, mut globals) = (Map::new(), Map::new(), Map::new());
         let mut plugins: Vec<Value> = ["unicorn", "typescript", "oxc"].iter().map(|p| json!(p)).collect();
@@ -1349,67 +1364,12 @@ fn split_entries(config: &str) -> Option<Vec<&str>> {
     (depth == 0 && quote.is_none()).then_some(entries)
 }
 
-/// JSON as ESLint and oxlint accept it (a byte order mark, comments, trailing commas), made plain JSON.
-fn plain_json(text: &str) -> String {
-    let text = strip_json_comments(text.trim_start_matches('\u{feff}'));
-    let mut out = String::with_capacity(text.len());
-    let (mut in_string, mut escaped) = (false, false);
-    for (index, c) in text.char_indices() {
-        if in_string {
-            in_string = escaped || c != '"';
-            escaped = !escaped && c == '\\';
-        } else if c == '"' {
-            in_string = true;
-        } else if c == ',' && text[index + 1..].trim_start().starts_with(['}', ']']) {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// JSON with `//` and `/* */` comments, as ESLint and oxlint accept it, made plain JSON.
-fn strip_json_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            out.push(c);
-            if c == '\\' {
-                if let Some(escaped) = chars.next() {
-                    out.push(escaped);
-                }
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => {
-                in_string = true;
-                out.push(c);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                while chars.peek().is_some_and(|&n| n != '\n') {
-                    chars.next();
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                for n in chars.by_ref() {
-                    if previous == '*' && n == '/' {
-                        break;
-                    }
-                    previous = n;
-                }
-                out.push(' ');
-            }
-            _ => out.push(c),
-        }
-    }
-    out
+/// JSON as ESLint and oxlint accept it: with a byte order mark, comments, trailing commas. `None` when it is not valid.
+fn parse_json(text: &str) -> Option<Value> {
+    let mut text = text.trim_start_matches('\u{feff}').to_string();
+    // what it leaves of an invalid comment could be valid
+    json_strip_comments::strip(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 #[cfg(test)]
@@ -1417,17 +1377,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_strip_json_comments() {
+    fn test_parse_json_comments() {
         let text = "{\n// a\n\"a\": \"//not\", /* b */ \"b\": \"/*x*/\"\n}";
-        let value: Value = serde_json::from_str(&strip_json_comments(text)).unwrap();
-        assert_eq!(value, json!({"a": "//not", "b": "/*x*/"}));
+        assert_eq!(parse_json(text), Some(json!({"a": "//not", "b": "/*x*/"})));
+        // a lone `/` is no comment
+        assert_eq!(parse_json("{\"a\": / 1}"), None);
     }
 
     #[test]
-    fn test_plain_json() {
+    fn test_parse_json_trailing_commas() {
         let text = "\u{feff}{\"a\": [1, 2, ], // c,}\n \"b\": \",}\\\",]\",\n}";
-        let value: Value = serde_json::from_str(&plain_json(text)).unwrap();
-        assert_eq!(value, json!({"a": [1, 2], "b": ",}\",]"}));
+        assert_eq!(parse_json(text), Some(json!({"a": [1, 2], "b": ",}\",]"})));
+    }
+
+    #[test]
+    fn test_watch_glob() {
+        let glob = watch_glob();
+        let names: Vec<&str> = glob
+            .strip_prefix("**/{")
+            .and_then(|names| names.strip_suffix('}'))
+            .unwrap()
+            .split(',')
+            .collect();
+        assert!(names.iter().all(|name| is_lint_config_file(Path::new(name))), "{glob}");
+        let (sources, others): (Vec<&str>, Vec<&str>) =
+            lint_config_names().partition(|name| name.ends_with(".js") || name.ends_with(".ts"));
+        assert_eq!(names, others);
+        assert_eq!(sources, [".eslintrc.js", "eslint.config.js", "eslint.config.ts"]);
     }
 
     #[test]

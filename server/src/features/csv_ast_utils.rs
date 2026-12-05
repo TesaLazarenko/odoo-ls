@@ -176,7 +176,7 @@ pub struct AccessCell {
 impl AccessCell {
     pub fn symbols(&self, session: &mut SessionInfo, module: Option<ModuleKey>) -> Vec<SymbolKey> {
         match &self.field {
-            Some((mention, index)) => xml_expressions::resolve_mention(session, mention, *index, module).into_iter().nth(*index).map(|(_, symbols)| symbols).unwrap_or_default(),
+            Some((mention, index)) => xml_expressions::resolve_mention(session, mention, *index, module),
             None => match session.model_mgr().get_model_key(&self.model) {
                 Some(model) => session.model_mgr()[model].get_model_symbols(session.st(), None).map(SymbolKey::from).collect(),
                 None => vec![],
@@ -202,10 +202,7 @@ pub fn access_cell(session: &SessionInfo, headers: &[OYarn], cells: CsvFieldIter
             }
             Some(model)
         },
-        (None, Some((_, id))) => {
-            let id = id.trim().rsplit('.').next().unwrap_or_default().strip_prefix("model_").unwrap_or_default().to_string();
-            session.model_mgr().iter_models().map(|(model, _)| model).find(|model| model.replace('.', "_") == id).cloned()
-        },
+        (None, Some((_, id))) => session.model_mgr().model_of_xml_id(id.trim()),
         (None, None) => None,
     };
     let Some(model) = model else { return found };
@@ -214,8 +211,8 @@ pub fn access_cell(session: &SessionInfo, headers: &[OYarn], cells: CsvFieldIter
             for mention in xml_expressions::domain_mentions(domain, &offsets, &model, None) {
                 for index in 0..mention.segments.len() {
                     let (name, range) = mention.segments[index].clone();
-                    let field = FieldMention { model: mention.model.clone(), segments: mention.segments.clone(), method: false };
-                    found.push(AccessCell { range: range.start..range.start + name.len(), model: model.clone(), field: Some((field, index)) });
+                    let range = range.start..range.start + name.len();
+                    found.push(AccessCell { range, model: model.clone(), field: Some((mention.clone(), index)) });
                 }
             }
         }

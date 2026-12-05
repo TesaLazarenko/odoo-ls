@@ -131,10 +131,8 @@ fn find_fields_in_domain_string(
                 continue;
             }
             let range = TextRange::new(TextSize::new(range.start as u32), TextSize::new(range.end as u32));
-            let resolved = xml_expressions::resolve_mention(session, &mention, index, from_module);
-            if let Some((_, symbols)) = resolved.into_iter().nth(index) {
-                found.extend(symbols.into_iter().map(|symbol| (symbol, range)));
-            }
+            let symbols = xml_expressions::resolve_mention(session, &mention, index, from_module);
+            found.extend(symbols.into_iter().map(|symbol| (symbol, range)));
         }
     }
     found
