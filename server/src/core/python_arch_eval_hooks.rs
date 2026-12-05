@@ -28,6 +28,7 @@ use crate::core::symbols::symbol_keys::Wk;
 use crate::core::symbols::symbol_keys::XmlId;
 use crate::core::symbols::storage::SymbolTable;
 use crate::oyarn;
+use crate::odoo_version::OdooVersion;
 use crate::threads::SessionInfo;
 use crate::Sy;
 use crate::S;
@@ -1287,6 +1288,23 @@ impl PythonArchEvalHooks {
         })
     }
 
+    /// Whether the arguments of a field surely leave it a column: a computed or related field has one only
+    /// with `store=True`, a sparse one never, nor does a company dependent one before 18.0. What else is
+    /// given `inverse` or `company_dependent` needs `store=True` too, and `**` may give anything.
+    fn surely_has_column(parameters: &Arguments, version: OdooVersion) -> bool {
+        let given = |name: &str| parameters.find_keyword(name).is_some();
+        if parameters.keywords.iter().any(|keyword| keyword.arg.is_none())
+            || given("sparse")
+            || (version < (18, 0) && given("company_dependent"))
+        {
+            return false;
+        }
+        match parameters.find_keyword("store") {
+            Some(store) => matches!(&store.value, Expr::BooleanLiteral(boolean) if boolean.value),
+            None => !["compute", "inverse", "related", "company_dependent"].into_iter().any(given),
+        }
+    }
+
     fn eval_init_common(session: &mut SessionInfo, evaluation_sym: &EvaluationSymbol, maybe_context: Option<&Context>, _diagnostics: &mut Vec<Diag>, file_symbol: Option<SymbolKey>, relational: bool, one2many: bool) -> Option<EvaluationSymbolPtr>
     {
         let context = maybe_context?;
@@ -1375,6 +1393,9 @@ impl PythonArchEvalHooks {
         }
 
         result_context.insert(ContextKey::FieldParent, ContextValue::SYMBOL(parent.into()));
+        if !PythonArchEvalHooks::surely_has_column(&parameters, session.sync_odoo.version) {
+            result_context.insert(ContextKey::ColumnUnsure, ContextValue::BOOLEAN(true));
+        }
         let weak_eval = match context.get(ContextKey::ConstructingClass) {
             Some(ContextValue::SYMBOL(weak)) if !weak.is_expired(session.st()) => *weak,
             _ => evaluation_sym.get_weak().weak,

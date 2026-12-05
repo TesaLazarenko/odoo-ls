@@ -19,6 +19,18 @@ def make_object() -> object:
     return name_that_is_not_defined()
 
 
+def make_counter() -> fields.Integer:
+    return name_that_is_not_defined()
+
+
+def compute_nothing(records):
+    pass
+
+
+class UnstoredCounter(fields.Integer):
+    store = False
+
+
 class CheckedCode(fields.Integer):
     def convert_to_cache(self, value, record, validate=True):
         return super().convert_to_cache(value, record, validate)
@@ -63,6 +75,19 @@ class ValueTypesRecord(models.Model):
     code = CheckedCode()
     counter = PlainCounter()
     total = fields.Integer(compute='_compute_total', inverse='_inverse_total')
+
+    unstored = fields.Integer(store=False)
+    only_inverse = fields.Integer(inverse='_inverse_total')
+    lambda_computed = fields.Integer(compute=lambda self: None)
+    function_computed = fields.Integer(compute=compute_nothing)
+    stored_computed = fields.Integer(compute='_compute_total', store=True)
+    maybe_stored = fields.Integer(store=name_that_is_not_defined)
+    any_arguments = fields.Integer(**name_that_is_not_defined)
+    per_company = fields.Integer(company_dependent=True)
+    per_company_stored = fields.Integer(company_dependent=True, store=True)
+    serialized = fields.Integer(sparse='data')
+    own_class = UnstoredCounter()
+    from_factory = make_counter()
 
     def _compute_total(self):
         self.total = 0
@@ -152,6 +177,19 @@ class ValueTypesRecord(models.Model):
         self.new({'sequence': {'id': 5}})
         self.create({'total': {'id': 6}})
         self.create({'total': 'computed'})
+        self.create({'unstored': {'id': 9}})
+        self.create({'only_inverse': {'id': 10}})
+        self.create({'lambda_computed': {'id': 11}})
+        self.create({'function_computed': {'id': 12}})
+        self.create({'stored_computed': {'id': 13}})
+        self.create({'maybe_stored': {'id': 14}})
+        self.create({'any_arguments': {'id': 15}})
+        self.create({'per_company': {'id': 16}})
+        self.create({'per_company_stored': {'id': 17}})
+        self.create({'serialized': {'id': 18}})
+        self.create({'own_class': {'id': 19}})
+        self.create({'from_factory': {'id': 20}})
+        self.create({'unstored': 'not stored'})
         self.new({'tag_ids': 0})
         self.new({'tag_ids': {}})
         self.new({'tag_ids': []})

@@ -10,11 +10,14 @@ fn test_ols03031_value_types() {
     let mut session = create_init_session(&mut odoo, config);
     // `BaseModel` annotates the values of its methods from 18.0
     let annotated = session.sync_odoo.version >= (18, 0);
+    // before 18.0, a company dependent field has no column
+    let in_company_columns = session.sync_odoo.version >= (18, 0);
     // from 20.0, `new` refuses what is falsy too in an x2many, but `False` and `None`
     let strict_new = session.sync_odoo.version >= (20, 0);
     let refused = |value: &'static str| Some(("OLS03031", value));
     let inherited = |value: &'static str| if annotated { refused(value) } else { None };
     let refused_by_new = |value: &'static str| if strict_new { refused(value) } else { None };
+    let company_column = |value: &'static str| if in_company_columns { refused(value) } else { None };
     let cases: &[(&str, Option<(&str, &str)>)] = &[
         ("records.sequence = \"dfgh\"", refused("\"dfgh\"")),
         // a string of digits, or of unknown content, may be a number
@@ -99,12 +102,27 @@ fn test_ols03031_value_types() {
         ("self.create({'sequence': {'id': 1}})", refused("{'id': 1}")),
         ("self.create({'sequence': {}})", None),
         ("self.copy({'sequence': {'id': 2}})", refused("{'id': 2}")),
-        ("self.copy_data({'sequence': {'id': 3}})", refused("{'id': 3}")),
+        // `copy_data` only builds a dict
+        ("self.copy_data({'sequence': {'id': 3}})", None),
         ("self.write({'sequence': {'id': 4}})", None),
         ("self.new({'sequence': {'id': 5}})", None),
         // a computed field may have no column
         ("self.create({'total': {'id': 6}})", None),
         ("self.create({'total': 'computed'})", refused("'computed'")),
+        ("self.create({'unstored': {'id': 9}})", None),
+        ("self.create({'only_inverse': {'id': 10}})", None),
+        ("self.create({'lambda_computed': {'id': 11}})", None),
+        ("self.create({'function_computed': {'id': 12}})", None),
+        ("self.create({'stored_computed': {'id': 13}})", refused("{'id': 13}")),
+        ("self.create({'maybe_stored': {'id': 14}})", None),
+        ("self.create({'any_arguments': {'id': 15}})", None),
+        ("self.create({'per_company': {'id': 16}})", None),
+        ("self.create({'per_company_stored': {'id': 17}})", company_column("{'id': 17}")),
+        ("self.create({'serialized': {'id': 18}})", None),
+        // a field class of its own, and a field of which the arguments are not known
+        ("self.create({'own_class': {'id': 19}})", None),
+        ("self.create({'from_factory': {'id': 20}})", None),
+        ("self.create({'unstored': 'not stored'})", refused("'not stored'")),
         ("self.write({'line_ids': \"\"})", refused("\"\"")),
         // nor does `new` check the model of records
         ("self.new({'parent_id': self.env['value_types.other']})", None),

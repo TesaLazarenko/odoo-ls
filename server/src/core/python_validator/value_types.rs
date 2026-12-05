@@ -2,9 +2,10 @@
 //! (`records.sequence = "x"`), on the dicts of values given to `create`, `write`, `copy`... and on the
 //! items set in the values an override of those methods is given (`vals["sequence"] = "x"`).
 //!
-//! The rules are those of the `convert_to_cache` and `write_batch` methods of the fields: a value is
-//! reported only when Odoo raises on it, or empties the field instead of storing it, and when every
-//! type the value may have is such. Nothing is reported on a value or a field that is not known.
+//! The rules are those of the `convert_to_cache` and `write_batch` methods of the fields, and of
+//! `convert_to_column` for what `create` puts in a column: a value is reported only when Odoo raises on
+//! it, or empties the field instead of storing it, and when every type the value may have is such.
+//! Nothing is reported on a value or a field that is not known.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -27,8 +28,8 @@ use crate::utils::{HashMap, HashSet};
 /// How a value reaches the field.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Access {
-    /// `create`, and `copy` and `copy_data`, whose values go to `create`: the values are converted to
-    /// those of the columns.
+    /// `create`, and `copy`, whose values go to `create`: the values are converted to those of the
+    /// columns.
     Create,
     /// `write`: the values are converted to those of the cache, and go to the database.
     Write,
@@ -42,7 +43,8 @@ impl Access {
     /// How the method `name` of the ORM stores the values it is given.
     pub(crate) fn of_method(name: &str) -> Access {
         match name {
-            "create" | "copy" | "copy_data" => Access::Create,
+            // not `copy_data`, which only builds a dict of what it is given
+            "create" | "copy" => Access::Create,
             "update" => Access::Assign,
             "new" => Access::New,
             _ => Access::Write,
@@ -548,8 +550,8 @@ struct FieldDefinition {
     kind: FieldKind,
     class_name: String,
     comodel: Option<String>,
-    /// Related, or computed by a method named by a string: it may have no column.
-    computed: bool,
+    /// Surely stored in a column: its class is one of Odoo, and its arguments tell it.
+    column: bool,
     /// The class that declares it.
     owner: Option<ClassKey>,
 }
@@ -612,7 +614,10 @@ fn field_definitions(
                     .filter(|value| matches!(value, ContextValue::STRING(_)))
                     .map(|value| value.as_str().to_string());
                 let context = &target.get_weak().context;
-                let computed = context.get(ContextKey::Compute).is_some() || context.get(ContextKey::Related).is_some();
+                // only a call of the field class has a `FieldParent`: of another value the arguments are not known
+                let column = context.get(ContextKey::FieldParent).is_some()
+                    && context.get(ContextKey::ColumnUnsure).is_none()
+                    && is_of_odoo_fields(session, class_key);
                 let owner = match SymbolKey::from(session.st()[variable].parent()) {
                     SymbolKey::Class(owner) => Some(owner),
                     _ => None,
@@ -621,7 +626,7 @@ fn field_definitions(
                     kind,
                     class_name: session.st()[class_key].name.to_string(),
                     comodel,
-                    computed,
+                    column,
                     owner,
                 });
             }
@@ -719,14 +724,7 @@ const CONVERSIONS: &[&str] = &[
 /// on the way has rules of its own. `None` when it takes anything, or when this is not known.
 fn field_kind(session: &SessionInfo, class: ClassKey) -> Option<FieldKind> {
     search_bases(session, class, |current| {
-        let tree = session.sync_odoo.get_main_entry_tree(current);
-        let modules: Vec<&str> = tree.0.iter().map(|part| part.as_str()).collect();
-        let of_odoo = match modules.as_slice() {
-            ["odoo", "fields"] => true,
-            ["odoo", "orm", module] => module.starts_with("fields"),
-            _ => false,
-        };
-        if of_odoo {
+        if is_of_odoo_fields(session, current) {
             let kind = match session.st()[current].name.as_str() {
                 "Integer" | "Many2oneReference" => FieldKind::Integer,
                 "Float" | "Monetary" => FieldKind::Float,
@@ -763,6 +761,17 @@ fn field_kind(session: &SessionInfo, class: ClassKey) -> Option<FieldKind> {
             ControlFlow::Continue(())
         }
     })
+}
+
+/// Whether `class` is declared by the fields of Odoo.
+fn is_of_odoo_fields(session: &SessionInfo, class: ClassKey) -> bool {
+    let tree = session.sync_odoo.get_main_entry_tree(class);
+    let modules: Vec<&str> = tree.0.iter().map(|part| part.as_str()).collect();
+    match modules.as_slice() {
+        ["odoo", "fields"] => true,
+        ["odoo", "orm", module] => module.starts_with("fields"),
+        _ => false,
+    }
 }
 
 /// Visits `class`, then its bases breadth first, until `visit` breaks with the result.
@@ -1045,7 +1054,7 @@ fn refuses(field: &FieldDefinition, given: &Given, access: Access, other_model: 
     let may_be_true = given.truth != Truth::False;
     match (field.kind, &given.type_) {
         // `int(value or 0)`; the cache takes the `id` of a dict, a column does not
-        (FieldKind::Integer, Type::Dict) => access == Access::Create && !field.computed && may_be_true,
+        (FieldKind::Integer, Type::Dict) => access == Access::Create && field.column && may_be_true,
         (FieldKind::Integer, Type::Str) => unreadable(given, is_python_int),
         (FieldKind::Integer, Type::List | Type::Tuple | Type::Set) => may_be_true,
         (FieldKind::Integer, Type::Date | Type::Datetime) => true,

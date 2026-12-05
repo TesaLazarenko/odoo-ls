@@ -27,6 +27,8 @@ pub enum ContextKey {
     BaseAttrInserted,
     BaseCall,
     BaseIsSelf,
+    /// Set on a field whose arguments do not tell that it is stored in a column.
+    ColumnUnsure,
     Compute,
     ComputeArgRange,
     ComputeSql,
@@ -88,6 +90,7 @@ impl ContextKey {
             | ContextKey::BaseAttrInserted
             | ContextKey::BaseCall
             | ContextKey::BaseIsSelf
+            | ContextKey::ColumnUnsure
             | ContextKey::Compute
             | ContextKey::ComputeSql
             | ContextKey::ComodelName
