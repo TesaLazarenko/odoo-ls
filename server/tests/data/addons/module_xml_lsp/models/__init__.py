@@ -24,3 +24,5 @@ from . import alias_uses
 from . import alias_other
 from . import alias_sub
 from . import lit_cases
+from . import search_cases
+from . import search_uses

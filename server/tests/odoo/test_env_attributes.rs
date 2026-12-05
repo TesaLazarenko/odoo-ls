@@ -283,6 +283,16 @@ pub fn test_rename_field_and_model(mut session: SessionInfo) {
     assert_eq!(files.iter().filter(|f| **f == "env_ref_probe.py").count(), 6, "declaration, domain, attributes (under isinstance too): {field_edits:?}");
     assert_eq!(rename(&mut session, at("self.probe_amount.bit_length", 6), "probe_total"), field_edits, "from a narrowed read");
     assert!(files.contains(&"env_ref_probe.xml"), "the XML field: {field_edits:?}");
-    let model_edits = rename(&mut session, at("_name = \"module_1.env_ref_probe\"", 10), "module_1.renamed_probe");
-    assert!(model_edits.iter().filter(|(f, _)| f == "env_ref_probe.py").count() >= 2, "_name and env[...]: {model_edits:?}");
+    // records/module_1.env_ref_probe.csv would go on loading into the old name
+    let refused = RenameFeature::rename(&mut session, lsp_types::RenameParams { text_document_position: at("_name = \"module_1.env_ref_probe\"", 10), new_name: "module_1.renamed_probe".to_string(), work_done_progress_params: Default::default() });
+    assert!(refused.is_none(), "rename of a model a CSV file is named after: {refused:?}");
+    let model_file = test_file.replace("env_ref_probe.py", "base_test_models.py");
+    let _ = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&model_file));
+    let line = std::fs::read_to_string(&model_file).unwrap().lines().position(|l| l.contains("_name = \"pygls.tests.base_test_model\"")).unwrap();
+    let position = lsp_types::TextDocumentPositionParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: odoo_ls_server::core::file_mgr::FileMgr::pathname2uri(&model_file) },
+        position: lsp_types::Position { line: line as u32, character: 14 },
+    };
+    let model_edits = rename(&mut session, position, "pygls.tests.renamed_model");
+    assert!(model_edits.iter().filter(|(f, _)| f == "base_test_models.py").count() >= 2, "_name and env[...]: {model_edits:?}");
 }

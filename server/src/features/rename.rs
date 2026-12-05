@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use lsp_types::{
-    Location, PrepareRenameResponse, Range, RenameParams, TextDocumentPositionParams, TextEdit, Uri, WorkspaceEdit,
+    Location, MessageType, PrepareRenameResponse, Range, RenameParams, TextDocumentPositionParams, TextEdit, Uri,
+    WorkspaceEdit,
 };
 
 use crate::constants::{OYarn, SymType};
@@ -27,6 +28,7 @@ use crate::features::references::ReferenceFeature;
 use crate::features::xml_ast_utils::XmlAstUtils;
 use crate::oyarn;
 use crate::threads::SessionInfo;
+use crate::utils::csv_model_name;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Pattern, Stmt};
 use ruff_source_file::{LineIndex, PositionEncoding};
@@ -273,8 +275,8 @@ impl RenameFeature {
         // the declarations: their name only, not another word of their body
         let mut names: Vec<Location> = vec![];
         let mut wholes: Vec<Location> = vec![];
-        // the attributes of classes that are no models
-        let mut members: Vec<(ClassKey, SymbolKey)> = vec![];
+        // the classes that are no models whose attribute it is: whether a call of theirs names it
+        let mut members: Vec<(ClassKey, bool)> = vec![];
         let mut fields: HashSet<SymbolKey> = HashSet::new();
         for declaration in declarations {
             if !matches!(
@@ -288,9 +290,13 @@ impl RenameFeature {
             }
             if let Some(class) = Self::class_of_attribute(session, declaration)
                 && session.st()[class]._model.is_none()
-                && !members.iter().any(|(other, _)| *other == class)
             {
-                members.push((class, declaration));
+                // one of its declarations is enough (`x: int` of a dataclass, assigned again by `__post_init__`)
+                let calls = Self::is_constructor_parameter(session, class, declaration);
+                match members.iter_mut().find(|(other, _)| *other == class) {
+                    Some((_, known)) => *known |= calls,
+                    None => members.push((class, calls)),
+                }
             }
             if let Some((uri, whole, name)) = HierarchyFeature::location(session, declaration) {
                 wholes.push(Location {
@@ -353,44 +359,35 @@ impl RenameFeature {
         // an alias imported in a class body and bound again there (`cal = staticmethod(cal)`): `self.cal` and `K.cal`
         // read the new binding of the class, renamed with it
         let mut locations = locations;
+        let mut python: HashMap<Uri, EditedFile> = HashMap::new();
         if target.alias {
+            Self::read_python(session, &mut python, &locations);
             let mut rebound = vec![];
-            // by file: its symbol, and the lines that import (only an import of the class body gives it the alias)
-            let mut files: HashMap<Uri, Option<(SourceFileKey, FileInfoKey, Vec<bool>)>> = HashMap::new();
             let mut classes = HashSet::new();
             for location in locations.iter() {
-                let found = files.entry(location.uri.clone()).or_insert_with(|| {
-                    let path = FileMgr::uri2pathname(location.uri.as_str());
-                    if !Self::is_python_path(&path) {
-                        return None;
-                    }
-                    let file = SyncOdoo::get_symbol_of_opened_file(session, std::path::Path::new(&path))?;
-                    let info = session.file_mgr().get_file_info(&path)?;
-                    let imports = session.file_mgr()[info]
-                        .text_document()?
-                        .contents()
-                        .lines()
-                        .map(|line| line.contains("import"))
-                        .collect();
-                    Some((file, info, imports))
-                });
-                let Some((file, info, imports)) = found.as_ref() else {
+                let Some(edited) = python.get(&location.uri) else {
                     continue;
                 };
-                let (file, info) = (*file, *info);
-                if !imports
-                    .get(location.range.start.line as usize)
-                    .copied()
-                    .unwrap_or(false)
-                {
+                let range = TextRange::new(
+                    edited.offset(location.range.start, encoding),
+                    edited.offset(location.range.end, encoding),
+                );
+                // only an import of the class body gives it the alias
+                let imports = edited.scopes.aliases(&target.name).any(|(alias, _)| range.contains_range(alias))
+                    || edited.scopes.at(range.start()).is_some_and(|occurrence| {
+                        occurrence.name == target.name && occurrence.kind.is_unaliased_import()
+                    });
+                if !imports {
                     continue;
                 }
-                let offset = session.file_mgr()[info].position_to_offset(
-                    location.range.start.line,
-                    location.range.start.character,
-                    encoding,
-                ) as u32;
-                let SymbolKey::Class(class) = session.st().get_scope_symbol(file, offset, false) else {
+                let path = FileMgr::uri2pathname(location.uri.as_str());
+                let Some(file) = SyncOdoo::get_symbol_of_opened_file(session, std::path::Path::new(&path)) else {
+                    continue;
+                };
+                let Some(info) = session.file_mgr().get_file_info(&path) else {
+                    continue;
+                };
+                let SymbolKey::Class(class) = session.st().get_scope_symbol(file, range.start().to_u32(), false) else {
                     continue;
                 };
                 if !classes.insert(class) {
@@ -436,17 +433,8 @@ impl RenameFeature {
             }
         }
         let mut edits = Edits::default();
-        let mut python: HashMap<Uri, EditedFile> = HashMap::new();
         if !target.model {
-            for location in locations.iter() {
-                let path = FileMgr::uri2pathname(location.uri.as_str());
-                if !python.contains_key(&location.uri)
-                    && Self::is_python_path(&path)
-                    && let Some(text) = Self::text_of(session, &path)
-                {
-                    python.insert(location.uri.clone(), EditedFile::of(text));
-                }
-            }
+            Self::read_python(session, &mut python, &locations);
             // the scopes that declare or import it, and that of the name under the cursor
             for location in locations.iter() {
                 let Some(file) = python.get_mut(&location.uri) else {
@@ -460,10 +448,8 @@ impl RenameFeature {
                     continue;
                 }
                 // a function or a class of a branch that is not read: what has its name elsewhere is another one
-                let before = file.text[..start.to_usize()].trim_end();
                 if *location == from_cursor
-                    && occurrence.binds
-                    && (before.ends_with("def") || before.ends_with("class"))
+                    && file.scopes.body_of(occurrence.range).is_some()
                     && !names.contains(location)
                 {
                     return None;
@@ -506,16 +492,23 @@ impl RenameFeature {
             }
         }
         // the arguments and the patterns that name an attribute of a class
-        for (class, declaration) in members {
-            let classes: HashSet<SymbolKey> = std::iter::once(class)
-                .chain(HierarchyFeature::inheriting_member(session, class, &target.name))
-                .map(SymbolKey::from)
-                .collect();
-            let kinds = KeywordKinds {
-                calls: Self::is_constructor_parameter(session, class, declaration),
-                patterns: true,
-            };
-            for (uri, range) in Self::keyword_names(session, &classes, &target.name, kinds) {
+        let members: Vec<(HashSet<SymbolKey>, bool)> = members
+            .into_iter()
+            .map(|(class, calls)| {
+                let classes = std::iter::once(class)
+                    .chain(HierarchyFeature::inheriting_member(session, class, &target.name))
+                    .map(SymbolKey::from)
+                    .collect();
+                (classes, calls)
+            })
+            .collect();
+        let renamed: HashSet<SymbolKey> = members
+            .iter()
+            .flat_map(|(classes, _)| classes.iter().copied())
+            .collect();
+        for (classes, calls) in members {
+            let kinds = KeywordKinds { calls, patterns: true };
+            for (uri, range) in Self::keyword_names(session, &classes, &renamed, &target.name, kinds)? {
                 if Self::is_editable_file(session, &uri, &position.text_document.uri) {
                     edits.add(&uri, range, params.new_name.clone());
                 } else {
@@ -576,8 +569,12 @@ impl RenameFeature {
             }
         }
         // and those of its fields (`field_<model>__<field>`, `selection__<model>__<field>__<value>`)
-        for (models, old_id, new_id) in Self::generated_ids(session, &target, &fields, &params.new_name) {
+        'ids: for (models, old_id, new_id) in Self::generated_ids(session, &target, &fields, &params.new_name) {
             for module in Self::modules_of(session, &models) {
+                // the rename is given up below
+                if session.sync_odoo.is_request_cancelled() {
+                    break 'ids;
+                }
                 for location in ReferenceFeature::xml_id_references(session, module, &old_id) {
                     Self::edit_at(
                         session,
@@ -604,6 +601,19 @@ impl RenameFeature {
             document_changes: None,
             change_annotations: None,
         })
+    }
+
+    /// Reads into `files` the Python files of the locations.
+    fn read_python(session: &SessionInfo, files: &mut HashMap<Uri, EditedFile>, locations: &[Location]) {
+        for location in locations {
+            let path = FileMgr::uri2pathname(location.uri.as_str());
+            if !files.contains_key(&location.uri)
+                && Self::is_python_path(&path)
+                && let Some(text) = Self::text_of(session, &path)
+            {
+                files.insert(location.uri.clone(), EditedFile::of(text));
+            }
+        }
     }
 
     /// The rename of a name of a function, and, when it is a parameter, of the same parameter of the overrides and of the
@@ -671,15 +681,10 @@ impl RenameFeature {
                 {
                     continue;
                 }
-                let members = match class {
-                    Some(_) if !is_constructor => HierarchyFeature::same_member(session, function),
-                    _ => vec![function],
-                };
                 callees.insert(function);
                 callees.extend(
-                    members
+                    Self::renamed_with(session, function)
                         .into_iter()
-                        .chain(HierarchyFeature::overloads(session, function))
                         .filter(|&member| Self::parameter(session, member, &target.name).is_some()),
                 );
             }
@@ -736,15 +741,11 @@ impl RenameFeature {
                 }
             }
         }
-        let names = Self::keyword_names(
-            session,
-            &callees,
-            &target.name,
-            KeywordKinds {
-                calls: true,
-                patterns: false,
-            },
-        );
+        let kinds = KeywordKinds {
+            calls: true,
+            patterns: false,
+        };
+        let names = Self::keyword_names(session, &callees, &callees, &target.name, kinds)?;
         // what the calls reach is not all renamed
         if foreign && !names.is_empty() {
             return None;
@@ -978,6 +979,72 @@ impl RenameFeature {
             .find(|&parameter| session.st()[parameter].name == name)
     }
 
+    /// The functions whose parameters are renamed with those of `function`: itself, the same method in the hierarchy
+    /// (not for a constructor) and the signatures of its overloads.
+    fn renamed_with(session: &SessionInfo, function: SymbolKey) -> Vec<SymbolKey> {
+        let st = session.st();
+        let method = st.parent(function).is_some_and(|parent| parent.typ() == SymType::CLASS)
+            && !matches!(st.name(function).as_str(), "__init__" | "__new__");
+        let mut functions = match method {
+            true => HierarchyFeature::same_member(session, function),
+            false => vec![function],
+        };
+        functions.extend(HierarchyFeature::overloads(session, function));
+        functions
+    }
+
+    /// What of `callee`, called in `file`, takes the keyword argument `name`: the parameter of a function; of a class,
+    /// the parameter of its constructor and the field that is one. For a class pattern: the attribute of the class.
+    fn takers(
+        session: &mut SessionInfo,
+        file: SourceFileKey,
+        callee: SymbolKey,
+        name: &str,
+        pattern: bool,
+    ) -> Vec<SymbolKey> {
+        let mut takers: Vec<SymbolKey> = Self::parameter(session, callee, name)
+            .map(SymbolKey::from)
+            .into_iter()
+            .collect();
+        if let SymbolKey::Class(_) = callee {
+            let module = session.st().find_module(file);
+            if !pattern {
+                for method in ["__init__", "__new__"] {
+                    for constructor in
+                        SymbolTable::get_member_symbol(session, callee, method, module, true, false, true, false, false)
+                            .0
+                    {
+                        takers.extend(Self::parameter(session, constructor, name).map(SymbolKey::from));
+                    }
+                }
+            }
+            for field in
+                SymbolTable::get_member_symbol(session, callee, name, module, true, false, false, pattern, false).0
+            {
+                // also of a base
+                if let Some(class) = Self::class_of_attribute(session, field)
+                    && (pattern || Self::is_constructor_parameter(session, class, field))
+                {
+                    takers.push(field);
+                }
+            }
+        }
+        takers
+    }
+
+    /// What is renamed with `taker`, a parameter or a field named `name`.
+    fn taker_members(session: &SessionInfo, taker: SymbolKey, name: &str) -> Vec<SymbolKey> {
+        if let Some(function) = session.st().parent(taker)
+            && Self::parameter(session, function, name).is_some_and(|parameter| SymbolKey::from(parameter) == taker)
+        {
+            return Self::renamed_with(session, function)
+                .into_iter()
+                .filter_map(|member| Self::parameter(session, member, name).map(SymbolKey::from))
+                .collect();
+        }
+        HierarchyFeature::same_member(session, taker)
+    }
+
     /// The class whose objects have the attribute `declaration`: a variable or a property of it, or a name its methods
     /// assign (`self.x = …`).
     fn class_of_attribute(session: &SessionInfo, declaration: SymbolKey) -> Option<ClassKey> {
@@ -1016,7 +1083,8 @@ impl RenameFeature {
         };
         let slice = |range: TextRange| text.get(range.start().to_usize()..range.end().to_usize());
         // an annotated attribute
-        let annotated = slice(TextRange::new(st.range(declaration).start(), TextSize::of(text)))
+        let annotated = text
+            .get(st.range(declaration).start().to_usize()..)
             .and_then(|rest| rest.strip_prefix(st.name(declaration).as_str()))
             .is_some_and(|rest| rest.trim_start().starts_with(':'));
         let decorators =
@@ -1128,16 +1196,18 @@ impl RenameFeature {
             .collect()
     }
 
-    /// The keyword names `name` of the calls of `callees` (and the class patterns of them), and of nothing else. In the
-    /// modules that are loaded: all those of the workspace are.
+    /// The keyword names `name` of the calls of `callees` (and the class patterns of them). In the modules that are
+    /// loaded: all those of the workspace are. `None` when one of these calls may also call what takes the argument and
+    /// is not among those `renamed`: its name can be neither changed nor kept.
     fn keyword_names(
         session: &mut SessionInfo,
         callees: &HashSet<SymbolKey>,
+        renamed: &HashSet<SymbolKey>,
         name: &str,
         kinds: KeywordKinds,
-    ) -> Vec<(Uri, Range)> {
+    ) -> Option<Vec<(Uri, Range)>> {
         if callees.is_empty() {
-            return vec![];
+            return Some(vec![]);
         }
         // a method is called by its name, an `__init__` or a `__call__` by another
         let methods: Option<HashSet<String>> = callees
@@ -1193,37 +1263,50 @@ impl RenameFeature {
             };
             names.visit_body(ast.get_stmts());
             for keyword in names.found {
+                // another method; `partial(obj.method, name=1)` calls what its first argument is
                 if let Expr::Attribute(attribute) = &keyword.callee
+                    && !(keyword.first.is_some() && attribute.attr.as_str() == "partial")
                     && methods
                         .as_ref()
                         .is_some_and(|methods| !methods.contains(attribute.attr.as_str()))
                 {
                     continue;
                 }
-                // the functions that have the parameter: a base without it cannot take the argument
-                let called: Vec<SymbolKey> = Self::callees(session, file, &keyword)
-                    .into_iter()
-                    .filter(|&callee| {
-                        !matches!(callee, SymbolKey::Function(_)) || Self::parameter(session, callee, name).is_some()
-                    })
-                    .collect();
-                // called through another function too (an override): it keeps its parameter
-                if !called.is_empty() && called.iter().all(|callee| callees.contains(callee)) {
-                    let place = (
-                        FileMgr::pathname2uri(&path),
-                        session.file_mgr()[info].text_range_to_range(keyword.range, encoding),
-                    );
-                    if !found.contains(&place) {
-                        found.push(place);
-                    }
+                let called = Self::callees(session, file, &keyword);
+                if !called.iter().any(|callee| callees.contains(callee)) {
+                    continue;
+                }
+                let place = (
+                    FileMgr::pathname2uri(&path),
+                    session.file_mgr()[info].text_range_to_range(keyword.range, encoding),
+                );
+                // what lacks the parameter cannot take the argument
+                if called.iter().any(|&callee| {
+                    !renamed.contains(&callee) && !Self::takers(session, file, callee, name, keyword.pattern).is_empty()
+                }) {
+                    Self::log_two_takers(session, &path, place.1, name);
+                    return None;
+                }
+                if !found.contains(&place) {
+                    found.push(place);
                 }
             }
         }
-        found
+        Some(found)
+    }
+
+    fn log_two_takers(session: &SessionInfo, path: &str, range: Range, name: &str) {
+        session.log_message(
+            MessageType::INFO,
+            format!(
+                "Rename of `{name}` refused: what is called at {path}:{} may take it as another parameter too",
+                range.start.line + 1
+            ),
+        );
     }
 
     /// The parameter, or the field of a dataclass, that the keyword argument at `range` names. `None` when no keyword
-    /// argument is there, `Some(None)` when what it names is not known.
+    /// argument is there, `Some(None)` when what it names is not known, or may be one of several parameters.
     fn named_by_keyword(
         session: &mut SessionInfo,
         file: SourceFileKey,
@@ -1248,43 +1331,38 @@ impl RenameFeature {
             .iter()
             .flat_map(|keyword| Self::callees(session, file, keyword))
             .collect();
-        for callee in callees {
-            let mut parameters: Vec<SymbolKey> = Self::parameter(session, callee, name)
-                .map(SymbolKey::from)
-                .into_iter()
+        // by callee that takes it
+        let taken: Vec<Vec<SymbolKey>> = callees
+            .into_iter()
+            .map(|callee| Self::takers(session, file, callee, name, pattern))
+            .filter(|takers| !takers.is_empty())
+            .collect();
+        if let Some((first, others)) = taken.split_first()
+            && !others.is_empty()
+        {
+            let members: HashSet<SymbolKey> = first
+                .iter()
+                .flat_map(|&taker| Self::taker_members(session, taker, name))
                 .collect();
-            if let SymbolKey::Class(_) = callee {
-                let module = session.st().find_module(file);
-                if !pattern {
-                    for constructor in SymbolTable::get_member_symbol(
-                        session, callee, "__init__", module, true, false, true, false, false,
-                    )
-                    .0
-                    {
-                        parameters.extend(Self::parameter(session, constructor, name).map(SymbolKey::from));
-                    }
-                }
-                for field in
-                    SymbolTable::get_member_symbol(session, callee, name, module, true, false, false, pattern, false).0
-                {
-                    // also of a base
-                    if let Some(class) = Self::class_of_attribute(session, field)
-                        && (pattern || Self::is_constructor_parameter(session, class, field))
-                    {
-                        parameters.push(field);
-                    }
-                }
+            if others
+                .iter()
+                .any(|takers| !takers.iter().any(|taker| members.contains(taker)))
+            {
+                let path = session.file_mgr()[info].uri.clone();
+                let range = session.file_mgr()[info].text_range_to_range(range, session.sync_odoo.encoding);
+                Self::log_two_takers(session, &path, range, name);
+                return Some(None);
             }
-            for parameter in parameters {
-                // of the workspace: its file is not opened on its own for it
-                if Self::is_editable(session, parameter)
-                    && let Some((uri, _, range)) = HierarchyFeature::location(session, parameter)
-                {
-                    return Some(Some(TextDocumentPositionParams {
-                        text_document: lsp_types::TextDocumentIdentifier { uri },
-                        position: range.start,
-                    }));
-                }
+        }
+        for parameter in taken.into_iter().flatten() {
+            // of the workspace: its file is not opened on its own for it
+            if Self::is_editable(session, parameter)
+                && let Some((uri, _, range)) = HierarchyFeature::location(session, parameter)
+            {
+                return Some(Some(TextDocumentPositionParams {
+                    text_document: lsp_types::TextDocumentIdentifier { uri },
+                    position: range.start,
+                }));
             }
         }
         Some(None)
@@ -1749,6 +1827,14 @@ impl RenameFeature {
         if model && !symbols.iter().any(|&symbol| matches!(symbol, SymbolKey::Class(_))) {
             return None;
         }
+        // a CSV file named after the model would go on loading into the model of the old name: files are not renamed
+        if model && let Some(path) = Self::csv_of_model(session, &name) {
+            session.log_message(
+                MessageType::INFO,
+                format!("Rename of the model `{name}` refused: {path} loads its records, and is named after it"),
+            );
+            return None;
+        }
         // Only the name of the symbol is renamed, not another word of what leads to it: the module of an XML id, a part
         // of the name of a model, `CDATA`. (In Python a name may be another one: `import a as b`.)
         if !model {
@@ -1801,6 +1887,26 @@ impl RenameFeature {
             position,
             declared_at,
         })
+    }
+
+    /// A CSV file in the data or the demo data of a loaded module that loads records of `model`.
+    fn csv_of_model(session: &SessionInfo, model: &str) -> Option<String> {
+        let st = session.st();
+        session
+            .sync_odoo
+            .modules
+            .values()
+            .filter_map(|module| module.upgrade(st))
+            .flat_map(|module| st[module].data_file_symbols().keys())
+            .find(|path| {
+                let path = std::path::Path::new(path.as_str());
+                path.extension().is_some_and(|extension| extension == "csv")
+                    && path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| csv_model_name(stem) == model)
+            })
+            .cloned()
     }
 
     /// Whether the attribute is one set on a value of a class that is not of the workspace: all values of the class have

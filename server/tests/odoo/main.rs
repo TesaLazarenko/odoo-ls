@@ -36,6 +36,7 @@ mod test_js_templates;
 mod test_start_server;
 mod test_xml_fields;
 mod test_xml_lsp;
+mod test_xml_lsp_references;
 
 use crate::{
     common::{build_once_run_isolated, setup_server},
@@ -208,5 +209,15 @@ fn test_xml_lsp() {
         &test_xml_lsp::test_view_expressions,
         &test_xml_lsp::test_view_without_model,
         &test_xml_lsp::test_search_view_extension,
+        &test_xml_lsp_references::test_references_of_non_ascii_names,
+        &test_xml_lsp_references::test_rename_through_partial,
+        &test_xml_lsp_references::test_rename_of_arguments_of_two_callees,
+        &test_xml_lsp_references::test_rename_of_models_with_csv_files,
+        &test_xml_lsp_references::test_rename_from_another_declaration_of_a_field,
+        &test_xml_lsp_references::test_rename_of_a_dataclass_field_assigned_again,
+        &test_xml_lsp_references::test_rename_of_an_alias_of_a_class_body,
+        &test_xml_lsp_references::test_rename_after_a_comment,
+        &test_xml_lsp_references::test_highlights_of_csv_files,
+        &test_xml_lsp_references::test_references_of_an_alias_outside_of_ascii,
     ]);
 }

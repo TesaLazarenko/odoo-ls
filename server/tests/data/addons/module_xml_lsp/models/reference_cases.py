@@ -51,5 +51,13 @@ class RefProduct(models.Model):
             record.both_mark = record.tmpl_id.both_mark
 
 
+class RefSale(models.Model):
+    _name = 'xml_lsp.ref.sale'
+    _description = 'Sale'
+    _inherits = {'xml_lsp.ref.order': 'order_id'}
+
+    order_id = fields.Many2one('xml_lsp.ref.order', required=True, ondelete='cascade')
+
+
 def load_converted(env):
     convert_file(env, 'module_xml_lsp', 'data/converted_cases.xml', {})

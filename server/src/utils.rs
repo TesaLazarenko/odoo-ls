@@ -77,6 +77,20 @@ pub fn csv_model_name(file_stem: &str) -> &str {
     file_stem.split('-').next().unwrap_or(file_stem)
 }
 
+/// Whether `c` may be part of a name of Python.
+pub fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The start and the end of the characters `is_part` accepts around `offset`, a boundary of a character of `text`.
+pub fn word_around(text: &str, offset: usize, is_part: impl Fn(char) -> bool) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let length = |chars: &mut dyn Iterator<Item = char>| -> usize {
+        chars.take_while(|&c| is_part(c)).map(char::len_utf8).sum()
+    };
+    (offset - length(&mut text[..offset].chars().rev()), offset + length(&mut text[offset..].chars()))
+}
+
 pub fn get_python_command() -> Option<String> {
     for cmd in &["python3", "python"] {
         if let Ok(output) = Command::new(cmd).arg("--version").output()

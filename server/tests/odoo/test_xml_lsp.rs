@@ -14,7 +14,7 @@ use odoo_ls_server::utils::PathSanitizer;
 
 use crate::common::position_after;
 
-fn module_file(relative: &str) -> String {
+pub(crate) fn module_file(relative: &str) -> String {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons").join("module_xml_lsp");
     for part in relative.split('/') {
         path = path.join(part);
@@ -23,7 +23,7 @@ fn module_file(relative: &str) -> String {
 }
 
 /// The position of the `nth` occurrence (0-based) of `needle` in `content`, plus `delta` characters.
-fn position_of(content: &str, needle: &str, nth: usize, delta: u32) -> Position {
+pub(crate) fn position_of(content: &str, needle: &str, nth: usize, delta: u32) -> Position {
     let start = content.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("{needle:?} #{nth} not found")).0;
     let line = content[..start].matches('\n').count() as u32;
     let character = (start - content[..start].rfind('\n').map_or(0, |i| i + 1)) as u32;
@@ -41,7 +41,7 @@ fn completion_labels(session: &mut SessionInfo, path: &str, position: Position) 
     items.into_iter().map(|item| item.label).collect()
 }
 
-fn references(session: &mut SessionInfo, path: &str, position: Position) -> Vec<Location> {
+pub(crate) fn references(session: &mut SessionInfo, path: &str, position: Position) -> Vec<Location> {
     let params = lsp_types::ReferenceParams {
         text_document_position: lsp_types::TextDocumentPositionParams {
             text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },
@@ -55,7 +55,7 @@ fn references(session: &mut SessionInfo, path: &str, position: Position) -> Vec<
 }
 
 /// `(file name, line, character)` of each location, sorted.
-fn spots(locations: &[Location]) -> Vec<(String, u32, u32)> {
+pub(crate) fn spots(locations: &[Location]) -> Vec<(String, u32, u32)> {
     let mut spots: Vec<_> = locations.iter()
         .map(|l| (l.uri.as_str().rsplit('/').next().unwrap().to_string(), l.range.start.line, l.range.start.character))
         .collect();
@@ -65,7 +65,7 @@ fn spots(locations: &[Location]) -> Vec<(String, u32, u32)> {
 
 /// The module is valid Odoo: what the tests navigate is what Odoo loads.
 pub fn test_xml_lsp_module_is_valid(mut session: SessionInfo) {
-    let files: Vec<String> = ["models/xml_lsp_thing.py", "data/xml_lsp_data.xml", "data/ir.actions.server.csv", "views/xml_lsp_views.xml", "views/xml_lsp_templates.xml"]
+    let files: Vec<String> = ["models/xml_lsp_thing.py", "data/xml_lsp_data.xml", "data/ir.actions.server.csv", "views/xml_lsp_views.xml", "views/xml_lsp_templates.xml", "models/search_cases.py", "models/search_uses.py"]
         .iter().map(|f| module_file(f)).collect();
     let diagnostics = crate::common::get_diagnostics_for_paths(&mut session, &files);
     let found: Vec<String> = diagnostics.iter()
@@ -153,7 +153,7 @@ fn renamed_texts(session: &mut SessionInfo, path: &str, position: Position, new_
 
 /// The lines a rename at `needle` of the file `path` changes, after it: `file: line`.
 #[track_caller]
-fn renamed_lines(session: &mut SessionInfo, path: &str, needle: &str, delta: u32, new_name: &str) -> Vec<String> {
+pub(crate) fn renamed_lines(session: &mut SessionInfo, path: &str, needle: &str, delta: u32, new_name: &str) -> Vec<String> {
     let content = std::fs::read_to_string(path).unwrap();
     let mut lines = vec![];
     for (path, (old, new)) in renamed_files(session, path, position_of(&content, needle, 0, delta), new_name) {
@@ -510,7 +510,7 @@ pub fn test_rename_of_scopes(mut session: SessionInfo) {
 pub fn test_rename_of_references(mut session: SessionInfo) {
     let python = module_file("models/reference_cases.py");
     let views_path = module_file("views/reference_cases.xml");
-    let csv = module_file("data/xml_lsp.ref.order.csv");
+    let csv = module_file("data/xml_lsp.ref.sale.csv");
     let converted = module_file("data/converted_cases.xml");
     let read = |path: &str| std::fs::read_to_string(path).unwrap();
     let files: Vec<(String, String)> = [&python, &views_path, &csv, &converted].iter().map(|path| (std::path::Path::new(path.as_str()).file_name().unwrap().to_str().unwrap().to_string(), read(path))).collect();
@@ -594,8 +594,8 @@ pub fn test_rename_of_values(mut session: SessionInfo) {
     let views = module_file("views/value_cases.xml");
     let cases: &[(&String, &str, u32, &str, &[&str])] = &[
         (&python, "    value_mark = fields", 5, "new_mark", &[
+            r#"xml_lsp.value.inherits.csv: id,value_mark,line_ids/new_mark"#,
             r#"xml_lsp.value.line.csv: id,new_mark,order_id/value_mark,order_id/id"#,
-            r#"xml_lsp.value.order.csv: id,value_mark,line_ids/new_mark"#,
             r#"value_cases.py: new_mark = fields.Char()"#,
             r#"value_cases.py: line_ids = fields.One2many('xml_lsp.value.line', 'order_id', domain=[('new_mark', '!=', 'value_mark')])"#,
             r#"value_cases.py: more_ids = fields.One2many('xml_lsp.value.line', 'order_id', domain="[('new_mark', '=', value_mark)]")"#,
@@ -607,8 +607,8 @@ pub fn test_rename_of_values(mut session: SessionInfo) {
             r#"value_cases.xml: <xpath expr="//list/field[@name='new_mark']" position="after"><field name="order_id"/></xpath>"#,
         ]),
         (&python, "value_mark = fields.Char()\n    coin_id", 1, "new_mark", &[
+            r#"xml_lsp.value.inherits.csv: id,new_mark,line_ids/value_mark"#,
             r#"xml_lsp.value.line.csv: id,value_mark,order_id/new_mark,order_id/id"#,
-            r#"xml_lsp.value.order.csv: id,new_mark,line_ids/value_mark"#,
             r#"value_cases.py: new_mark = fields.Char()"#,
             r#"value_cases.py: more_ids = fields.One2many('xml_lsp.value.line', 'order_id', domain="[('value_mark', '=', new_mark)]")"#,
             r#"value_cases.py: any_ids = fields.Many2many('xml_lsp.value.line', domain=lambda self: [('value_mark', '=', self.new_mark)])"#,
@@ -1608,7 +1608,7 @@ pub fn test_rename_of_view_specs(mut session: SessionInfo) {
 }
 
 /// The rename at `position` is refused, by the preparation too.
-fn assert_not_renamed(session: &mut SessionInfo, path: &str, position: Position, what: &str) {
+pub(crate) fn assert_not_renamed(session: &mut SessionInfo, path: &str, position: Position, what: &str) {
     use odoo_ls_server::features::rename::RenameFeature;
     let at = lsp_types::TextDocumentPositionParams {
         text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },

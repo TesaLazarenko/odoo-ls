@@ -1,4 +1,4 @@
-use crate::constants::{BuildSteps, PackageType};
+use crate::constants::{BuildSteps, OYarn, PackageType};
 use crate::core::build_scheduler::BuildScheduler;
 use crate::core::odoo::SyncOdoo;
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, ExprOrIdent};
@@ -7,13 +7,13 @@ use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::Dependencies;
 use crate::core::symbols::ModuleSymbol;
 use crate::core::symbols::storage::XmlDataParent;
-use crate::core::symbols::symbol_keys::{ModuleKey, SourceFileKey, SymbolKey, XmlFileKey};
+use crate::core::symbols::symbol_keys::{CsvFileKey, ModuleKey, SourceFileKey, SymbolKey, XmlFileKey};
 use crate::core::symbols::storage::SymbolTable;
 use crate::features::csv_ast_utils::CsvAstUtils;
 use crate::features::ast_utils::AstUtils;
 use crate::features::definition::DefinitionFeature;
 use crate::features::hierarchy::HierarchyFeature;
-use crate::features::goto_utils::{GotoRequest, GotoSourceType, GotoUtils};
+use crate::features::goto_utils::{GotoRequest, GotoSource, GotoSourceType, GotoUtils};
 use crate::features::js_references;
 use crate::features::node_index_ast::IndexedModule;
 use crate::features::python_scopes::{NameKind, PythonScopes};
@@ -23,7 +23,7 @@ use crate::{
     constants::SymType,
     core::file_mgr::FileMgr,
     threads::SessionInfo,
-    utils::PathSanitizer,
+    utils::{PathSanitizer, is_name_char, word_around},
 };
 use lsp_types::Location;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
@@ -50,6 +50,34 @@ impl ReferenceTarget {
             ReferenceTarget::String(s) => Some(s),
             _ => None,
         }
+    }
+}
+
+/// What a search of symbols reads in the CSV files: their headers name fields, the cells of the access file models.
+#[derive(Clone, Copy)]
+struct CsvSearch {
+    fields: bool,
+    classes: bool,
+}
+
+impl CsvSearch {
+    /// By all that is searched: a file is read once, whatever the number of declarations that lead to it.
+    fn of(session: &mut SessionInfo, definitions: &[GotoSource]) -> Self {
+        let symbols: Vec<SymbolKey> = definitions
+            .iter()
+            .filter_map(|definition| match definition.source {
+                GotoSourceType::SymbolKey(symbol) => Some(symbol),
+                _ => None,
+            })
+            .collect();
+        Self {
+            fields: symbols.iter().any(|&symbol| SymbolTable::is_field(session, symbol)),
+            classes: symbols.iter().any(|symbol| symbol.typ() == SymType::CLASS),
+        }
+    }
+
+    fn reads(self, path: &str) -> bool {
+        self.fields || self.classes && CsvAstUtils::is_access(path)
     }
 }
 
@@ -112,7 +140,7 @@ impl ReferenceFeature {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         if matches!(session.file_mgr()[file_info].file_info_ast.ast, Ast::JsAst(_)) {
             let path = session.file_mgr()[file_info].uri.clone();
-            return ReferenceFeature::get_reference_js(session, file_info, line, character).map(|locations| {
+            return ReferenceFeature::get_reference_js(session, file_info, line, character, false).map(|locations| {
                 locations
                     .into_iter()
                     .filter(|l| crate::core::file_mgr::FileMgr::uri2pathname(l.uri.as_str()) == path)
@@ -156,6 +184,7 @@ impl ReferenceFeature {
                 )));
             }
         }
+        let csv = CsvSearch::of(session, def_sources.as_deref().unwrap_or_default());
         let mut locations = vec![];
         for target in targets.iter() {
             match file_symbol {
@@ -181,6 +210,11 @@ impl ReferenceFeature {
                             document.root_element(),
                             target,
                         ));
+                    }
+                }
+                SourceFileKey::CsvFile(csv_file) => {
+                    if matches!(target, ReferenceTarget::String(_)) || csv.reads(&session.st()[csv_file].path) {
+                        locations.extend(ReferenceFeature::references_in_csv(session, csv_file, file_info, target));
                     }
                 }
                 _ => {}
@@ -223,26 +257,49 @@ impl ReferenceFeature {
         }
     }
 
-    /// The identifier (`[A-Za-z0-9_$]+`) at the position, if any.
+    /// The references of `target` in a CSV file of a module.
+    fn references_in_csv(
+        session: &mut SessionInfo,
+        file_symbol: CsvFileKey,
+        file_info: FileInfoKey,
+        target: &ReferenceTarget,
+    ) -> Vec<Location> {
+        let Some(data) = ReferenceFeature::text_of(session, file_info) else {
+            return vec![];
+        };
+        let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
+        // the model of its records
+        let model = Self::csv_model_of(&session.st()[file_symbol].path);
+        CsvAstReferenceVisitor::search_target(session, file_symbol, &mut reader, model.as_ref(), target, &data)
+    }
+
+    /// The model a CSV data file loads, by its name.
+    fn csv_model_of(path: &str) -> Option<OYarn> {
+        Path::new(path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(|stem| crate::oyarn!("{}", crate::utils::csv_model_name(stem)))
+    }
+
+    /// The identifier of JavaScript (`[A-Za-z0-9_$]+`) at the position, if any.
     fn identifier_at(session: &SessionInfo, file_info: FileInfoKey, line: u32, character: u32) -> Option<String> {
+        let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        Self::word_at(session, file_info, line, character, is_part)
+    }
+
+    /// The word of the characters `is_part` accepts at the position, if any: no number.
+    fn word_at(
+        session: &SessionInfo,
+        file_info: FileInfoKey,
+        line: u32,
+        character: u32,
+        is_part: impl Fn(char) -> bool,
+    ) -> Option<String> {
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
         let text = session.file_mgr()[file_info].text_document()?.contents();
-        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-        let offset = offset.min(text.len());
-        let start = text[..offset]
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| is_ident(*c))
-            .last()
-            .map_or(offset, |(i, _)| i);
-        let end = offset
-            + text[offset..]
-                .chars()
-                .take_while(|c| is_ident(*c))
-                .map(char::len_utf8)
-                .sum::<usize>();
+        let (start, end) = word_around(text, offset, is_part);
         let word = &text[start..end];
-        (!word.is_empty() && !word.chars().next().is_some_and(|c| c.is_ascii_digit())).then(|| word.to_string())
+        (!word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit())).then(|| word.to_string())
     }
 
     /// What the position refers to (the definitions to search the references of).
@@ -356,7 +413,7 @@ impl ReferenceFeature {
                 BuildScheduler::process_rebuilds(session, true);
                 crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
             }
-            return ReferenceFeature::get_reference_js(session, file_info, line, character);
+            return ReferenceFeature::get_reference_js(session, file_info, line, character, true);
         }
         //We want to search for references of the definition, and not the current symbol. Let's use definition feature for that
         BuildScheduler::complete_rebuilds(session);
@@ -421,10 +478,13 @@ impl ReferenceFeature {
             _ => None,
         }).collect());
         // the name an import gives it here (`import f as g`): the files that spell this one are searched too
-        let alias = ReferenceFeature::identifier_at(session, file_info, line, character)
+        let alias = ReferenceFeature::word_at(session, file_info, line, character, is_name_char)
             .filter(|word| !ReferenceFeature::spelled_names(session, &def_sources).contains(word));
         let mut visited_files = HashSet::default();
         let mut loaded_files = HashSet::default();
+        // the searches for the files that nothing makes dependents: many declarations of a member share one
+        let mut searched = HashSet::default();
+        let csv = CsvSearch::of(session, &def_sources);
         for definition in def_sources.iter() {
             let GotoSourceType::SymbolKey(definition_source) = definition.source else {
                 continue;
@@ -512,76 +572,65 @@ impl ReferenceFeature {
                     {
                         let declaring = session.st()[declaring].dir_name.clone();
                         let is_field = SymbolTable::is_field(session, definition_source);
-                        let modules: Vec<_> = session
-                            .sync_odoo
-                            .modules
-                            .values()
-                            .filter_map(|module| module.upgrade(session.st()))
-                            .collect();
-                        for module in modules {
-                            if !ModuleSymbol::is_in_deps(session.st(), module, &declaring) {
-                                continue;
-                            }
-                            let mut files: Vec<SourceFileKey> = session.st()[module]
-                                .data_file_symbols()
+                        if searched.insert((declaring.clone(), spelled.clone(), is_field, target_typ)) {
+                            let modules: Vec<_> = session
+                                .sync_odoo
+                                .modules
                                 .values()
-                                .copied()
-                                .filter(|file| match file {
-                                    SourceFileKey::XmlFile(_) => true,
-                                    SourceFileKey::CsvFile(csv) => {
-                                        is_field
-                                            || target_typ == SymType::CLASS
-                                                && CsvAstUtils::is_access(&session.st()[*csv].path)
-                                    }
-                                    _ => false,
-                                })
+                                .filter_map(|module| module.upgrade(session.st()))
                                 .collect();
-                            files.extend(ReferenceFeature::python_files_of(session, module));
-                            let quoted = [format!("'{spelled}'"), format!("\"{spelled}\"")];
-                            for file in files
-                                .into_iter()
-                                .filter(|file| !files_to_check.contains(file))
-                                .collect::<Vec<_>>()
-                            {
-                                let in_strings = !is_field
-                                    && matches!(
-                                        file,
-                                        SourceFileKey::File(_)
-                                            | SourceFileKey::PythonPackage(_)
-                                            | SourceFileKey::Module(_)
-                                    );
-                                let spells = session
-                                    .file_mgr()
-                                    .get_file_info(session.st().file_path(file))
-                                    .is_some_and(|info| {
-                                        session.file_mgr()[info].text_document().is_some_and(
-                                            |document| match in_strings {
-                                                true => quoted
-                                                    .iter()
-                                                    .any(|quoted| document.contents().contains(quoted.as_str())),
-                                                false => document.contents().contains(spelled.as_str()),
-                                            },
-                                        )
-                                    });
-                                if spells {
-                                    files_to_check.insert(file);
+                            for module in modules {
+                                if !ModuleSymbol::is_in_deps(session.st(), module, &declaring) {
+                                    continue;
+                                }
+                                let mut files: Vec<SourceFileKey> = session.st()[module]
+                                    .data_file_symbols()
+                                    .values()
+                                    .copied()
+                                    .filter(|file| match file {
+                                        SourceFileKey::XmlFile(_) => true,
+                                        SourceFileKey::CsvFile(file) => csv.reads(&session.st()[*file].path),
+                                        _ => false,
+                                    })
+                                    .collect();
+                                files.extend(ReferenceFeature::python_files_of(session, module));
+                                let quoted = [format!("'{spelled}'"), format!("\"{spelled}\"")];
+                                for file in files
+                                    .into_iter()
+                                    .filter(|file| !files_to_check.contains(file))
+                                    .collect::<Vec<_>>()
+                                {
+                                    let in_strings = !is_field
+                                        && matches!(
+                                            file,
+                                            SourceFileKey::File(_)
+                                                | SourceFileKey::PythonPackage(_)
+                                                | SourceFileKey::Module(_)
+                                        );
+                                    let spells = session
+                                        .file_mgr()
+                                        .get_file_info(session.st().file_path(file))
+                                        .is_some_and(|info| {
+                                            session.file_mgr()[info].text_document().is_some_and(
+                                                |document| match in_strings {
+                                                    true => quoted
+                                                        .iter()
+                                                        .any(|quoted| document.contents().contains(quoted.as_str())),
+                                                    false => document.contents().contains(spelled.as_str()),
+                                                },
+                                            )
+                                        });
+                                    if spells {
+                                        files_to_check.insert(file);
+                                    }
                                 }
                             }
-                        }
-                    }
-                    if let Some(SymbolKey::Class(class_model)) = class_model_to_check
-                        && let Some(spelled) = session.st()[class_model]._model.as_ref().map(|model| match target_typ {
-                            SymType::CLASS => model.name.to_string(),
-                            _ => session.st().name(definition_source).to_string(),
-                        })
-                        && let Some(declaring) = session.st().find_module(definition_source)
-                    {
-                        let declaring = session.st()[declaring].dir_name.clone();
-                        for (path, module, text) in ReferenceFeature::loaded_files(session, &declaring, &spelled) {
-                            if loaded_files.insert(path.clone()) {
-                                locations.extend(ReferenceFeature::references_in_loaded_file(
-                                    session, &path, module, &text, &target,
-                                ));
+                            for (path, module, text) in ReferenceFeature::loaded_files(session, &declaring, &spelled) {
+                                if loaded_files.insert(path.clone()) {
+                                    locations.extend(ReferenceFeature::references_in_loaded_file(
+                                        session, &path, module, &text, &target,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -624,29 +673,8 @@ impl ReferenceFeature {
                                 }
                             },
                             SourceFileKey::CsvFile(csv_file) => {
-                                let is_access = CsvAstUtils::is_access(&session.st()[csv_file].path);
-                                if SymbolTable::is_field(session, definition_source)
-                                    || is_access && target_typ == SymType::CLASS
-                                {
-                                    let Some(data) = ReferenceFeature::text_of(session, dep_file_info) else {
-                                        continue;
-                                    };
-                                    let mut csv_reader =
-                                        csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
-                                    // the model of its records
-                                    let path = session.st()[csv_file].path.clone();
-                                    let model_name = Path::new(&path)
-                                        .file_stem()
-                                        .and_then(|stem| stem.to_str())
-                                        .map(|stem| crate::oyarn!("{}", crate::utils::csv_model_name(stem)));
-                                    locations.extend(CsvAstReferenceVisitor::search_target(
-                                        session,
-                                        csv_file,
-                                        &mut csv_reader,
-                                        model_name.as_ref(),
-                                        &target,
-                                        &data,
-                                    ));
+                                if csv.reads(&session.st()[csv_file].path) {
+                                    locations.extend(ReferenceFeature::references_in_csv(session, csv_file, dep_file_info, &target));
                                 }
                             },
                             SourceFileKey::JsFile(_) => { unreachable!("tsserverbridge should have handled js references")}
@@ -715,7 +743,14 @@ impl ReferenceFeature {
         }
     }
 
-    fn get_reference_js(session: &mut SessionInfo, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
+    /// `load`: with modules_scope = "dependencies", the modules that may use a template name are loaded first.
+    fn get_reference_js(
+        session: &mut SessionInfo,
+        file_info: FileInfoKey,
+        line: u32,
+        character: u32,
+        load: bool,
+    ) -> Option<Vec<Location>> {
         // A cursor on a `static template = "name"` string is a reference to that
         // *template name*: resolved in-house (complete over t-call/t-inherit/component
         // sites, and no tsserver string-literal noise).
@@ -731,7 +766,9 @@ impl ReferenceFeature {
             })
             .map(|template_ref| template_ref.t_name.clone());
         if let Some(t_name) = under_cursor {
-            Self::load_modules_mentioning_template(session, &t_name);
+            if load {
+                Self::load_modules_mentioning_template(session, &t_name);
+            }
             let refs = Self::collect_template_name_references(session, &t_name);
             return if refs.is_empty() { None } else { Some(refs) };
         }
@@ -956,7 +993,12 @@ impl ReferenceFeature {
                     .map(|scope| (name, scope))
             })
             .collect();
+        let uri = FileMgr::pathname2uri(&session.file_mgr()[file_info].uri);
         locations.retain(|location| {
+            // found by a build the search needed: it is no place of this file
+            if location.uri != uri {
+                return true;
+            }
             let start = session.file_mgr()[file_info].position_to_offset(
                 location.range.start.line,
                 location.range.start.character,
@@ -1012,7 +1054,12 @@ impl ReferenceFeature {
         for stmt in stmts {
             names.visit_stmt(stmt);
         }
+        let uri = FileMgr::pathname2uri(&session.file_mgr()[file_info].uri);
         locations.retain(|location| {
+            // found by a build the search needed: it is no place of this file
+            if location.uri != uri {
+                return true;
+            }
             let start = session.file_mgr()[file_info].position_to_offset(
                 location.range.start.line,
                 location.range.start.character,
@@ -1087,8 +1134,9 @@ impl ReferenceFeature {
                         continue;
                     }
                     let start = range.start().to_u32() + index as u32;
-                    let position =
-                        session.file_mgr()[file_info].offset_to_position(start + 1, session.sync_odoo.encoding);
+                    // inside the name: after its first character, which may take several bytes
+                    let inside = start + name.chars().next().map_or(0, char::len_utf8) as u32;
+                    let position = session.file_mgr()[file_info].offset_to_position(inside, session.sync_odoo.encoding);
                     let sources = GotoUtils::get_symbols(
                         session,
                         GotoRequest::Definition,
@@ -1239,20 +1287,8 @@ impl ReferenceFeature {
                     files_to_process.insert(data);
                 }
                 // the Python code naming the id in a string (`groups=`, `has_group`,
-                // `env.ref`) has no dependency on its file: the files that spell it
-                for file in ReferenceFeature::python_files_of(session, module) {
-                    let spells_id = session
-                        .file_mgr()
-                        .get_file_info(session.st().file_path(file))
-                        .is_some_and(|info| {
-                            session.file_mgr()[info]
-                                .text_document()
-                                .is_some_and(|td| td.contents().contains(xml_id))
-                        });
-                    if spells_id {
-                        files_to_process.insert(file);
-                    }
-                }
+                // `env.ref`) has no dependency on its file
+                files_to_process.extend(ReferenceFeature::python_files_of(session, module));
             }
         }
         //add python dependencies
@@ -1271,17 +1307,26 @@ impl ReferenceFeature {
             ));
         }
         for source_file in files_to_process {
+            if session.sync_odoo.is_request_cancelled() {
+                break;
+            }
             let file_info = session.file_mgr().get_file_info(session.st().file_path(source_file));
             if let Some(file_info) = file_info {
                 let full_xml_id = format!("{}.{}", data_module_name, xml_id);
                 match source_file {
                     SourceFileKey::File(_) | SourceFileKey::PythonPackage(_) | SourceFileKey::Module(_) => {
-                        locations.extend(ReferenceFeature::references_in_file(
-                            session,
-                            source_file,
-                            file_info,
-                            &ReferenceTarget::String(full_xml_id),
-                        ));
+                        // a string names an id it spells
+                        let spells_id = session.file_mgr()[file_info]
+                            .text_document()
+                            .is_some_and(|document| document.contents().contains(xml_id));
+                        if spells_id {
+                            locations.extend(ReferenceFeature::references_in_file(
+                                session,
+                                source_file,
+                                file_info,
+                                &ReferenceTarget::String(full_xml_id),
+                            ));
+                        }
                     }
                     SourceFileKey::XmlFile(xml_file) => {
                         let Some(data) =
@@ -1451,7 +1496,7 @@ impl ReferenceFeature {
     /// `spelled` and are no data of a module: path, module and text.
     fn loaded_files(
         session: &SessionInfo,
-        seen: &crate::constants::OYarn,
+        seen: &OYarn,
         spelled: &str,
     ) -> Vec<(String, ModuleKey, String)> {
         session
@@ -1497,10 +1542,7 @@ impl ReferenceFeature {
             },
             "csv" => {
                 let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(text.as_bytes());
-                let model = Path::new(path)
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .map(|stem| crate::oyarn!("{}", crate::utils::csv_model_name(stem)));
+                let model = Self::csv_model_of(path);
                 CsvAstReferenceVisitor::search_file(
                     session,
                     path,

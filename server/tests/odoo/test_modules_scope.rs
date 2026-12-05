@@ -26,6 +26,7 @@ use odoo_ls_server::core::symbols::SymbolTable;
 use odoo_ls_server::core::file_mgr::FileMgr;
 use odoo_ls_server::core::odoo::{Odoo, SyncOdoo};
 use odoo_ls_server::features::completion::CompletionFeature;
+use odoo_ls_server::features::document_highlight::DocumentHighlightFeature;
 use odoo_ls_server::features::workspace_symbols::WorkspaceSymbolFeature;
 use odoo_ls_server::threads::SessionInfo;
 use odoo_ls_server::utils::PathSanitizer;
@@ -819,4 +820,38 @@ fn test_modules_scope_template_references() {
     assert!(all.iter().any(|r| r.0 == "lib/rdepjs/static/src/rdep.xml"), "\"all\" finds the t-call of rdepjs: {all:?}");
     let dependencies = references_in(&fx, "dependencies", &xml, 2, 20, |s| assert!(loaded(s, "rdepjs")));
     assert_eq!(all, dependencies);
+}
+
+/// A highlight on a template name loads no module, as Find References does.
+#[test]
+fn test_modules_scope_template_highlight() {
+    let fx = IdentityFixture::new();
+    let user = fx.root.join("lib").join("tpl_user");
+    fs::create_dir_all(user.join("static").join("src")).unwrap();
+    fs::write(user.join("__manifest__.py"), "{'name': 'tpl_user', 'depends': ['base'], 'assets': {'web.assets_backend': ['tpl_user/static/src/**/*']}}\n").unwrap();
+    fs::write(user.join("__init__.py"), "").unwrap();
+    fs::write(user.join("static").join("src").join("user.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<templates xml:space=\"preserve\">\n    <t t-name=\"tpl_user.Use\"><t t-call=\"far.FarTemplate\"/></t>\n</templates>\n").unwrap();
+    let js = fx.ws().join("ws_mod").join("static").join("src").join("ws.js");
+    let (mut odoo, config) = identity_server(&fx, "dependencies");
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    open(&mut session, &js, &fs::read_to_string(&js).unwrap());
+    // `far.FarTemplate` of `static template = "far.FarTemplate"`
+    let at = lsp_types::TextDocumentPositionParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(&js.sanitize()) },
+        position: lsp_types::Position { line: 3, character: 26 },
+    };
+    let _ = DocumentHighlightFeature::get(&mut session, lsp_types::DocumentHighlightParams {
+        text_document_position_params: at.clone(),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    assert!(!loaded(&session, "tpl_user"), "a highlight loads nothing");
+    let references = Odoo::handle_references(&mut session, lsp_types::ReferenceParams {
+        text_document_position: at,
+        context: lsp_types::ReferenceContext { include_declaration: true },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    assert!(loaded(&session, "tpl_user"), "Find References loads the module that spells the template: {references:?}");
 }
