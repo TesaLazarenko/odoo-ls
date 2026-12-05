@@ -1,7 +1,9 @@
 use ruff_python_ast::{Expr, ExprStringLiteral};
 use ruff_text_size::Ranged;
-use crate::core::diagnostics::{create_diag, Diag, DiagnosticCode};
+
+use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
+use crate::core::odoo::is_manual_field;
 use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey};
 use crate::features::ast_utils::AstUtils;
 use crate::features::features_utils::OrderItem;
@@ -62,14 +64,7 @@ pub(super) fn validate_order(
             }
             continue;
         }
-        check_order_item(
-            session,
-            &mut diagnostics,
-            class,
-            maybe_from_module,
-            order_string,
-            item,
-        );
+        check_order_item(session, &mut diagnostics, class, maybe_from_module, order_string, item);
     }
     diagnostics
 }
@@ -118,7 +113,7 @@ fn check_order_item(
     }
     let mut walker = DeepFieldEvalWalker::new(class.into(), maybe_from_module);
     let symbols = walker.get_model_fields(session, class.into(), field_name);
-    if symbols.is_empty() && !crate::core::odoo::is_manual_field(session, class.into(), field_name) {
+    if symbols.is_empty() && !is_manual_field(session, class.into(), field_name) {
         push_order_diagnostic(
             session,
             diagnostics,

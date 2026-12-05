@@ -7,18 +7,19 @@
 //! type the value may have is such. Nothing is reported on a value or a field that is not known.
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 
-use ruff_python_ast::visitor::{walk_expr, walk_stmt, Visitor};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Number, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_text_size::{Ranged, TextSize};
 
-use crate::core::diagnostics::{create_diag, Diag, DiagnosticCode};
+use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationValue};
 use crate::core::evaluation_context::{ContextKey, ContextValue};
 use crate::core::inherited_parameters::find_declaration;
+use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SymbolKey};
-use crate::core::symbols::SymbolTable;
 use crate::threads::SessionInfo;
 use crate::utils::{HashMap, HashSet};
 
@@ -44,6 +45,474 @@ impl Access {
     }
 }
 
+/// The diagnostic of the value `value` stored in the field `name` of `model`, if Odoo cannot store it.
+/// `scope` is where `value` is evaluated, at `max_infer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_field_value(
+    session: &mut SessionInfo,
+    model: ModelSymbolKey,
+    from_module: Option<ModuleKey>,
+    name: &str,
+    value: &Expr,
+    scope: SymbolKey,
+    max_infer: TextSize,
+    access: Access,
+) -> Option<Diag> {
+    let model_name = model_name(session, model)?;
+    let fields = field_definitions(session, model, from_module, name)?;
+    let mut givens = vec![];
+    if !givens_of(session, value, scope, max_infer, &mut givens) || givens.is_empty() {
+        return None;
+    }
+    let comodels: Vec<&str> = fields.iter().filter_map(|field| field.comodel.as_deref()).collect();
+    for given in &givens {
+        let other_model = match &given.type_ {
+            Type::Record(record) => is_other_model(session, record, &comodels),
+            _ => false,
+        };
+        if !fields
+            .iter()
+            .all(|field| refuses(field.kind, given, access, other_model))
+        {
+            return None;
+        }
+    }
+    let field = &fields[0];
+    let refused = describe(field, &givens);
+    create_diag(
+        session,
+        DiagnosticCode::OLS03031,
+        &[name, &model_name, &field.class_name, &refused],
+        value.range(),
+    )
+}
+
+/// The diagnostics of `target = value` when `target` is a field of records.
+pub(super) fn check_attribute_assignment(
+    session: &mut SessionInfo,
+    target: &Expr,
+    value: &Expr,
+    scope: SymbolKey,
+    from_module: Option<ModuleKey>,
+    max_infer: TextSize,
+) -> Vec<Diag> {
+    // `a.x, a.y = 1, "s"`
+    if let (Some(targets), Some(values)) = (elements(target), elements(value)) {
+        if targets.len() != values.len() || targets.iter().chain(values).any(Expr::is_starred_expr) {
+            return vec![];
+        }
+        return targets
+            .iter()
+            .zip(values)
+            .flat_map(|(target, value)| {
+                check_attribute_assignment(session, target, value, scope, from_module, max_infer)
+            })
+            .collect();
+    }
+    let Expr::Attribute(attribute) = target else {
+        return vec![];
+    };
+    let name = attribute.attr.as_str();
+    // fields have no such names
+    if name.starts_with('_') {
+        return vec![];
+    }
+    let Some(models) = record_models(session, &attribute.value, scope, max_infer) else {
+        return vec![];
+    };
+    // several models: every one refuses the value
+    let mut first = None;
+    for model in models {
+        let Some(diagnostic) = check_field_value(
+            session,
+            model,
+            from_module,
+            name,
+            value,
+            scope,
+            max_infer,
+            Access::Assign,
+        ) else {
+            return vec![];
+        };
+        first.get_or_insert(diagnostic);
+    }
+    first.into_iter().collect()
+}
+
+/// The variables of a method of the ORM that hold the values it is given.
+#[derive(Debug)]
+pub(super) struct ValuesVariables {
+    model: ClassKey,
+    from_module: Option<ModuleKey>,
+    access: Access,
+    dicts: HashSet<String>,
+    /// The parameter of `create`: a list of dicts of values.
+    list: Option<String>,
+}
+
+/// The methods of the ORM that are given values, with the usual name of their parameter.
+const VALUES_PARAMETERS: &[(&str, &str)] = &[
+    ("create", "vals_list"),
+    ("write", "vals"),
+    ("update", "values"),
+    ("new", "values"),
+    ("copy", "default"),
+    ("copy_data", "default"),
+];
+
+/// The values of the method `function`, when it overrides one of the ORM that is given values, and
+/// their type is known to be that of values: annotated with `ValuesType`, or not annotated and
+/// annotated by a method it overrides.
+pub(super) fn values_variables(
+    session: &mut SessionInfo,
+    function: FunctionKey,
+    definition: &StmtFunctionDef,
+) -> Option<ValuesVariables> {
+    let method = definition.name.as_str();
+    let (_, usual_name) = VALUES_PARAMETERS.iter().find(|(name, _)| *name == method)?;
+    let SymbolKey::Class(class) = SymbolKey::from(session.st()[function].parent()) else {
+        return None;
+    };
+    session.st()[class]._model.as_ref()?;
+    if session.st()[function].is_static {
+        return None;
+    }
+    let positional: Vec<_> = definition
+        .parameters
+        .posonlyargs
+        .iter()
+        .chain(&definition.parameters.args)
+        .collect();
+    let index = positional
+        .iter()
+        .position(|parameter| parameter.name().as_str() == *usual_name)
+        .unwrap_or(1);
+    let parameter = positional.get(index).filter(|_| index > 0)?;
+    let from_module = session.st().find_module(class);
+    match parameter.annotation() {
+        Some(annotation) if !names_values_type(annotation) => return None,
+        Some(_) => {}
+        None => {
+            let argument = session.st()[function].args.get(index)?;
+            if !matches!(argument.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG) {
+                return None;
+            }
+            find_declaration(session, class, function, index, from_module)?;
+        }
+    }
+    let name = parameter.name().to_string();
+    let list = (method == "create").then(|| name.clone());
+    let mut dicts: HashSet<String> = HashSet::default();
+    dicts.insert(name);
+    if let Some(list) = &list {
+        let mut loops = ElementLoops { list, names: vec![] };
+        definition.body.iter().for_each(|statement| loops.visit_stmt(statement));
+        dicts.extend(loops.names);
+    }
+    // a variable bound to anything else than values made of itself may hold something else
+    let mut bindings = OtherBindings {
+        dicts: &dicts,
+        list: list.as_deref(),
+        found: HashSet::default(),
+    };
+    definition
+        .body
+        .iter()
+        .for_each(|statement| bindings.visit_stmt(statement));
+    let other = bindings.found;
+    let list = list.filter(|list| !other.contains(list));
+    dicts.retain(|name| !other.contains(name));
+    Some(ValuesVariables {
+        model: class,
+        from_module,
+        access: Access::of_method(method),
+        dicts,
+        list,
+    })
+}
+
+impl ValuesVariables {
+    /// The diagnostics of `vals["field"] = value`.
+    pub(super) fn check_assignment(
+        &self,
+        session: &mut SessionInfo,
+        target: &Expr,
+        value: &Expr,
+        scope: SymbolKey,
+        max_infer: TextSize,
+    ) -> Vec<Diag> {
+        match target {
+            Expr::Subscript(subscript) if self.holds_values(&subscript.value) => {
+                let Expr::StringLiteral(key) = subscript.slice.as_ref() else {
+                    return vec![];
+                };
+                self.check_item(session, key.value.to_str(), value, scope, max_infer)
+                    .into_iter()
+                    .collect()
+            }
+            Expr::Tuple(tuple) => match value {
+                Expr::Tuple(values) if values.elts.len() == tuple.elts.len() => tuple
+                    .elts
+                    .iter()
+                    .zip(&values.elts)
+                    .flat_map(|(target, value)| self.check_assignment(session, target, value, scope, max_infer))
+                    .collect(),
+                _ => vec![],
+            },
+            _ => vec![],
+        }
+    }
+
+    /// The diagnostics of `vals.update({"field": value}, other=value)` and `vals.setdefault("field", value)`.
+    pub(super) fn check_call(
+        &self,
+        session: &mut SessionInfo,
+        expr: &Expr,
+        scope: SymbolKey,
+        max_infer: TextSize,
+    ) -> Vec<Diag> {
+        let Expr::Call(call) = expr else {
+            return vec![];
+        };
+        let Expr::Attribute(method) = call.func.as_ref() else {
+            return vec![];
+        };
+        if !self.holds_values(&method.value) {
+            return vec![];
+        }
+        let mut items: Vec<(&str, &Expr)> = vec![];
+        match method.attr.as_str() {
+            "update" => {
+                if let Some(Expr::Dict(dict)) = call.arguments.args.first() {
+                    items.extend(dict.items.iter().filter_map(|item| match &item.key {
+                        Some(Expr::StringLiteral(key)) => Some((key.value.to_str(), &item.value)),
+                        _ => None,
+                    }));
+                }
+                items.extend(
+                    call.arguments
+                        .keywords
+                        .iter()
+                        .filter_map(|keyword| Some((keyword.arg.as_ref()?.as_str(), &keyword.value))),
+                );
+            }
+            "setdefault" => {
+                if let [Expr::StringLiteral(key), value] = call.arguments.args.as_ref() {
+                    items.push((key.value.to_str(), value));
+                }
+            }
+            _ => {}
+        }
+        items
+            .into_iter()
+            .filter_map(|(key, value)| self.check_item(session, key, value, scope, max_infer))
+            .collect()
+    }
+
+    /// Whether `expr` holds a dict of values: `vals`, `vals_list[0]`.
+    fn holds_values(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Name(name) => self.dicts.contains(name.id.as_str()),
+            Expr::Subscript(subscript) => {
+                let Expr::Name(list) = subscript.value.as_ref() else {
+                    return false;
+                };
+                Some(list.id.as_str()) == self.list.as_deref()
+                    && !subscript.slice.is_string_literal_expr()
+                    && !subscript.slice.is_slice_expr()
+            }
+            _ => false,
+        }
+    }
+
+    fn check_item(
+        &self,
+        session: &mut SessionInfo,
+        key: &str,
+        value: &Expr,
+        scope: SymbolKey,
+        max_infer: TextSize,
+    ) -> Option<Diag> {
+        check_field_value(
+            session,
+            self.model.into(),
+            self.from_module,
+            key,
+            value,
+            scope,
+            max_infer,
+            self.access,
+        )
+    }
+}
+
+/// The items of a tuple or a list.
+fn elements(expr: &Expr) -> Option<&[Expr]> {
+    match expr {
+        Expr::Tuple(tuple) => Some(&tuple.elts),
+        Expr::List(list) => Some(&list.elts),
+        _ => None,
+    }
+}
+
+/// The models of the records `expr` is. `None` when it may be something else.
+fn record_models(
+    session: &mut SessionInfo,
+    expr: &Expr,
+    scope: SymbolKey,
+    max_infer: TextSize,
+) -> Option<Vec<ModelSymbolKey>> {
+    let (evaluations, _) = Evaluation::eval_from_ast(
+        session,
+        expr,
+        scope,
+        &max_infer,
+        false,
+        &mut vec![vec![], vec![], vec![]],
+    );
+    let mut models: HashMap<String, ModelSymbolKey> = HashMap::default();
+    for evaluation in evaluations {
+        let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], Some(scope));
+        for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+            let (EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak)) = &target else {
+                return None;
+            };
+            if weak.instance != Some(true) {
+                return None;
+            }
+            let model = weak.weak.upgrade(session.st())?.as_model_symbol_key()?;
+            models.entry(model_name(session, model)?).or_insert(model);
+        }
+    }
+    (!models.is_empty()).then(|| models.into_values().collect())
+}
+
+/// Whether the annotation names `ValuesType`: `ValuesType`, `list[ValuesType]`,
+/// `ValuesType | None`, `"ValuesType"`...
+fn names_values_type(annotation: &Expr) -> bool {
+    match annotation {
+        Expr::Name(name) => name.id.as_str() == "ValuesType",
+        Expr::Attribute(attribute) => attribute.attr.as_str() == "ValuesType",
+        Expr::Subscript(subscript) => names_values_type(&subscript.slice),
+        Expr::Tuple(tuple) => tuple.elts.iter().any(names_values_type),
+        Expr::BinOp(operation) => names_values_type(&operation.left) || names_values_type(&operation.right),
+        Expr::StringLiteral(string) => string.value.to_str().contains("ValuesType"),
+        _ => false,
+    }
+}
+
+/// The variables of `for vals in vals_list:`.
+struct ElementLoops<'a> {
+    list: &'a str,
+    names: Vec<String>,
+}
+
+impl<'a> Visitor<'a> for ElementLoops<'_> {
+    fn visit_stmt(&mut self, statement: &'a Stmt) {
+        if let Stmt::For(for_) = statement
+            && let (Expr::Name(target), Expr::Name(iterated)) = (for_.target.as_ref(), for_.iter.as_ref())
+            && iterated.id.as_str() == self.list
+        {
+            self.names.push(target.id.to_string());
+        }
+        if !matches!(statement, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            walk_stmt(self, statement);
+        }
+    }
+}
+
+/// The variables of `dicts` bound to something that is not made of themselves.
+struct OtherBindings<'a> {
+    dicts: &'a HashSet<String>,
+    list: Option<&'a str>,
+    found: HashSet<String>,
+}
+
+impl OtherBindings<'_> {
+    fn bound(&mut self, target: &Expr, value: Option<&Expr>) {
+        match target {
+            Expr::Name(name) if self.dicts.contains(name.id.as_str()) => {
+                if !value.is_some_and(|value| is_made_of(value, name.id.as_str())) {
+                    self.found.insert(name.id.to_string());
+                }
+            }
+            Expr::Starred(starred) => self.bound(&starred.value, None),
+            Expr::Tuple(tuple) => tuple.elts.iter().for_each(|target| self.bound(target, None)),
+            Expr::List(list) => list.elts.iter().for_each(|target| self.bound(target, None)),
+            _ => {}
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for OtherBindings<'_> {
+    fn visit_stmt(&mut self, statement: &'a Stmt) {
+        match statement {
+            Stmt::Assign(assign) => assign
+                .targets
+                .iter()
+                .for_each(|target| self.bound(target, Some(&assign.value))),
+            Stmt::AnnAssign(assign) => {
+                if let Some(value) = &assign.value {
+                    self.bound(&assign.target, Some(value));
+                }
+            }
+            Stmt::For(for_) => {
+                // the loop that makes it an element of the list
+                let element = match for_.iter.as_ref() {
+                    Expr::Name(iterated) => Some(iterated.id.as_str()) == self.list,
+                    _ => false,
+                };
+                if !element {
+                    self.bound(&for_.target, None);
+                }
+            }
+            Stmt::With(with) => with
+                .items
+                .iter()
+                .filter_map(|item| item.optional_vars.as_deref())
+                .for_each(|target| self.bound(target, None)),
+            _ => {}
+        }
+        if !matches!(statement, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            walk_stmt(self, statement);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Named(named) = expr {
+            self.bound(&named.target, Some(&named.value));
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// Whether `value` is a dict of values still: `dict(vals, x=1)`, `vals.copy()`, `{**vals}`,
+/// `default or {}`, and the empty dict of `if default is None: default = {}`.
+fn is_made_of(value: &Expr, name: &str) -> bool {
+    match value {
+        Expr::Name(other) => other.id.as_str() == name,
+        Expr::Dict(dict) => {
+            dict.items.is_empty()
+                || dict
+                    .items
+                    .iter()
+                    .any(|item| item.key.is_none() && is_made_of(&item.value, name))
+        }
+        Expr::Call(call) => match call.func.as_ref() {
+            Expr::Name(function) if function.id.as_str() == "dict" => {
+                call.arguments.is_empty() || call.arguments.args.iter().any(|argument| is_made_of(argument, name))
+            }
+            Expr::Attribute(method) if method.attr.as_str() == "copy" => is_made_of(&method.value, name),
+            _ => false,
+        },
+        Expr::BoolOp(operation) => operation.values.iter().any(|value| is_made_of(value, name)),
+        Expr::BinOp(operation) => is_made_of(&operation.left, name) || is_made_of(&operation.right, name),
+        Expr::If(ternary) => is_made_of(&ternary.body, name) && is_made_of(&ternary.orelse, name),
+        _ => false,
+    }
+}
+
 /// The fields whose values Odoo converts in a way that can fail. The others take anything.
 #[derive(Clone, Copy, PartialEq)]
 enum FieldKind {
@@ -62,6 +531,154 @@ struct FieldDefinition {
     comodel: Option<String>,
 }
 
+fn model_name(session: &SessionInfo, model: ModelSymbolKey) -> Option<String> {
+    match model {
+        ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|data| data.name.to_string()),
+        ModelSymbolKey::XmlRecord(record) => session.st().get_declared_model(record).map(|name| name.to_string()),
+    }
+}
+
+/// The definitions of the field `name` of `model`. `None` when there is none, or when one of them is
+/// of a field that takes any value, or of which this is not known.
+fn field_definitions(
+    session: &mut SessionInfo,
+    model: ModelSymbolKey,
+    from_module: Option<ModuleKey>,
+    name: &str,
+) -> Option<Vec<FieldDefinition>> {
+    let symbols = SymbolTable::get_member_symbol(
+        session,
+        model.into(),
+        name,
+        from_module,
+        false,
+        true,
+        false,
+        true,
+        false,
+    )
+    .0;
+    let mut definitions = vec![];
+    for symbol in symbols {
+        let SymbolKey::Variable(variable) = symbol else {
+            return None;
+        };
+        for evaluation in session.st()[variable].evaluations.clone() {
+            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for target in SymbolTable::follow_ref(&ptr, session, None, true, false, None, None) {
+                let class = target.upgrade_weak(session.st())?;
+                let SymbolKey::Class(class_key) = class else {
+                    return None;
+                };
+                if !SymbolTable::is_field_class(session, class) {
+                    return None;
+                }
+                let kind = field_kind(session, class_key)?;
+                let comodel = target
+                    .get_weak()
+                    .context
+                    .get(ContextKey::ComodelName)
+                    .filter(|value| matches!(value, ContextValue::STRING(_)))
+                    .map(|value| value.as_str().to_string());
+                definitions.push(FieldDefinition {
+                    kind,
+                    class_name: session.st()[class_key].name.to_string(),
+                    comodel,
+                });
+            }
+        }
+    }
+    (!definitions.is_empty()).then_some(definitions)
+}
+
+/// The methods by which a field class takes values: a class that defines one has rules of its own.
+const CONVERSIONS: &[&str] = &[
+    "__set__",
+    "convert_to_cache",
+    "convert_to_column",
+    "convert_to_column_insert",
+    "convert_to_record",
+    "convert_to_write",
+    "write",
+    "write_batch",
+];
+
+/// The kind of the field class `class`: that of the field of Odoo it derives from, unless a class
+/// on the way has rules of its own. `None` when it takes anything, or when this is not known.
+fn field_kind(session: &SessionInfo, class: ClassKey) -> Option<FieldKind> {
+    search_bases(session, class, |current| {
+        let tree = session.sync_odoo.get_main_entry_tree(current);
+        let modules: Vec<&str> = tree.0.iter().map(|part| part.as_str()).collect();
+        let of_odoo = match modules.as_slice() {
+            ["odoo", "fields"] => true,
+            ["odoo", "orm", module] => module.starts_with("fields"),
+            _ => false,
+        };
+        if of_odoo {
+            let kind = match session.st()[current].name.as_str() {
+                "Integer" | "Many2oneReference" => FieldKind::Integer,
+                "Float" | "Monetary" => FieldKind::Float,
+                "Date" => FieldKind::Date,
+                "Datetime" => FieldKind::Datetime,
+                "Many2one" => FieldKind::Many2one,
+                "One2many" | "Many2many" => FieldKind::X2many,
+                "Boolean"
+                | "Char"
+                | "Text"
+                | "Html"
+                | "Selection"
+                | "Reference"
+                | "Binary"
+                | "Image"
+                | "Json"
+                | "Properties"
+                | "PropertiesDefinition"
+                | "Id" => return ControlFlow::Break(None),
+                _ => return ControlFlow::Continue(()),
+            };
+            return ControlFlow::Break(Some(kind));
+        }
+        let converts = CONVERSIONS.iter().any(|method| {
+            !session
+                .st()
+                .get_sub_symbol(current.into(), method, u32::MAX)
+                .symbols
+                .is_empty()
+        });
+        if converts {
+            ControlFlow::Break(None)
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+}
+
+/// Visits `class`, then its bases breadth first, until `visit` breaks with the result.
+fn search_bases<T>(
+    session: &SessionInfo,
+    class: ClassKey,
+    mut visit: impl FnMut(ClassKey) -> ControlFlow<Option<T>>,
+) -> Option<T> {
+    let mut classes = VecDeque::from([class]);
+    let mut visited = HashSet::default();
+    while let Some(current) = classes.pop_front() {
+        if !visited.insert(current) {
+            continue;
+        }
+        if let ControlFlow::Break(result) = visit(current) {
+            return result;
+        }
+        classes.extend(
+            session.st()[current]
+                .bases
+                .iter()
+                .filter_map(|base| base.upgrade(session.st())),
+        );
+    }
+    None
+}
+
+/// The types of values the fields tell apart.
 #[derive(Clone, PartialEq)]
 enum Type {
     None,
@@ -79,11 +696,18 @@ enum Type {
     Record(String),
 }
 
+/// Whether a value is truthy, when it is known.
 #[derive(Clone, Copy, PartialEq)]
 enum Truth {
     False,
     True,
     Unknown,
+}
+
+impl Truth {
+    fn of(value: bool) -> Truth {
+        if value { Truth::True } else { Truth::False }
+    }
 }
 
 /// One of the values an expression may have.
@@ -96,170 +720,66 @@ struct Given {
 
 impl Given {
     fn new(type_: Type, truth: Truth) -> Self {
-        Given { type_, truth, text: None }
+        Given {
+            type_,
+            truth,
+            text: None,
+        }
     }
 
     fn string(text: &str) -> Self {
-        let truth = if text.is_empty() { Truth::False } else { Truth::True };
-        Given { type_: Type::Str, truth, text: Some(text.to_string()) }
+        Given {
+            type_: Type::Str,
+            truth: Truth::of(!text.is_empty()),
+            text: Some(text.to_string()),
+        }
     }
 
     fn of_length(type_: Type, length: Option<usize>) -> Self {
-        let truth = match length {
-            Some(0) => Truth::False,
-            Some(_) => Truth::True,
-            None => Truth::Unknown,
-        };
-        Given::new(type_, truth)
+        Given::new(type_, length.map_or(Truth::Unknown, |length| Truth::of(length > 0)))
     }
 }
 
-/// The diagnostic of the value `value` stored in the field `name` of `model`, if Odoo cannot store it.
-/// `scope` is where `value` is evaluated, at `max_infer`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn check_field_value(
-    session: &mut SessionInfo,
-    model: ModelSymbolKey,
-    from_module: Option<ModuleKey>,
-    name: &str,
-    value: &Expr,
-    scope: SymbolKey,
-    max_infer: TextSize,
-    access: Access,
-) -> Option<Diag> {
-    let message = refusal(session, model, from_module, name, value, scope, max_infer, access)?;
-    create_diag(session, DiagnosticCode::OLS03031, &[name, &message.model, &message.field, &message.value], value.range())
-}
-
-struct Refusal {
-    model: String,
-    field: String,
-    value: String,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn refusal(
-    session: &mut SessionInfo,
-    model: ModelSymbolKey,
-    from_module: Option<ModuleKey>,
-    name: &str,
-    value: &Expr,
-    scope: SymbolKey,
-    max_infer: TextSize,
-    access: Access,
-) -> Option<Refusal> {
-    let model_name = model_name(session, model)?;
-    let fields = field_definitions(session, model, from_module, name)?;
-    let mut givens = vec![];
-    if !givens_of(session, value, scope, max_infer, &mut givens) || givens.is_empty() {
-        return None;
-    }
-    let comodels: Vec<&str> = fields.iter().filter_map(|field| field.comodel.as_deref()).collect();
-    for given in &givens {
-        let other_model = match &given.type_ {
-            Type::Record(record) => is_other_model(session, record, &comodels),
-            _ => false,
-        };
-        if !fields.iter().all(|field| refuses(field.kind, given, access, other_model)) {
-            return None;
-        }
-    }
-    let field = &fields[0];
-    Some(Refusal {
-        model: model_name,
-        field: field.class_name.clone(),
-        value: describe(field, &givens),
-    })
-}
-
-fn model_name(session: &SessionInfo, model: ModelSymbolKey) -> Option<String> {
-    match model {
-        ModelSymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|data| data.name.to_string()),
-        ModelSymbolKey::XmlRecord(record) => session.st().get_declared_model(record).map(|name| name.to_string()),
-    }
-}
-
-/// The definitions of the field `name` of `model`. `None` when there is none, or when one of them is
-/// of a field that takes any value, or of which this is not known.
-fn field_definitions(session: &mut SessionInfo, model: ModelSymbolKey, from_module: Option<ModuleKey>, name: &str) -> Option<Vec<FieldDefinition>> {
-    let symbols = SymbolTable::get_member_symbol(session, model.into(), name, from_module, false, true, false, true, false).0;
-    let mut definitions = vec![];
-    for symbol in symbols {
-        let SymbolKey::Variable(variable) = symbol else { return None };
-        for evaluation in session.st()[variable].evaluations.clone() {
-            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
-            for target in SymbolTable::follow_ref(&ptr, session, None, true, false, None, None) {
-                let class = target.upgrade_weak(session.st())?;
-                let SymbolKey::Class(class_key) = class else { return None };
-                if !SymbolTable::is_field_class(session, class) {
-                    return None;
-                }
-                let kind = field_kind(session, class_key)?;
-                let comodel = target.get_weak().context.get(ContextKey::ComodelName)
-                    .filter(|value| matches!(value, ContextValue::STRING(_)))
-                    .map(|value| value.as_str().to_string());
-                definitions.push(FieldDefinition { kind, class_name: session.st()[class_key].name.to_string(), comodel });
-            }
-        }
-    }
-    (!definitions.is_empty()).then_some(definitions)
-}
-
-/// The methods by which a field class takes values: a class that defines one has rules of its own.
-const CONVERSIONS: &[&str] = &["__set__", "convert_to_cache", "convert_to_column", "convert_to_column_insert", "convert_to_record", "convert_to_write", "write", "write_batch"];
-
-fn field_kind(session: &SessionInfo, class: ClassKey) -> Option<FieldKind> {
-    let mut classes = VecDeque::from([class]);
-    let mut visited = HashSet::default();
-    while let Some(current) = classes.pop_front() {
-        if !visited.insert(current) {
-            continue;
-        }
-        let tree = session.sync_odoo.get_main_entry_tree(current);
-        let modules: Vec<&str> = tree.0.iter().map(|part| part.as_str()).collect();
-        let of_odoo = matches!(modules.as_slice(), ["odoo", "fields"])
-            || matches!(modules.as_slice(), ["odoo", "orm", module] if module.starts_with("fields"));
-        if of_odoo {
-            match session.st()[current].name.as_str() {
-                "Integer" | "Many2oneReference" => return Some(FieldKind::Integer),
-                "Float" | "Monetary" => return Some(FieldKind::Float),
-                "Date" => return Some(FieldKind::Date),
-                "Datetime" => return Some(FieldKind::Datetime),
-                "Many2one" => return Some(FieldKind::Many2one),
-                "One2many" | "Many2many" => return Some(FieldKind::X2many),
-                "Boolean" | "Char" | "Text" | "Html" | "Selection" | "Reference" | "Binary" | "Image" | "Json"
-                | "Properties" | "PropertiesDefinition" | "Id" => return None,
-                _ => {},
-            }
-        } else if CONVERSIONS.iter().any(|method| !session.st().get_sub_symbol(current.into(), method, u32::MAX).symbols.is_empty()) {
-            return None;
-        }
-        classes.extend(session.st()[current].bases.iter().filter_map(|base| base.upgrade(session.st())));
-    }
-    None
+/// Whether `number` is the int `0`, which is falsy.
+fn is_int_zero(number: &Number) -> bool {
+    matches!(number, Number::Int(int) if int.as_u8() == Some(0))
 }
 
 /// Collects the values `expr` may have. `false` when one of them is not known.
-fn givens_of(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, max_infer: TextSize, givens: &mut Vec<Given>) -> bool {
+fn givens_of(
+    session: &mut SessionInfo,
+    expr: &Expr,
+    scope: SymbolKey,
+    max_infer: TextSize,
+    givens: &mut Vec<Given>,
+) -> bool {
     let starred = |items: &[Expr]| items.iter().any(Expr::is_starred_expr);
     let given = match expr {
         Expr::NoneLiteral(_) => Given::new(Type::None, Truth::False),
-        Expr::BooleanLiteral(boolean) => Given::new(Type::Bool, if boolean.value { Truth::True } else { Truth::False }),
+        Expr::BooleanLiteral(boolean) => Given::new(Type::Bool, Truth::of(boolean.value)),
         Expr::NumberLiteral(number) => match &number.value {
-            Number::Int(int) => Given::new(Type::Int, if int.as_u8() == Some(0) { Truth::False } else { Truth::True }),
-            Number::Float(float) => Given::new(Type::Float, if *float == 0.0 { Truth::False } else { Truth::True }),
+            Number::Int(_) => Given::new(Type::Int, Truth::of(!is_int_zero(&number.value))),
+            Number::Float(float) => Given::new(Type::Float, Truth::of(*float != 0.0)),
             Number::Complex { .. } => return false,
         },
-        Expr::UnaryOp(operation) if matches!(operation.op, UnaryOp::USub | UnaryOp::UAdd) && operation.operand.is_number_literal_expr() => {
+        Expr::UnaryOp(operation)
+            if matches!(operation.op, UnaryOp::USub | UnaryOp::UAdd) && operation.operand.is_number_literal_expr() =>
+        {
             return givens_of(session, &operation.operand, scope, max_infer, givens);
-        },
+        }
         Expr::UnaryOp(operation) if operation.op == UnaryOp::Not => Given::new(Type::Bool, Truth::Unknown),
         Expr::StringLiteral(string) => Given::string(string.value.to_str()),
         Expr::FString(_) => Given::new(Type::Str, Truth::Unknown),
         Expr::List(list) => Given::of_length(Type::List, (!starred(&list.elts)).then_some(list.elts.len())),
         Expr::Tuple(tuple) => Given::of_length(Type::Tuple, (!starred(&tuple.elts)).then_some(tuple.elts.len())),
         Expr::Set(set) => Given::of_length(Type::Set, (!starred(&set.elts)).then_some(set.elts.len())),
-        Expr::Dict(dict) => Given::of_length(Type::Dict, dict.items.iter().all(|item| item.key.is_some()).then_some(dict.items.len())),
+        Expr::Dict(dict) => Given::of_length(
+            Type::Dict,
+            dict.items
+                .iter()
+                .all(|item| item.key.is_some())
+                .then_some(dict.items.len()),
+        ),
         Expr::ListComp(_) => Given::new(Type::List, Truth::Unknown),
         Expr::SetComp(_) => Given::new(Type::Set, Truth::Unknown),
         Expr::DictComp(_) => Given::new(Type::Dict, Truth::Unknown),
@@ -267,16 +787,35 @@ fn givens_of(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, max_infer
         Expr::If(ternary) => {
             return givens_of(session, &ternary.body, scope, max_infer, givens)
                 && givens_of(session, &ternary.orelse, scope, max_infer, givens);
-        },
-        Expr::BoolOp(operation) => return operation.values.iter().all(|value| givens_of(session, value, scope, max_infer, givens)),
+        }
+        Expr::BoolOp(operation) => {
+            return operation
+                .values
+                .iter()
+                .all(|value| givens_of(session, value, scope, max_infer, givens));
+        }
         _ => return inferred_givens(session, expr, scope, max_infer, givens),
     };
     givens.push(given);
     true
 }
 
-fn inferred_givens(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, max_infer: TextSize, givens: &mut Vec<Given>) -> bool {
-    let (evaluations, _) = Evaluation::eval_from_ast(session, expr, scope, &max_infer, false, &mut vec![vec![], vec![], vec![]]);
+/// Collects the values the inference gives `expr`. `false` when one of them is not known.
+fn inferred_givens(
+    session: &mut SessionInfo,
+    expr: &Expr,
+    scope: SymbolKey,
+    max_infer: TextSize,
+    givens: &mut Vec<Given>,
+) -> bool {
+    let (evaluations, _) = Evaluation::eval_from_ast(
+        session,
+        expr,
+        scope,
+        &max_infer,
+        false,
+        &mut vec![vec![], vec![], vec![]],
+    );
     if evaluations.is_empty() {
         return false;
     }
@@ -294,17 +833,23 @@ fn inferred_givens(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, max
             let type_ = match &target {
                 EvaluationSymbolPtr::NONE => Type::None,
                 EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) if weak.instance == Some(true) => {
-                    let Some(SymbolKey::Class(class)) = weak.weak.upgrade(session.st()) else { return false };
-                    let Some(type_) = type_of_instance(session, class) else { return false };
+                    let Some(SymbolKey::Class(class)) = weak.weak.upgrade(session.st()) else {
+                        return false;
+                    };
+                    let Some(type_) = type_of_instance(session, class) else {
+                        return false;
+                    };
                     type_
-                },
+                }
                 _ => return false,
             };
             let given = match constant.as_deref() {
                 _ if type_ == Type::None => Given::new(type_, Truth::False),
                 Some(Expr::StringLiteral(string)) if type_ == Type::Str => Given::string(string.value.to_str()),
-                Some(Expr::BooleanLiteral(boolean)) if type_ == Type::Bool => Given::new(type_, if boolean.value { Truth::True } else { Truth::False }),
-                Some(Expr::NumberLiteral(number)) if matches!(&number.value, Number::Int(int) if int.as_u8() == Some(0)) => Given::new(type_, Truth::False),
+                Some(Expr::BooleanLiteral(boolean)) if type_ == Type::Bool => {
+                    Given::new(type_, Truth::of(boolean.value))
+                }
+                Some(Expr::NumberLiteral(number)) if is_int_zero(&number.value) => Given::new(type_, Truth::False),
                 _ => Given::new(type_, Truth::Unknown),
             };
             givens.push(given);
@@ -318,36 +863,30 @@ fn type_of_instance(session: &SessionInfo, class: ClassKey) -> Option<Type> {
     if let Some(data) = session.st()[class]._model.as_ref() {
         return Some(Type::Record(data.name.to_string()));
     }
-    let mut classes = VecDeque::from([class]);
-    let mut visited = HashSet::default();
-    while let Some(current) = classes.pop_front() {
-        if !visited.insert(current) {
-            continue;
-        }
+    search_bases(session, class, |current| {
         let name = session.st()[current].name.as_str();
-        let module = match name {
-            "bool" | "int" | "float" | "str" | "list" | "tuple" | "set" | "frozenset" | "dict" => Some("builtins"),
-            "date" | "datetime" => Some("datetime"),
-            _ => None,
+        let (module, type_) = match name {
+            "bool" => ("builtins", Type::Bool),
+            "int" => ("builtins", Type::Int),
+            "float" => ("builtins", Type::Float),
+            "str" => ("builtins", Type::Str),
+            "list" => ("builtins", Type::List),
+            "tuple" => ("builtins", Type::Tuple),
+            "set" | "frozenset" => ("builtins", Type::Set),
+            "dict" => ("builtins", Type::Dict),
+            "date" => ("datetime", Type::Date),
+            "datetime" => ("datetime", Type::Datetime),
+            _ => return ControlFlow::Continue(()),
         };
-        if let Some(module) = module
-            && session.sync_odoo.match_tree_from_any_entry(current.into(), (&[module], &[name])) {
-                return Some(match name {
-                    "bool" => Type::Bool,
-                    "int" => Type::Int,
-                    "float" => Type::Float,
-                    "str" => Type::Str,
-                    "list" => Type::List,
-                    "tuple" => Type::Tuple,
-                    "set" | "frozenset" => Type::Set,
-                    "dict" => Type::Dict,
-                    "date" => Type::Date,
-                    _ => Type::Datetime,
-                });
-            }
-        classes.extend(session.st()[current].bases.iter().filter_map(|base| base.upgrade(session.st())));
-    }
-    None
+        if session
+            .sync_odoo
+            .match_tree_from_any_entry(current.into(), (&[module], &[name]))
+        {
+            ControlFlow::Break(Some(type_))
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
 }
 
 /// Whether records of `model` are never records of one of `comodels`. A record inferred of an abstract
@@ -357,26 +896,32 @@ fn is_other_model(session: &SessionInfo, model: &str, comodels: &[&str]) -> bool
         return false;
     }
     let classes_of = |name: &str| -> Vec<ClassKey> {
-        session.model_mgr().get_model(name)
+        session
+            .model_mgr()
+            .get_model(name)
             .map(|model| model.get_python_symbols(session.st()).collect())
             .unwrap_or_default()
     };
     let classes = classes_of(model);
-    if classes.is_empty() || classes.iter().any(|&class| session.st()[class]._model.as_ref().is_some_and(|data| data.is_abstract)) {
+    if classes.is_empty()
+        || classes
+            .iter()
+            .any(|&class| session.st()[class]._model.as_ref().is_some_and(|data| data.is_abstract))
+    {
         return false;
     }
-    let mut names: Vec<String> = comodels.iter().map(|name| name.to_string()).collect();
-    let mut visited: HashSet<String> = HashSet::default();
+    let mut names: Vec<&str> = comodels.to_vec();
+    let mut visited: HashSet<&str> = HashSet::default();
     while let Some(name) = names.pop() {
         if name == model {
             return false;
         }
-        if !visited.insert(name.clone()) {
+        if !visited.insert(name) {
             continue;
         }
-        for class in classes_of(&name) {
+        for class in classes_of(name) {
             if let Some(data) = session.st()[class]._model.as_ref() {
-                names.extend(data.inherit.iter().map(|name| name.to_string()));
+                names.extend(data.inherit.iter().map(|name| name.as_str()));
             }
         }
     }
@@ -388,24 +933,31 @@ fn refuses(kind: FieldKind, given: &Given, access: Access, other_model: bool) ->
     let may_be_true = given.truth != Truth::False;
     match (kind, &given.type_) {
         // `int(value or 0)`, and the `id` of a dict
-        (FieldKind::Integer, Type::Str) => given.text.as_ref().is_some_and(|text| !text.is_empty() && !is_python_int(text)),
+        (FieldKind::Integer, Type::Str) => unreadable(given, is_python_int),
         (FieldKind::Integer, Type::List | Type::Tuple | Type::Set) => may_be_true,
         (FieldKind::Integer, Type::Date | Type::Datetime) => true,
         // `float(value or 0.0)`: records have no `__float__`
-        (FieldKind::Float, Type::Str) => given.text.as_ref().is_some_and(|text| !text.is_empty() && !is_python_float(text)),
+        (FieldKind::Float, Type::Str) => unreadable(given, is_python_float),
         (FieldKind::Float, Type::List | Type::Tuple | Type::Set | Type::Dict | Type::Record(_)) => may_be_true,
         (FieldKind::Float, Type::Date | Type::Datetime) => true,
         // a falsy value empties; a date or a datetime is taken; the rest is parsed as a string
-        (FieldKind::Date, Type::Str) => given.text.as_ref().is_some_and(|text| !text.is_empty() && !is_date(text)),
-        (FieldKind::Datetime, Type::Str) => given.text.as_ref().is_some_and(|text| !text.is_empty() && !is_datetime(text)),
-        (FieldKind::Date | FieldKind::Datetime, Type::Int | Type::Float | Type::List | Type::Tuple | Type::Set | Type::Dict | Type::Record(_)) => may_be_true,
+        (FieldKind::Date, Type::Str) => unreadable(given, is_date),
+        (FieldKind::Datetime, Type::Str) => unreadable(given, is_datetime),
+        (
+            FieldKind::Date | FieldKind::Datetime,
+            Type::Int | Type::Float | Type::List | Type::Tuple | Type::Set | Type::Dict | Type::Record(_),
+        ) => may_be_true,
         // a `bool` of unknown value is often the `False` of "no value"
         (FieldKind::Date | FieldKind::Datetime | FieldKind::Many2one, Type::Bool) => given.truth == Truth::True,
         // an id, a pair, a record or a dict of values; anything else is no record
-        (FieldKind::Many2one, Type::Str | Type::Float | Type::List | Type::Set | Type::Date | Type::Datetime) => may_be_true,
+        (FieldKind::Many2one, Type::Str | Type::Float | Type::List | Type::Set | Type::Date | Type::Datetime) => {
+            may_be_true
+        }
         (FieldKind::Many2one, Type::Record(_)) => other_model,
         // a list of commands or ids, a tuple of ids, records, `False` or `None`; `new` also takes what is falsy
-        (FieldKind::X2many, Type::Str | Type::Int | Type::Float | Type::Set | Type::Dict) => access != Access::New || may_be_true,
+        (FieldKind::X2many, Type::Str | Type::Int | Type::Float | Type::Set | Type::Dict) => {
+            access != Access::New || may_be_true
+        }
         (FieldKind::X2many, Type::Date | Type::Datetime) => true,
         (FieldKind::X2many, Type::Bool) => given.truth == Truth::True,
         (FieldKind::X2many, Type::Record(_)) => other_model,
@@ -413,20 +965,36 @@ fn refuses(kind: FieldKind, given: &Given, access: Access, other_model: bool) ->
     }
 }
 
-/// Digits, with single underscores between them.
-fn digits(text: &str) -> bool {
-    !text.is_empty() && text.split('_').all(|group| !group.is_empty() && group.chars().all(char::is_numeric))
+/// Whether `given` is a known string that `reads` does not read, other than the empty one, which
+/// is falsy.
+fn unreadable(given: &Given, reads: fn(&str) -> bool) -> bool {
+    given
+        .text
+        .as_deref()
+        .is_some_and(|text| !text.is_empty() && !reads(text))
 }
 
+/// Numeric characters (`char::is_numeric`), with single underscores between them.
+fn digits(text: &str) -> bool {
+    text.split('_')
+        .all(|group| !group.is_empty() && group.chars().all(char::is_numeric))
+}
+
+/// Whether `int(text)` reads `text`, as far as it is told by numeric characters with an optional sign: this accepts
+/// some that `int` refuses (`½`).
 fn is_python_int(text: &str) -> bool {
     let text = text.trim();
     digits(text.strip_prefix(['+', '-']).unwrap_or(text))
 }
 
+/// Whether `float(text)` reads `text`, as far as it is told by what Rust parses as `f64`: this refuses the non-ASCII
+/// decimal digits that `float` reads (`١٢`).
 fn is_python_float(text: &str) -> bool {
     let text = text.trim();
     let misplaced_underscore = text.char_indices().any(|(index, character)| {
-        character == '_' && !(text[..index].ends_with(|c: char| c.is_ascii_digit()) && text[index + 1..].starts_with(|c: char| c.is_ascii_digit()))
+        character == '_'
+            && !(text[..index].ends_with(|c: char| c.is_ascii_digit())
+                && text[index + 1..].starts_with(|c: char| c.is_ascii_digit()))
     });
     !misplaced_underscore && text.replace('_', "").parse::<f64>().is_ok()
 }
@@ -438,17 +1006,30 @@ fn matches_format(value: &str, format: &str) -> bool {
     let (mut year, mut month, mut day) = (1900u32, 1u32, 1u32);
     while let Some(expected) = format.next() {
         if expected == '%' {
-            let Some(directive) = format.next() else { return false };
+            let Some(directive) = format.next() else {
+                return false;
+            };
             let width = if directive == 'Y' { 4 } else { 2 };
             let length = rest.bytes().take(width).take_while(u8::is_ascii_digit).count();
             if length == 0 || (directive == 'Y' && length != 4) {
                 return false;
             }
-            let Ok(number) = rest[..length].parse::<u32>() else { return false };
+            let Ok(number) = rest[..length].parse::<u32>() else {
+                return false;
+            };
             let in_range = match directive {
-                'Y' => { year = number; number >= 1 },
-                'm' => { month = number; (1..=12).contains(&number) },
-                'd' => { day = number; (1..=31).contains(&number) },
+                'Y' => {
+                    year = number;
+                    number >= 1
+                }
+                'm' => {
+                    month = number;
+                    (1..=12).contains(&number)
+                }
+                'd' => {
+                    day = number;
+                    (1..=31).contains(&number)
+                }
                 'H' => number <= 23,
                 'M' => number <= 59,
                 'S' => number <= 61,
@@ -465,7 +1046,9 @@ fn matches_format(value: &str, format: &str) -> bool {
             }
             rest = trimmed;
         } else {
-            let Some(after) = rest.strip_prefix(expected) else { return false };
+            let Some(after) = rest.strip_prefix(expected) else {
+                return false;
+            };
             rest = after;
         }
     }
@@ -491,8 +1074,17 @@ fn is_datetime(text: &str) -> bool {
     length >= 2 && matches_format(text, &FORMAT[..FORMAT.len().min(length - 2)])
 }
 
+/// How the diagnostic shows the value: a known string with what `field` expects instead, else the
+/// types of `givens`.
 fn describe(field: &FieldDefinition, givens: &[Given]) -> String {
-    if let [Given { type_: Type::Str, text: Some(text), .. }] = givens {
+    if let [
+        Given {
+            type_: Type::Str,
+            text: Some(text),
+            ..
+        },
+    ] = givens
+    {
         let expected = match field.kind {
             FieldKind::Integer => Some("an integer"),
             FieldKind::Float => Some("a number"),
@@ -532,290 +1124,6 @@ fn describe(field: &FieldDefinition, givens: &[Given]) -> String {
     names.join(" or ")
 }
 
-/// The diagnostics of `target = value` when `target` is a field of records.
-pub(super) fn check_attribute_assignment(session: &mut SessionInfo, target: &Expr, value: &Expr, scope: SymbolKey, from_module: Option<ModuleKey>, max_infer: TextSize) -> Vec<Diag> {
-    match (target, value) {
-        // `a.x, a.y = 1, "s"`
-        (Expr::Tuple(_) | Expr::List(_), Expr::Tuple(_) | Expr::List(_)) => {
-            let items = |expr: &Expr| match expr {
-                Expr::Tuple(tuple) => tuple.elts.clone(),
-                Expr::List(list) => list.elts.clone(),
-                _ => vec![],
-            };
-            let (targets, values) = (items(target), items(value));
-            if targets.len() != values.len() || targets.iter().chain(&values).any(Expr::is_starred_expr) {
-                return vec![];
-            }
-            targets.iter().zip(&values)
-                .flat_map(|(target, value)| check_attribute_assignment(session, target, value, scope, from_module, max_infer))
-                .collect()
-        },
-        (Expr::Attribute(attribute), _) => {
-            let name = attribute.attr.as_str();
-            // fields have no such names
-            if name.starts_with('_') {
-                return vec![];
-            }
-            let Some(models) = record_models(session, &attribute.value, scope, max_infer) else { return vec![] };
-            // several models: every one refuses the value
-            let mut first = None;
-            for model in models {
-                let Some(diagnostic) = check_field_value(session, model, from_module, name, value, scope, max_infer, Access::Assign) else {
-                    return vec![];
-                };
-                first.get_or_insert(diagnostic);
-            }
-            first.into_iter().collect()
-        },
-        _ => vec![],
-    }
-}
-
-/// The models of the records `expr` is. `None` when it may be something else.
-fn record_models(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, max_infer: TextSize) -> Option<Vec<ModelSymbolKey>> {
-    let (evaluations, _) = Evaluation::eval_from_ast(session, expr, scope, &max_infer, false, &mut vec![vec![], vec![], vec![]]);
-    let mut models: HashMap<String, ModelSymbolKey> = HashMap::default();
-    for evaluation in evaluations {
-        let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], Some(scope));
-        for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
-            let (EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak)) = &target else { return None };
-            if weak.instance != Some(true) {
-                return None;
-            }
-            let model = weak.weak.upgrade(session.st())?.as_model_symbol_key()?;
-            models.entry(model_name(session, model)?).or_insert(model);
-        }
-    }
-    (!models.is_empty()).then(|| models.into_values().collect())
-}
-
-/// The variables of a method of the ORM that hold the values it is given.
-#[derive(Debug)]
-pub(super) struct ValuesVariables {
-    model: ClassKey,
-    access: Access,
-    dicts: HashSet<String>,
-    /// The parameter of `create`: a list of dicts of values.
-    list: Option<String>,
-}
-
-const VALUES_PARAMETERS: &[(&str, &str)] = &[("create", "vals_list"), ("write", "vals"), ("update", "values"), ("new", "values"), ("copy", "default"), ("copy_data", "default")];
-
-/// The values of the method `function`, when it overrides one of the ORM that is given values, and their
-/// type is known to be that of values: annotated `ValuesType`, or not annotated and taken from the
-/// method it overrides.
-pub(super) fn values_variables(session: &mut SessionInfo, function: FunctionKey, definition: &StmtFunctionDef) -> Option<ValuesVariables> {
-    let method = definition.name.as_str();
-    let (_, usual_name) = VALUES_PARAMETERS.iter().find(|(name, _)| *name == method)?;
-    let SymbolKey::Class(class) = SymbolKey::from(session.st()[function].parent()) else { return None };
-    session.st()[class]._model.as_ref()?;
-    if session.st()[function].is_static {
-        return None;
-    }
-    let positional: Vec<_> = definition.parameters.posonlyargs.iter().chain(&definition.parameters.args).collect();
-    let index = positional.iter().position(|parameter| parameter.name().as_str() == *usual_name).unwrap_or(1);
-    let parameter = positional.get(index).filter(|_| index > 0)?;
-    match parameter.annotation() {
-        Some(annotation) => {
-            if !names_values_type(annotation) {
-                return None;
-            }
-        },
-        None => {
-            let argument = session.st()[function].args.get(index)?;
-            if !matches!(argument.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG) {
-                return None;
-            }
-            let from_module = session.st().find_module(class);
-            find_declaration(session, class, function, index, from_module)?;
-        },
-    }
-    let name = parameter.name().to_string();
-    let list = (method == "create").then(|| name.clone());
-    let mut dicts: HashSet<String> = HashSet::default();
-    dicts.insert(name.clone());
-    if let Some(list) = &list {
-        let mut loops = ElementLoops { list, names: vec![] };
-        definition.body.iter().for_each(|statement| loops.visit_stmt(statement));
-        dicts.extend(loops.names);
-    }
-    // a variable bound to anything else than values made of itself may hold something else
-    let mut bindings = OtherBindings { dicts: &dicts, list: list.as_deref(), found: HashSet::default() };
-    definition.body.iter().for_each(|statement| bindings.visit_stmt(statement));
-    let other = bindings.found;
-    let list = list.filter(|list| !other.contains(list));
-    dicts.retain(|name| !other.contains(name));
-    Some(ValuesVariables { model: class, access: Access::of_method(method), dicts, list })
-}
-
-/// Whether the annotation is `ValuesType`, a list of it, or one of these or `None`.
-fn names_values_type(annotation: &Expr) -> bool {
-    match annotation {
-        Expr::Name(name) => name.id.as_str() == "ValuesType",
-        Expr::Attribute(attribute) => attribute.attr.as_str() == "ValuesType",
-        Expr::Subscript(subscript) => names_values_type(&subscript.slice),
-        Expr::Tuple(tuple) => tuple.elts.iter().any(names_values_type),
-        Expr::BinOp(operation) => names_values_type(&operation.left) || names_values_type(&operation.right),
-        Expr::StringLiteral(string) => string.value.to_str().contains("ValuesType"),
-        _ => false,
-    }
-}
-
-/// The variables of `for vals in vals_list:`.
-struct ElementLoops<'a> {
-    list: &'a str,
-    names: Vec<String>,
-}
-
-impl<'a> Visitor<'a> for ElementLoops<'_> {
-    fn visit_stmt(&mut self, statement: &'a Stmt) {
-        if let Stmt::For(for_) = statement
-            && let (Expr::Name(target), Expr::Name(iterated)) = (for_.target.as_ref(), for_.iter.as_ref())
-            && iterated.id.as_str() == self.list {
-                self.names.push(target.id.to_string());
-            }
-        if !matches!(statement, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-            walk_stmt(self, statement);
-        }
-    }
-}
-
-/// The variables of `dicts` bound to something that is not made of themselves.
-struct OtherBindings<'a> {
-    dicts: &'a HashSet<String>,
-    list: Option<&'a str>,
-    found: HashSet<String>,
-}
-
-impl OtherBindings<'_> {
-    fn bound(&mut self, target: &Expr, value: Option<&Expr>) {
-        match target {
-            Expr::Name(name) if self.dicts.contains(name.id.as_str()) => {
-                if !value.is_some_and(|value| is_made_of(value, name.id.as_str())) {
-                    self.found.insert(name.id.to_string());
-                }
-            },
-            Expr::Starred(starred) => self.bound(&starred.value, None),
-            Expr::Tuple(tuple) => tuple.elts.iter().for_each(|target| self.bound(target, None)),
-            Expr::List(list) => list.elts.iter().for_each(|target| self.bound(target, None)),
-            _ => {},
-        }
-    }
-}
-
-impl<'a> Visitor<'a> for OtherBindings<'_> {
-    fn visit_stmt(&mut self, statement: &'a Stmt) {
-        match statement {
-            Stmt::Assign(assign) => assign.targets.iter().for_each(|target| self.bound(target, Some(&assign.value))),
-            Stmt::AnnAssign(assign) => if let Some(value) = &assign.value {
-                self.bound(&assign.target, Some(value));
-            },
-            Stmt::For(for_) => {
-                // the loop that makes it an element of the list
-                let element = matches!(for_.iter.as_ref(), Expr::Name(iterated) if Some(iterated.id.as_str()) == self.list);
-                if !element {
-                    self.bound(&for_.target, None);
-                }
-            },
-            Stmt::With(with) => with.items.iter().filter_map(|item| item.optional_vars.as_deref()).for_each(|target| self.bound(target, None)),
-            _ => {},
-        }
-        if !matches!(statement, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-            walk_stmt(self, statement);
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &'a Expr) {
-        if let Expr::Named(named) = expr {
-            self.bound(&named.target, Some(&named.value));
-        }
-        walk_expr(self, expr);
-    }
-}
-
-/// Whether `value` is a dict of values still: `dict(vals, x=1)`, `vals.copy()`, `{**vals}`, `default or {}`.
-fn is_made_of(value: &Expr, name: &str) -> bool {
-    match value {
-        Expr::Name(other) => other.id.as_str() == name,
-        Expr::Dict(dict) => dict.items.is_empty() || dict.items.iter().any(|item| item.key.is_none() && is_made_of(&item.value, name)),
-        Expr::Call(call) => match call.func.as_ref() {
-            Expr::Name(function) if function.id.as_str() == "dict" => {
-                call.arguments.is_empty() || call.arguments.args.iter().any(|argument| is_made_of(argument, name))
-            },
-            Expr::Attribute(method) if method.attr.as_str() == "copy" => is_made_of(&method.value, name),
-            _ => false,
-        },
-        Expr::BoolOp(operation) => operation.values.iter().any(|value| is_made_of(value, name)),
-        Expr::BinOp(operation) => is_made_of(&operation.left, name) || is_made_of(&operation.right, name),
-        Expr::If(ternary) => is_made_of(&ternary.body, name) && is_made_of(&ternary.orelse, name),
-        _ => false,
-    }
-}
-
-impl ValuesVariables {
-    /// Whether `expr` holds a dict of values: `vals`, `vals_list[0]`.
-    fn holds_values(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::Name(name) => self.dicts.contains(name.id.as_str()),
-            Expr::Subscript(subscript) => {
-                matches!(subscript.value.as_ref(), Expr::Name(name) if Some(name.id.as_str()) == self.list.as_deref())
-                    && !subscript.slice.is_string_literal_expr() && !subscript.slice.is_slice_expr()
-            },
-            _ => false,
-        }
-    }
-
-    fn check_item(&self, session: &mut SessionInfo, key: &str, value: &Expr, scope: SymbolKey, max_infer: TextSize) -> Option<Diag> {
-        let from_module = session.st().find_module(self.model);
-        check_field_value(session, self.model.into(), from_module, key, value, scope, max_infer, self.access)
-    }
-
-    /// The diagnostics of `vals["field"] = value`.
-    pub(super) fn check_assignment(&self, session: &mut SessionInfo, target: &Expr, value: &Expr, scope: SymbolKey, max_infer: TextSize) -> Vec<Diag> {
-        match target {
-            Expr::Subscript(subscript) if self.holds_values(&subscript.value) => {
-                let Expr::StringLiteral(key) = subscript.slice.as_ref() else { return vec![] };
-                self.check_item(session, key.value.to_str(), value, scope, max_infer).into_iter().collect()
-            },
-            Expr::Tuple(tuple) => match value {
-                Expr::Tuple(values) if values.elts.len() == tuple.elts.len() => tuple.elts.iter().zip(&values.elts)
-                    .flat_map(|(target, value)| self.check_assignment(session, target, value, scope, max_infer))
-                    .collect(),
-                _ => vec![],
-            },
-            _ => vec![],
-        }
-    }
-
-    /// The diagnostics of `vals.update({"field": value}, other=value)` and `vals.setdefault("field", value)`.
-    pub(super) fn check_call(&self, session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, max_infer: TextSize) -> Vec<Diag> {
-        let Expr::Call(call) = expr else { return vec![] };
-        let Expr::Attribute(method) = call.func.as_ref() else { return vec![] };
-        if !self.holds_values(&method.value) {
-            return vec![];
-        }
-        let mut items: Vec<(&str, &Expr)> = vec![];
-        match method.attr.as_str() {
-            "update" => {
-                if let Some(Expr::Dict(dict)) = call.arguments.args.first() {
-                    items.extend(dict.items.iter().filter_map(|item| match &item.key {
-                        Some(Expr::StringLiteral(key)) => Some((key.value.to_str(), &item.value)),
-                        _ => None,
-                    }));
-                }
-                items.extend(call.arguments.keywords.iter().filter_map(|keyword| Some((keyword.arg.as_ref()?.as_str(), &keyword.value))));
-            },
-            "setdefault" => {
-                if let [Expr::StringLiteral(key), value] = call.arguments.args.as_ref() {
-                    items.push((key.value.to_str(), value));
-                }
-            },
-            _ => {},
-        }
-        items.into_iter().filter_map(|(key, value)| self.check_item(session, key, value, scope, max_infer)).collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{is_date, is_datetime, is_python_float, is_python_int};
@@ -847,7 +1155,13 @@ mod tests {
         for text in ["2024-01-05", "2024-01-05 10:00", "2024-01-05 10:00:30"] {
             assert!(is_datetime(text), "{text}");
         }
-        for text in ["2024-01-05T10:00:30", "2024-01-05 10:00:30.5", "2024-01-05 25:00:00", "now", "x"] {
+        for text in [
+            "2024-01-05T10:00:30",
+            "2024-01-05 10:00:30.5",
+            "2024-01-05 25:00:00",
+            "now",
+            "x",
+        ] {
             assert!(!is_datetime(text), "{text}");
         }
     }

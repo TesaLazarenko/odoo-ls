@@ -1,0 +1,3 @@
+# Only files formatted on purpose follow this config: the crate as a whole is not rustfmt-formatted, do not run `cargo fmt` on it.
+edition = "2024"
+max_width = 120
