@@ -1,0 +1,173 @@
+# Values stored in fields, asserted by tests/diagnostics/ols03031.rs: one case per statement, found by its
+# line, which must stay unique and ASCII-only.
+from datetime import date, datetime
+
+from odoo import api, fields, models
+
+
+class CheckedCode(fields.Integer):
+    def convert_to_cache(self, value, record, validate=True):
+        return super().convert_to_cache(value, record, validate)
+
+
+class PlainCounter(fields.Integer):
+    pass
+
+
+class ValueTypesMixin(models.AbstractModel):
+    _name = 'value_types.mixin'
+    _description = 'Value Types Mixin'
+
+    def link(self, record):
+        record.other_id = self
+
+
+class ValueTypesOther(models.Model):
+    _name = 'value_types.other'
+    _description = 'Value Types Other'
+
+    other_name = fields.Char()
+    other_count = fields.Integer()
+
+
+class ValueTypesRecord(models.Model):
+    _name = 'value_types.record'
+    _description = 'Value Types Record'
+
+    sequence = fields.Integer()
+    amount = fields.Float()
+    price = fields.Monetary()
+    name = fields.Char()
+    active = fields.Boolean()
+    day = fields.Date()
+    moment = fields.Datetime()
+    parent_id = fields.Many2one('value_types.record')
+    other_id = fields.Many2one('value_types.other')
+    mixed_id = fields.Many2one('value_types.mixin')
+    line_ids = fields.One2many('value_types.record', 'parent_id')
+    tag_ids = fields.Many2many('value_types.other')
+    code = CheckedCode()
+    counter = PlainCounter()
+
+    def assignments(self, text: str, number: int, unknown, items: list, flag: bool):
+        records = self.search([])
+        records.sequence = "dfgh"
+        self.sequence = "12"
+        self.sequence = text
+        self.sequence = unknown
+        self.sequence = {'id': 1}
+        self.sequence = [1]
+        self.sequence = []
+        self.sequence = date.today()
+        self.sequence = self
+        self.sequence = "a" if flag else 1
+        self.amount = "1.5"
+        self.amount = "much"
+        self.price = self
+        self.name = 5
+        self.active = "yes"
+        self.day = "2024-01-31"
+        self.day = "31/01/2024"
+        self.day = False
+        self.day = 5
+        self.day = datetime.now()
+        self.moment = "2024-01-31T10:00:00"
+        self.moment = date.today()
+        self.parent_id = self.id
+        self.parent_id = "x"
+        self.parent_id = text
+        self.parent_id = ""
+        self.parent_id = items
+        self.parent_id = flag
+        self.parent_id = True
+        self.parent_id = self.env['value_types.other']
+        self.parent_id = self.env['value_types.record']
+        self.parent_id = text if flag else self.name
+        self.mixed_id = self.env['value_types.other']
+        self.line_ids = 5
+        self.line_ids = number
+        self.line_ids = ""
+        self.line_ids = False
+        self.line_ids = [(5, 0, 0)]
+        self.line_ids = self
+        self.tag_ids = self
+        self.code = "checked"
+        self.counter = "plain"
+        self.not_a_field = "x"
+        self.env['value_types.other'].other_name = 5
+        self.sequence, self.name = "pair", "x"
+        empty = ""
+        self.parent_id = empty
+        unknown.sequence = "x"
+        with self.assertRaises(ValueError):
+            self.parent_id = "raised"
+
+    def values(self, other, flag):
+        self.write({'sequence': "written"})
+        self.create([{'sequence': 'created'}])
+        self.create({'name': 'x', 'day': 'today'})
+        self.copy({'amount': 'copied'})
+        self.update({'parent_id': 'updated'})
+        self.new({'line_ids': False})
+        self.new({'line_ids': ""})
+        self.write({'line_ids': ""})
+        self.env['value_types.other'].write({'other_name': 'x'})
+        self.write({'parent_id': other.id, 'sequence': other})
+        self.write(vals={'moment': 'by keyword'})
+        with self.assertRaises(ValueError):
+            self.write({'parent_id': True})
+
+
+class ValueTypesOverride(models.Model):
+    _inherit = 'value_types.record'
+
+    def write(self, vals):
+        vals["sequence"] = "sdf"
+        vals["name"] = "sdf"
+        vals["unknown_key"] = "sdf"
+        vals.update({'amount': 'merged'})
+        vals.update(day='keyword')
+        vals.setdefault('moment', 'default')
+        return super().write(vals)
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        for vals in vals_list:
+            vals['parent_id'] = 'looped'
+        vals_list[0]['sequence'] = 'first'
+        return super().create(vals_list)
+
+    def copy(self, default=None):
+        default = dict(default or {})
+        default['sequence'] = 'duplicated'
+        return super().copy(default)
+
+
+class ValueTypesAnnotated(models.Model):
+    _inherit = 'value_types.other'
+
+    def write(self, vals: "ValuesType"):
+        vals["other_count"] = "annotated"
+        return super().write(vals)
+
+    def copy(self, default: dict = None):
+        default["other_count"] = "own dict"
+        return super().copy(default)
+
+
+class ValueTypesRebound(models.Model):
+    _inherit = 'value_types.record'
+
+    def write(self, vals):
+        vals = self._prepared(vals)
+        vals["sequence"] = "rebound"
+        return super().write(vals)
+
+    def _prepared(self, vals):
+        vals["sequence"] = "other method"
+        return vals
+
+
+class ValueTypesPlain:
+    def write(self, vals):
+        vals["sequence"] = "plain class"

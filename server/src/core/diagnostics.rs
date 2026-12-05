@@ -61,6 +61,10 @@ impl Diag {
     }
 
     /// The names closest to `name` among `candidates`, for the code actions (see `closest_names`).
+    pub fn has_code(&self, code: DiagnosticCode) -> bool {
+        self.code == code.to_string()
+    }
+
     pub fn with_suggestions(mut self, name: &str, candidates: impl IntoIterator<Item = String>) -> Self {
         let suggestions = closest_names(name, candidates);
         if !suggestions.is_empty() {

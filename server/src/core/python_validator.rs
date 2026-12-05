@@ -22,9 +22,11 @@ use super::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak, E
 use super::file_mgr::{FileInfo, FileMgr};
 use super::import_resolver::manual_import;
 use super::python_arch_eval::PythonArchEval;
+use value_types::ValuesVariables;
 
 mod order;
 mod record_values;
+mod value_types;
 pub(crate) use order::validate_order_arg;
 pub(crate) use record_values::{guarded_field, is_checked_other_model, validate_record_values_arg, CallSite};
 
@@ -38,6 +40,19 @@ pub struct PythonValidator {
     safe_imports: Vec<bool>,
     current_module: Option<ModuleKey>,
     file_info: Option<FileInfoKey>,
+    /// In an override of a method of the ORM, the variables that hold the values it is given.
+    values: Option<ValuesVariables>,
+}
+
+/// `self.assertRaises(...)`, `pytest.raises(...)`.
+fn expects_exception(context: &Expr) -> bool {
+    let Expr::Call(call) = context else { return false };
+    let name = match call.func.as_ref() {
+        Expr::Name(name) => name.id.as_str(),
+        Expr::Attribute(attribute) => attribute.attr.as_str(),
+        _ => return false,
+    };
+    matches!(name, "assertRaises" | "assertRaisesRegex" | "raises")
 }
 
 /* PythonValidator operate on a single Symbol. Unlike other steps, it can be done on symbol containing code (file and functions only. Not class, variable, namespace).
@@ -54,6 +69,7 @@ impl PythonValidator {
             safe_imports: vec![false],
             current_module: symbol_table.find_module(symbol),
             file_info: None,
+            values: None,
         }
     }
 
@@ -129,12 +145,12 @@ impl PythonValidator {
                     let func_index = session.st()[f].node_index.load();
                     if func_index.as_u32().is_some() {
                         let stmt = py_ast.get_by_index(func_index);
-                        let body = match stmt {
-                            AnyRootNodeRef::Stmt(Stmt::FunctionDef(s)) => {
-                                &s.body
-                            },
+                        let definition = match stmt {
+                            AnyRootNodeRef::Stmt(Stmt::FunctionDef(s)) => s,
                             _ => {panic!("Wrong statement in validation ast extraction {} ", SymType::FUNCTION)}
                         };
+                        let body = &definition.body;
+                        self.values = value_types::values_variables(session, f, definition);
                         let old_noqa = session.current_noqa.clone();
                         session.current_noqa = session.st().get_noqas(symbol);
                         self.validate_body(session, body);
@@ -231,6 +247,10 @@ impl PythonValidator {
                 },
                 Stmt::Expr(e) => {
                     self.validate_expr(session, &e.value, &e.value.start());
+                    if let Some(values) = &self.values {
+                        let scope = *self.sym_stack.last().unwrap();
+                        self.diagnostics.extend(values.check_call(session, &e.value, scope, e.value.start()));
+                    }
                 },
                 Stmt::If(i) => {
                     // a branch the interpreter rules out is not run: nothing in it is reported
@@ -392,6 +412,16 @@ impl PythonValidator {
         self.validate_target(session, &assign.target);
         if let Some(value) = assign.value.as_ref() {
             self.validate_expr(session, value, &assign.range.start());
+            self.check_stored_value(session, &assign.target, value, assign.range.start());
+        }
+    }
+
+    /// The checks of the value `target = value` stores in a field, or sets in values given to the ORM.
+    fn check_stored_value(&mut self, session: &mut SessionInfo, target: &Expr, value: &Expr, max_infer: TextSize) {
+        let scope = *self.sym_stack.last().unwrap();
+        self.diagnostics.extend(value_types::check_attribute_assignment(session, target, value, scope, self.current_module, max_infer));
+        if let Some(values) = &self.values {
+            self.diagnostics.extend(values.check_assignment(session, target, value, scope, max_infer));
         }
     }
 
@@ -413,6 +443,9 @@ impl PythonValidator {
     fn visit_assign(&mut self, session: &mut SessionInfo, assign: &StmtAssign) {
         assign.targets.iter().for_each(|target| self.validate_target(session, target));
         self.validate_expr(session, &assign.value, &assign.range.start());
+        for target in assign.targets.iter() {
+            self.check_stored_value(session, target, &assign.value, assign.range.start());
+        }
     }
 
     fn visit_with(&mut self, session: &mut SessionInfo, stmt_with: &StmtWith) {
@@ -422,7 +455,13 @@ impl PythonValidator {
                 self.validate_target(session, target);
             }
         }
+        let start = self.diagnostics.len();
         self.validate_body(session, &stmt_with.body);
+        // a test of what the code raises gives wrong values on purpose
+        if stmt_with.items.iter().any(|item| expects_exception(&item.context_expr)) {
+            let inside = self.diagnostics.split_off(start);
+            self.diagnostics.extend(inside.into_iter().filter(|diagnostic| !diagnostic.has_code(DiagnosticCode::OLS03031)));
+        }
     }
 
     fn check_model(&mut self, session: &mut SessionInfo, class: ClassKey) {

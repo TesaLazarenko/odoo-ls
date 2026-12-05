@@ -61,7 +61,7 @@ fn type_parameters_of(session: &mut SessionInfo, class: ClassKey, method: Functi
 
 /// The nearest method that `method` of `class` overrides and that annotates the parameter `index`,
 /// with the index of the parameter there.
-fn find_declaration(session: &mut SessionInfo, class: ClassKey, method: FunctionKey, index: usize, from_module: Option<ModuleKey>) -> Option<(FunctionKey, usize)> {
+pub(crate) fn find_declaration(session: &mut SessionInfo, class: ClassKey, method: FunctionKey, index: usize, from_module: Option<ModuleKey>) -> Option<(FunctionKey, usize)> {
     let name = session.st()[method].name.clone();
     let declares = |st: &SymbolTable, base: FunctionKey| {
         let base_index = corresponding_parameter(st, method, index, base)?;

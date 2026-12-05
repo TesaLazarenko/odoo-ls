@@ -1,0 +1,107 @@
+use super::case_failures_in;
+use crate::common::{create_init_session, setup_server};
+
+/// Test OLS03031: a value Odoo cannot store in a field, on an assignment to a field of records, in the
+/// values given to `create`, `write`... and set in the values of an override of them. Each case is a
+/// statement of `value_types.py`, found by its line.
+#[test]
+fn test_ols03031_value_types() {
+    let (mut odoo, config) = setup_server(true);
+    let mut session = create_init_session(&mut odoo, config);
+    // `BaseModel` annotates the values of its methods from 18.0
+    let annotated = session.sync_odoo.version >= (18, 0);
+    let refused = |value: &'static str| Some(("OLS03031", value));
+    let inherited = |value: &'static str| if annotated { refused(value) } else { None };
+    let cases: &[(&str, Option<(&str, &str)>)] = &[
+        ("records.sequence = \"dfgh\"", refused("\"dfgh\"")),
+        // a string of digits, or of unknown content, may be a number
+        ("self.sequence = \"12\"", None),
+        ("self.sequence = text", None),
+        ("self.sequence = unknown", None),
+        ("self.sequence = {'id': 1}", None),
+        ("self.sequence = [1]", refused("[1]")),
+        ("self.sequence = []", None),
+        ("self.sequence = date.today()", refused("date.today()")),
+        // `int(record)` is its id
+        ("self.sequence = self", None),
+        ("self.sequence = \"a\" if flag else 1", None),
+        ("self.amount = \"1.5\"", None),
+        ("self.amount = \"much\"", refused("\"much\"")),
+        // records have no `__float__`
+        ("self.price = self", refused("self")),
+        // texts and booleans take anything
+        ("self.name = 5", None),
+        ("self.active = \"yes\"", None),
+        ("self.day = \"2024-01-31\"", None),
+        ("self.day = \"31/01/2024\"", refused("\"31/01/2024\"")),
+        ("self.day = False", None),
+        ("self.day = 5", refused("5")),
+        ("self.day = datetime.now()", None),
+        ("self.moment = \"2024-01-31T10:00:00\"", refused("\"2024-01-31T10:00:00\"")),
+        ("self.moment = date.today()", None),
+        ("self.parent_id = self.id", None),
+        ("self.parent_id = \"x\"", refused("\"x\"")),
+        ("self.parent_id = text", refused("text")),
+        ("self.parent_id = \"\"", None),
+        ("self.parent_id = items", refused("items")),
+        // a `bool` of unknown value is often the `False` of "no value"
+        ("self.parent_id = flag", None),
+        ("self.parent_id = True", refused("True")),
+        ("self.parent_id = self.env['value_types.other']", refused("self.env['value_types.other']")),
+        ("self.parent_id = self.env['value_types.record']", None),
+        ("self.parent_id = text if flag else self.name", refused("text if flag else self.name")),
+        ("self.mixed_id = self.env['value_types.other']", refused("self.env['value_types.other']")),
+        // records of an abstract model are of the model that inherits it
+        ("record.other_id = self", None),
+        ("self.line_ids = 5", refused("5")),
+        ("self.line_ids = number", refused("number")),
+        ("self.line_ids = \"\"", refused("\"\"")),
+        ("self.line_ids = False", None),
+        ("self.line_ids = [(5, 0, 0)]", None),
+        ("self.line_ids = self", None),
+        ("self.tag_ids = self", refused("self")),
+        // a field class with a conversion of its own
+        ("self.code = \"checked\"", None),
+        ("self.counter = \"plain\"", refused("\"plain\"")),
+        ("self.not_a_field = \"x\"", None),
+        ("self.env['value_types.other'].other_name = 5", None),
+        ("self.sequence, self.name = \"pair\", \"x\"", refused("\"pair\"")),
+        ("self.parent_id = empty", None),
+        ("unknown.sequence = \"x\"", None),
+        ("self.parent_id = \"raised\"", None),
+        // the values given to the methods of the ORM
+        ("self.write({'sequence': \"written\"})", refused("\"written\"")),
+        ("self.create([{'sequence': 'created'}])", refused("'created'")),
+        ("self.create({'name': 'x', 'day': 'today'})", refused("'today'")),
+        ("self.copy({'amount': 'copied'})", refused("'copied'")),
+        ("self.update({'parent_id': 'updated'})", refused("'updated'")),
+        ("self.new({'line_ids': False})", None),
+        // `new` only fills the cache, which takes what is falsy
+        ("self.new({'line_ids': \"\"})", None),
+        ("self.write({'line_ids': \"\"})", refused("\"\"")),
+        ("self.env['value_types.other'].write({'other_name': 'x'})", None),
+        ("self.write({'parent_id': other.id, 'sequence': other})", None),
+        ("self.write(vals={'moment': 'by keyword'})", refused("'by keyword'")),
+        ("self.write({'parent_id': True})", None),
+        // the values of an override, typed from the overridden method
+        ("vals[\"sequence\"] = \"sdf\"", inherited("\"sdf\"")),
+        ("vals[\"name\"] = \"sdf\"", None),
+        ("vals[\"unknown_key\"] = \"sdf\"", None),
+        ("vals.update({'amount': 'merged'})", inherited("'merged'")),
+        ("vals.update(day='keyword')", inherited("'keyword'")),
+        ("vals.setdefault('moment', 'default')", inherited("'default'")),
+        ("vals['parent_id'] = 'looped'", inherited("'looped'")),
+        ("vals_list[0]['sequence'] = 'first'", inherited("'first'")),
+        ("default['sequence'] = 'duplicated'", inherited("'duplicated'")),
+        ("vals[\"other_count\"] = \"annotated\"", refused("\"annotated\"")),
+        // an annotation of its own that does not name `ValuesType`
+        ("default[\"other_count\"] = \"own dict\"", None),
+        // bound to what another method returns
+        ("vals[\"sequence\"] = \"rebound\"", None),
+        // not a method of the ORM, nor a model
+        ("vals[\"sequence\"] = \"other method\"", None),
+        ("vals[\"sequence\"] = \"plain class\"", None),
+    ];
+    let failures = case_failures_in(&mut session, "value_types.py", cases);
+    assert!(failures.is_empty(), "value type diagnostics:\n{}", failures.join("\n"));
+}

@@ -4,7 +4,7 @@ mod common;
 use std::path::PathBuf;
 
 use lsp_types::{Diagnostic, NumberOrString};
-use odoo_ls_server::utils::PathSanitizer;
+use odoo_ls_server::{threads::SessionInfo, utils::PathSanitizer};
 
 pub mod manual_names;
 pub mod targets;
@@ -46,6 +46,7 @@ pub mod ols03011_search_methods;
 pub mod ols03014_record_values;
 pub mod ols03025_to_27;
 pub mod ols03030;
+pub mod ols03031;
 pub mod ols03028;
 pub mod ols03029;
 pub mod ols03301;
@@ -180,6 +181,11 @@ fn test_diagnostics_no_odoo() {
 pub(crate) fn case_failures(file: &str, cases: &[(&str, Option<(&str, &str)>)]) -> Vec<String> {
     let (mut odoo, config) = setup_server(true);
     let mut session = create_init_session(&mut odoo, config);
+    case_failures_in(&mut session, file, cases)
+}
+
+/// `case_failures` in a session of addons.
+pub(crate) fn case_failures_in(session: &mut SessionInfo, file: &str, cases: &[(&str, Option<(&str, &str)>)]) -> Vec<String> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("data")
@@ -188,7 +194,7 @@ pub(crate) fn case_failures(file: &str, cases: &[(&str, Option<(&str, &str)>)]) 
         .join("models")
         .join(file)
         .sanitize();
-    let diagnostics = get_diagnostics_for_path(&mut session, &path);
+    let diagnostics = get_diagnostics_for_path(session, &path);
     let lines: Vec<String> = std::fs::read_to_string(&path)
         .unwrap()
         .lines()

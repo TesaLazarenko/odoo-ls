@@ -217,6 +217,13 @@ OLS03029, DiagnosticSetting::Error, "Invalid order: {0}",
 */
 OLS03030, DiagnosticSetting::Error, "Invalid search domain field: {0}",
 /**
+* A value Odoo cannot store in the field: it raises on it, or empties the field instead. Reported on an
+* assignment to a field of records (`records.sequence = "x"`), on the values given to `create`, `write`,
+* `copy`, `update` or `new`, and on the items an override of these methods sets in them
+* (`vals["sequence"] = "x"`) when their type is `ValuesType` or is taken from the overridden method.
+*/
+OLS03031, DiagnosticSetting::Error, "Field '{0}' of model '{1}' is {2}: it cannot take {3}",
+/**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */
 OLS03301, DiagnosticSetting::Warning, "Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form",

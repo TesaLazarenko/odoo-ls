@@ -729,7 +729,7 @@ impl Evaluation {
 
     /// Whether the value of `ptr` may be of any type, though one is known: a parameter known by its default, through
     /// the variables it is assigned to; a name with no known value.
-    fn may_be_any(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> bool {
+    pub(crate) fn may_be_any(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> bool {
         let EvaluationSymbolPtr::WEAK(weak) = ptr else { return false };
         let Some(SymbolKey::Variable(variable)) = weak.weak.upgrade(session.st()) else { return false };
         if depth > 8 || session.st()[variable].is_default_only {
@@ -1760,7 +1760,7 @@ impl Evaluation {
                             call_argument_diagnostics.pop();
                             if is_in_validation {
                                 let on_instance = base_sym_weak_eval.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool());
-                                let checks = Evaluation::validate_call_arguments(session, wrapper.unwrap_or(f), f, expr, call_parent, module, on_instance, true, session.st().get_file(parent));
+                                let checks = Evaluation::validate_call_arguments(session, wrapper.unwrap_or(f), f, expr, call_parent, module, on_instance, true, Some(parent));
                                 let arity_codes = [DiagnosticCode::OLS01007, DiagnosticCode::OLS01008, DiagnosticCode::OLS01010, DiagnosticCode::OLS01011].map(|code| code.to_string());
                                 diagnostics.extend(checks.into_iter().filter(|diag| !arity_codes.contains(&diag.code().to_string())));
                             }
@@ -1774,7 +1774,7 @@ impl Evaluation {
                                 module,
                                 on_instance,
                                 true,
-                                session.st().get_file(parent),
+                                Some(parent),
                             ));
                         }
                         // the arguments do not fit it, but fit another candidate: its result is not one
@@ -2760,8 +2760,9 @@ impl Evaluation {
     /// `special_args`: also check the arguments Odoo gives a meaning (domains, values of records);
     /// without it, only how the arguments match the parameters.
     #[allow(clippy::too_many_arguments)]
-    /// `file`: where the call is, for the runtime checks of optional modules (`test_guards`).
-    fn validate_call_arguments(session: &mut SessionInfo, function_key: FunctionKey, flags_from: FunctionKey, expr_call: &ExprCall, on_object: Wk<SymbolKey>, from_module: Option<ModuleKey>, object_instance: Option<bool>, special_args: bool, file: Option<SourceFileKey>) -> Vec<Diag> {
+    /// `scope`: where the call is, for the types of the values it gives and the runtime checks of optional
+    /// modules (`test_guards`).
+    fn validate_call_arguments(session: &mut SessionInfo, function_key: FunctionKey, flags_from: FunctionKey, expr_call: &ExprCall, on_object: Wk<SymbolKey>, from_module: Option<ModuleKey>, object_instance: Option<bool>, special_args: bool, scope: Option<SymbolKey>) -> Vec<Diag> {
         // found through a base that is one of several classes: another one may be the base at run time
         if let Some(SymbolKey::Class(receiver)) = on_object.upgrade(session.st())
             && ClassSymbol::may_be_another_member(session, receiver, flags_from) {
@@ -2782,7 +2783,8 @@ impl Evaluation {
             .and_then(|on_object| on_object.as_model_symbol_key())
             .filter(|model| model.as_class_key().is_none_or(|class| session.st()[class]._model.is_some()));
         let call = CallSite {
-            file,
+            file: scope.and_then(|scope| session.st().get_file(scope)),
+            scope,
             receiver: match expr_call.func.as_ref() {
                 Expr::Attribute(method) => Some(&method.value),
                 _ => None,

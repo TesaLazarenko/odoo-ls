@@ -1,6 +1,7 @@
 use crate::core::diagnostics::{create_diag, Diag, DiagnosticCode};
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey};
+use crate::core::python_validator::value_types::{check_field_value, Access};
 use crate::features::features_utils::SpecialArg;
 use crate::threads::SessionInfo;
 use crate::constants::SymType;
@@ -10,15 +11,18 @@ use crate::core::symbols::symbol_keys::SymbolKey;
 use ruff_python_ast::Expr;
 use ruff_text_size::{Ranged, TextSize};
 
-/// Where a method of the ORM is called: its file, for the checks before the call, and the records it is called on.
+/// Where a method of the ORM is called: its file, for the checks before the call, the scope its arguments are
+/// evaluated in, and the records it is called on.
 #[derive(Clone, Copy)]
 pub(crate) struct CallSite<'a> {
     pub file: Option<SourceFileKey>,
+    pub scope: Option<SymbolKey>,
     pub receiver: Option<&'a Expr>,
 }
 
 /// Validate the field *key/name* given to `create`, `write` or `update` called on `model`.
-/// Each string key of a dict of values must be a field of the model, if the model is known. A
+/// Each string key of a dict of values must be a field of the model, if the model is known, and
+/// the field must take its value (`check_field_value`). A
 /// field of a module outside the dependencies is not reported behind a runtime check of that
 /// module (`test_guards`) before the call.
 pub(crate) fn validate_record_values_arg(
@@ -35,8 +39,8 @@ pub(crate) fn validate_record_values_arg(
     };
     let mut diagnostics = vec![];
     for dict in special_arg.values_dicts(value) {
-        for key in dict.iter_keys().flatten() {
-            let Expr::StringLiteral(field_name) = key else {
+        for item in dict.iter() {
+            let Some(Expr::StringLiteral(field_name)) = item.key.as_ref() else {
                 continue;
             };
             let is_empty = SymbolTable::get_member_symbol(
@@ -61,6 +65,8 @@ pub(crate) fn validate_record_values_arg(
             {
                 let fields: Vec<String> = SymbolTable::all_fields(model.into(), session, from_module).into_keys().map(|f| f.to_string()).collect();
                 diagnostics.push(diagnostic.with_suggestions(field_name.value.to_str(), fields));
+            } else if !is_empty && let Some(scope) = call.scope {
+                diagnostics.extend(check_field_value(session, model, from_module, field_name.value.to_str(), &item.value, scope, item.value.start(), Access::of_method(method)));
             }
         }
     }
