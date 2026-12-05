@@ -100,6 +100,38 @@ fn test_auto_install_is_in_dependencies() {
     }
 }
 
+/// A tuple triggers an `auto_install` as a list does, and an empty `countries` restricts nothing.
+#[test]
+fn test_auto_install_manifest_forms() {
+    for scope in ["dependencies", "all"] {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (lib, ws) = (root.join("lib"), root.join("ws"));
+        let model = |name: &str| format!("from odoo import models\n\n\nclass M(models.Model):\n    _name = '{name}'\n    _description = '{name}'\n");
+        module(&lib, "lib_a", "{'name': 'lib_a', 'depends': ['base']}\n", &model("lib.a"));
+        module(&lib, "lib_t", "{'name': 'lib_t', 'depends': ['base']}\n", &model("lib.t"));
+        module(&lib, "lib_t_auto", "{'name': 'lib_t_auto', 'depends': ['lib_a', 'lib_t'], 'auto_install': ('lib_a',)}\n", "");
+        module(&lib, "lib_c", "{'name': 'lib_c', 'depends': ['base']}\n", &model("lib.c"));
+        module(&lib, "lib_c_auto", "{'name': 'lib_c_auto', 'depends': ['lib_a', 'lib_c'], 'auto_install': ['lib_a'], 'countries': []}\n", "");
+        module(&ws, "ws_forms", "{'name': 'ws_forms', 'depends': ['lib_a']}\n",
+            "from odoo import models\n\n\nclass U(models.Model):\n    _inherit = 'lib.a'\n\n    def f(self):\n        self.env['lib.t']\n        return self.env['lib.c']\n");
+        let (mut odoo, mut config) = crate::common::setup_server(true);
+        config.set_string_list(ConfigKey::AddonsPaths, [lib.sanitize(), ws.sanitize()]);
+        config.set_str(ConfigKey::ModulesScope, S!(scope));
+        {
+            let file_mgr = &mut odoo.file_mgr;
+            let test_addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+            file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
+            file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
+        }
+        let mut session = crate::common::create_init_session(&mut odoo, config);
+        let models = ws.join("ws_forms").join("models.py").sanitize();
+        let published = crate::common::get_diagnostics_for_paths(&mut session, std::slice::from_ref(&models));
+        let found: Vec<u32> = published.get(&models).into_iter().flatten().map(|d| d.range.start.line + 1).collect();
+        assert_eq!(found, Vec::<u32>::new(), "lib_t and lib_c are installed with lib_a ({scope})");
+    }
+}
+
 /// An override in an `auto_install` module is installed with the module it extends, but comes after it: the two
 /// definitions do not override each other, and a call with arguments neither takes is reported. The XML id
 /// `model_<name>` exists for a model that exists only.

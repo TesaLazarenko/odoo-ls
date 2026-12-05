@@ -5,7 +5,7 @@ use ruff_python_ast::{Expr, ExprStringLiteral, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use tracing::info;
 
-use crate::{constants::{DEBUG_STEPS, DiagnosticSource, OYarn}, core::{diagnostics::{Diag, DiagnosticCode, create_diag}, file_mgr::{FileInfo, FileMgr}, symbols::{ModuleSymbol, symbol_keys::ModuleKey}}, features::node_index_ast::IndexedModule, oyarn, threads::SessionInfo, utils::{HashSet, PathSanitizer}};
+use crate::{constants::{DEBUG_STEPS, DiagnosticSource, OYarn}, core::{diagnostics::{Diag, DiagnosticCode, create_diag}, file_mgr::{FileInfo, FileMgr}, module_index::{self, AutoInstall}, symbols::{ModuleSymbol, symbol_keys::ModuleKey}}, features::node_index_ast::IndexedModule, oyarn, threads::SessionInfo, utils::{HashSet, PathSanitizer}};
 
 
 
@@ -48,7 +48,7 @@ impl ModuleSymbol {
         let dict = &ast[0].as_expr_stmt().unwrap().value.clone().dict_expr().unwrap();
         // `auto_install`: `True` (with all of `depends`) or the modules that trigger it; from 18.0 a
         // localization (`countries`) is installed only for a company of one of its countries
-        let mut auto_install: Option<Option<Vec<OYarn>>> = None;
+        let mut auto_install = AutoInstall::No;
         let mut has_countries = false;
         for (index, key) in dict.iter_keys().enumerate() {
             match key {
@@ -72,13 +72,9 @@ impl ModuleSymbol {
                             } else if key_str == "assets" {
                                 ModuleSymbol::load_manifest_assets(session, &mut res, key_literal, value);
                             } else if key_str == "auto_install" {
-                                auto_install = match value {
-                                    Expr::BooleanLiteral(b) if b.value => Some(None),
-                                    Expr::List(list) => Some(Some(list.elts.iter().filter_map(|e| e.as_string_literal_expr()).map(|s| oyarn!("{}", s.value.to_str())).collect())),
-                                    _ => None,
-                                };
+                                auto_install = module_index::auto_install_of(value);
                             } else if key_str == "countries" {
-                                has_countries = true;
+                                has_countries = module_index::has_countries(value);
                             } else if key_str == "active"
                                 && let Some(mut diagnostic) = create_diag(session, DiagnosticCode::OLS03302, &[], key_literal.range()) {
                                     diagnostic.add_tag(DiagnosticTag::DEPRECATED);
@@ -99,10 +95,10 @@ impl ModuleSymbol {
         }
         let dir_name = session.st()[module_key].dir_name.clone();
         let triggers = match auto_install {
-            Some(_) if has_countries && session.sync_odoo.version >= (18, 0) => None,
-            Some(Some(modules)) => Some(modules),
-            Some(None) => Some(session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect()),
-            None => None,
+            AutoInstall::No => None,
+            _ if has_countries && session.sync_odoo.version >= (18, 0) => None,
+            AutoInstall::Modules(modules) => Some(modules.iter().map(|module| oyarn!("{}", module)).collect()),
+            AutoInstall::AllDepends => Some(session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect()),
         };
         let depends: Vec<OYarn> = session.st()[module_key].depends.iter().map(|(depend, _)| depend.clone()).collect();
         let st = session.st_mut();

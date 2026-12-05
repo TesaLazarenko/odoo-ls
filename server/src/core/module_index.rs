@@ -309,7 +309,8 @@ impl ModuleIndex {
     }
 
     /// Scan the module directory `dir` again (it was created or changed while the server runs),
-    /// or forget it if it is no longer a module. Returns its new entry. The cache file is not
+    /// or forget it if it is no longer a module. Returns its new entry. A module whose files did
+    /// not change is not scanned: a checkout sends one event per file. The cache file is not
     /// rewritten: the next start revalidates the module from its signature anyway.
     pub fn refresh_module(&mut self, dir: &Path) -> Option<&ModuleIndexEntry> {
         let name = dir.file_name()?.to_str()?.to_string();
@@ -326,13 +327,19 @@ impl ModuleIndex {
             }
             return None;
         }
+        let signature = module_signature(dir);
+        if self.by_name.get(&name).is_some_and(|e| {
+            e.path == key && e.signature == signature && e.extra_signature == files_signature(&e.extra_files)
+        }) {
+            return self.by_name.get(&name);
+        }
         let mut dirs: HashMap<String, PathBuf> = self
             .by_name
             .values()
             .map(|e| (e.name.clone(), PathBuf::from(&e.path)))
             .collect();
         dirs.insert(name.clone(), dir.to_path_buf());
-        let entry = scan_module(dir, module_signature(dir), &dirs)?;
+        let entry = scan_module(dir, signature, &dirs)?;
         self.remove_entry(&name);
         self.insert_entry(entry);
         self.by_name.get(&name)
@@ -947,18 +954,28 @@ fn parse_manifest(source: &str) -> (Vec<String>, AutoInstall, bool) {
         };
         match key.value.to_str() {
             "depends" => depends = string_list(&item.value),
-            "auto_install" => {
-                auto_install = match &item.value {
-                    Expr::BooleanLiteral(b) if b.value => AutoInstall::AllDepends,
-                    Expr::List(_) | Expr::Tuple(_) => AutoInstall::Modules(string_list(&item.value)),
-                    _ => AutoInstall::No,
-                }
-            }
-            "countries" => countries = !string_list(&item.value).is_empty(),
+            "auto_install" => auto_install = auto_install_of(&item.value),
+            "countries" => countries = has_countries(&item.value),
             _ => {}
         }
     }
     (depends, auto_install, countries)
+}
+
+/// The rule of the `auto_install` of a manifest: `True`, or the modules (a list or a tuple)
+/// that trigger it.
+pub fn auto_install_of(value: &Expr) -> AutoInstall {
+    match value {
+        Expr::BooleanLiteral(b) if b.value => AutoInstall::AllDepends,
+        Expr::List(_) | Expr::Tuple(_) => AutoInstall::Modules(string_list(value)),
+        _ => AutoInstall::No,
+    }
+}
+
+/// Whether the `countries` of a manifest restrict where the module is installed: an empty list
+/// restricts nothing (Odoo `ir_module.py`: `not module.country_ids or ...`).
+pub fn has_countries(value: &Expr) -> bool {
+    !string_list(value).is_empty()
 }
 
 fn string_list(expr: &Expr) -> Vec<String> {
@@ -1822,8 +1839,25 @@ mod tests {
             Some("m_late")
         );
         assert_eq!(index.modules_adding_member("x.order", "late"), ["m_late"]);
+        // not scanned again while its files keep their sizes and times
+        let file = addons.join("m_late/models.py");
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let content = fs::read_to_string(&file).unwrap();
+        fs::write(&file, content.replace("late = ", "soon = ")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(index.refresh_module(&addons.join("m_late")).is_some());
+        assert_eq!(index.modules_adding_member("x.order", "late"), ["m_late"]);
+        fs::write(&file, content.replace("late = ", "later = ")).unwrap();
+        assert!(index.refresh_module(&addons.join("m_late")).is_some());
+        assert!(index.modules_adding_member("x.order", "late").is_empty());
+        assert_eq!(index.modules_adding_member("x.order", "later"), ["m_late"]);
         fs::remove_dir_all(addons.join("m_late")).unwrap();
         assert!(index.refresh_module(&addons.join("m_late")).is_none());
-        assert!(index.get("m_late").is_none() && index.modules_adding_member("x.order", "late").is_empty());
+        assert!(index.get("m_late").is_none() && index.modules_adding_member("x.order", "later").is_empty());
     }
 }
