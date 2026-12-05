@@ -79,6 +79,8 @@ fn test_ols03031_value_types() {
         // Python reads the digits of other scripts
         ("self.sequence = \"\\u0661\\u0662\"", None),
         ("self.amount = \"\\u0661\\u0662\"", None),
+        ("self.day = \"\\uff12\\uff10\\uff12\\uff14-01-05\"", None),
+        ("self.moment = \"2024-01-05 1\\u0665:00:00\"", None),
         ("self.parent_id = \"raised\"", None),
         // the values given to the methods of the ORM
         ("self.write({'sequence': \"written\"})", refused("\"written\"")),
@@ -154,6 +156,22 @@ fn test_ols03031_value_types() {
         ("vals[\"sequence\"] = \"rebound\"", None),
         // the elements of a list bound to what another method returns
         ("vals['other_count'] = 'relisted'", None),
+        // redefined by what may be a field of any kind
+        ("self.by_import = \"redefined by an import\"", None),
+        ("self.by_call = \"redefined by a call\"", None),
+        ("self.by_any = \"redefined by anything\"", None),
+        ("self.by_object = \"redefined by an object\"", None),
+        ("self.write({'by_import': 'written over an import'})", None),
+        ("self.by_import = \"delegated to an import\"", None),
+        // Odoo sets the field over what is no field
+        ("self.under_method = \"under a method\"", refused("\"under a method\"")),
+        ("self.under_constant = \"under a constant\"", refused("\"under a constant\"")),
+        ("self.under_none = \"under none\"", refused("\"under none\"")),
+        ("self.under_class = \"under a class\"", refused("\"under a class\"")),
+        (
+            "self.under_constant = \"delegated under a constant\"",
+            refused("\"delegated under a constant\""),
+        ),
         // not a method of the ORM, nor a model
         ("vals[\"sequence\"] = \"other method\"", None),
         ("vals[\"sequence\"] = \"plain class\"", None),

@@ -1,8 +1,22 @@
 # Values stored in fields, asserted by tests/diagnostics/ols03031.rs: one case per statement, found by its
 # line, which must stay unique and ASCII-only.
 from datetime import date, datetime
+from typing import Any
 
 from odoo import api, fields, models
+from odoo.addons.module_that_is_not_there import make_field
+
+
+def make_nothing_known():
+    return name_that_is_not_defined()
+
+
+def make_anything() -> Any:
+    return name_that_is_not_defined()
+
+
+def make_object() -> object:
+    return name_that_is_not_defined()
 
 
 class CheckedCode(fields.Integer):
@@ -112,6 +126,8 @@ class ValueTypesRecord(models.Model):
         self.moment = "2024-01-31 10:00:60"
         self.sequence = "\u0661\u0662"
         self.amount = "\u0661\u0662"
+        self.day = "\uff12\uff10\uff12\uff14-01-05"
+        self.moment = "2024-01-05 1\u0665:00:00"
         with self.assertRaises(ValueError):
             self.parent_id = "raised"
 
@@ -218,6 +234,58 @@ class ValueTypesRelisted(models.Model):
 
     def _relisted(self, values_list):
         return values_list
+
+
+class ValueTypesRedefinable(models.Model):
+    _name = 'value_types.redefinable'
+    _description = 'Value Types Redefinable'
+
+    by_import = fields.Integer()
+    by_call = fields.Integer()
+    by_any = fields.Integer()
+    by_object = fields.Integer()
+    under_method = fields.Integer()
+    under_constant = fields.Integer()
+    under_none = fields.Integer()
+    under_class = fields.Integer()
+
+
+class ValueTypesRedefined(models.Model):
+    _inherit = 'value_types.redefinable'
+
+    by_import = make_field()
+    by_call = make_nothing_known()
+    by_any = make_anything()
+    by_object = make_object()
+    under_constant = 5
+    under_none = None
+    under_class = int
+
+    def under_method(self):
+        return 0
+
+    def redefinitions(self):
+        self.by_import = "redefined by an import"
+        self.by_call = "redefined by a call"
+        self.by_any = "redefined by anything"
+        self.by_object = "redefined by an object"
+        self.under_method = "under a method"
+        self.under_constant = "under a constant"
+        self.under_none = "under none"
+        self.under_class = "under a class"
+        self.write({'by_import': 'written over an import'})
+
+
+class ValueTypesDelegating(models.Model):
+    _name = 'value_types.delegating'
+    _description = 'Value Types Delegating'
+    _inherits = {'value_types.redefinable': 'redefinable_id'}
+
+    redefinable_id = fields.Many2one('value_types.redefinable', required=True, ondelete='cascade')
+
+    def redefinitions(self):
+        self.by_import = "delegated to an import"
+        self.under_constant = "delegated under a constant"
 
 
 class ValueTypesPlain:

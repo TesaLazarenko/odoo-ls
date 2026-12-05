@@ -19,7 +19,7 @@ use crate::core::evaluation_context::{ContextKey, ContextValue};
 use crate::core::inherited_parameters::find_declaration;
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::ArgumentType;
-use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SymbolKey};
+use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SymbolKey, VariableKey};
 use crate::odoo_version::OdooVersion;
 use crate::threads::SessionInfo;
 use crate::utils::{HashMap, HashSet};
@@ -82,6 +82,9 @@ pub(crate) fn check_field_value(
         {
             return None;
         }
+    }
+    if may_be_redefined(session, model, from_module, name, &fields) {
+        return None;
     }
     let field = &fields[0];
     let refused = describe(field, &givens);
@@ -547,6 +550,8 @@ struct FieldDefinition {
     comodel: Option<String>,
     /// Related, or computed by a method named by a string: it may have no column.
     computed: bool,
+    /// The class that declares it.
+    owner: Option<ClassKey>,
 }
 
 fn model_name(session: &SessionInfo, model: ModelSymbolKey) -> Option<String> {
@@ -608,16 +613,94 @@ fn field_definitions(
                     .map(|value| value.as_str().to_string());
                 let context = &target.get_weak().context;
                 let computed = context.get(ContextKey::Compute).is_some() || context.get(ContextKey::Related).is_some();
+                let owner = match SymbolKey::from(session.st()[variable].parent()) {
+                    SymbolKey::Class(owner) => Some(owner),
+                    _ => None,
+                };
                 definitions.push(FieldDefinition {
                     kind,
                     class_name: session.st()[class_key].name.to_string(),
                     comodel,
                     computed,
+                    owner,
                 });
             }
         }
     }
     (!definitions.is_empty()).then_some(definitions)
+}
+
+/// Whether a class binds `name` to a value that is not known, in `model` or in the model of one of `fields`
+/// (that of an `_inherits`): it may be a field of any kind, which replaces those found. What is known to be no
+/// field changes nothing, as Odoo sets the field over a method or another attribute of its name. Asked only
+/// of a value about to be reported.
+fn may_be_redefined(
+    session: &mut SessionInfo,
+    model: ModelSymbolKey,
+    from_module: Option<ModuleKey>,
+    name: &str,
+    fields: &[FieldDefinition],
+) -> bool {
+    let mut classes: Vec<(String, SymbolKey)> = vec![];
+    let owners = fields
+        .iter()
+        .filter_map(|field| Some(ModelSymbolKey::Class(field.owner?)));
+    for class in std::iter::once(model).chain(owners) {
+        let Some(model_name) = model_name(session, class) else {
+            continue;
+        };
+        if classes.iter().all(|(other, _)| *other != model_name) {
+            classes.push((model_name, class.into()));
+        }
+    }
+    classes.into_iter().any(|(_, class)| {
+        let symbols =
+            SymbolTable::get_member_symbol(session, class, name, from_module, false, false, false, true, false).0;
+        symbols
+            .into_iter()
+            .any(|symbol| matches!(symbol, SymbolKey::Variable(variable) if has_unknown_value(session, variable)))
+    })
+}
+
+/// Whether one of the values of `variable` is not known.
+fn has_unknown_value(session: &mut SessionInfo, variable: VariableKey) -> bool {
+    let evaluations = session.st()[variable].evaluations.clone();
+    evaluations.is_empty()
+        || evaluations.iter().any(|evaluation| {
+            // a call of which nothing is known to be returned is `None` too: only the literal tells
+            let literal_none =
+                matches!(&evaluation.value, Some(EvaluationValue::CONSTANT(value)) if value.is_none_literal_expr());
+            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            if Evaluation::may_be_any(session, &ptr, 0) {
+                return true;
+            }
+            let targets = SymbolTable::follow_ref(&ptr, session, None, false, false, None, None);
+            targets.is_empty()
+                || targets.iter().any(|target| match target {
+                    EvaluationSymbolPtr::NONE => !literal_none,
+                    EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) => {
+                        match weak.weak.upgrade(session.st()) {
+                            None | Some(SymbolKey::Variable(_)) => true,
+                            Some(SymbolKey::Class(class)) => {
+                                weak.instance == Some(true) && says_nothing(session, class)
+                            }
+                            Some(_) => false,
+                        }
+                    }
+                    _ => true,
+                })
+        })
+}
+
+/// Whether `class` is `object` or `Any`: an instance of it may be a field.
+fn says_nothing(session: &SessionInfo, class: ClassKey) -> bool {
+    [("builtins", "object"), ("typing", "Any")]
+        .iter()
+        .any(|&(module, name)| {
+            session
+                .sync_odoo
+                .match_tree_from_any_entry(class.into(), (&[module], &[name]))
+        })
 }
 
 /// The methods by which a field class takes values: a class that defines one has rules of its own.
@@ -1110,17 +1193,19 @@ fn matches_format(value: &str, format: &str) -> bool {
     rest.is_empty() && day <= days
 }
 
-/// `Date.to_date`: the first ten characters are read.
+/// Whether `Date.to_date` may read `text`: the first ten characters are read. `strptime` takes the digits
+/// of other scripts at some places, so a text with `has_other_numerals` may be a date.
 fn is_date(text: &str) -> bool {
     let start: String = text.chars().take(10).collect();
-    matches_format(&start, "%Y-%m-%d")
+    has_other_numerals(&start) || matches_format(&start, "%Y-%m-%d")
 }
 
-/// `Datetime.to_datetime`: the format is cut to the length of the value.
+/// Whether `Datetime.to_datetime` may read `text`, the format being cut to the length of the value; see
+/// `is_date` for `has_other_numerals`.
 fn is_datetime(text: &str) -> bool {
     const FORMAT: &str = "%Y-%m-%d %H:%M:%S";
     let length = text.chars().count();
-    length >= 2 && matches_format(text, &FORMAT[..FORMAT.len().min(length - 2)])
+    has_other_numerals(text) || length >= 2 && matches_format(text, &FORMAT[..FORMAT.len().min(length - 2)])
 }
 
 /// How the diagnostic shows the value: a known string with what `field` expects instead, else the
@@ -1202,6 +1287,7 @@ mod tests {
             "2024-01- 5",
             "2024-01-05 10:00:00",
             "2024-01-05T10:00",
+            "２０２４-01-05",
         ] {
             assert!(is_date(text), "{text}");
         }
@@ -1220,6 +1306,7 @@ mod tests {
             "2024-01-05 10:00",
             "2024-01-05 10:00:30",
             "2024-01- 5 10:00:59",
+            "2024-01-05 1٥:00:00",
         ] {
             assert!(is_datetime(text), "{text}");
         }
