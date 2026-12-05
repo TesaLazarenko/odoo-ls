@@ -25,13 +25,30 @@ pub fn template_name_of<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
 /// interpolation directives ([`is_owl_interp_attr`]) and the name/binding directives
 /// (`t-name`, `t-set`, `t-as`, `t-custom-ref`).
 pub fn is_owl_expression_attr(name: &str) -> bool {
-    matches!(
+    if !name.starts_with("t-") {
+        return false;
+    }
+    if matches!(
         name,
-        "t-if" | "t-elif" | "t-out" | "t-esc" | "t-value" | "t-key" | "t-model"
-            | "t-foreach" | "t-props" | "t-component"
-            | "t-att" | "t-ref" | "t-tag" | "t-call-context" | "t-log"
-    ) || name.starts_with("t-att-")
-        || name.starts_with("t-on-")
+        "t-if"
+            | "t-elif"
+            | "t-out"
+            | "t-esc"
+            | "t-value"
+            | "t-key"
+            | "t-model"
+            | "t-foreach"
+            | "t-props"
+            | "t-component"
+            | "t-att"
+            | "t-ref"
+            | "t-tag"
+            | "t-call-context"
+            | "t-log"
+    ) {
+        return true;
+    }
+    name.starts_with("t-att-") || name.starts_with("t-on-")
 }
 
 /// An OWL directive attribute whose value is a *string interpolation*: literal text mixed
@@ -45,8 +62,15 @@ pub fn is_owl_interpolation_attr(name: &str) -> bool {
 /// Whether an XML element is an OWL sub-component invocation, mirroring OWL's compiler
 /// rule: a capitalized tag (`<ChangeLine/>`) or a dynamic `<t t-component="...">`.
 pub fn tag_is_component(node: roxmltree::Node) -> bool {
-    node.has_attribute("t-component")
-        || node.tag_name().name().chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    if node.has_attribute("t-component") {
+        return true;
+    }
+    node
+        .tag_name()
+        .name()
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
 }
 
 /// The class-name reference carried by a *static* component tag (`<ChangeLine/>`), as
