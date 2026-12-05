@@ -176,7 +176,8 @@ pub fn expressions_of_class(class: &ruff_python_ast::StmtClassDef) -> impl Itera
 /// The expressions of an f-string or a t-string, those of their format specifications too (`{x:>{width}}`).
 pub fn interpolated(elements: &ruff_python_ast::InterpolatedStringElements) -> Vec<&Expr> {
     elements.interpolations().flat_map(|interpolation| {
-        std::iter::once(interpolation.expression.as_ref()).chain(interpolation.format_spec.iter().flat_map(|spec| interpolated(&spec.elements)))
+        let in_spec = interpolation.format_spec.iter().flat_map(|spec| interpolated(&spec.elements));
+        std::iter::once(interpolation.expression.as_ref()).chain(in_spec)
     }).collect()
 }
 

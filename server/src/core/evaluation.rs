@@ -256,7 +256,12 @@ fn record_evaluation_hit(session: &mut SessionInfo, parent: SymbolKey, range: Te
 }
 
 /// `expression`: the expression of the attribute whose name is at `range`.
-fn record_named_hit(session: &mut SessionInfo, parent: SymbolKey, range: TextRange, expression: Option<TextRange>) -> bool {
+fn record_named_hit(
+    session: &mut SessionInfo,
+    parent: SymbolKey,
+    range: TextRange,
+    expression: Option<TextRange>,
+) -> bool {
     let Some(file) = session.st().get_file(parent) else { return false };
     let file_path = session.st().file_path(file).to_string();
     let Some(file_info) = session.file_mgr().get_file_info(&file_path) else { return false };
@@ -588,46 +593,42 @@ impl Evaluation {
         scope
     }
 
-    /// The scope the elements of the comprehension at `range` are evaluated in, and where: its own (with its `for`
-    /// targets, see `PythonArchBuilder::visit_comprehension`), at its end so that they are all visible.
-    fn comprehension_scope(
-        session: &SessionInfo,
-        parent: SymbolKey,
-        max_infer: &TextSize,
-        range: TextRange,
-    ) -> (SymbolKey, TextSize) {
-        match session.st().get_positioned_symbol(parent, COMPREHENSION_NAME, &range) {
-            Some(comprehension) => (comprehension, range.end()),
-            None => (parent, *max_infer),
-        }
-    }
-
-    /// The `for` and `if` clauses of a comprehension: the first iterable in the enclosing scope, the rest in its own.
-    /// Only the element decides the resulting type, but the clauses are ordinary expressions and have to be walked.
+    /// Walks the comprehension at `range`, when diagnostics or references are looked for: only the elements decide
+    /// its type, but its clauses are ordinary expressions. The elements are evaluated in its own scope (with its `for`
+    /// targets, see `PythonArchBuilder::visit_comprehension`), at its end so that they are all visible; the first
+    /// iterable in the enclosing scope, the other clauses in its own.
     #[allow(clippy::too_many_arguments)]
-    fn eval_comprehension_clauses(
+    fn eval_comprehension(
         session: &mut SessionInfo,
+        range: TextRange,
+        elements: &[&Expr],
         generators: &[Comprehension],
         parent: SymbolKey,
         max_infer: &TextSize,
-        inner: (SymbolKey, TextSize),
         required_dependencies: &mut Vec<Vec<SourceFileKey>>,
         diagnostics: &mut Vec<Diag>,
         is_in_validation: bool,
     ) {
-        for (index, generator) in generators.iter().enumerate() {
-            let (scope, position) = if index == 0 { (parent, *max_infer) } else { inner };
-            let (_, diags) =
-                Evaluation::eval_from_ast(session, &generator.iter, scope, &position, false, required_dependencies);
+        if !is_in_validation && session.sync_odoo.evaluation_search.is_none() {
+            return;
+        }
+        let inner = match session.st().get_positioned_symbol(parent, COMPREHENSION_NAME, &range) {
+            Some(comprehension) => (comprehension, range.end()),
+            None => (parent, *max_infer),
+        };
+        let mut walk = |session: &mut SessionInfo, expr: &Expr, (scope, position): (SymbolKey, TextSize)| {
+            let (_, diags) = Evaluation::eval_from_ast(session, expr, scope, &position, false, required_dependencies);
             if is_in_validation {
                 diagnostics.extend(diags);
             }
+        };
+        for element in elements {
+            walk(session, element, inner);
+        }
+        for (index, generator) in generators.iter().enumerate() {
+            walk(session, &generator.iter, if index == 0 { (parent, *max_infer) } else { inner });
             for condition in generator.ifs.iter() {
-                let (_, diags) =
-                    Evaluation::eval_from_ast(session, condition, inner.0, &inner.1, false, required_dependencies);
-                if is_in_validation {
-                    diagnostics.extend(diags);
-                }
+                walk(session, condition, inner);
             }
         }
     }
@@ -742,9 +743,9 @@ impl Evaluation {
         Some(types)
     }
 
-    /// The value of `x` after `x += y`: what `__iadd__` gives, else `__add__`; nothing when it is not known for sure. `None`
-    /// when it is of the types it was before, or a list or a tuple whose value is known (`_inherit = NAME`): it stays
-    /// what it was. A string or a number of a known value is another one.
+    /// The value of `x` after `x += y`: what `__iadd__` gives, else `__add__`; nothing when it is not known for sure.
+    /// `None` when it is of the types it was before, or a list or a tuple whose value is known (`_inherit = NAME`): it
+    /// stays what it was. A string or a number of a known value is another one.
     pub fn eval_augmented(
         session: &mut SessionInfo,
         aug_assign: &ruff_python_ast::StmtAugAssign,
@@ -781,15 +782,7 @@ impl Evaluation {
             required_dependencies,
         );
         let right = Evaluation::all_known_types(session, &right, parent, context);
-        if let Some(file) = session.st().get_file(parent) {
-            for object in left.iter().chain(right.iter().flatten()) {
-                if object.has_weak()
-                    && let Some(SymbolKey::Class(class)) = object.upgrade_weak(session.st())
-                {
-                    ClassSymbol::ensure_bases(session, class, file, required_dependencies);
-                }
-            }
-        }
+        Evaluation::ensure_bases_of(session, left.iter().chain(right.iter().flatten()), parent, required_dependencies);
         let results = operators::augmented_results(session, &left, op, right.as_deref()).unwrap_or_default();
         if !has_constant && results.len() == left.len() && results.iter().all(|result| left.contains(result)) {
             return None;
@@ -901,12 +894,7 @@ impl Evaluation {
                 .symbol
                 .get_symbol(session, Some(context), &mut vec![], Some(parent));
             for value in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
-                if value.has_weak()
-                    && let Some(SymbolKey::Class(class)) = value.upgrade_weak(session.st())
-                    && let Some(file) = session.st().get_file(parent)
-                {
-                    ClassSymbol::ensure_bases(session, class, file, required_dependencies);
-                }
+                Evaluation::ensure_bases_of(session, [&value], parent, required_dependencies);
                 if !values.contains(&value) {
                     values.push(value);
                 }
@@ -1153,29 +1141,6 @@ impl Evaluation {
     }
 
 
-    /**
-    analyze_ast will extract all known information about an ast:
-    result.0: the direct evaluation
-    result.3: the context after the evaluation. Can't be None
-    result.4: the diagnostics that code is generating.
-    Example:
-        --------
-        context
-        --------
-        A| class Char():
-        B|     def __get__(self, instance, owner=None):
-        C|         return ""
-        D| MyChar = Char
-        E| class Test():
-        G|     a = MyChar()
-        H| test = Test()
-        --------
-        result of analyze_ast("test.a") (with adapted parameters)
-        --------
-        symbol/evaluation: a (at G)
-        context: {}
-        diagnostics: vec![]
-     */
     /// `Literal["a", 1, Color.RED, None]`: the types of the values (`str | int | Color | None`).
     fn eval_literal_type(
         session: &mut SessionInfo,
@@ -1285,8 +1250,27 @@ impl Evaluation {
         vec![]
     }
 
+    /// Loads the bases of the classes of `values`, where their members are looked up from `parent`.
+    fn ensure_bases_of<'v>(
+        session: &mut SessionInfo,
+        values: impl IntoIterator<Item = &'v EvaluationSymbolPtr>,
+        parent: SymbolKey,
+        required_dependencies: &mut [Vec<SourceFileKey>],
+    ) {
+        let Some(file) = session.st().get_file(parent) else {
+            return;
+        };
+        for value in values {
+            if value.has_weak()
+                && let Some(SymbolKey::Class(class)) = value.upgrade_weak(session.st())
+            {
+                ClassSymbol::ensure_bases(session, class, file, required_dependencies);
+            }
+        }
+    }
+
     /// A subclass of `enum.Enum`.
-    fn is_enum(session: &mut SessionInfo, class: ClassKey) -> bool {
+    pub(crate) fn is_enum(session: &mut SessionInfo, class: ClassKey) -> bool {
         let Some(&SymbolKey::Class(enum_class)) = session
             .sync_odoo
             .get_symbol("", (&["enum"], &["Enum"]), u32::MAX)
@@ -1358,22 +1342,17 @@ impl Evaluation {
         elements
             .into_iter()
             .map(|element| {
-                // a forward reference (`list["Item"]`): the expression in the string
-                let evals = if let Expr::StringLiteral(string) = element {
-                    Evaluation::eval_forward_reference(session, string, parent, required_dependencies)
-                } else {
-                    let (evals, diags) =
-                        Evaluation::eval_from_ast(session, element, parent, max_infer, true, required_dependencies);
-                    diagnostics.extend(diags);
-                    evals
-                };
+                let (evals, diags) =
+                    Evaluation::eval_from_ast(session, element, parent, max_infer, true, required_dependencies);
+                diagnostics.extend(diags);
                 evals
                     .iter()
                     .map(|eval| {
                         let ptr = eval
                             .symbol
                             .get_symbol(session, Some(context), &mut vec![], Some(parent));
-                        // `list[Self]` in a class: the class of the object, replaced by the receiver of a call (PEP 673)
+                        // `list[Self]` in a class: the class of the object, replaced by the receiver of a call
+                        // (PEP 673)
                         if let Some(class) = session.st().get_in_parents(parent, &[SymType::CLASS], true)
                             && Evaluation::names_typing_self(session, eval)
                         {
@@ -1415,15 +1394,9 @@ impl Evaluation {
     ) -> Vec<Evaluation> {
         let mut eval_type =
             |session: &mut SessionInfo, expr: &Expr, diagnostics: &mut Vec<Diag>| -> Vec<EvaluationSymbolPtr> {
-                // a forward reference (`Callable[[int], "Item"]`), as in `eval_type_args`
-                let evals = if let Expr::StringLiteral(string) = expr {
-                    Evaluation::eval_forward_reference(session, string, parent, required_dependencies)
-                } else {
-                    let (evals, diags) =
-                        Evaluation::eval_from_ast(session, expr, parent, max_infer, true, required_dependencies);
-                    diagnostics.extend(diags);
-                    evals
-                };
+                let (evals, diags) =
+                    Evaluation::eval_from_ast(session, expr, parent, max_infer, true, required_dependencies);
+                diagnostics.extend(diags);
                 evals
                     .iter()
                     .map(|eval| {
@@ -1537,7 +1510,7 @@ impl Evaluation {
             .collect()
     }
 
-    /// The types of the arguments of a call: positional ones (`*xs` aside), and keyword ones by name.
+    /// The types of the arguments of a call: positional ones, and keyword ones by name.
     fn call_argument_types(
         session: &mut SessionInfo,
         arguments: &ruff_python_ast::Arguments,
@@ -1546,25 +1519,61 @@ impl Evaluation {
         context: &mut Context,
         required_dependencies: &mut Vec<Vec<SourceFileKey>>,
     ) -> (generics::TypeArgs, Vec<(String, Vec<EvaluationSymbolPtr>)>) {
-        let mut types_of = |session: &mut SessionInfo, value: &Expr| -> Vec<EvaluationSymbolPtr> {
-            let (arg_evals, _) =
-                Evaluation::eval_from_ast(session, value, parent, max_infer, false, required_dependencies);
-            let mut types = vec![];
-            for arg_eval in arg_evals.iter() {
-                let ptr = arg_eval
-                    .symbol
-                    .get_symbol(session, Some(context), &mut vec![], Some(parent));
-                types.extend(SymbolTable::follow_ref(&ptr, session, None, false, false, None, None));
-            }
-            types
-        };
-        let positional = arguments.args.iter().map(|arg| types_of(session, arg)).collect();
+        let positional = Evaluation::positional_argument_types(
+            session,
+            arguments,
+            parent,
+            max_infer,
+            context,
+            required_dependencies,
+        );
         let keywords = arguments
             .keywords
             .iter()
-            .filter_map(|keyword| Some((keyword.arg.as_ref()?.id.to_string(), types_of(session, &keyword.value))))
+            .filter_map(|keyword| {
+                let name = keyword.arg.as_ref()?.id.to_string();
+                let value = &keyword.value;
+                let types =
+                    Evaluation::argument_types(session, value, parent, max_infer, context, required_dependencies);
+                Some((name, types))
+            })
             .collect();
         (positional, keywords)
+    }
+
+    /// The types of the positional arguments of a call. A starred one keeps its position, with no types.
+    fn positional_argument_types(
+        session: &mut SessionInfo,
+        arguments: &ruff_python_ast::Arguments,
+        parent: SymbolKey,
+        max_infer: &TextSize,
+        context: &mut Context,
+        required_dependencies: &mut Vec<Vec<SourceFileKey>>,
+    ) -> generics::TypeArgs {
+        arguments
+            .args
+            .iter()
+            .map(|arg| Evaluation::argument_types(session, arg, parent, max_infer, context, required_dependencies))
+            .collect()
+    }
+
+    fn argument_types(
+        session: &mut SessionInfo,
+        argument: &Expr,
+        parent: SymbolKey,
+        max_infer: &TextSize,
+        context: &mut Context,
+        required_dependencies: &mut Vec<Vec<SourceFileKey>>,
+    ) -> Vec<EvaluationSymbolPtr> {
+        let (evals, _) = Evaluation::eval_from_ast(session, argument, parent, max_infer, false, required_dependencies);
+        let mut types = vec![];
+        for eval in evals.iter() {
+            let ptr = eval
+                .symbol
+                .get_symbol(session, Some(context), &mut vec![], Some(parent));
+            types.extend(SymbolTable::follow_ref(&ptr, session, None, false, false, None, None));
+        }
+        types
     }
 
     /// The type arguments of an instance of generic class `class` built by `call`, bound from
@@ -1697,6 +1706,29 @@ impl Evaluation {
         }
     }
 
+    /**
+    analyze_ast will extract all known information about an ast:
+    result.0: the direct evaluation
+    result.3: the context after the evaluation. Can't be None
+    result.4: the diagnostics that code is generating.
+    Example:
+        --------
+        context
+        --------
+        A| class Char():
+        B|     def __get__(self, instance, owner=None):
+        C|         return ""
+        D| MyChar = Char
+        E| class Test():
+        G|     a = MyChar()
+        H| test = Test()
+        --------
+        result of analyze_ast("test.a") (with adapted parameters)
+        --------
+        symbol/evaluation: a (at G)
+        context: {}
+        diagnostics: vec![]
+     */
     pub fn analyze_ast(session: &mut SessionInfo, ast: &ExprOrIdent, parent: SymbolKey, max_infer: &TextSize, context: &mut Context, for_annotation: bool, required_dependencies: &mut Vec<Vec<SourceFileKey>>) -> AnalyzeAstResult {
         // an expression nested too deep (`"a" + "b" + ...`, thousands of times) is unknown
         thread_local! {
@@ -1961,27 +1993,14 @@ impl Evaluation {
                                     .unwrap()
                                     .extend(Evaluation::validate_callable_arguments(session, base_eval_ptr, expr));
                             }
-                            let mut positional = vec![];
-                            for arg in expr.arguments.args.iter() {
-                                let (arg_evals, _) = Evaluation::eval_from_ast(
-                                    session,
-                                    arg,
-                                    parent,
-                                    max_infer,
-                                    false,
-                                    required_dependencies,
-                                );
-                                let mut types = vec![];
-                                for arg_eval in arg_evals.iter() {
-                                    let ptr =
-                                        arg_eval
-                                            .symbol
-                                            .get_symbol(session, Some(context), &mut vec![], Some(parent));
-                                    types
-                                        .extend(SymbolTable::follow_ref(&ptr, session, None, false, false, None, None));
-                                }
-                                positional.push(types);
-                            }
+                            let positional = Evaluation::positional_argument_types(
+                                session,
+                                &expr.arguments,
+                                parent,
+                                max_infer,
+                                context,
+                                required_dependencies,
+                            );
                             let results = decorators::call_callable(session, base_eval_ptr, &positional);
                             for result in decorators::followed_results(session, results) {
                                 if decorators::is_informative(session, &result) {
@@ -2165,7 +2184,8 @@ impl Evaluation {
                                         context,
                                         required_dependencies,
                                     ) {
-                                        // `enumerate(items())`, `Box(Item())`: the type arguments from the constructor's arguments.
+                                        // `enumerate(items())`, `Box(Item())`: the type arguments from the
+                                        // constructor's arguments.
                                         instance_context.insert(ContextKey::TypeArgs, ContextValue::TypeArgs(args));
                                     }
                                     evals.push(Evaluation{
@@ -2225,8 +2245,9 @@ impl Evaluation {
                             _ => None,
                         };
                         // a method called through a class whose decorators give something unknown
-                        let through_uncertain_class = matches!(call_parent.upgrade(session.st()), Some(SymbolKey::Class(class))
-                            if session.st()[class].uncertain_decorators)
+                        let in_uncertain_class = matches!(call_parent.upgrade(session.st()),
+                            Some(SymbolKey::Class(class)) if session.st()[class].uncertain_decorators);
+                        let through_uncertain_class = in_uncertain_class
                             && base_sym_weak_eval
                                 .context
                                 .get(ContextKey::IsAttrOfInstance)
@@ -2256,18 +2277,7 @@ impl Evaluation {
                                     Some(parent),
                                     &mut false,
                                 );
-                                let arity_codes = [
-                                    DiagnosticCode::OLS01007,
-                                    DiagnosticCode::OLS01008,
-                                    DiagnosticCode::OLS01010,
-                                    DiagnosticCode::OLS01011,
-                                ]
-                                .map(|code| code.to_string());
-                                diagnostics.extend(
-                                    checks
-                                        .into_iter()
-                                        .filter(|diag| !arity_codes.contains(&diag.code().to_string())),
-                                );
+                                diagnostics.extend(checks.into_iter().filter(|diag| !Evaluation::is_arity_diag(diag)));
                             }
                         } else if is_in_validation {
                             let on_instance = base_sym_weak_eval.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool());
@@ -2294,34 +2304,21 @@ impl Evaluation {
                         // A `Typed` or `Loose` value: the result of calling it, when it says something.
                         let loose_results = match &decorated {
                             Some(Decorated::Typed(values) | Decorated::Loose(values)) => {
-                                let mut positional = vec![];
-                                if values.iter().any(|value| {
+                                let reads_arguments = values.iter().any(|value| {
                                     generics::has_type_vars(session, value) || generics::signature(value).is_none()
-                                }) {
-                                    for arg in expr.arguments.args.iter() {
-                                        let (arg_evals, _) = Evaluation::eval_from_ast(
-                                            session,
-                                            arg,
-                                            parent,
-                                            max_infer,
-                                            false,
-                                            required_dependencies,
-                                        );
-                                        let mut types = vec![];
-                                        for arg_eval in arg_evals.iter() {
-                                            let ptr = arg_eval.symbol.get_symbol(
-                                                session,
-                                                Some(context),
-                                                &mut vec![],
-                                                Some(parent),
-                                            );
-                                            types.extend(SymbolTable::follow_ref(
-                                                &ptr, session, None, false, false, None, None,
-                                            ));
-                                        }
-                                        positional.push(types);
-                                    }
-                                }
+                                });
+                                let positional = if reads_arguments {
+                                    Evaluation::positional_argument_types(
+                                        session,
+                                        &expr.arguments,
+                                        parent,
+                                        max_infer,
+                                        context,
+                                        required_dependencies,
+                                    )
+                                } else {
+                                    vec![]
+                                };
                                 let mut results = vec![];
                                 for value in values.iter() {
                                     let value_results = if generics::signature(value).is_some() {
@@ -2384,7 +2381,8 @@ impl Evaluation {
                                     .iter()
                                     .any(|eval| generics::has_type_vars(session, eval.symbol.get_symbol_ptr()));
                             let on_object = generics::binds_first_param(session, f, &base_sym_weak_eval.context);
-                            // On a generic class (`dict[str, Item].get(...)`) or of a generic function, the overloads matching the call.
+                            // On a generic class (`dict[str, Item].get(...)`) or of a generic function, the overloads
+                            // matching the call.
                             let overloads = if is_generic_call && FunctionSymbol::is_func_overloaded(session.st(), f) {
                                 let selected = generics::select_call_overloads(session, f, &expr.arguments, on_object);
                                 for &overload in selected.iter() {
@@ -2414,7 +2412,8 @@ impl Evaluation {
                                     {
                                         eval_ptr = generics::with_type_args(eval_ptr, args.clone());
                                     }
-                                    // `-> list[Self]`, `-> dict[Any, Self]`: the class of the receiver in the type arguments
+                                    // `-> list[Self]`, `-> dict[Any, Self]`: the class of the receiver in the type
+                                    // arguments
                                     if let Some(receiver) = call_parent.upgrade(session.st()) {
                                         eval_ptr = generics::replace_self_args(
                                             eval_ptr,
@@ -2423,7 +2422,8 @@ impl Evaluation {
                                     }
                                     results.extend(generics::substitute(session, &eval_ptr, &call_bindings));
                                 }
-                                // A generic function (`def first(xs: Iterable[T]) -> T`): its type variables from the arguments.
+                                // A generic function (`def first(xs: Iterable[T]) -> T`): its type variables from the
+                                // arguments.
                                 if results.iter().any(|result| generics::has_type_vars(session, result)) {
                                     let (positional, keywords) = Evaluation::call_argument_types(
                                         session,
@@ -2446,7 +2446,8 @@ impl Evaluation {
                                 }
                                 call_results.extend(results);
                             }
-                            // Several overloads, or a union after substitution (`-> _VT | _T`): see `merge_alternatives`.
+                            // Several overloads, or a union after substitution (`-> _VT | _T`): see
+                            // `merge_alternatives`.
                             if is_generic_call {
                                 call_results = generics::merge_alternatives(session, call_results);
                             }
@@ -2481,18 +2482,11 @@ impl Evaluation {
                 }
                 // A method of the types of a union: at run time the value is of one of them, so the
                 // call is wrong only if the arguments fit none
-                let arity_codes = [
-                    DiagnosticCode::OLS01007,
-                    DiagnosticCode::OLS01008,
-                    DiagnosticCode::OLS01010,
-                    DiagnosticCode::OLS01011,
-                ]
-                .map(|code| code.to_string());
                 if base_eval_ptrs.iter().any(generics::is_union_alternative)
                     && (base_eval_ptrs.iter().any(generics::is_open_union_alternative)
                         || call_argument_diagnostics
                             .iter()
-                            .any(|diags| diags.iter().all(|d| !arity_codes.contains(&d.code().to_string()))))
+                            .any(|diags| !diags.iter().any(Evaluation::is_arity_diag)))
                 {
                     call_argument_diagnostics.clear();
                 }
@@ -2506,7 +2500,9 @@ impl Evaluation {
                 }
                 for base_eval in base_evals.iter() {
                     let base_ref = base_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent));
-                    if base_ref.is_expired_if_weak(session.st()) || Evaluation::is_enum_value(session, &base_ref, parent) {
+                    if base_ref.is_expired_if_weak(session.st())
+                        || Evaluation::is_enum_value(session, &base_ref, parent)
+                    {
                         return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                     }
                     let bases = SymbolTable::follow_ref(&base_ref, session, Some(context), false, false, None, None);
@@ -2550,7 +2546,8 @@ impl Evaluation {
                                 }
                             }
                             let is_super = ibase.has_weak() && ibase.get_weak().is_super;
-                            let (attributes, mut attributes_diagnostics) = SymbolTable::get_member_symbol(session, base_loc, &expr.attr, module, false, false, false, true, is_super);
+                            let (attributes, mut attributes_diagnostics) = SymbolTable::get_member_symbol(
+                                session, base_loc, &expr.attr, module, false, false, false, true, is_super);
                             for diagnostic in attributes_diagnostics.iter_mut() {
                                 diagnostic.set_range(expr.range());
                             }
@@ -2561,7 +2558,8 @@ impl Evaluation {
                                 attributes.iter().for_each(|&attribute|{
                                     // a plain function stored on an instance is not bound to it
                                     let is_instance = base_is_instance
-                                        && !matches!(attribute, SymbolKey::Variable(v) if session.st()[v].is_instance_attribute);
+                                        && !matches!(attribute,
+                                            SymbolKey::Variable(v) if session.st()[v].is_instance_attribute);
                                     let instance = match attribute {
                                         SymbolKey::Class(_) => match for_annotation {
                                             true => Some(true),
@@ -2581,23 +2579,31 @@ impl Evaluation {
                                         weak.context.insert(ContextKey::BaseIsSelf, ContextValue::BOOLEAN(base_is_self));
                                         weak.context.insert(ContextKey::IsAttrOfInstance, ContextValue::BOOLEAN(is_instance));
                                         // a member of one type of a union is one alternative too
-                                        if let Some(alternative) = ibase.get_weak().context.get(ContextKey::UnionAlternative).cloned() {
+                                        let alternative = ibase.get_weak().context.get(ContextKey::UnionAlternative);
+                                        if let Some(alternative) = alternative.cloned() {
                                             weak.context.insert(ContextKey::UnionAlternative, alternative);
                                         }
-                                        // reached through the class itself (`Model.field`): a descriptor is not resolved
+                                        // reached through the class itself (`Model.field`): a descriptor is not
+                                        // resolved
                                         if ibase.get_weak().instance == Some(false) {
-                                            weak.context.insert(ContextKey::ParentInstance, ContextValue::BOOLEAN(false));
+                                            let not_instance = ContextValue::BOOLEAN(false);
+                                            weak.context.insert(ContextKey::ParentInstance, not_instance);
                                         }
                                         // The values of the type variables of the class the member is defined in.
                                         if let Some(owner) = generics::owner_class(session, attribute)
-                                            && generics::may_bind(session, base_loc, owner, receiver_args.is_some()) {
-                                                let bindings = generics::bindings_for(session, base_loc, receiver_args.as_ref(), owner);
-                                                if !bindings.is_empty() {
-                                                    weak.context.insert(ContextKey::TypeBindings, ContextValue::TypeBindings(bindings));
-                                                }
+                                            && generics::may_bind(session, base_loc, owner, receiver_args.is_some())
+                                        {
+                                            let bindings =
+                                                generics::bindings_for(
+                                                    session, base_loc, receiver_args.as_ref(), owner);
+                                            if !bindings.is_empty() {
+                                                let bindings = ContextValue::TypeBindings(bindings);
+                                                weak.context.insert(ContextKey::TypeBindings, bindings);
                                             }
+                                        }
                                         if let Some(args) = &receiver_args {
-                                            weak.context.insert(ContextKey::ReceiverTypeArgs, ContextValue::TypeArgs(args.clone()));
+                                            let args = ContextValue::TypeArgs(args.clone());
+                                            weak.context.insert(ContextKey::ReceiverTypeArgs, args);
                                         }
                                     }
                                     evals.push(eval);
@@ -2605,15 +2611,21 @@ impl Evaluation {
                             } else if is_in_validation && module.is_some() {
                                     // Retry unfiltered: if it resolves at all, it's only reachable through
                                     // a module outside our dependencies ("indirect inheritance").
-                                    let (indirect_syms, _) = SymbolTable::get_member_symbol(session, base_loc, &expr.attr, None, false, false, false, true, is_super);
+                                    let (indirect_syms, _) = SymbolTable::get_member_symbol(
+                                        session, base_loc, &expr.attr, None, false, false, false, true, is_super);
                                     // a module that is not loaded may add it to the model too: that module is
                                     // loaded and this file validated again, so that the module named is that of "all"
                                     let model_name = match base_loc {
-                                        SymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|m| m.name.clone()),
+                                        SymbolKey::Class(class) => {
+                                            session.st()[class]._model.as_ref().map(|m| m.name.clone())
+                                        }
                                         _ => None,
                                     };
                                     let deferred = match (model_name, session.st().get_file(parent)) {
-                                        (Some(model_name), Some(file)) => SyncOdoo::defer_to_unloaded(session, Unloaded::Member { model: &model_name, name: &expr.attr }, file, BuildSteps::ARCH_EVAL),
+                                        (Some(model_name), Some(file)) => {
+                                            let member = Unloaded::Member { model: &model_name, name: &expr.attr };
+                                            SyncOdoo::defer_to_unloaded(session, member, file, BuildSteps::ARCH_EVAL)
+                                        }
                                         _ => false,
                                     };
                                     // the first module by name: the same whatever the load order
@@ -2623,11 +2635,18 @@ impl Evaluation {
                                         .min();
                                     // in the tests of the module, behind a check that the module is installed
                                     let guarded = match (&indirect_module, session.st().get_file(parent), module) {
-                                        (Some(dir_name), Some(file), Some(from_module)) => crate::core::test_guards::is_guarded(session, file, from_module, expr.range().start(), dir_name, &expr.attr, crate::core::test_guards::Failure::AttributeError),
+                                        (Some(dir_name), Some(file), Some(from_module)) => {
+                                            let failure = crate::core::test_guards::Failure::AttributeError;
+                                            crate::core::test_guards::is_guarded(
+                                                session, file, from_module, expr.range().start(), dir_name,
+                                                &expr.attr, failure)
+                                        }
                                         _ => false,
                                     };
                                     if !deferred && !guarded && let Some(dir_name) = indirect_module {
-                                        diagnostics.extend(create_diag(session, DiagnosticCode::OLS03028, &[&expr.attr, &dir_name], expr.range()));
+                                        let names = [expr.attr.as_str(), dir_name.as_str()];
+                                        let diag = create_diag(session, DiagnosticCode::OLS03028, &names, expr.range());
+                                        diagnostics.extend(diag);
                                     }
                                 }
                         }
@@ -2644,7 +2663,8 @@ impl Evaluation {
                 let (inferred_syms, name) = match ast {
                     ExprOrIdent::Expr(Expr::Name(expr))  =>  {
                         let name = expr.id.to_string();
-                        // in a comprehension, what is evaluated at its end is where it stands for a `:=` of another element
+                        // in a comprehension, what is evaluated at its end is where it stands for a `:=` of another
+                        // element
                         let position = match parent {
                             SymbolKey::Function(f)
                                 if odoo.symbol_table[f].name == COMPREHENSION_NAME
@@ -2740,8 +2760,8 @@ impl Evaluation {
             ExprOrIdent::Expr(Expr::Subscript(sub)) => 'subscript: {
                 let (eval_left, diags) = Evaluation::eval_from_ast(session, &sub.value, parent, max_infer, false, required_dependencies);
                 diagnostics.extend(diags);
-                // of several values (an attribute assigned in several places), the one whose type says what its items are
-                // (`dict[str, X]` before `{}`), whatever the order they were found in
+                // of several values (an attribute assigned in several places), the one whose type says what its items
+                // are (`dict[str, X]` before `{}`), whatever the order they were found in
                 let left = match eval_left.len() > 1 {
                     true => eval_left
                         .iter()
@@ -2786,11 +2806,14 @@ impl Evaluation {
                         generics::special_form(session, resolved)
                     } {
                         if form == generics::SpecialForm::Callable {
-                            evals.extend(Evaluation::eval_callable_type(session, &sub.slice, parent, max_infer, context, required_dependencies, &mut diagnostics, for_annotation, sub.range()));
+                            evals.extend(Evaluation::eval_callable_type(
+                                session, &sub.slice, parent, max_infer, context, required_dependencies,
+                                &mut diagnostics, for_annotation, sub.range()));
                             break 'subscript;
                         }
                         if form == generics::SpecialForm::Literal {
-                            let ptrs = Evaluation::eval_literal_type(session, &sub.slice, parent, max_infer, required_dependencies, for_annotation);
+                            let ptrs = Evaluation::eval_literal_type(
+                                session, &sub.slice, parent, max_infer, required_dependencies, for_annotation);
                             evals.extend(ptrs.iter().map(|ptr| {
                                 let mut eval = match ptr {
                                     EvaluationSymbolPtr::NONE => Evaluation::new_none(),
@@ -2801,13 +2824,14 @@ impl Evaluation {
                             }));
                             break 'subscript;
                         }
-                        // `Annotated[X, Field(gt=0), "meta"]`: what follows the type is metadata, expressions whose strings
-                        // are values
+                        // `Annotated[X, Field(gt=0), "meta"]`: what follows the type is metadata, expressions whose
+                        // strings are values
                         let slice = match (form, sub.slice.as_ref()) {
                             (generics::SpecialForm::Unwrap, Expr::Tuple(tuple)) if !tuple.elts.is_empty() => {
                                 if is_in_validation || session.sync_odoo.evaluation_search.is_some() {
                                     for metadata in tuple.elts[1..].iter() {
-                                        let (_, diags) = Evaluation::eval_from_ast(session, metadata, parent, max_infer, false, required_dependencies);
+                                        let (_, diags) = Evaluation::eval_from_ast(
+                                            session, metadata, parent, max_infer, false, required_dependencies);
                                         diagnostics.extend(diags);
                                     }
                                 }
@@ -2815,7 +2839,8 @@ impl Evaluation {
                             },
                             _ => sub.slice.as_ref(),
                         };
-                        let args = Evaluation::eval_type_args(session, slice, parent, max_infer, context, required_dependencies, &mut diagnostics);
+                        let args = Evaluation::eval_type_args(
+                            session, slice, parent, max_infer, context, required_dependencies, &mut diagnostics);
                         evals.extend(Evaluation::eval_special_form(session, form, args, for_annotation, sub.range()));
                         break 'subscript;
                     }
@@ -2836,7 +2861,8 @@ impl Evaluation {
                                     )));
                                     continue;
                                 }
-                                // A parameterized class (`list[Item]`, `Field[int]`): the class with its type arguments.
+                                // A parameterized class (`list[Item]`, `Field[int]`): the class with its type
+                                // arguments.
                                 let args = type_args
                                     .get_or_insert_with(|| {
                                         Evaluation::eval_type_args(
@@ -2893,7 +2919,8 @@ impl Evaluation {
                         true,
                         false,
                     ).0;
-                    let get_item_symbols = Evaluation::select_getitem_overloads(session, get_item_symbols, matches!(*sub.slice, Expr::Slice(_)));
+                    let is_slice = matches!(*sub.slice, Expr::Slice(_));
+                    let get_item_symbols = Evaluation::select_getitem_overloads(session, get_item_symbols, is_slice);
                     let mut typed_items: Vec<EvaluationSymbolPtr> = vec![];
                     for get_item in get_item_symbols {
                         let item_bindings = generics::owner_class(session, get_item)
@@ -2940,8 +2967,8 @@ impl Evaluation {
                                 && get_item_eval.symbol.get_symbol_ptr().has_weak()
                                 && !matches!(get_item_eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::SELF(_))
                             {
-                                // The item type of a typed container (`list[Item]`, `dict[str, Item]`, `Sequence[Item]`...),
-                                // merged over the overloads below.
+                                // The item type of a typed container (`list[Item]`, `dict[str, Item]`,
+                                // `Sequence[Item]`...), merged over the overloads below.
                                 typed_items.extend(generics::substitute(
                                     session,
                                     get_item_eval.symbol.get_symbol_ptr(),
@@ -3090,15 +3117,8 @@ impl Evaluation {
                         (Some(left_types), None) => match Evaluation::all_known_types(session, &right, parent, context)
                         {
                             Some(right_types) => {
-                                if let Some(file) = session.st().get_file(parent) {
-                                    for object in left_types.iter().chain(right_types.iter()) {
-                                        if object.has_weak()
-                                            && let Some(SymbolKey::Class(class)) = object.upgrade_weak(session.st())
-                                        {
-                                            ClassSymbol::ensure_bases(session, class, file, required_dependencies);
-                                        }
-                                    }
-                                }
+                                let objects = left_types.iter().chain(right_types.iter());
+                                Evaluation::ensure_bases_of(session, objects, parent, required_dependencies);
                                 operators::results(session, &left_types, operator.op, &right_types).unwrap_or_default()
                             }
                             None => vec![],
@@ -3223,10 +3243,10 @@ impl Evaluation {
                 }
             },
             ExprOrIdent::Expr(Expr::BoolOp(bool_op_expr)) => {
-                // `a or b`: one of the operands (`self.partner_id or self.env.user.partner_id`); `a and b`: the last one,
-                // the others are only its value when false, as an empty recordset nothing is done on. Each is evaluated
-                // where it stands, as the branches of a ternary, so that it sees the narrowing of the operands before it
-                // (`isinstance(x, A) and x`).
+                // `a or b`: one of the operands (`self.partner_id or self.env.user.partner_id`); `a and b`: the last
+                // one, the others are only its value when false, as an empty recordset nothing is done on. Each is
+                // evaluated where it stands, as the branches of a ternary, so that it sees the narrowing of the
+                // operands before it (`isinstance(x, A) and x`).
                 let last = bool_op_expr.values.len() - 1;
                 let mut operands = vec![];
                 for (index, value) in bool_op_expr.values.iter().enumerate() {
@@ -3342,119 +3362,61 @@ impl Evaluation {
             },
             ExprOrIdent::Expr(Expr::ListComp(list_comp_expr)) => {
                 evals.push(Evaluation::new_list(odoo, None, list_comp_expr.range));
-                if is_in_validation || odoo.evaluation_search.is_some() {
-                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, list_comp_expr.range);
-                    let (_, diags) = Evaluation::eval_from_ast(
-                        session,
-                        &list_comp_expr.elt,
-                        inner.0,
-                        &inner.1,
-                        false,
-                        required_dependencies,
-                    );
-                    if is_in_validation {
-                        diagnostics.extend(diags);
-                    }
-                    Evaluation::eval_comprehension_clauses(
-                        session,
-                        &list_comp_expr.generators,
-                        parent,
-                        max_infer,
-                        inner,
-                        required_dependencies,
-                        &mut diagnostics,
-                        is_in_validation,
-                    );
-                }
+                Evaluation::eval_comprehension(
+                    session,
+                    list_comp_expr.range,
+                    &[&list_comp_expr.elt],
+                    &list_comp_expr.generators,
+                    parent,
+                    max_infer,
+                    required_dependencies,
+                    &mut diagnostics,
+                    is_in_validation,
+                );
             },
             ExprOrIdent::Expr(Expr::SetComp(set_comp_expr)) => {
                 evals.push(Evaluation::new_set(odoo, set_comp_expr.range));
-                if is_in_validation || odoo.evaluation_search.is_some() {
-                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, set_comp_expr.range);
-                    let (_, diags) = Evaluation::eval_from_ast(
-                        session,
-                        &set_comp_expr.elt,
-                        inner.0,
-                        &inner.1,
-                        false,
-                        required_dependencies,
-                    );
-                    if is_in_validation {
-                        diagnostics.extend(diags);
-                    }
-                    Evaluation::eval_comprehension_clauses(
-                        session,
-                        &set_comp_expr.generators,
-                        parent,
-                        max_infer,
-                        inner,
-                        required_dependencies,
-                        &mut diagnostics,
-                        is_in_validation,
-                    );
-                }
+                Evaluation::eval_comprehension(
+                    session,
+                    set_comp_expr.range,
+                    &[&set_comp_expr.elt],
+                    &set_comp_expr.generators,
+                    parent,
+                    max_infer,
+                    required_dependencies,
+                    &mut diagnostics,
+                    is_in_validation,
+                );
             },
             ExprOrIdent::Expr(Expr::Generator(generator_expr)) => {
-                if is_in_validation || odoo.evaluation_search.is_some() {
-                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, generator_expr.range);
-                    let (_, diags) = Evaluation::eval_from_ast(
-                        session,
-                        &generator_expr.elt,
-                        inner.0,
-                        &inner.1,
-                        false,
-                        required_dependencies,
-                    );
-                    if is_in_validation {
-                        diagnostics.extend(diags);
-                    }
-                    Evaluation::eval_comprehension_clauses(
-                        session,
-                        &generator_expr.generators,
-                        parent,
-                        max_infer,
-                        inner,
-                        required_dependencies,
-                        &mut diagnostics,
-                        is_in_validation,
-                    );
-                }
+                Evaluation::eval_comprehension(
+                    session,
+                    generator_expr.range,
+                    &[&generator_expr.elt],
+                    &generator_expr.generators,
+                    parent,
+                    max_infer,
+                    required_dependencies,
+                    &mut diagnostics,
+                    is_in_validation,
+                );
             },
             ExprOrIdent::Expr(Expr::DictComp(dict_comp_expr)) => {
                 evals.push(Evaluation::new_dict(odoo, None, dict_comp_expr.range));
-                if is_in_validation || odoo.evaluation_search.is_some() {
-                    let inner = Evaluation::comprehension_scope(session, parent, max_infer, dict_comp_expr.range);
-                    if let Some(key) = dict_comp_expr.key.as_ref() {
-                        let (_, diags) =
-                            Evaluation::eval_from_ast(session, key, inner.0, &inner.1, false, required_dependencies);
-                        if is_in_validation {
-                            diagnostics.extend(diags);
-                        }
-                    }
-                    let (_, diags) = Evaluation::eval_from_ast(
-                        session,
-                        &dict_comp_expr.value,
-                        inner.0,
-                        &inner.1,
-                        false,
-                        required_dependencies,
-                    );
-                    if is_in_validation {
-                        diagnostics.extend(diags);
-                    }
-                    Evaluation::eval_comprehension_clauses(
-                        session,
-                        &dict_comp_expr.generators,
-                        parent,
-                        max_infer,
-                        inner,
-                        required_dependencies,
-                        &mut diagnostics,
-                        is_in_validation,
-                    );
-                }
+                let key = dict_comp_expr.key.as_deref();
+                let elements: Vec<&Expr> = key.into_iter().chain([dict_comp_expr.value.as_ref()]).collect();
+                Evaluation::eval_comprehension(
+                    session,
+                    dict_comp_expr.range,
+                    &elements,
+                    &dict_comp_expr.generators,
+                    parent,
+                    max_infer,
+                    required_dependencies,
+                    &mut diagnostics,
+                    is_in_validation,
+                );
             },
-            // `*x` is no value of its own: what is checked and searched is `x`
             // `*Ts` in a type (`tuple[*Ts]`, `*args: *Ts`): the TypeVarTuple, unpacked
             ExprOrIdent::Expr(Expr::Starred(starred_expr)) if for_annotation => {
                 let (unpacked, diags) = Evaluation::eval_from_ast(
@@ -3472,6 +3434,7 @@ impl Evaluation {
                     eval
                 }));
             }
+            // `*x` is no value of its own: what is checked and searched is `x`
             ExprOrIdent::Expr(Expr::Starred(starred_expr)) => {
                 if is_in_validation || session.sync_odoo.evaluation_search.is_some() {
                     let (_, diags) = Evaluation::eval_from_ast(
@@ -3509,7 +3472,9 @@ impl Evaluation {
                             end_sym.upgrade_weak(session.st()).is_some_and(|symbol| evaluation_search_syms.contains(&symbol))))) {
                         // of an attribute, the name itself: `a.x.x` holds two references of `x`, on any number of lines
                         found_one_reference |= match ast {
-                            ExprOrIdent::Expr(Expr::Attribute(attribute)) => record_named_hit(session, parent, attribute.attr.range(), Some(attribute.range())),
+                            ExprOrIdent::Expr(Expr::Attribute(attribute)) => {
+                                record_named_hit(session, parent, attribute.attr.range(), Some(attribute.range()))
+                            }
                             _ => record_evaluation_hit(session, parent, ast.range()),
                         };
                     }
@@ -3522,11 +3487,14 @@ impl Evaluation {
                                         found_one_reference |= record_evaluation_hit(session, parent, ast.range());
                                     } else {
                                         // `groups='base.group_user,!module.group'`
-                                        for (group, start) in crate::features::ast_utils::AstUtils::groups_of(constant.value.to_str()) {
+                                        use crate::features::ast_utils::AstUtils;
+                                        for (group, start) in AstUtils::groups_of(constant.value.to_str()) {
                                             if group == evaluation_search_string
-                                                && let Some(range) = crate::features::ast_utils::AstUtils::range_in_file(constant, start, start + group.len()) {
-                                                    found_one_reference |= record_evaluation_hit(session, parent, range);
-                                                }
+                                                && let Some(range) =
+                                                    AstUtils::range_in_file(constant, start, start + group.len())
+                                            {
+                                                found_one_reference |= record_evaluation_hit(session, parent, range);
+                                            }
                                         }
                                     }
                                 },
@@ -3550,10 +3518,10 @@ impl Evaluation {
     /// `flags_from`: the function whose `staticmethod`/`classmethod` flags apply, the decorated one for a wrapper.
     /// `special_args`: also check the arguments Odoo gives a meaning (domains, values of records);
     /// without it, only how the arguments match the parameters.
-    #[allow(clippy::too_many_arguments)]
     /// `scope`: where the call is, for the types of the values it gives and the runtime checks of optional
     /// modules (`test_guards`).
     /// `mismatched`: set when the arguments do not match the parameters, whether or not that is reported.
+    #[allow(clippy::too_many_arguments)]
     fn validate_call_arguments(
         session: &mut SessionInfo,
         function_key: FunctionKey,
@@ -3780,9 +3748,9 @@ impl Evaluation {
         callee: &EvaluationSymbolPtr,
         expr_call: &ExprCall,
     ) -> Vec<Diag> {
-        if !matches!(&*expr_call.func, Expr::Name(_)) {
+        let Expr::Name(name) = &*expr_call.func else {
             return vec![];
-        }
+        };
         let Some(generics::CallableSignature {
             params: generics::CallableParams::Positional(params),
             ..
@@ -3791,10 +3759,7 @@ impl Evaluation {
             return vec![];
         };
         let expected = params.len();
-        let name = match &*expr_call.func {
-            Expr::Name(name) => name.id.to_string(),
-            _ => String::from("callable"),
-        };
+        let name = name.id.to_string();
         let mut diagnostics = vec![];
         // `*x` of unknown length may give any number of them
         let unknown_count = expr_call.arguments.args.iter().any(
@@ -3841,10 +3806,10 @@ impl Evaluation {
     /// The candidates of a call of a model method that the method called at run time overrides, by their index: a
     /// definition on another model (`base`, a mixin, `BaseModel`) when the model of the receiver defines it, and of
     /// two definitions on the model of the receiver, the one of a module the module of the other depends on (of each
-    /// receiver apart: `env['a'] if c else env['b']` overrides nothing; by the `depends` of the manifests only: a module
-    /// installed with another one, `auto_install`, does not come before it). They
-    /// take no part in the comparison of the candidates (OLS01009): `IrConfigParameter.init(self, force=False)`
-    /// overrides `BaseModel.init(self)`.
+    /// receiver apart: `env['a'] if c else env['b']` overrides nothing; by the `depends` of the manifests only: a
+    /// module installed with another one, `auto_install`, does not come before it). They take no part in the
+    /// comparison of the candidates (OLS01009): `IrConfigParameter.init(self, force=False)` overrides
+    /// `BaseModel.init(self)`.
     fn overridden_model_methods(session: &mut SessionInfo, candidates: &[EvaluationSymbolPtr]) -> HashSet<usize> {
         struct Definition {
             index: usize,
@@ -3887,8 +3852,10 @@ impl Evaluation {
             let is_overridden = definitions.iter().any(|other| other.index != definition.index && own(other)
                 && (definition.receiver.is_none() || other.receiver == definition.receiver) && (
                 !own(definition)
-                || matches!((definition.module, other.module), (Some(module), Some(other_module)) if module != other_module
-                    && crate::core::symbols::ModuleSymbol::depends_on(session.st(), other_module, &session.st()[module].dir_name))
+                || matches!((definition.module, other.module),
+                    (Some(module), Some(other_module)) if module != other_module
+                        && crate::core::symbols::ModuleSymbol::depends_on(
+                            session.st(), other_module, &session.st()[module].dir_name))
             ));
             if is_overridden {
                 overridden.insert(definition.index);
@@ -3961,6 +3928,11 @@ impl Evaluation {
             .collect()
     }
 
+    /// Whether `diag` says that the arguments of a call do not match the parameters.
+    fn is_arity_diag(diag: &Diag) -> bool {
+        matches!(diag.code(), "OLS01007" | "OLS01008" | "OLS01010" | "OLS01011")
+    }
+
     fn process_argument_diagnostics(session: &SessionInfo, expr_call: &ExprCall, diagnostics: Vec<Vec<Diag>>, _eval_count: usize) -> Vec<Diag> {
         let mut filtered_diagnostics = vec![];
         //iter through diagnostics and check that each evaluation has the same amount of diagnostics with code OLS01007 or OLS01008 or OLS01010
@@ -4006,7 +3978,8 @@ impl Evaluation {
         filtered_diagnostics
     }
 
-    /// `call`: where the domain is, for the runtime checks of optional modules and of models (`test_guards`, `model_names`).
+    /// `call`: where the domain is, for the runtime checks of optional modules and of models (`test_guards`,
+    /// `model_names`).
     fn validate_domain(
         session: &mut SessionInfo,
         model: Option<ModelSymbolKey>,
@@ -4221,16 +4194,19 @@ impl Evaluation {
                         // a field of an optional module, used behind a runtime check of that module
                         // or the records are of another model, from which the path goes elsewhere
                         || base_symbol.as_model_symbol_key().is_some_and(|base_model| {
-                            if index > 0 && python_validator::is_checked_other_model(session, model, call, s.range().start()) {
+                            let position = s.range().start();
+                            if index > 0 && python_validator::is_checked_other_model(session, model, call, position) {
                                 return true;
                             }
                             let call = CallSite { receiver: call.receiver.filter(|_| index == 0), ..call };
-                            python_validator::guarded_field(session, base_model, from_module, call, None, field_name, s.range().start())
+                            python_validator::guarded_field(
+                                session, base_model, from_module, call, None, field_name, position)
                         })
                     {
                         break;
                     }
-                    let fields: Vec<String> = SymbolTable::all_fields(base_symbol, session, from_module).into_keys().map(|f| f.to_string()).collect();
+                    let fields = SymbolTable::all_fields(base_symbol, session, from_module);
+                    let fields: Vec<String> = fields.into_keys().map(|f| f.to_string()).collect();
                     diagnostics.extend(create_diag(
                         session,
                         DiagnosticCode::OLS03011,
@@ -4245,7 +4221,9 @@ impl Evaluation {
                         SymbolKey::Variable(_) => {
                             if SymbolTable::is_specific_field(session, symbol, &["Properties"]) {
                                 // the properties are defined at runtime: only the form of the path is checked
-                                Evaluation::validate_property_path(session, &split_expr, index, elt2, s.range(), diagnostics);
+                                let range = s.range();
+                                Evaluation::validate_property_path(
+                                    session, &split_expr, index, elt2, range, diagnostics);
                                 break 'split_name
                             }
                             if SymbolTable::is_specific_field(session, symbol, &["Date", "Datetime"]) {

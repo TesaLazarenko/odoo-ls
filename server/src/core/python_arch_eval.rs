@@ -313,10 +313,12 @@ impl PythonArchEval {
                 );
             },
             Expr::ListComp(expr_list_comp) => {
-                self.visit_in_comprehension(session, expr_list_comp.range, &expr_list_comp.generators, &[&expr_list_comp.elt]);
+                let ruff_python_ast::ExprListComp { range, generators, elt, .. } = expr_list_comp;
+                self.visit_in_comprehension(session, *range, generators, &[elt]);
             },
             Expr::SetComp(expr_set_comp) => {
-                self.visit_in_comprehension(session, expr_set_comp.range, &expr_set_comp.generators, &[&expr_set_comp.elt]);
+                let ruff_python_ast::ExprSetComp { range, generators, elt, .. } = expr_set_comp;
+                self.visit_in_comprehension(session, *range, generators, &[elt]);
             },
             Expr::DictComp(expr_dict_comp) => {
                 let mut elements: Vec<&Expr> = expr_dict_comp.key.iter().map(|key| key.as_ref()).collect();
@@ -347,9 +349,11 @@ impl PythonArchEval {
             Expr::FString(expr_fstring) => {
                 expr_fstring.value.iter().for_each(|fstring_part|{
                     match fstring_part{
-                        FStringPartRef::FString(fstr) => python_utils::interpolated(&fstr.elements).into_iter().for_each(
-                            |expression| self.visit_expr(session, expression)
-                        ),
+                        FStringPartRef::FString(fstr) => {
+                            for expression in python_utils::interpolated(&fstr.elements) {
+                                self.visit_expr(session, expression);
+                            }
+                        }
                         FStringPartRef::Literal(_) => {},
                     }
                 });
@@ -407,7 +411,8 @@ impl PythonArchEval {
                 }
             },
             Expr::Generator(generator_expr) => {
-                self.visit_in_comprehension(session, generator_expr.range, &generator_expr.generators, &[&generator_expr.elt]);
+                let ruff_python_ast::ExprGenerator { range, generators, elt, .. } = generator_expr;
+                self.visit_in_comprehension(session, *range, generators, &[elt]);
             },
             Expr::StringLiteral(_expr_string_literal) => {},
             Expr::BytesLiteral(_expr_bytes_literal) => {},
@@ -471,6 +476,16 @@ impl PythonArchEval {
                 session.st_mut()[parameter].evaluations = vec![Evaluation::new_self(class, Some(true))];
             }
         }
+    }
+
+    /// Empty dependencies of an evaluation of the step in progress, for `insert_dependencies`: a function has a level
+    /// more than a file.
+    fn new_deps(&self) -> Vec<Vec<SourceFileKey>> {
+        let mut deps = vec![vec![], vec![]];
+        if !self.file_mode {
+            deps.push(vec![]);
+        }
+        deps
     }
 
     fn _match_diag_config(&self, odoo: &mut SyncOdoo, symbol: SymbolKey) -> bool {
@@ -655,10 +670,7 @@ impl PythonArchEval {
                 self.sym_stack.push(iter_scope);
                 self.visit_expr(session, &generator.iter);
                 self.sym_stack.pop();
-                let mut deps = vec![vec![], vec![]];
-                if !self.file_mode {
-                    deps.push(vec![]);
-                }
+                let mut deps = self.new_deps();
                 let (evals, _) =
                     Evaluation::eval_from_ast(session, &generator.iter, iter_scope, &position, false, &mut deps);
                 session
@@ -725,8 +737,11 @@ impl PythonArchEval {
                             deps.push(vec![]);
                         }
                         // the value of a `:=` is evaluated where it stands, in the comprehension
-                        let value_scope = if scope == *self.sym_stack.last().unwrap() { parent.into() } else { *self.sym_stack.last().unwrap() };
-                        let value_evaluations = assign.value.as_ref().map(|value| Evaluation::eval_from_ast(session, value, value_scope, &range.start(), false, &mut deps));
+                        let current = *self.sym_stack.last().unwrap();
+                        let value_scope = if scope == current { parent.into() } else { current };
+                        let value_evaluations = assign.value.as_ref().map(|value| {
+                            Evaluation::eval_from_ast(session, value, value_scope, &range.start(), false, &mut deps)
+                        });
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                         let mut take_value = false;
                         if let Some((val_eval, _diags)) = &value_evaluations {
@@ -1163,7 +1178,8 @@ impl PythonArchEval {
         (!items.is_empty()).then_some(items)
     }
 
-    /// What `await value` gives for an `Awaitable[T]` or a `Coroutine[S, R, T]`: `T`, else the value itself (a call of an
+    /// What `await value` gives for an `Awaitable[T]` or a `Coroutine[S, R, T]`: `T`, else the value itself (a call of
+    /// an
     /// `async def` evaluates to its result).
     fn awaited(session: &SessionInfo, value: EvaluationSymbolPtr) -> Vec<EvaluationSymbolPtr> {
         let is_awaitable = value.upgrade_weak(session.st()).is_some_and(|class| {
@@ -1181,8 +1197,8 @@ impl PythonArchEval {
             .unwrap_or_default()
     }
 
-    /// The method that gives the iterator of `class`, and that of the iterator that gives its items: those of `async for`
-    /// for a class with no others.
+    /// The method that gives the iterator of `class`, and that of the iterator that gives its items: those of `async
+    /// for` for a class with no others.
     fn iteration_methods(session: &mut SessionInfo, class: SymbolKey) -> Option<(FunctionKey, &'static str)> {
         for (iter, next) in [("__iter__", "__next__"), ("__aiter__", "__anext__")] {
             let (iters, _) =
@@ -1196,8 +1212,9 @@ impl PythonArchEval {
         None
     }
 
-    /// The element `index` of `len` targets unpacked from a value of these evaluations (`a, b = pair()`): of a tuple with
-    /// typed elements (`tuple[int, Item]`, `tuple[Item, ...]`), else an item of iterating over it (records, `list[X]`).
+    /// The element `index` of `len` targets unpacked from a value of these evaluations (`a, b = pair()`): of a tuple
+    /// with typed elements (`tuple[int, Item]`, `tuple[Item, ...]`), else an item of iterating over it (records,
+    /// `list[X]`).
     fn unpacked_items(
         session: &mut SessionInfo,
         evaluations: &[Evaluation],
@@ -1279,8 +1296,8 @@ impl PythonArchEval {
             .filter(|&owner| generics::may_bind(session, symbol_type, owner, iterable_args.is_some()))
             .map(|owner| generics::bindings_for(session, symbol_type, iterable_args.as_ref(), owner))
             .unwrap_or_default();
-        // A method of a stub without type arguments says nothing (see `ensure_evaluations_for_use`), but that of a class
-        // without type parameters does (`range.__iter__ -> Iterator[int]`).
+        // A method of a stub without type arguments says nothing (see `ensure_evaluations_for_use`), but that of a
+        // class without type parameters does (`range.__iter__ -> Iterator[int]`).
         let is_plain =
             generics::owner_class(session, iter.into()).is_some_and(|owner| !generics::has_type_params(session, owner));
         if !SyncOdoo::ensure_evaluations_for_use(session, iter, !iter_bindings.is_empty() || is_plain) {
@@ -1354,17 +1371,6 @@ impl PythonArchEval {
     ) -> Vec<EvaluationSymbolPtr> {
         let mut bound = vec![];
         for expr in exprs {
-            let parsed;
-            let expr = match expr {
-                Expr::StringLiteral(string) => match ruff_python_parser::parse_expression(string.value.to_str()) {
-                    Ok(p) => {
-                        parsed = p.into_expr();
-                        &parsed
-                    }
-                    Err(_) => continue,
-                },
-                other => other,
-            };
             let mut deps = vec![vec![], vec![]];
             let (evals, _) = Evaluation::eval_from_ast(session, expr, scope, &TextSize::new(u32::MAX), true, &mut deps);
             session.st_mut().insert_dependencies(file, &deps, step);
@@ -1478,7 +1484,8 @@ impl PythonArchEval {
                 continue;
             }
             let mut deps = vec![vec![], vec![]];
-            let eval_base = Evaluation::eval_from_ast(session, base, *self.sym_stack.last().unwrap(), &base_position, false, &mut deps);
+            let scope = *self.sym_stack.last().unwrap();
+            let eval_base = Evaluation::eval_from_ast(session, base, scope, &base_position, false, &mut deps);
             session.st_mut().insert_dependencies(self.file, &deps, BuildSteps::ARCH_EVAL);
             self.diagnostics.extend(eval_base.1);
             let eval_base = eval_base.0;
@@ -1603,12 +1610,16 @@ impl PythonArchEval {
         self.sym_stack.push(class_key);
         self.visit_sub_stmts(session, &class_stmt.body);
         self.sym_stack.pop();
-        crate::core::decorators::apply_class_decorators(session, class_stmt, c, self.file, self.current_step, self.file_mode);
+        crate::core::decorators::apply_class_decorators(
+            session, class_stmt, c, self.file, self.current_step, self.file_mode);
         if !session.st().is_external(self.sym_stack[0]) && session.ep_mgr()[session.st().get_entry(self.sym_stack[0])].typ() == EntryPointType::MAIN {
             if session.st().get_in_parents(class_key, &[SymType::FUNCTION], true).is_some() {
                 // only a model is not supported in a function, any other class is
                 let is_model = crate::core::python_arch_eval_hooks::get_base_model_symbol(session.sync_odoo)
-                    .is_some_and(|base_model| matches!(base_model, SymbolKey::Class(base_model) if c == base_model || ClassSymbol::inherits(session, c, base_model, &mut None)));
+                    .is_some_and(|base_model| {
+                        matches!(base_model, SymbolKey::Class(base_model)
+                            if c == base_model || ClassSymbol::inherits(session, c, base_model, &mut None))
+                    });
                 if is_model {
                     self.diagnostics.extend(create_diag(
                         session,
@@ -1704,10 +1715,7 @@ impl PythonArchEval {
                     (None, Some(default)) => (default, scope, func_stmt.range.start(), false),
                     (None, None) => continue,
                 };
-                let mut deps = vec![vec![], vec![]];
-                if !self.file_mode {
-                    deps.push(vec![]);
-                }
+                let mut deps = self.new_deps();
                 let (eval, diags) =
                     Evaluation::eval_from_ast(session, typed_by, typed_in, &position, annotated, &mut deps);
                 session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
@@ -1876,10 +1884,7 @@ impl PythonArchEval {
         scope: SymbolKey,
         position: TextSize,
     ) -> (CheckedType, Vec<Diag>) {
-        let mut deps = vec![vec![], vec![]];
-        if !self.file_mode {
-            deps.push(vec![]);
-        }
+        let mut deps = self.new_deps();
         let (type_evals, mut diags) =
             Evaluation::eval_from_ast(session, type_expr, scope, &position, false, &mut deps);
         session
@@ -1928,15 +1933,7 @@ impl PythonArchEval {
         {
             return None;
         }
-        let enum_class = session
-            .sync_odoo
-            .get_symbol("", (&["enum"], &["Enum"]), u32::MAX)
-            .last()
-            .copied();
-        let Some(SymbolKey::Class(enum_class)) = enum_class else {
-            return None;
-        };
-        if !ClassSymbol::inherits(session, class, enum_class, &mut None) {
+        if !Evaluation::is_enum(session, class) {
             return None;
         }
         for evaluation in evaluations {
@@ -1944,10 +1941,7 @@ impl PythonArchEval {
             for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
                 match followed.upgrade_weak(session.st()) {
                     Some(SymbolKey::Function(_)) => return None,
-                    Some(SymbolKey::Class(value_class)) if followed.get_weak().instance != Some(true) => {
-                        let _ = value_class;
-                        return None;
-                    }
+                    Some(SymbolKey::Class(_)) if followed.get_weak().instance != Some(true) => return None,
                     Some(SymbolKey::Class(value_class)) => {
                         // a descriptor (`property(...)`) is no member
                         let (getters, _) = SymbolTable::get_member_symbol(
@@ -1973,8 +1967,8 @@ impl PythonArchEval {
     }
 
     /// The types of the narrowing of an attribute (`isinstance(self.x, T)`). It is applied where the attribute is read
-    /// (`Evaluation::narrowed_attribute`), to the values it has there. When it narrows to a type not known for sure, the
-    /// lookup skips it.
+    /// (`Evaluation::narrowed_attribute`), to the values it has there. When it narrows to a type not known for sure,
+    /// the lookup skips it.
     fn resolve_attribute_narrowing(
         &mut self,
         session: &mut SessionInfo,
@@ -1991,10 +1985,7 @@ impl PythonArchEval {
         // an unknown type excludes nothing
         let known: Vec<ClassKey> = checked.iter().copied().flatten().collect();
         let sure = !known.is_empty() && (check.exclude || known.len() == checked.len());
-        let mut deps = vec![vec![], vec![]];
-        if !self.file_mode {
-            deps.push(vec![]);
-        }
+        let mut deps = self.new_deps();
         for &class in known.iter() {
             ClassSymbol::ensure_bases(session, class, self.file, &mut deps);
         }
@@ -2150,15 +2141,24 @@ impl PythonArchEval {
             }
         }
         !members.is_empty() && members.into_iter().all(|(name, is_method)| {
-            let (found, _) = SymbolTable::get_member_symbol(session, class.into(), &name, None, true, false, false, false, false);
+            let (found, _) = SymbolTable::get_member_symbol(
+                session, class.into(), &name, None, true, false, false, false, false);
             if !is_method || found.is_empty() {
                 return !found.is_empty();
             }
             // `__hash__ = None`: not hashable, whatever `object` has
-            let is_none = matches!(found.first(), Some(SymbolKey::Variable(v)) if !session.st()[*v].evaluations.is_empty()
-                && session.st()[*v].evaluations.iter().all(|eval| matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::NONE)));
-            !is_none && (!SymbolTable::get_member_symbol(session, class.into(), &name, None, true, false, true, false, false).0.is_empty()
-                || found.into_iter().any(|symbol| Self::is_callable_attribute(session, symbol)))
+            let is_none = matches!(found.first(), Some(SymbolKey::Variable(v))
+                if !session.st()[*v].evaluations.is_empty()
+                    && session.st()[*v]
+                        .evaluations
+                        .iter()
+                        .all(|eval| matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::NONE)));
+            if is_none {
+                return false;
+            }
+            let (methods, _) = SymbolTable::get_member_symbol(
+                session, class.into(), &name, None, true, false, true, false, false);
+            !methods.is_empty() || found.into_iter().any(|symbol| Self::is_callable_attribute(session, symbol))
         })
     }
 
@@ -2215,10 +2215,7 @@ impl PythonArchEval {
             return;
         };
         let parent = session.st()[variable].parent();
-        let mut deps = vec![vec![], vec![]];
-        if !self.file_mode {
-            deps.push(vec![]);
-        }
+        let mut deps = self.new_deps();
         let evaluations = Evaluation::eval_augmented(session, aug_assign, parent.into(), &mut deps);
         session
             .st_mut()
@@ -2293,7 +2290,8 @@ impl PythonArchEval {
                         continue;
                     }
                     let Some(symbol_type) = symbol_eval[0].upgrade_weak(session.st()) else {continue};
-                    let context = Context::from_iter([(ContextKey::ParentFor, ContextValue::SYMBOL(symbol_type.into()))]);
+                    let parent_for = ContextValue::SYMBOL(symbol_type.into());
+                    let context = Context::from_iter([(ContextKey::ParentFor, parent_for)]);
                     let symbol = eval_iter.symbol.get_symbol_as_weak(session, Some(&context), &mut vec![], None);
                     let final_eval = Evaluation::eval_from_symbol(session.st(), symbol.weak, symbol.instance);
                     session.st_mut()[variable].evaluations.push(final_eval);
@@ -2305,10 +2303,7 @@ impl PythonArchEval {
     /// The target of a `for` over a value: the items of iterating over it (`for i, (k, x) in enumerate(pairs())`).
     fn assign_iteration(&mut self, session: &mut SessionInfo, for_stmt: &StmtFor) {
         let scope = *self.sym_stack.last().unwrap();
-        let mut deps = vec![vec![], vec![]];
-        if !self.file_mode {
-            deps.push(vec![]);
-        }
+        let mut deps = self.new_deps();
         let (evaluations, diags) = Evaluation::eval_from_ast(
             session,
             &for_stmt.iter,
@@ -2377,10 +2372,7 @@ impl PythonArchEval {
             Expr::Tuple(tuple) => tuple.elts.iter().collect(),
             other => vec![other],
         };
-        let mut deps = vec![vec![], vec![]];
-        if !self.file_mode {
-            deps.push(vec![]);
-        }
+        let mut deps = self.new_deps();
         let mut evaluations = vec![];
         let mut all_classes = true;
         'classes: for class in classes {
@@ -2468,8 +2460,8 @@ impl PythonArchEval {
                                         enter_evals.extend(session.st()[_enter_].evaluations.clone());
                                     } else if matches!(symbol_key, SymbolKey::Class(_)) && symbol.instance == Some(true)
                                     {
-                                        // An inherited `__enter__` (`@contextmanager` gives a `_GeneratorContextManager[T]`),
-                                        // with the type arguments of the object.
+                                        // An inherited `__enter__` (`@contextmanager` gives a
+                                        // `_GeneratorContextManager[T]`), with the type arguments of the object.
                                         let ptr = EvaluationSymbolPtr::WEAK(symbol.clone());
                                         let results = decorators::member_results(session, &ptr, "__enter__");
                                         enter_evals.extend(
@@ -2527,7 +2519,8 @@ impl PythonArchEval {
             let mut deps = vec![vec![], vec![]];
             let parent: SymbolKey = session.st()[func_sym].parent().into();
             // `def f[T](...) -> T`: the type parameters are declared in the function.
-            let (scope, max_infer) = match Self::pep695_type_params(session, func_sym.into(), func_stmt.type_params.as_deref()) {
+            let type_params = func_stmt.type_params.as_deref();
+            let (scope, max_infer) = match Self::pep695_type_params(session, func_sym.into(), type_params) {
                 Some((_, end)) => (SymbolKey::from(func_sym), end),
                 None => (parent, *max_infer),
             };
@@ -2574,10 +2567,6 @@ impl PythonArchEval {
         }
     }
 
-    // Handle function evaluation if traversing the body did not get any evaluations
-    // First we check if it is a function signature with no body ( like in stubs ) like def func():...
-    // If so we give it an Any evaluation because it is undetermined, otherwise we give it None, because that means
-    // we have a body but no return statement, which defaults to return None at the end
     /// The first parameter of a lambda given to a call gets its type from the call (contextual typing), before the
     /// body of the lambda is evaluated:
     /// - `records.filtered(lambda r: ...)`, `sorted`, `mapped`, `grouped` on records: the records of the model;
@@ -2596,10 +2585,7 @@ impl PythonArchEval {
         }
         let scope = *self.sym_stack.last().unwrap();
         let position = call.range().start();
-        let mut deps = vec![vec![], vec![]];
-        if !self.file_mode {
-            deps.push(vec![]);
-        }
+        let mut deps = self.new_deps();
         let mut followed_values = |session: &mut SessionInfo, expr: &Expr| -> Vec<EvaluationSymbolPtr> {
             let (evals, _) = Evaluation::eval_from_ast(session, expr, scope, &position, false, &mut deps);
             let mut ptrs = vec![];
@@ -2697,7 +2683,8 @@ impl PythonArchEval {
     }
 
     /// A function with `yield` in its own body (not in nested functions) gives a generator, `Generator[Y, Any, R]`:
-    /// (`AsyncGenerator[Y, Any]` for an `async def`), `Y` the values of its `yield` (`None` for a bare one; unknown with `yield from`, or when one is), `R` those of its `return`.
+    /// (`AsyncGenerator[Y, Any]` for an `async def`), `Y` the values of its `yield` (`None` for a bare one; unknown
+    /// with `yield from`, or when one is), `R` those of its `return`.
     /// `return x` is not the result of a call (PEP 255): `gen().one()` is no method of `x`.
     fn handle_generator(&mut self, session: &mut SessionInfo, func_stmt: &StmtFunctionDef, f: FunctionKey) {
         use ruff_python_ast::visitor::{self, Visitor};
@@ -2749,10 +2736,7 @@ impl PythonArchEval {
                 match value {
                     None => yielded.push(EvaluationSymbolPtr::NONE),
                     Some(value) => {
-                        let mut deps = vec![vec![], vec![]];
-                        if !self.file_mode {
-                            deps.push(vec![]);
-                        }
+                        let mut deps = self.new_deps();
                         let (evals, _) =
                             Evaluation::eval_from_ast(session, value, f, &value.range().start(), false, &mut deps);
                         session
@@ -2793,6 +2777,10 @@ impl PythonArchEval {
         session.st_mut()[f].evaluations = vec![Evaluation::eval_from_ptr(&ptr)];
     }
 
+    // Handle function evaluation if traversing the body did not get any evaluations
+    // First we check if it is a function signature with no body ( like in stubs ) like def func():...
+    // If so we give it an Any evaluation because it is undetermined, otherwise we give it None, because that means
+    // we have a body but no return statement, which defaults to return None at the end
     fn handle_func_evaluations(
         symbol_table: &mut SymbolTable,
         func_body: &[Stmt],
