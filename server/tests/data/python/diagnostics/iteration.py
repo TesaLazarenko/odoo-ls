@@ -125,3 +125,90 @@ async def async_for():
     async for d in async_typed():
         d.need() # OLS01007
         d.need(1)
+
+
+# every name of a target is typed, the plain ones next to nested tuples too
+def nested_pairs() -> list[tuple[Item, tuple[Item, Item]]]: ...
+def triples() -> list[tuple[Item, tuple[str, Item], Item]]: ...
+
+
+def nested_targets():
+    for i, (k, x) in nested_pairs():
+        i.need() # OLS01007
+        k.need() # OLS01007
+    for _, (s, y), z in triples():
+        z.need() # OLS01007
+        y.need() # OLS01007
+        s.need()
+    for [m, n] in pairs():
+        n.need() # OLS01007
+    [q.need() for [p, q] in pairs()] # OLS01007
+
+
+# the targets of a literal are the elements of its elements, also of one that is no literal
+def literal_unpacking(pair: tuple[str, Item]):
+    for a, b in [pair, pair]:
+        b.need() # OLS01007
+        a.need()
+    for c, d in [(1, Item()), (2, pair)]:
+        d.need() # OLS01007
+
+
+# a `*name` target binds its name, with nothing known: the outer function of that name is not meant
+def first(required): ...
+def second(required): ...
+def third(required): ...
+def fourth(required): ...
+
+
+def starred_for(rows):
+    for first, *second in rows:
+        second()
+    for _, (third, *fourth) in rows:
+        fourth()
+    for i, (k, *third) in rows:
+        third()
+
+
+def starred_assignment(rows):
+    first, *second = rows
+    second()
+
+
+def starred_literal():
+    first, *second = 1, 2, 3
+    second()
+
+
+def starred_literal_of_same_length():
+    first, *second = 1, 2
+    first.need()
+    second()
+
+
+def starred_empty():
+    *first, = []
+    first()
+
+
+def starred_nested():
+    (first, (second, *third)) = (1, (2, 3, 4))
+    third()
+    second.need()
+
+
+def starred_nested_value(rows):
+    first, (second, *third) = 1, rows
+    third()
+    first, *(second, third) = rows
+    third()
+
+
+# an element that can't be linked to the targets says nothing of them (and is no reason to crash)
+def uneven_elements(pair: tuple[Item, Item]):
+    for a, *second in [(1, 2), (3, 4, 5)]:
+        second()
+    for c, d in [(1, 2), (3,)]:
+        d.bit_length()
+    for e, *third in [pair, pair]:
+        third()

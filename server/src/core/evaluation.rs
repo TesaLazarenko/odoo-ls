@@ -26,7 +26,7 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::cmp::{max, min};
-use crate::utils::HashSet;
+use crate::utils::{HashMap, HashSet};
 
 use super::file_mgr::FileMgr;
 use super::symbols::function_symbol::{Argument, ArgumentType};
@@ -827,19 +827,41 @@ impl Evaluation {
     /// Whether the value of `ptr` may be of any type, though one is known: a parameter known by its default, through
     /// the variables it is assigned to; a name with no known value.
     pub(crate) fn may_be_any(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> bool {
+        Evaluation::may_be_any_through(session, ptr, depth, &mut HashSet::default())
+    }
+
+    /// `may_be_any`, with the variables already found to be known: many names may lead to one.
+    fn may_be_any_through(
+        session: &mut SessionInfo,
+        ptr: &EvaluationSymbolPtr,
+        depth: u32,
+        known: &mut HashSet<VariableKey>,
+    ) -> bool {
         let EvaluationSymbolPtr::WEAK(weak) = ptr else {
             return false;
         };
         let Some(SymbolKey::Variable(variable)) = weak.weak.upgrade(session.st()) else {
             return false;
         };
+        if known.contains(&variable) {
+            return false;
+        }
         if depth > 8 || session.st()[variable].is_default_only {
             return true;
         }
-        let evaluations = session.st()[variable].evaluations.clone();
-        evaluations.iter().any(|eval| {
-            eval.symbol.get_symbol_hook.is_none() && Evaluation::may_be_any(session, &eval.symbol.sym, depth + 1)
-        })
+        let values: Vec<EvaluationSymbolPtr> = session.st()[variable]
+            .evaluations
+            .iter()
+            .filter(|eval| eval.symbol.get_symbol_hook.is_none())
+            .map(|eval| eval.symbol.sym.clone())
+            .collect();
+        let may = values
+            .iter()
+            .any(|value| Evaluation::may_be_any_through(session, value, depth + 1, known));
+        if !may {
+            known.insert(variable);
+        }
+        may
     }
 
     /// The attribute `expr` (`self.x`, evaluated to `evals`) narrowed by `isinstance(self.x, T)`: its narrowings, which
@@ -891,9 +913,10 @@ impl Evaluation {
             }
         }
         let mut seen = vec![];
+        let mut known = HashMap::default();
         let mut narrowed: Vec<(VariableKey, Vec<EvaluationSymbolPtr>)> = vec![];
         for narrowing in narrowings {
-            let kept = Evaluation::narrowed_values(session, narrowing, &path, &values, &mut seen);
+            let kept = Evaluation::narrowed_values(session, narrowing, &path, &values, &mut seen, &mut known);
             if narrowed.iter().all(|(_, other)| *other != kept) {
                 narrowed.push((narrowing, kept));
             }
@@ -916,16 +939,21 @@ impl Evaluation {
         )
     }
 
-    /// `values` of the attribute `path` after `narrowing`, and after those it had where it was checked.
+    /// `values` of the attribute `path` after `narrowing`, and after those it had where it was checked. `known` keeps
+    /// what each narrowing gave: those after one another reach each earlier one through two ways.
     fn narrowed_values(
         session: &mut SessionInfo,
         narrowing: VariableKey,
         path: &str,
         values: &[EvaluationSymbolPtr],
         seen: &mut Vec<VariableKey>,
+        known: &mut HashMap<VariableKey, Vec<EvaluationSymbolPtr>>,
     ) -> Vec<EvaluationSymbolPtr> {
         if seen.contains(&narrowing) {
             return values.to_vec();
+        }
+        if let Some(narrowed) = known.get(&narrowing) {
+            return narrowed.clone();
         }
         seen.push(narrowing);
         let (scope, check) = (
@@ -936,7 +964,7 @@ impl Evaluation {
         for previous in
             SymbolTable::attribute_narrowings(session.sync_odoo, scope.into(), path, check.start()).unwrap_or_default()
         {
-            for value in Evaluation::narrowed_values(session, previous, path, values, seen) {
+            for value in Evaluation::narrowed_values(session, previous, path, values, seen, known) {
                 if !before.contains(&value) {
                     before.push(value);
                 }
@@ -946,20 +974,26 @@ impl Evaluation {
         if before.is_empty() {
             before = values.to_vec();
         }
-        let Some(types) = session.st()[narrowing].attribute_narrowing.clone() else {
-            return before;
+        let narrowed = match session.st()[narrowing].attribute_narrowing.clone() {
+            Some(types) => {
+                let checked: Vec<ClassKey> = types
+                    .types
+                    .iter()
+                    .filter_map(|class| class.upgrade(session.st()))
+                    .collect();
+                let kept = match types.exclude {
+                    true => Evaluation::excluded_values(session, &before, &checked),
+                    false if checked.len() == types.types.len() => {
+                        Evaluation::checked_values(session, &before, &checked)
+                    }
+                    false => None,
+                };
+                kept.unwrap_or(before)
+            }
+            None => before,
         };
-        let checked: Vec<ClassKey> = types
-            .types
-            .iter()
-            .filter_map(|class| class.upgrade(session.st()))
-            .collect();
-        let kept = match types.exclude {
-            true => Evaluation::excluded_values(session, &before, &checked),
-            false if checked.len() == types.types.len() => Evaluation::checked_values(session, &before, &checked),
-            false => None,
-        };
-        kept.unwrap_or(before)
+        known.insert(narrowing, narrowed.clone());
+        narrowed
     }
 
     /// The values of an attribute that is an instance of one of `checked`: those of a subclass of one of them, and
@@ -2220,6 +2254,7 @@ impl Evaluation {
                                     on_instance,
                                     true,
                                     Some(parent),
+                                    &mut false,
                                 );
                                 let arity_codes = [
                                     DiagnosticCode::OLS01007,
@@ -2245,6 +2280,7 @@ impl Evaluation {
                                 on_instance,
                                 true,
                                 Some(parent),
+                                &mut false,
                             ));
                         }
                         // the arguments do not fit it, but fit another candidate: its result is not one
@@ -3517,6 +3553,7 @@ impl Evaluation {
     #[allow(clippy::too_many_arguments)]
     /// `scope`: where the call is, for the types of the values it gives and the runtime checks of optional
     /// modules (`test_guards`).
+    /// `mismatched`: set when the arguments do not match the parameters, whether or not that is reported.
     fn validate_call_arguments(
         session: &mut SessionInfo,
         function_key: FunctionKey,
@@ -3527,6 +3564,7 @@ impl Evaluation {
         object_instance: Option<bool>,
         special_args: bool,
         scope: Option<SymbolKey>,
+        mismatched: &mut bool,
     ) -> Vec<Diag> {
         // found through a base that is one of several classes: another one may be the base at run time
         if let Some(SymbolKey::Class(receiver)) = on_object.upgrade(session.st())
@@ -3612,6 +3650,7 @@ impl Evaluation {
                     }
                 }
                 if !pos_arg {
+                    *mismatched = true;
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS01007, &[&function_name, &0.to_string(), &1.to_string()], expr_call.range()));
                     return diagnostics;
                 }
@@ -3644,6 +3683,7 @@ impl Evaluation {
             let function = &session.st()[function_key];
             let function_arg = function.args.get(min(arg_index, vararg_index) as usize);
             if function_arg.is_none() || function_arg.unwrap().arg_type == ArgumentType::KWORD_ONLY || function_arg.unwrap().arg_type == ArgumentType::KWARG {
+                *mismatched = true;
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS01007, &[&function_name, &number_pos_arg.to_string(), &(arg_index + 1).to_string()], expr_call.range()));
                 return diagnostics;
             }
@@ -3670,6 +3710,7 @@ impl Evaluation {
                 // First, check if the keyword matches a positional-only parameter
                 if pos_only_args.contains(&arg_identifier.id.to_string()) {
                     found_pos_arg_with_kw += 1; // We do not want to double report 1011 with 1007
+                    *mismatched = true;
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS01011, &[&function_name, &arg_identifier.id], expr_call.range()));
                     continue;
                 }
@@ -3699,6 +3740,7 @@ impl Evaluation {
                     }
                 }
                 if !found_one && kwarg_index == i32::MAX {
+                    *mismatched = true;
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS01008, &[&function_name, &arg_identifier.id], expr_call.range()));
                 }
             } else {
@@ -3709,6 +3751,7 @@ impl Evaluation {
         }
         // `*x` of unknown length may give the missing ones
         if found_pos_arg_with_kw < number_pos_arg && !unknown_count {
+            *mismatched = true;
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS01007, &[&function_name, &number_pos_arg.to_string(), &arg_index.to_string()], expr_call.range()));
             return diagnostics;
         }
@@ -3720,6 +3763,7 @@ impl Evaluation {
             }
         }
         if !kword_only_arg_missing.is_empty() {
+            *mismatched = true;
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS01010, &[&kword_only_arg_missing.join(", ")], expr_call.range()));
         }
         diagnostics
@@ -3888,17 +3932,12 @@ impl Evaluation {
         if functions.len() < 2 {
             return HashSet::default();
         }
-        let arity_codes = [
-            DiagnosticCode::OLS01007,
-            DiagnosticCode::OLS01008,
-            DiagnosticCode::OLS01010,
-            DiagnosticCode::OLS01011,
-        ]
-        .map(|code| code.to_string());
         let fits: Vec<(usize, bool)> = functions
             .into_iter()
             .map(|(index, checked, f, on_instance)| {
-                let diagnostics = Evaluation::validate_call_arguments(
+                // not by the diagnostics: they may be disabled
+                let mut mismatched = false;
+                Evaluation::validate_call_arguments(
                     session,
                     checked,
                     f,
@@ -3908,11 +3947,9 @@ impl Evaluation {
                     on_instance,
                     false,
                     None,
+                    &mut mismatched,
                 );
-                (
-                    index,
-                    diagnostics.iter().all(|d| !arity_codes.contains(&d.code().to_string())),
-                )
+                (index, !mismatched)
             })
             .collect();
         if !fits.iter().any(|(_, fit)| *fit) {

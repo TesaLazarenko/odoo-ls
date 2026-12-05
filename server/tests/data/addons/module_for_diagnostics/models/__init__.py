@@ -17,3 +17,4 @@ from . import loop_models
 from . import guards
 from . import targets
 from . import value_types
+from . import field_lambdas

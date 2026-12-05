@@ -16,7 +16,40 @@ pub struct Assign {
     pub unpacked_len: Option<usize>,
 }
 
-fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
+/// The names bound by an assignment target, in the order of the text: those of nested and starred targets too
+/// (`a, (b, *c)`), not those of attributes and subscripts.
+pub fn target_names<'e>(target: &'e Expr, names: &mut Vec<&'e ExprName>) {
+    match target {
+        Expr::Name(name) => names.push(name),
+        Expr::Tuple(tuple) => tuple.elts.iter().for_each(|element| target_names(element, names)),
+        Expr::List(list) => list.elts.iter().for_each(|element| target_names(element, names)),
+        Expr::Starred(starred) => target_names(&starred.value, names),
+        _ => {}
+    }
+}
+
+/// The names of `target` unpacked from `value`, with nothing known of theirs: an index without the number of targets.
+fn unknown_assigns(target: &Expr, value: &Expr) -> Vec<Assign> {
+    let mut names = vec![];
+    target_names(target, &mut names);
+    names
+        .into_iter()
+        .map(|name| Assign {
+            target: AssignTargetType::Name(name.clone()),
+            annotation: None,
+            value: Some(value.clone()),
+            index: Some(0),
+            unpacked_len: None,
+        })
+        .collect()
+}
+
+/// `targets` against the elements `values` of the literal `value`.
+fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> {
+    // with a `*name` nothing is linked by position
+    if targets.iter().any(Expr::is_starred_expr) {
+        return targets.iter().flat_map(|target| unknown_assigns(target, value)).collect();
+    }
     let mut res: Vec<Assign> = Vec::new();
     if targets.len() != values.len() {
         return res;
@@ -38,11 +71,11 @@ fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
                 let value = values.get(index).unwrap();
                 match value {
                     Expr::Tuple(t) => {
-                        let mut inner_unpack = _link_tuples(&expr.elts, &t.elts);
+                        let mut inner_unpack = _link_tuples(&expr.elts, value, &t.elts);
                         res.append(&mut inner_unpack);
                     },
                     Expr::List(l) => {
-                        let mut inner_unpack = _link_tuples(&expr.elts, &l.elts);
+                        let mut inner_unpack = _link_tuples(&expr.elts, value, &l.elts);
                         res.append(&mut inner_unpack);
                     },
                     _ => {
@@ -57,6 +90,7 @@ fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
                                 unpacked_len: Some(expr.elts.len()),
                                     });
                                 }
+                                Expr::Starred(_) => res.extend(unknown_assigns(target, value)),
                                 _ => {continue;}
                             }
                         }
@@ -67,11 +101,11 @@ fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
                 let value = values.get(index).unwrap();
                 match value {
                     Expr::Tuple(t) => {
-                        let mut inner_unpack = _link_tuples(&expr.elts, &t.elts);
+                        let mut inner_unpack = _link_tuples(&expr.elts, value, &t.elts);
                         res.append(&mut inner_unpack);
                     },
                     Expr::List(l) => {
-                        let mut inner_unpack = _link_tuples(&expr.elts, &l.elts);
+                        let mut inner_unpack = _link_tuples(&expr.elts, value, &l.elts);
                         res.append(&mut inner_unpack);
                     },
                     _ => {
@@ -86,6 +120,7 @@ fn _link_tuples(targets: &[Expr], values: &[Expr]) -> Vec<Assign> {
                                 unpacked_len: Some(expr.elts.len()),
                                     });
                                 }
+                                Expr::Starred(_) => res.extend(unknown_assigns(target, value)),
                                 _ => {continue;}
                             }
                         }
@@ -154,7 +189,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
     // Ex: for "a: int", return [("a", "int", None)]
     // Ex: for "(a, (b, c)) = (1, (2, 3))", return [("a", None, 1), ("b", None, 2), ("c", None, 3)]
     // Ex: for "a, b = b, a = 1, 2" return [("a", None, 1), ("b", None, 2), ("a", None, 2), ("b", None, 1)]
-    // Ex: for "a, *b, c, d = 1, 2, 3, 4, 5" return [("a", None, 1), ("b", None, (2, 3)), ("c", None, 4), ("d", None, 5)] //TODO
+    // Ex: for "a, *b, c = 1, 2, 3, 4" return a, b and c without anything known: with a `*name` nothing is linked
     let mut res: Vec<Assign> = Vec::new();
 
     for target in targets {
@@ -210,15 +245,15 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                 if let Some(value) = value {
                     match value {
                         Expr::Tuple(t) => {
-                            res.append(&mut _link_tuples(&expr.elts, &t.elts));
+                            res.append(&mut _link_tuples(&expr.elts, value, &t.elts));
                             return res;
                         },
                         Expr::List(l) => {
-                            res.append(&mut _link_tuples(&expr.elts, &l.elts));
+                            res.append(&mut _link_tuples(&expr.elts, value, &l.elts));
                             return res;
                         },
                         Expr::Set(s) => {
-                            res.append(&mut _link_tuples(&expr.elts, &s.elts));
+                            res.append(&mut _link_tuples(&expr.elts, value, &s.elts));
                             return res;
                         },
                         _ => {}
@@ -236,6 +271,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 unpacked_len: Some(expr.elts.len()),
                             });
                         }
+                        Expr::Starred(_) if let Some(value) = value => res.extend(unknown_assigns(target, value)),
                         _ => {continue;}
                     }
                 }
@@ -245,15 +281,15 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                 if let Some(value) = value {
                     match value {
                         Expr::Tuple(t) => {
-                            res.append(&mut _link_tuples(&expr.elts, &t.elts));
+                            res.append(&mut _link_tuples(&expr.elts, value, &t.elts));
                             return res;
                         },
                         Expr::List(l) => {
-                            res.append(&mut _link_tuples(&expr.elts, &l.elts));
+                            res.append(&mut _link_tuples(&expr.elts, value, &l.elts));
                             return res;
                         },
                         Expr::Set(s) => {
-                            res.append(&mut _link_tuples(&expr.elts, &s.elts));
+                            res.append(&mut _link_tuples(&expr.elts, value, &s.elts));
                             return res;
                         },
                         _ => {}
@@ -270,6 +306,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 unpacked_len: Some(expr.elts.len()),
                             });
                         }
+                        Expr::Starred(_) if let Some(value) = value => res.extend(unknown_assigns(target, value)),
                         _ => {continue;}
                     }
                 }

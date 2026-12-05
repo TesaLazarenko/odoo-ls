@@ -25,6 +25,8 @@ pub mod bool_ops;
 pub mod operators;
 pub mod sure_types;
 pub mod iteration;
+pub mod field_lambdas;
+pub mod narrowing_types;
 pub mod ols01000;
 pub mod ols01001;
 pub mod ols01002;
@@ -78,6 +80,7 @@ use crate::{
     bool_ops::test_bool_ops,
     operators::{test_aug_assign, test_leaving_branches, test_operators, test_operators_dispatch, test_attribute_narrowing},
     iteration::test_iteration,
+    narrowing_types::test_narrowing_types,
     sure_types::test_sure_types,
     ols01004::test_ols01004,
     ols01005::test_ols01005,
@@ -157,6 +160,7 @@ fn test_diagnostics_no_odoo() {
         &test_operators_dispatch,
         &test_sure_types,
         &test_iteration,
+        &test_narrowing_types,
         &test_ols01004,
         &test_ols01005,
         &test_ols01006,

@@ -1180,18 +1180,9 @@ impl PythonArchBuilder {
                 .st_mut()
                 .set_build_status(comprehension.into(), step, BuildStatus::DONE);
         }
-        fn targets<'e>(expr: &'e Expr, names: &mut Vec<&'e ruff_python_ast::ExprName>) {
-            match expr {
-                Expr::Name(name) => names.push(name),
-                Expr::Tuple(tuple) => tuple.elts.iter().for_each(|elt| targets(elt, names)),
-                Expr::List(list) => list.elts.iter().for_each(|elt| targets(elt, names)),
-                Expr::Starred(starred) => targets(&starred.value, names),
-                _ => {}
-            }
-        }
         let mut names = vec![];
         for generator in generators.iter() {
-            targets(&generator.target, &mut names);
+            python_utils::target_names(&generator.target, &mut names);
         }
         let elements_end = generators.first().map(|generator| generator.target.range().start());
         for name in names {
@@ -1858,39 +1849,9 @@ impl PythonArchBuilder {
         self.end_narrowings_at(session, for_stmt.iter.range().end(), || {
             type_narrowing::for_endings(for_stmt)
         });
-        let unpacked = python_utils::unpack_assign(&[*for_stmt.target.clone()], None, None);
-        for assign in unpacked {
-            if let Some(ref expr) = assign.value {
-                self.visit_expr(session, expr);
-            }
-            match assign.target {
-                AssignTargetType::Name(ref name_expr) => {
-                    if binds {
-                        self.replace_named_exprs(
-                            session,
-                            &name_expr.id,
-                            for_stmt.iter.range(),
-                            for_stmt.iter.range().end(),
-                        );
-                    }
-                    session.st_mut().add_new_variable(scope, &name_expr.id, name_expr.range);
-                },
-                AssignTargetType::Attribute(_) => {
-                }
-            }
-        }
-        // the names of nested targets (`for i, (k, x) in enumerate(...)`)
-        fn nested_names<'e>(expr: &'e Expr, depth: usize, names: &mut Vec<&'e ruff_python_ast::ExprName>) {
-            match expr {
-                Expr::Name(name) if depth > 1 => names.push(name),
-                Expr::Tuple(tuple) => tuple.elts.iter().for_each(|elt| nested_names(elt, depth + 1, names)),
-                Expr::List(list) => list.elts.iter().for_each(|elt| nested_names(elt, depth + 1, names)),
-                Expr::Starred(starred) if depth > 1 => nested_names(&starred.value, depth, names),
-                _ => {}
-            }
-        }
+        // every name of the target, nested and starred ones too (`for i, (k, *x) in ...`)
         let mut names = vec![];
-        nested_names(&for_stmt.target, 0, &mut names);
+        python_utils::target_names(&for_stmt.target, &mut names);
         for name in names {
             if binds {
                 self.replace_named_exprs(session, &name.id, for_stmt.iter.range(), for_stmt.iter.range().end());
@@ -2166,17 +2127,8 @@ impl PythonArchBuilder {
             if let Some(var) = item.optional_vars.as_ref() {
                 self.visit_expr(session, var);
                 // `as (a, b)`, `as [a, *rest]`: names too
-                fn names<'e>(target: &'e Expr, found: &mut Vec<&'e ruff_python_ast::ExprName>) {
-                    match target {
-                        Expr::Name(name) => found.push(name),
-                        Expr::Tuple(tuple) => tuple.elts.iter().for_each(|element| names(element, found)),
-                        Expr::List(list) => list.elts.iter().for_each(|element| names(element, found)),
-                        Expr::Starred(starred) => names(&starred.value, found),
-                        _ => {}
-                    }
-                }
                 let mut found = vec![];
-                names(var, &mut found);
+                python_utils::target_names(var, &mut found);
                 let parent = *self.sym_stack.last().unwrap();
                 for name in found {
                     session

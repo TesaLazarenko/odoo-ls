@@ -88,6 +88,7 @@ fn test_features() {
         &test_star_import::test_import_from_module_getattr,
         &test_star_import::test_star_import_of_extended_all,
         &test_call_candidates::test_call_results_follow_the_fitting_candidates,
+        &test_call_candidates::test_call_results_without_arity_diagnostics,
         &test_lsp_features::test_signature_help,
         &test_lsp_features::test_document_highlight,
         &test_lsp_features::test_folding_ranges,
