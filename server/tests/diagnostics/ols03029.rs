@@ -1,3 +1,8 @@
+use std::path::PathBuf;
+
+use odoo_ls_server::utils::PathSanitizer;
+
+use super::common::{create_init_session, diag_on_line, get_diagnostics_for_path, setup_server};
 use super::case_failures;
 
 /// Test OLS03014 and OLS03029 on `_order`.
@@ -94,4 +99,27 @@ fn test_ols03029_search_order() {
         "search order diagnostics:\n{}",
         failures.join("\n")
     );
+}
+
+/// An order that is one multibyte space is reported over the whole character: a range ending inside it would panic.
+#[test]
+fn test_ols03029_multibyte_space() {
+    let (mut odoo, config) = setup_server(true);
+    let mut session = create_init_session(&mut odoo, config);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/addons/module_for_diagnostics/models/model_order.py")
+        .sanitize();
+    let diagnostics = get_diagnostics_for_path(&mut session, &path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    for space in ['\u{a0}', '\u{3000}'] {
+        let statement = format!("_order = '{space}'");
+        let line = text.lines().position(|line| line.trim() == statement).unwrap();
+        let start = text.lines().nth(line).unwrap().find(space).unwrap() as u32;
+        let ranges: Vec<_> = diag_on_line(&diagnostics, line as u32)
+            .iter()
+            .map(|diagnostic| (diagnostic.range.start.character, diagnostic.range.end.character))
+            .collect();
+        // both characters are one UTF-16 code unit
+        assert_eq!(ranges, [(start, start + 1)], "{statement}");
+    }
 }

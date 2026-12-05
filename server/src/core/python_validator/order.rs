@@ -58,7 +58,8 @@ pub(super) fn validate_order(
                     &["empty item"],
                     order_string,
                     comma,
-                    comma + 1,
+                    // the string may be one multibyte space, without a comma
+                    comma + order[comma..].chars().next().map_or(1, char::len_utf8),
                 );
                 reported_comma = Some(comma);
             }

@@ -1,5 +1,5 @@
 # `_order` validation, asserted by tests/diagnostics/ols03029.rs: one case per class, found by its
-# `_order` line, which must stay unique and ASCII-only.
+# `_order` line, which must stay unique, and ASCII-only but for the strings of one multibyte space.
 from odoo import fields, models
 
 
@@ -95,6 +95,16 @@ class OrderCheckOnlyComma(models.Model):
 class OrderCheckBlank(models.Model):
     _inherit = 'order_check.record'
     _order = ' '
+
+
+class OrderCheckNoBreakSpace(models.Model):
+    _inherit = 'order_check.record'
+    _order = ' '
+
+
+class OrderCheckIdeographicSpace(models.Model):
+    _inherit = 'order_check.record'
+    _order = '　'
 
 
 class OrderCheckNotMany2one(models.Model):
