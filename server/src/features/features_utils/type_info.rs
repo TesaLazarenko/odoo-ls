@@ -1,8 +1,10 @@
 use std::fmt::Display;
 
 use itertools::Itertools;
-use ruff_text_size::Ranged;
-use crate::core::symbols::function_symbol::Argument;
+use ruff_python_ast::Expr;
+use ruff_text_size::{Ranged, TextRange};
+use crate::core::generics::{self, Bindings};
+use crate::core::symbols::function_symbol::{Argument, ArgumentType};
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SymbolKey, Wk};
 use crate::core::symbols::storage::SymbolTable;
@@ -35,29 +37,148 @@ impl Display for TypeInfo {
     }
 }
 
-/// Given an Argument return its String representation
-/// Attempts to fetch the type hint to return `_arg: _arg_type`
-/// Otherwise just returns the argument name
-fn argument_presentation(session: &mut SessionInfo, arg: &Argument) -> String {
-    let arg_symbol = arg.symbol.upgrade(session.st()).unwrap();
-    let arg_name = session.st()[arg_symbol].name.clone();
-    match arg.annotation.as_ref() {
-        Some(anno_expr) => {
-            let Some(type_symbol) = session.st().parent(arg_symbol)
-            .and_then(|parent| Evaluation::eval_from_ast(session, anno_expr, parent, &anno_expr.range().start(), false, &mut vec![]).0.first().cloned())
-            .and_then(|type_evaluation| type_evaluation.symbol.get_symbol_as_weak(session, None, &mut vec![], None).weak.upgrade(session.st()))
-                else {
-                return arg_name.to_string()
-            };
-            // the annotation names the class, the argument holds an instance of it
-            let type_name = match type_symbol {
-                SymbolKey::Class(class_key) => session.st()[class_key].shown_name(true),
-                _ => session.st().name(type_symbol),
-            };
-            format!("{}: {}", arg_name, type_name)
-        },
-        None => arg_name.to_string()
+/// What a signature shows for `ptr`: the class with its type arguments (`list[str]`),
+/// `Callable[[int], str]`, `None`, or a type variable by its name unless `bindings` (those of
+/// the object the function is a member of) give its types. `None` for a type that is not known.
+fn signature_types(
+    session: &mut SessionInfo,
+    ptr: &EvaluationSymbolPtr,
+    context: Option<&Context>,
+    bindings: Option<&Bindings>,
+) -> Vec<Option<String>> {
+    let substituted = match bindings {
+        Some(bindings) => generics::substitute(session, ptr, bindings),
+        None => vec![ptr.clone()],
+    };
+    let mut names = vec![];
+    for ptr in substituted {
+        if let Some(variable) = generics::type_var_of(session, &ptr).and_then(|var| var.upgrade(session.st())) {
+            let name = session.st().name(variable).to_string();
+            let star = if generics::is_unpacked(&ptr) { "*" } else { "" };
+            names.push(Some(if ptr.get_weak().instance == Some(false) { format!("type[{name}]") } else { format!("{star}{name}") }));
+            continue;
+        }
+        for target in SymbolTable::follow_ref(&ptr, session, context, false, false, None, None) {
+            names.push(signature_type(session, &target));
+        }
     }
+    names
+}
+
+fn signature_type(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> Option<String> {
+    if matches!(ptr, EvaluationSymbolPtr::NONE) {
+        return Some(S!("None"));
+    }
+    match ptr.upgrade_weak(session.st()) {
+        Some(SymbolKey::Class(_)) if !generics::is_typing_internal(session, ptr) => Some(generics::display_values(session, std::slice::from_ref(ptr))),
+        Some(SymbolKey::Class(_)) | None => None,
+        // a variable here is one nothing is known of
+        Some(symbol) if symbol.typ() == SymType::VARIABLE => None,
+        Some(symbol) => Some(session.st().repr(symbol).to_string()),
+    }
+}
+
+/// The annotation at `range` of the file of `symbol` as it is written, for a type that is not
+/// understood (`Self`, an alias, a name that is not found).
+fn annotation_text(session: &SessionInfo, symbol: SymbolKey, range: TextRange) -> Option<String> {
+    let file = session.st().get_file(symbol)?;
+    let info = session.file_mgr().get_file_info(session.st().file_path(file))?;
+    let text = session.file_mgr()[info].text_document()?.contents().get(range.start().to_usize()..range.end().to_usize())?.to_string();
+    // a forward reference: without its quotes
+    let unquoted = ['"', '\''].iter().find_map(|&quote| text.strip_prefix(quote)?.strip_suffix(quote).filter(|inner| !inner.contains(quote)));
+    Some(unquoted.unwrap_or(&text).split_whitespace().join(" "))
+}
+
+/// `*x: *tuple[int, str]`, `**kw: Unpack[Movie]`: the types of several arguments at once.
+fn is_unpacked_annotation(annotation: &Expr) -> bool {
+    match annotation {
+        Expr::Starred(_) => true,
+        Expr::Subscript(subscript) => match &*subscript.value {
+            Expr::Name(name) => name.id.as_str() == "Unpack",
+            Expr::Attribute(attribute) => attribute.attr.as_str() == "Unpack",
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `name: type` for an annotated parameter (`*name: type`, `**name: type` for the starred
+/// ones, with the type of one argument), the name alone for another. A type that is not
+/// understood is shown as the annotation is written.
+fn argument_presentation(session: &mut SessionInfo, arg: &Argument, bindings: Option<&Bindings>) -> String {
+    let variable = arg.symbol.upgrade(session.st()).unwrap();
+    let name = &session.st()[variable].name;
+    let (name, item) = match arg.arg_type {
+        ArgumentType::VARARG => (format!("*{name}"), Some(0)),
+        ArgumentType::KWARG => (format!("**{name}"), Some(1)),
+        _ => (name.to_string(), None),
+    };
+    let Some(annotation) = arg.annotation.as_deref() else { return name };
+    let function = session.st()[variable].parent();
+    let written = |session: &SessionInfo| match annotation_text(session, function.into(), annotation.range()) {
+        Some(text) => format!("{name}: {text}"),
+        None => name.clone(),
+    };
+    if item.is_some() && is_unpacked_annotation(annotation) {
+        return written(session);
+    }
+    let mut evaluations = session.st()[variable].evaluations.clone();
+    if evaluations.is_empty() {
+        // the function has not been evaluated yet
+        let position = annotation.range().start();
+        let mut dependencies = vec![vec![], vec![]];
+        evaluations = match item {
+            Some(item) => Evaluation::of_star_parameter(session, annotation, function, &position, item == 1, &mut dependencies).0,
+            None => Evaluation::eval_from_ast(session, annotation, function, &position, true, &mut dependencies).0,
+        };
+    }
+    let mut types = vec![];
+    for evaluation in evaluations {
+        let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+        let Some(item) = item else {
+            types.extend(signature_types(session, &ptr, None, bindings));
+            continue;
+        };
+        // `*args: int` is a `tuple[int, ...]`, `**kwargs: str` a `dict[str, str]`
+        let Some(alternatives) = generics::type_args(&ptr).and_then(|args| args.get(item)).cloned() else { continue };
+        for alternative in alternatives {
+            if matches!(alternative, EvaluationSymbolPtr::SELF(_)) {
+                return written(session);
+            }
+            types.extend(signature_types(session, &alternative, None, bindings));
+        }
+    }
+    match types.into_iter().collect::<Option<Vec<_>>>() {
+        Some(types) if !types.is_empty() => format!("{name}: {}", types.into_iter().unique().join(" | ")),
+        _ => written(session),
+    }
+}
+
+/// What a signature shows after `->`. A result that is not understood is shown as the
+/// annotation is written, `Any` without one.
+fn return_presentation(
+    session: &mut SessionInfo,
+    function_key: FunctionKey,
+    context: Option<&Context>,
+    bindings: Option<&Bindings>,
+) -> String {
+    let mut types = vec![];
+    for eval in session.st()[function_key].evaluations.clone() {
+        let eval_symbol = eval.symbol.get_symbol_weak_transformed(session, context, &mut vec![], None);
+        types.extend(signature_types(session, &eval_symbol, context, bindings));
+    }
+    let function = &session.st()[function_key];
+    // nothing, or the `None` that stands for an unknown result
+    let unknown = types.is_empty() || (function.none_may_be_unknown && types.iter().all(|name| name.as_deref() == Some("None")));
+    if unknown || types.contains(&None) {
+        if let Some(text) = function.returns_range.and_then(|range| annotation_text(session, function_key.into(), range)) {
+            return text;
+        }
+        if unknown {
+            return S!("Any");
+        }
+    }
+    represent_return_types(types.into_iter().map(|name| name.unwrap_or_else(|| S!("Any"))).unique().collect())
 }
 
 /// Return type information for a function symbol.
@@ -97,23 +218,11 @@ fn get_function_type_info(
     if let Some(ctx) = ctx.as_mut() {
         ctx.insert(ContextKey::BaseCall, ContextValue::SYMBOL(call_parent));
     }
-    let return_type = {
-        let func_eval = session.st()[function_key].evaluations.clone();
-        let type_names: Vec<_> = func_eval.iter().flat_map(|eval|{
-            let eval_symbol = eval.symbol.get_symbol_weak_transformed(session, ctx.as_ref(), &mut vec![], None);
-            let weak_eval_symbols = SymbolTable::follow_ref(&eval_symbol, session, ctx.as_ref(), false, false, None, None);
-            weak_eval_symbols.iter().map(|weak_eval_symbol| match weak_eval_symbol.upgrade_weak(session.st()) {
-                Some(SymbolKey::Class(class_key)) => {
-                    session.st()[class_key].shown_name(weak_eval_symbol.get_weak().instance == Some(true)).to_string()
-                }
-                //if fct is a variable, it means that evaluation is None.
-                Some(s_type) if s_type.typ() != SymType::VARIABLE => session.st().repr(s_type).to_string(),
-                _ => "Any".to_string()
-            }).collect::<Vec<_>>()
-        }).unique().collect();
-        if !type_names.is_empty() {represent_return_types(type_names)} else {S!("None")}
-    };
-    let argument_names = session.st()[function_key].args.clone().iter().map(|arg| argument_presentation(session, arg)).join(", ");
+    // reached through a parameterized object (`Box[int]().get`): its types for the type variables
+    let bindings = generics::bindings(&eval_weak.context).or_else(|| context.and_then(generics::bindings)).cloned();
+    let return_type = return_presentation(session, function_key, ctx.as_ref(), bindings.as_ref());
+    let args = session.st()[function_key].args.clone();
+    let argument_names = args.iter().map(|arg| argument_presentation(session, arg, bindings.as_ref())).join(", ");
     TypeInfo::CALLABLE(CallableSignature { arguments: argument_names, return_types: return_type })
 }
 
@@ -146,7 +255,7 @@ fn get_class_type_info(
     TypeInfo::VALUE(if eval_weak.is_super {
         format!("super[{name}]")
     } else {
-        crate::core::generics::display_with_type_args(session, name, &eval_weak.context)
+        generics::display_with_type_args(session, name, &eval_weak.context)
     })
 }
 

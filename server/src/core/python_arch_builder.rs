@@ -1304,6 +1304,7 @@ impl PythonArchBuilder {
             &func_def.name.id, func_def.range, func_def.body.first().unwrap().range().start());
         let func_sym = &mut session.st_mut()[function_key];
         func_sym.node_index.set(func_def.node_index.load());
+        func_sym.returns_range = func_def.returns.as_ref().map(|returns| returns.range());
         for decorator in func_def.decorator_list.iter() {
             if let Some(name) = decorator.expression.as_name_expr() {
                 match name.id.as_str() {

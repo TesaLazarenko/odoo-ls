@@ -1313,6 +1313,7 @@ impl SymbolTable {
             func.decorated_value = None;
             func.is_wrapper = false;
             func.returned_params.clear();
+            func.none_may_be_unknown = false;
             func.reset_build_status(BuildSteps::ARCH_EVAL, BuildStatus::PENDING);
             reset = true;
         }

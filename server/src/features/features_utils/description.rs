@@ -43,6 +43,9 @@ pub fn build_markdown_description(
         inferred_types: Vec<InferredType>,
         /// What the decorators of a function made of its name (see `core::decorators`).
         decorated: Option<String>,
+        /// The symbol, and whether it is reached through type arguments (`get` of a `Box[int]`).
+        symbol: Option<SymbolKey>,
+        bound: bool,
     }
 
     let mut blocks = vec![];
@@ -162,7 +165,7 @@ pub fn build_markdown_description(
             if let EvaluationSymbolPtr::UNBOUND(name) = eval_symbol {
                 aggregator.entry(SymbolGroupKey { name: name.clone(), type_: SymType::VARIABLE }).or_default().push(
                     SymbolInfo {
-                        sym_type_tag: S!("variable"), from_module: None, inferred_types: vec![InferredType{ eval_ptr: EvaluationSymbolPtr::UNBOUND(name.clone()), eval_info: TypeInfo::VALUE(S!("Unbound"))}], decorated: None,
+                        sym_type_tag: S!("variable"), from_module: None, inferred_types: vec![InferredType{ eval_ptr: EvaluationSymbolPtr::UNBOUND(name.clone()), eval_info: TypeInfo::VALUE(S!("Unbound"))}], decorated: None, symbol: None, bound: false,
                     }
                 );
             }
@@ -194,13 +197,16 @@ pub fn build_markdown_description(
             _ => None,
         };
         aggregator.entry(SymbolGroupKey { name: symbol_name.clone(), type_: symbol_type }).or_default().push(
-            SymbolInfo { sym_type_tag, from_module, inferred_types, decorated }
+            SymbolInfo { sym_type_tag, from_module, inferred_types, decorated, symbol: Some(symbol), bound: crate::core::generics::bindings(context).is_some_and(|bindings| !bindings.is_empty()) }
         );
     }
     for (id, info_pieces) in aggregator.iter(){
         let mut block = S!("");
         let sym_type_tag = info_pieces.iter().map(|info| info.sym_type_tag.clone()).unique().collect::<Vec<_>>();
-        let inferred_types = info_pieces.iter().flat_map(|info| info.inferred_types.clone()).collect::<Vec<_>>();
+        // a method of a `list[int]` that may also be a plain `list`: the signature with the types says it all
+        let redundant = |info: &SymbolInfo| !info.bound && info.symbol.is_some_and(|symbol| symbol.typ() == SymType::FUNCTION
+            && info_pieces.iter().any(|other| other.bound && other.symbol == info.symbol));
+        let inferred_types = info_pieces.iter().filter(|info| !redundant(info)).flat_map(|info| info.inferred_types.clone()).collect::<Vec<_>>();
         let from_modules = info_pieces.iter().filter_map(|info| info.from_module.map(|mk| session.st()[mk].name.clone())).unique().collect::<Vec<_>>();
         // BLOCK 1: (type) **name** -> inferred_type
         block += build_block_1(session, id.type_, &id.name, sym_type_tag, &inferred_types).as_str();

@@ -326,6 +326,17 @@ pub fn is_tuple(session: &SessionInfo, class: SymbolKey) -> bool {
         && session.sync_odoo.match_tree_from_any_entry(class, (&["builtins"], &["tuple"]))
 }
 
+/// Whether `ptr` is an object of the machinery of `typing`: what `Self`, a bare `Callable`,
+/// an explicit `TypeAlias` or a `NewType` evaluate to where they are not understood.
+pub fn is_typing_internal(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.upgrade_weak(session.st()).is_some_and(|symbol| {
+        matches!(symbol, SymbolKey::Class(_))
+            && ["_SpecialForm", "NewType"].iter().any(|name| {
+                session.st().name(symbol) == name && session.sync_odoo.match_tree_from_any_entry(symbol, (&["typing"], &[name]))
+            })
+    })
+}
+
 /// Whether these alternatives are `...` (the second type argument of `tuple[X, ...]`).
 pub fn is_ellipsis(session: &SessionInfo, alternatives: &[EvaluationSymbolPtr]) -> bool {
     !alternatives.is_empty()
@@ -963,8 +974,8 @@ fn infer_call_bindings_impl(
         pairs.push((param_types(session, param), arg_types.clone()));
     }
     // `*args: *Ts`: Ts is the types of the other positional arguments, in order
-    if let Some(vararg) = vararg
-        && let [pack_var] = param_types(session, vararg).as_slice()
+    if let Some((Some(variable), Some(annotation))) = vararg
+        && let [pack_var] = vararg_types(session, variable, &annotation, scope, &position).as_slice()
         && is_unpacked(pack_var)
         && let Some(var) = type_var_of(session, pack_var)
         && let Some(&tuple) = session.sync_odoo.get_symbol("", (&["builtins"], &["tuple"]), u32::MAX).last() {
@@ -984,6 +995,23 @@ fn infer_call_bindings_impl(
         }
     }
     out
+}
+
+/// The declared types of one argument taken by `*args`, held by the variable as a tuple.
+fn vararg_types(
+    session: &mut SessionInfo,
+    variable: VariableKey,
+    annotation: &ruff_python_ast::Expr,
+    scope: SymbolKey,
+    position: &ruff_text_size::TextSize,
+) -> Vec<EvaluationSymbolPtr> {
+    // as for the other parameters of a stub: evaluate now what was left unevaluated
+    if session.st()[variable].evaluations.is_empty() {
+        let (evals, _) = Evaluation::of_star_parameter(session, annotation, scope, position, false, &mut vec![vec![], vec![]]);
+        session.st_mut()[variable].evaluations = evals;
+    }
+    let held = session.st()[variable].evaluations.first().map(|eval| eval.symbol.get_symbol_ptr().clone());
+    held.as_ref().and_then(type_args).and_then(|args| args.first()).cloned().unwrap_or_default()
 }
 
 /// `list[Item]`, `dict[str, Item | None]`: the type arguments of `context` after `name`.
@@ -1027,10 +1055,12 @@ fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> 
                 SymbolKey::Class(class) => session.st()[class].shown_name(w.instance == Some(true)),
                 _ => session.st().name(sym),
             }.to_string();
-            let name = if name == "ellipsis" { "...".to_string() } else { name };
+            // `...` is held as the `Ellipsis` of builtins
+            let name = if name == "ellipsis" || is_ellipsis(session, std::slice::from_ref(ptr)) { "...".to_string() } else { name };
+            let star = if is_unpacked(ptr) { "*" } else { "" };
             match type_args(ptr) {
-                Some(args) if depth < 4 => format!("{name}[{}]", display_list(session, args, depth + 1)),
-                _ => name,
+                Some(args) if depth < 4 => format!("{star}{name}[{}]", display_list(session, args, depth + 1)),
+                _ => format!("{star}{name}"),
             }
         }
         _ => "Any".to_string(),

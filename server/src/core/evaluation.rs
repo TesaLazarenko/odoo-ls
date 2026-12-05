@@ -570,6 +570,87 @@ impl Evaluation {
         }
     }
 
+    /// What the variable of an annotated `*args` or `**kwargs` (`keywords`) holds: the annotation
+    /// is the type of one argument, so `*args: int` is a `tuple[int, ...]` and `**kwargs: str` a
+    /// `dict[str, str]`. Nothing for what is not modeled: `P.args`, `**kwargs: Unpack[Movie]`.
+    pub fn of_star_parameter(
+        session: &mut SessionInfo,
+        annotation: &Expr,
+        scope: impl Into<SymbolKey>,
+        max_infer: &TextSize,
+        keywords: bool,
+        required_dependencies: &mut Vec<Vec<SourceFileKey>>,
+    ) -> (Vec<Evaluation>, Vec<Diag>) {
+        let scope = scope.into();
+        let (mut evals, diags) = Evaluation::eval_from_ast(session, annotation, scope, max_infer, true, required_dependencies);
+        let of_param_spec = match annotation {
+            Expr::Attribute(attribute) => matches!(attribute.attr.as_str(), "args" | "kwargs"),
+            Expr::StringLiteral(text) => text.value.to_str().ends_with(if keywords { ".kwargs" } else { ".args" }),
+            _ => false,
+        };
+        if of_param_spec {
+            return (vec![], diags);
+        }
+        let mut items: Vec<EvaluationSymbolPtr> = evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+        let unpacked = matches!(items.as_slice(), [only] if generics::is_unpacked(only));
+        let type_var_tuple = unpacked && generics::type_var_of(session, &items[0]).is_some();
+        if unpacked && !type_var_tuple {
+            // `*args: *tuple[int, str]`: that tuple
+            let unpacked_tuple = matches!(items[0].upgrade_weak(session.st()), Some(SymbolKey::Class(class)) if generics::is_tuple(session, class.into()));
+            if keywords || !unpacked_tuple {
+                return (vec![], diags);
+            }
+            for eval in evals.iter_mut() {
+                let ptr = eval.symbol.get_mut_symbol_ptr();
+                if ptr.has_weak() {
+                    ptr.get_mut_weak().context.remove(ContextKey::Unpacked);
+                }
+            }
+            return (evals, diags);
+        }
+        // `**kwargs: *Ts` is no type
+        if keywords && type_var_tuple {
+            return (vec![], diags);
+        }
+        for (item, eval) in items.iter_mut().zip(evals.iter()) {
+            // `*others: Self`: objects of the class around, as in `list[Self]`
+            if let Some(class) = session.st().get_in_parents(scope, &[SymType::CLASS], true)
+                && Evaluation::names_typing_self(session, eval)
+            {
+                *item = EvaluationSymbolPtr::SELF(EvaluationSymbolWeak {
+                    weak: class.into(),
+                    context: Context::default(),
+                    instance: Some(true),
+                    is_super: false,
+                });
+            }
+            // a type that is not understood: nothing is known of the arguments
+            if SymbolTable::follow_ref(item, session, None, false, false, None, None).iter().any(|target| generics::is_typing_internal(session, target)) {
+                return (vec![], diags);
+            }
+        }
+        let class_name = if keywords { "dict" } else { "tuple" };
+        let Some(&class) = session.sync_odoo.get_symbol("", (&["builtins"], &[class_name]), u32::MAX).last() else {
+            return (vec![], diags);
+        };
+        let other = if keywords {
+            let Some(&text) = session.sync_odoo.get_symbol("", (&["builtins"], &["str"]), u32::MAX).last() else {
+                return (vec![], diags);
+            };
+            generics::weak(text, Some(true))
+        } else {
+            generics::weak(session.sync_odoo.get_ts_ellipsis(), Some(true))
+        };
+        let args = match (keywords, type_var_tuple) {
+            (true, _) => vec![vec![other], items],
+            // `*args: *Ts` is a `tuple[*Ts]`
+            (false, true) => vec![items],
+            (false, false) => vec![items, vec![other]],
+        };
+        let held = generics::with_type_args(generics::weak(class, Some(true)), args);
+        (vec![Evaluation::eval_from_ptr(&held)], diags)
+    }
+
     pub fn eval_from_ptr(ptr: &EvaluationSymbolPtr) -> Evaluation {
         Evaluation {
             symbol: EvaluationSymbol {

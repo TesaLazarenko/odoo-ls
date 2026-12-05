@@ -1729,6 +1729,22 @@ impl PythonArchEval {
         } else if !is_static {
             self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01004, &[], func_stmt.name.range()));
         }
+        let star_parameters = [
+            (func_stmt.parameters.vararg.as_deref(), false),
+            (func_stmt.parameters.kwarg.as_deref(), true),
+        ];
+        for (parameter, keywords) in star_parameters {
+            let Some(parameter) = parameter else { continue };
+            let Some(annotation) = parameter.annotation.as_deref() else { continue };
+            let mut deps = self.new_deps();
+            let (eval, diags) = Evaluation::of_star_parameter(
+                session, annotation, annotation_scope, &annotation_position, keywords, &mut deps);
+            session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+            let arg_sym = session.st()[f].symbols().get(parameter.name.id.as_str()).unwrap().get(&0).unwrap()[0];
+            let v = arg_sym.unwrap_variable_key();
+            session.st_mut()[v].evaluations = eval;
+            self.diagnostics.extend(diags);
+        }
         if (!self.file_mode || session.st().get_in_parents(function_sym_key, &[SymType::CLASS], true).is_none())
         && session.st().build_status(BuildableSymbolKey::Function(f), BuildSteps::ARCH_EVAL) ==  BuildStatus::PENDING 
         {
@@ -2426,6 +2442,9 @@ impl PythonArchEval {
                 let (eval, diags) = Evaluation::eval_from_ast(session, value, func, &return_stmt.range.start(), false, &mut deps);
                 session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, self.current_step);
                 self.diagnostics.extend(diags);
+                if !value.is_none_literal_expr() {
+                    session.st_mut()[f].none_may_be_unknown = true;
+                }
                 FunctionSymbol::add_return_evaluations(f, session, eval);
             } else {
                 FunctionSymbol::add_return_evaluations(f, session, vec![Evaluation::new_none()]);
@@ -2516,6 +2535,8 @@ impl PythonArchEval {
     ) {
 
         if let Some(returns_ann) = func_stmt.returns.as_ref() {
+            // the annotation says what the body returns
+            session.st_mut()[func_sym].none_may_be_unknown = false;
             let mut deps = vec![vec![], vec![]];
             let parent: SymbolKey = session.st()[func_sym].parent().into();
             // `def f[T](...) -> T`: the type parameters are declared in the function.
@@ -2532,6 +2553,8 @@ impl PythonArchEval {
                 true,
                 &mut deps,
             );
+            // an annotation that is not found: the `None` that stands for no result says nothing
+            session.st_mut()[func_sym].none_may_be_unknown = evaluations.is_empty();
             // Check for type annotation `typing.Self`, if so, return a `self` evaluation
             // And give it priority over other evaluations
             if evaluations.iter().any(|evaluation|
@@ -2749,20 +2772,27 @@ impl PythonArchEval {
                         }
                         for eval in evals {
                             let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
-                            if (ptr.has_weak() || matches!(ptr, EvaluationSymbolPtr::NONE)) && !yielded.contains(&ptr) {
-                                yielded.push(ptr);
+                            // the type of the value, not the variable that holds it
+                            for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                                if (target.has_weak() || matches!(target, EvaluationSymbolPtr::NONE)) && !yielded.contains(&target) {
+                                    yielded.push(target);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        let returned: Vec<EvaluationSymbolPtr> = session.st()[f]
-            .evaluations
-            .iter()
-            .map(|eval| eval.symbol.get_symbol_ptr().clone())
-            .filter(|ptr| ptr.has_weak() || matches!(ptr, EvaluationSymbolPtr::NONE))
-            .collect();
+        let results: Vec<EvaluationSymbolPtr> =
+            session.st()[f].evaluations.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+        let mut returned: Vec<EvaluationSymbolPtr> = vec![];
+        for ptr in results {
+            for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                if (target.has_weak() || matches!(target, EvaluationSymbolPtr::NONE)) && !returned.contains(&target) {
+                    returned.push(target);
+                }
+            }
+        }
         let returned = if returned.is_empty() {
             vec![EvaluationSymbolPtr::NONE]
         } else {
@@ -2792,6 +2822,10 @@ impl PythonArchEval {
                 func_body.first(),
                 Some(Stmt::Expr(StmtExpr { range: _, value:  x, node_index: _})) if matches!(**x, Expr::EllipsisLiteral(_))
             );
+            // a body that ends by raising (an abstract method) returns nothing, which is not `None`
+            if matches!(func_body.last(), Some(Stmt::Raise(_))) {
+                func_mut.none_may_be_unknown = true;
+            }
             func_mut.evaluations  = vec![
                 if has_implementation {
                     Evaluation::new_none()

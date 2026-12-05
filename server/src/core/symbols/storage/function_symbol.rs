@@ -68,6 +68,11 @@ pub struct FunctionSymbol {
     /// (`return func`), also when annotated or with a default, whose evaluations then hide
     /// them. Read by `core::decorators`; local aliases (`g = func; return g`) are not recorded.
     pub returned_params: Vec<usize>,
+    /// Not annotated, its body returns a value (`return x`): a result of `None` alone may then
+    /// stand for what could not be told. Read by signatures.
+    pub none_may_be_unknown: bool,
+    /// Where its return annotation is written.
+    pub returns_range: Option<TextRange>,
     pub noqas: NoqaInfo,
 
     //Trait SymbolMgr
@@ -109,6 +114,8 @@ impl FunctionSymbol {
             decorated: None,
             decorated_value: None,
             returned_params: vec![],
+            none_may_be_unknown: false,
+            returns_range: None,
             noqas: NoqaInfo::None,
         };
         if name == "__new__" {

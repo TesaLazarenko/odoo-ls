@@ -85,13 +85,19 @@ impl InlayHintFeature {
         Some(hints)
     }
 
-    /// The model (or the class) of the instances the variable holds, when it is one or two.
+    /// The model (or the class) of the instances the variable holds, when it is one or two,
+    /// with `None` when it may also be that.
     fn type_label(session: &mut SessionInfo, variable: SymbolKey) -> Option<String> {
         let evaluations = session.st().evaluations(variable)?.clone();
         let mut labels: Vec<String> = vec![];
+        let mut optional = false;
         for evaluation in evaluations.iter() {
             let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
             for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                if matches!(target, EvaluationSymbolPtr::NONE) {
+                    optional = true;
+                    continue;
+                }
                 let (EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak)) = &target else { return None };
                 if weak.instance != Some(true) {
                     return None;
@@ -105,6 +111,12 @@ impl InlayHintFeature {
                 }
             }
         }
-        (!labels.is_empty() && labels.len() <= 2).then(|| labels.join(" | "))
+        if labels.is_empty() || labels.len() > 2 {
+            return None;
+        }
+        if optional {
+            labels.push("None".to_string());
+        }
+        Some(labels.join(" | "))
     }
 }

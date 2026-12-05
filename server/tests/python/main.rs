@@ -16,6 +16,7 @@ mod test_document_symbols;
 mod test_follow_ref;
 mod test_generics;
 mod test_inherited_parameters;
+mod test_signatures;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
 mod test_static_conditions;
@@ -117,6 +118,17 @@ fn test_generics() {
         &test_generics::test_bounds_literals_and_unions,
         &test_generics::test_bindings_through_callables,
         &test_generics::test_type_var_tuples,
+    ]);
+}
+
+#[test]
+fn test_signatures() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_signatures::test_hover_of_signatures,
+        &test_signatures::test_types_of_star_parameters,
+        &test_signatures::test_inlay_hints_show_none,
+        &test_signatures::test_signature_help_shows_the_result,
     ]);
 }
 

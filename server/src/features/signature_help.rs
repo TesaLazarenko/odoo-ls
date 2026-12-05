@@ -81,7 +81,7 @@ impl SignatureHelpFeature {
                     continue;
                 }
                 seen.push(function);
-                signatures.push(Self::signature(session, function, skip_first));
+                signatures.push(Self::signature(session, function, skip_first, matches!(symbol, SymbolKey::Class(_))));
             }
         }
         if signatures.is_empty() {
@@ -91,8 +91,9 @@ impl SignatureHelpFeature {
         Some(SignatureHelp { signatures, active_signature: Some(0), active_parameter })
     }
 
-    /// `name(a: int, b=…, *args, c, **kwargs)`, each parameter with its offsets in the label.
-    fn signature(session: &SessionInfo, function: FunctionKey, skip_first: bool) -> SignatureInformation {
+    /// `name(a: int, b=…, *args, c, **kwargs) -> int`, each parameter with its offsets in the
+    /// label; the annotations as written, none for the result of a constructor.
+    fn signature(session: &SessionInfo, function: FunctionKey, skip_first: bool, constructor: bool) -> SignatureInformation {
         let func = &session.st()[function];
         let file_text = session.st().get_file(function.into())
             .and_then(|file| session.file_mgr().get_file_info(session.st().file_path(file)))
@@ -131,6 +132,11 @@ impl SignatureHelpFeature {
             parameters.push((name, arg.arg_type.clone(), ParameterInformation { label: ParameterLabel::LabelOffsets([start, end]), documentation: None }));
         }
         label += ")";
+        if !constructor
+            && let (Some(returns), Some(file_text)) = (func.returns_range, &file_text)
+            && let Some(returns_text) = file_text.get(returns.start().to_usize()..returns.end().to_usize()) {
+                label += &format!(" -> {returns_text}");
+            }
         SignatureInformation {
             label,
             documentation: func.doc_string.clone().map(Documentation::String),
