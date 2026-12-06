@@ -45,12 +45,90 @@ fn cancelled() -> ResponseError {
     }
 }
 
+/// A match whose range is not yet a line and a column: that needs the text of its file, which is read back from disk
+/// when the cache has evicted it, so it is done only for the symbols that are returned.
+enum Found {
+    At { kind: SymbolKind, name: String, path: String, container: Option<String>, range: Option<TextRange> },
+    Ready(WorkspaceSymbol),
+}
+
+/// The best `limit` matches of a query, best first; equal matches stay in the order they were found.
+///
+/// A query that matches nearly everything (an empty one, or a single letter) would otherwise return every symbol of
+/// every loaded module (37 MB for the 145 000 symbols of Odoo 18) and read the text of nearly every file.
+struct Matches {
+    query: String,
+    limit: usize,
+    by_rank: [Vec<Found>; 4],
+    total: usize,
+    /// The client resolves the ranges itself (`workspaceSymbol.resolveSupport`): no file has to be known here.
+    ranges_resolved_by_client: bool,
+}
+
+impl Matches {
+    fn new(query: &str, limit: usize, ranges_resolved_by_client: bool) -> Self {
+        Self { query: prepare_query(query), limit, by_rank: Default::default(), total: 0, ranges_resolved_by_client }
+    }
+
+    /// Whether a match of this rank can still be among the best `limit`: the ones found so far of the same or a better
+    /// rank already fill them or not.
+    fn has_room(&self, rank: u8) -> bool {
+        self.by_rank[..=rank as usize].iter().map(Vec::len).sum::<usize>() < self.limit
+    }
+
+    fn push(&mut self, name: &str, found: impl FnOnce() -> Found) {
+        self.total += 1;
+        let rank = match_rank(name, &self.query);
+        if self.has_room(rank) {
+            self.by_rank[rank as usize].push(found());
+        }
+    }
+
+    /// A symbol of a file, unless its position cannot be given: the file is unknown (or there is no range) and the
+    /// client does not resolve ranges itself.
+    fn push_at(&mut self, session: &mut SessionInfo, kind: SymbolKind, name: &str, path: &str, container: Option<String>, range: Option<TextRange>) {
+        if !self.ranges_resolved_by_client && (range.is_none() || session.file_mgr().get_file_info(path).is_none()) {
+            return;
+        }
+        self.push(name, || Found::At { kind, name: name.to_string(), path: path.to_string(), container, range });
+    }
+
+    fn push_ready(&mut self, symbol: WorkspaceSymbol) {
+        let name = symbol.name.clone();
+        self.push(&name, || Found::Ready(symbol));
+    }
+
+    /// The kept matches, best first.
+    fn ordered(self) -> impl Iterator<Item = Found> {
+        self.by_rank.into_iter().flatten()
+    }
+
+    /// The symbols to return.
+    fn finish(self, session: &mut SessionInfo, can_resolve_location_range: bool) -> Vec<WorkspaceSymbol> {
+        let limit = self.limit;
+        if self.total > limit {
+            debug!("Workspace Symbol: {} symbols match '{}', the best {limit} are returned", self.total, self.query);
+        }
+        let mut symbols = Vec::with_capacity(limit.min(self.total));
+        for found in self.ordered() {
+            if symbols.len() == limit {
+                break;
+            }
+            match found {
+                Found::Ready(symbol) => symbols.push(symbol),
+                Found::At { kind, name, path, container, range } => symbols.extend(WorkspaceSymbolFeature::to_workspace_symbol(
+                    session, kind, name, &path, container, range, can_resolve_location_range)),
+            }
+        }
+        symbols
+    }
+}
+
 pub struct WorkspaceSymbolFeature;
 
 impl WorkspaceSymbolFeature {
 
     pub fn get_workspace_symbols(session: &mut SessionInfo<'_>, query: String) -> Result<Option<WorkspaceSymbolResponse>, ResponseError> {
-        let mut symbols = vec![];
         let mut can_resolve_location_range = false;
         if let Some(cap_workspace) = session.sync_odoo.capabilities.workspace.as_ref()
             && let Some(workspace_symb) = cap_workspace.symbol.as_ref()
@@ -62,6 +140,7 @@ impl WorkspaceSymbolFeature {
                         }
                     }
                 }
+        let mut matches = Matches::new(&query, MAX_RESULTS, can_resolve_location_range);
         let mut visited_roots = HashSet::default();
         let entries = session.sync_odoo.entry_point_mgr.iter_all().collect::<Vec<_>>();
         for entry in entries {
@@ -72,37 +151,23 @@ impl WorkspaceSymbolFeature {
             if !visited_roots.insert(root) {
                 continue;
             }
-            if WorkspaceSymbolFeature::browse_symbol(session, root.into(), &query, None, None, can_resolve_location_range, &mut symbols) {
+            if WorkspaceSymbolFeature::browse_symbol(session, root.into(), &query, None, None, &mut matches) {
                 return Err(cancelled());
             }
         }
-        if WorkspaceSymbolFeature::browse_js_decls(session, &query, can_resolve_location_range, &mut symbols) {
+        if WorkspaceSymbolFeature::browse_js_decls(session, &query, &mut matches) {
             return Err(cancelled());
         }
-        WorkspaceSymbolFeature::browse_owl_templates(session, &query, can_resolve_location_range, &mut symbols);
-        WorkspaceSymbolFeature::browse_unloaded_models(session, &query, &mut symbols);
-        Ok(Some(WorkspaceSymbolResponse::Nested(WorkspaceSymbolFeature::best_matches(symbols, &query, MAX_RESULTS))))
-    }
-
-    /// The best `limit` symbols for `query`, best first; equal matches stay in the order they were found.
-    ///
-    /// A query that matches nearly everything (an empty one, or a single letter) would otherwise return every symbol
-    /// of every loaded module: 37 MB for 145 000 symbols of Odoo 18.
-    fn best_matches(mut symbols: Vec<WorkspaceSymbol>, query: &str, limit: usize) -> Vec<WorkspaceSymbol> {
-        let query = prepare_query(query);
-        symbols.sort_by_cached_key(|symbol| match_rank(&symbol.name, &query));
-        if symbols.len() > limit {
-            debug!("Workspace Symbol: {} symbols match '{query}', the best {limit} are returned", symbols.len());
-            symbols.truncate(limit);
-        }
-        symbols
+        WorkspaceSymbolFeature::browse_owl_templates(session, &query, &mut matches);
+        WorkspaceSymbolFeature::browse_unloaded_models(session, &query, &mut matches);
+        Ok(Some(WorkspaceSymbolResponse::Nested(matches.finish(session, can_resolve_location_range))))
     }
 
     /**
      * modules_scope = "dependencies": the models of the modules that are not loaded, from the
      * module index. Opening one loads its module (see `handle_did_open`).
      */
-    fn browse_unloaded_models(session: &mut SessionInfo, query: &str, results: &mut Vec<WorkspaceSymbol>) {
+    fn browse_unloaded_models(session: &mut SessionInfo, query: &str, results: &mut Matches) {
         let Some(addons) = session.sync_odoo.addons_namespace() else { return };
         let Some(index) = session.sync_odoo.module_index.as_ref() else { return };
         for entry in index.iter() {
@@ -115,7 +180,7 @@ impl WorkspaceSymbolFeature {
                     continue;
                 }
                 let position = Position::new(model.line, 0);
-                results.push(WorkspaceSymbol {
+                results.push_ready(WorkspaceSymbol {
                     name: model_name,
                     kind: SymbolKind::CLASS,
                     tags: None,
@@ -134,9 +199,9 @@ impl WorkspaceSymbolFeature {
      *
      * Return true if the request has been cancelled and the cancellation should be propagated
      */
-    fn browse_js_decls(session: &mut SessionInfo, query: &str, can_resolve_location_range: bool, results: &mut Vec<WorkspaceSymbol>) -> bool {
+    fn browse_js_decls(session: &mut SessionInfo, query: &str, results: &mut Matches) -> bool {
         let file_mgr = session.file_mgr();
-        // Matches are collected first: `add_symbol_to_results` needs the session back.
+        // Matches are collected first: the session is needed back to push them.
         let mut matches = vec![];
         {
             for file_info in file_mgr.iter_file_keys() {
@@ -158,7 +223,7 @@ impl WorkspaceSymbolFeature {
         }
         for (path, decl) in matches {
             let container = decl.container.as_ref().map(|container| container.to_string());
-            WorkspaceSymbolFeature::add_symbol_to_results(session, decl.kind, &decl.name, &path, container, Some(decl.range), can_resolve_location_range, results);
+            results.push_at(session, decl.kind, &decl.name, &path, container, Some(decl.range));
         }
         false
     }
@@ -168,7 +233,7 @@ impl WorkspaceSymbolFeature {
      * registry of them, keyed by name. `browse_symbol` cannot reach them: it browses XML data
      * through `Module.xml_ids`, and a `t-name` registers no xml id.
      */
-    fn browse_owl_templates(session: &mut SessionInfo, query: &str, can_resolve_location_range: bool, results: &mut Vec<WorkspaceSymbol>) {
+    fn browse_owl_templates(session: &mut SessionInfo, query: &str, results: &mut Matches) {
         let mut matches: Vec<(String, XmlTemplateKey)> = vec![];
         for (t_name, templates) in session.sync_odoo.js_templates.iter() {
             let name = S!(TEMPLATE_PREFIX) + t_name;
@@ -185,14 +250,14 @@ impl WorkspaceSymbolFeature {
             let container = session.st()[xml_file].name.to_string();
             let range = session.st()[template].range;
             let kind = SymbolTable::get_lsp_symbol_kind(SymbolKey::XmlTemplate(template));
-            WorkspaceSymbolFeature::add_symbol_to_results(session, kind, &name, &path, Some(container), Some(range), can_resolve_location_range, results);
+            results.push_at(session, kind, &name, &path, Some(container), Some(range));
         }
     }
 
     /**
      * Return true if the request has been cancelled and the cancellation should be propagated
      */
-    fn browse_symbol(session: &mut SessionInfo, symbol: SymbolKey, query: &str, parent: Option<String>, parent_path: Option<&String>, can_resolve_location_range: bool, results: &mut Vec<WorkspaceSymbol>) -> bool {
+    fn browse_symbol(session: &mut SessionInfo, symbol: SymbolKey, query: &str, parent: Option<String>, parent_path: Option<&String>, results: &mut Matches) -> bool {
         if symbol.typ() == SymType::VARIABLE {
             return false;
         }
@@ -221,7 +286,7 @@ impl WorkspaceSymbolFeature {
                 let name = session.st().name(symbol).to_string();
                 let range = session.st().range(symbol);
                 let kind = SymbolTable::get_lsp_symbol_kind(symbol);
-                WorkspaceSymbolFeature::add_symbol_to_results(session, kind, &name, path, container_name.clone(), Some(range), can_resolve_location_range, results);
+                results.push_at(session, kind, &name, path, container_name.clone(), Some(range));
             }
             //Test if symbol is a model
             if let SymbolKey::Class(class_key) = symbol && let Some(model_data) = session.st()[class_key]._model.as_ref() {
@@ -229,7 +294,7 @@ impl WorkspaceSymbolFeature {
                 let range = session.st().range(symbol);
                 if string_fuzzy_contains(&model_name, query) {
                     let kind = SymbolTable::get_lsp_symbol_kind(symbol);
-                    WorkspaceSymbolFeature::add_symbol_to_results(session, kind, &model_name, path, container_name.clone(), Some(range), can_resolve_location_range, results);
+                    results.push_at(session, kind, &model_name, path, container_name.clone(), Some(range));
                 }
             }
         }
@@ -252,35 +317,32 @@ impl WorkspaceSymbolFeature {
             }
             for (xml_file_key, xml_name, path, name, text_range) in res_to_add {
                 let kind = SymbolTable::get_lsp_symbol_kind(xml_file_key.into());
-                WorkspaceSymbolFeature::add_symbol_to_results(session, kind, &xml_name, &path, Some(name), Some(text_range), can_resolve_location_range, results);
+                results.push_at(session, kind, &xml_name, &path, Some(name), Some(text_range));
             }
         }
         for sym in session.st().all_symbols(symbol) {
-            if WorkspaceSymbolFeature::browse_symbol(session, sym, query, Some(session.st().name(symbol).to_string()), path, can_resolve_location_range, results) {
+            if WorkspaceSymbolFeature::browse_symbol(session, sym, query, Some(session.st().name(symbol).to_string()), path, results) {
                 return true;
             }
         }
         false
     }
 
-    fn add_symbol_to_results(session: &mut SessionInfo, kind: SymbolKind, name: &str, path: &str, container_name: Option<String>, range: Option<TextRange>, can_resolve_location_range: bool, results: &mut Vec<WorkspaceSymbol>) {
+    /// The symbol as the client gets it, or `None` if the file of the symbol is not known (without the range
+    /// resolved later by the client, the range is needed at once).
+    fn to_workspace_symbol(session: &mut SessionInfo, kind: SymbolKind, name: String, path: &str, container_name: Option<String>, range: Option<TextRange>, can_resolve_location_range: bool) -> Option<WorkspaceSymbol> {
         let location = if can_resolve_location_range {
             lsp_types::OneOf::Right(WorkspaceLocation {
                 uri: FileMgr::pathname2uri(path)
             })
         } else {
             let file_info = session.file_mgr().get_file_info(path);
-            let Some(range) = range else {
-                return;
-            };
-            if let Some(file_info) = file_info {
-                lsp_types::OneOf::Left(Location::new(
-                    FileMgr::pathname2uri(path),
-                    session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding)
-                ))
-            } else {
-                return;
-            }
+            let range = range?;
+            let file_info = file_info?;
+            lsp_types::OneOf::Left(Location::new(
+                FileMgr::pathname2uri(path),
+                session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding)
+            ))
         };
         let data = if can_resolve_location_range
         && let Some(range) = range {
@@ -291,14 +353,14 @@ impl WorkspaceSymbolFeature {
         } else {
             None
         };
-        results.push(WorkspaceSymbol {
-            name: name.to_string(),
+        Some(WorkspaceSymbol {
+            name,
             kind,
             tags: None,
             container_name,
             location,
             data,
-        });
+        })
     }
 
     pub fn resolve_workspace_symbol(session: &mut SessionInfo<'_>, symbol: &WorkspaceSymbol) -> Result<WorkspaceSymbol, ResponseError> {
@@ -390,25 +452,44 @@ mod tests {
         assert_eq!(rank("\"res.partner.bank\"", "\"res.partner\""), 1);
     }
 
-    #[test]
-    fn best_matches_orders_by_rank_and_keeps_found_order_among_equals() {
-        let names = ["xPartnerB", "p_a_r_t_n_e_r", "PartnerA", "partner", "xPartnerA", "PartnerB"];
-        let found = names.iter().map(|name| symbol(name)).collect();
-        let ranked: Vec<_> = WorkspaceSymbolFeature::best_matches(found, "partner", 100)
-            .into_iter()
-            .map(|symbol| symbol.name)
-            .collect();
-        assert_eq!(ranked, ["partner", "PartnerA", "PartnerB", "xPartnerB", "xPartnerA", "p_a_r_t_n_e_r"]);
+    fn best(names: &[&str], query: &str, limit: usize) -> Vec<String> {
+        let mut matches = Matches::new(query, limit, true);
+        for name in names {
+            matches.push_ready(symbol(name));
+        }
+        matches
+            .ordered()
+            .take(limit)
+            .map(|found| match found {
+                Found::Ready(symbol) => symbol.name,
+                Found::At { name, .. } => name,
+            })
+            .collect()
     }
 
     #[test]
-    fn best_matches_cuts_the_worst_ones() {
+    fn matches_come_best_first_and_keep_found_order_among_equals() {
+        let names = ["xPartnerB", "p_a_r_t_n_e_r", "PartnerA", "partner", "xPartnerA", "PartnerB"];
+        assert_eq!(
+            best(&names, "partner", 100),
+            ["partner", "PartnerA", "PartnerB", "xPartnerB", "xPartnerA", "p_a_r_t_n_e_r"]
+        );
+    }
+
+    #[test]
+    fn matches_cut_the_worst_ones() {
         let names = ["p_a_r_t_n_e_r", "xPartner", "Partner2", "partner"];
-        let found = names.iter().map(|name| symbol(name)).collect();
-        let ranked: Vec<_> = WorkspaceSymbolFeature::best_matches(found, "partner", 3)
-            .into_iter()
-            .map(|symbol| symbol.name)
-            .collect();
-        assert_eq!(ranked, ["partner", "Partner2", "xPartner"]);
+        assert_eq!(best(&names, "partner", 3), ["partner", "Partner2", "xPartner"]);
+    }
+
+    #[test]
+    fn matches_found_after_a_full_rank_are_not_kept() {
+        let mut matches = Matches::new("p", 2, true);
+        for name in ["pa", "pb", "pc", "xp", "p"] {
+            matches.push_ready(symbol(name));
+        }
+        // `pc` and `xp` could not make the best two once `pa` and `pb` (same or better rank) were kept
+        let kept: Vec<usize> = matches.by_rank.iter().map(Vec::len).collect();
+        assert_eq!(kept, [1, 2, 0, 0]);
     }
 }
