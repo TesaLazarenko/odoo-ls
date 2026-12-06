@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use csv::{Reader, StringRecord};
 use csv_core::ReadFieldResult;
 use lsp_types::Range;
@@ -34,39 +36,50 @@ fn is_quoted(content: &str, field_start: usize) -> bool {
     content.as_bytes().get(field_start) == Some(&b'"')
 }
 
+thread_local! {
+    /// One reader, reset for each record: building one computes its transition tables, which took 7 % of the time to
+    /// parse Odoo's addons, and a clone of a `csv_core::Reader` loses most of them.
+    static RAW_READER: RefCell<csv_core::Reader> = RefCell::new(csv_core::Reader::new());
+}
+
+/// Returns (raw length of the first field of `input`, bytes consumed including the delimiter or line end).
+fn read_raw_field(reader: &mut csv_core::Reader, input: &[u8]) -> (usize, usize) {
+    // the decoded value is not needed, but an empty buffer never advances
+    let mut output = [0u8; 256];
+    let mut consumed = 0;
+    loop {
+        let (result, nin, _) = reader.read_field(&input[consumed..], &mut output);
+        consumed += nin;
+        if matches!(result, ReadFieldResult::Field { .. } | ReadFieldResult::End) {
+            break;
+        }
+    }
+    // the bytes read end with the `,` or line end that closed the field, except at end of file
+    let len = match input[..consumed].last() {
+        Some(b',' | b'\r' | b'\n') => consumed - 1,
+        _ => consumed,
+    };
+    (len, consumed)
+}
+
 /// Each field of `record` with its raw byte range in `content`, quotes and `""` escapes included.
 pub struct CsvFieldIter<'a> {
-    content: &'a str,
-    fields: csv::StringRecordIter<'a>,
-    reader: csv_core::Reader,
-    start: usize,
+    fields: std::iter::Zip<csv::StringRecordIter<'a>, std::vec::IntoIter<TextRange>>,
 }
 
 impl<'a> CsvFieldIter<'a> {
-    pub fn new(record: &'a StringRecord, content: &'a str) -> Option<Self> {
-        let start = record_start(content, record.position()?.byte() as usize);
-        Some(Self { content, fields: record.iter(), reader: csv_core::Reader::new(), start })
-    }
-
-    /// Returns (raw field length, bytes consumed including the delimiter or line end).
-    fn read_raw_field(&mut self) -> (usize, usize) {
-        let input = &self.content.as_bytes()[self.start..];
-        // the decoded value is not needed, but an empty buffer never advances
-        let mut output = [0u8; 256];
-        let mut consumed = 0;
-        loop {
-            let (result, nin, _) = self.reader.read_field(&input[consumed..], &mut output);
-            consumed += nin;
-            if matches!(result, ReadFieldResult::Field { .. } | ReadFieldResult::End) {
-                break;
-            }
-        }
-        // the bytes read end with the `,` or line end that closed the field, except at end of file
-        let len = match input[..consumed].last() {
-            Some(b',' | b'\r' | b'\n') => consumed - 1,
-            _ => consumed,
-        };
-        (len, consumed)
+    pub fn new(record: &'a StringRecord, content: &str) -> Option<Self> {
+        let mut start = record_start(content, record.position()?.byte() as usize);
+        let ranges: Vec<TextRange> = RAW_READER.with_borrow_mut(|reader| {
+            reader.reset();
+            record.iter().map(|_| {
+                let (len, consumed) = read_raw_field(reader, &content.as_bytes()[start..]);
+                let range = range_to_text_range(start..start + len);
+                start += consumed;
+                range
+            }).collect()
+        });
+        Some(Self { fields: record.iter().zip(ranges) })
     }
 }
 
@@ -74,11 +87,8 @@ impl<'a> Iterator for CsvFieldIter<'a> {
     type Item = (TextRange, &'a str);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let field = self.fields.next()?;
-        let start = self.start;
-        let (len, consumed) = self.read_raw_field();
-        self.start += consumed;
-        Some((range_to_text_range(start..start + len), field))
+        let (field, range) = self.fields.next()?;
+        Some((range, field))
     }
 }
 

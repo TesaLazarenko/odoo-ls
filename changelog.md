@@ -40,6 +40,7 @@
 
 ### Fixes
 
+- CSV data files are read faster: a field reader was built again for every record (7 % of the time to parse Odoo's addons).
 - Go to implementation on `models.Model` or a method of `BaseModel` no longer takes half a minute (and holds every other request) once many modules are loaded: all classes were read again for each subclass found.
 - Only the files of the workspace, of their own entry or open in the editor report diagnostics: the JS and templates of every loaded module did, wherever it was (1409 diagnostics of Odoo's own files for a project of 50 modules with Odoo 18's addons, also with Odoo in a deb layout).
 - The narrowing of a body covers its first statement; a property setter no longer hides its getter; lambdas and walrus targets in the iterable of a `for` have symbols; `mapped('field')` gives the records of the comodel; special forms imported through stubs not yet evaluated are recognized; a call is no reference to the variable the function returns.
