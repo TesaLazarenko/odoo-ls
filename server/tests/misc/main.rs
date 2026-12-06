@@ -14,6 +14,7 @@ mod regression_tests {
     pub mod test_stale_node_index;
     pub mod test_untitled_pending_delete_unaffected;
     pub mod test_workspace_symbol_duplicates;
+    pub mod test_workspace_symbol_limit;
 }
 mod test_runner;
 mod test_lsp_stdio;

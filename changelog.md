@@ -40,6 +40,7 @@
 
 ### Fixes
 
+- Workspace symbol search returns the 1000 best matches, the exact name first, then names that start with the query, that contain it, and the rest. A query that matches nearly everything (an empty one, a single letter) used to return every symbol of every loaded module: 37 MB and over a second for Odoo 18's addons.
 - CSV data files are read faster: a field reader was built again for every record (7 % of the time to parse Odoo's addons).
 - Go to implementation on `models.Model` or a method of `BaseModel` no longer takes half a minute (and holds every other request) once many modules are loaded: all classes were read again for each subclass found.
 - Only the files of the workspace, of their own entry or open in the editor report diagnostics: the JS and templates of every loaded module did, wherever it was (1409 diagnostics of Odoo's own files for a project of 50 modules with Odoo 18's addons, also with Odoo in a deb layout).

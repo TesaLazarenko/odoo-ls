@@ -1,4 +1,5 @@
 use lsp_server::{ErrorCode, ResponseError};
+use tracing::debug;
 use lsp_types::{Location, Position, Range, SymbolKind, WorkspaceLocation, WorkspaceSymbol, WorkspaceSymbolResponse};
 
 use crate::core::odoo::SyncOdoo;
@@ -10,6 +11,31 @@ use crate::{S, constants::{COMPREHENSION_NAME, LAMBDA_NAME, SymType}, core::{ent
 /// XML ids. It keeps a template distinguishable from the component class of the same name, and
 /// lets `template.` alone narrow the picker to templates.
 const TEMPLATE_PREFIX: &str = "template.";
+
+/// The most symbols one request returns: clients show far fewer, and each costs a URI and a range on the wire.
+pub const MAX_RESULTS: usize = 1000;
+
+/// The query as `match_rank` wants it: lower case, without the `"` that surround a model name.
+fn prepare_query(query: &str) -> String {
+    query.to_ascii_lowercase().trim_matches('"').to_string()
+}
+
+/// How well `name` matches a prepared query, lower is better: the same name, a prefix, a substring, scattered letters
+/// (the only kind `string_fuzzy_contains` needs). The case and the `"` around a model name, in the name or in the
+/// query, do not count.
+fn match_rank(name: &str, query: &str) -> u8 {
+    let name = name.to_ascii_lowercase();
+    let name = name.trim_matches('"');
+    if name == query {
+        0
+    } else if name.starts_with(query) {
+        1
+    } else if name.contains(query) {
+        2
+    } else {
+        3
+    }
+}
 
 fn cancelled() -> ResponseError {
     ResponseError {
@@ -55,7 +81,21 @@ impl WorkspaceSymbolFeature {
         }
         WorkspaceSymbolFeature::browse_owl_templates(session, &query, can_resolve_location_range, &mut symbols);
         WorkspaceSymbolFeature::browse_unloaded_models(session, &query, &mut symbols);
-        Ok(Some(WorkspaceSymbolResponse::Nested(symbols)))
+        Ok(Some(WorkspaceSymbolResponse::Nested(WorkspaceSymbolFeature::best_matches(symbols, &query, MAX_RESULTS))))
+    }
+
+    /// The best `limit` symbols for `query`, best first; equal matches stay in the order they were found.
+    ///
+    /// A query that matches nearly everything (an empty one, or a single letter) would otherwise return every symbol
+    /// of every loaded module: 37 MB for 145 000 symbols of Odoo 18.
+    fn best_matches(mut symbols: Vec<WorkspaceSymbol>, query: &str, limit: usize) -> Vec<WorkspaceSymbol> {
+        let query = prepare_query(query);
+        symbols.sort_by_cached_key(|symbol| match_rank(&symbol.name, &query));
+        if symbols.len() > limit {
+            debug!("Workspace Symbol: {} symbols match '{query}', the best {limit} are returned", symbols.len());
+            symbols.truncate(limit);
+        }
+        symbols
     }
 
     /**
@@ -308,4 +348,67 @@ impl WorkspaceSymbolFeature {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn symbol(name: &str) -> WorkspaceSymbol {
+        WorkspaceSymbol {
+            name: name.to_string(),
+            kind: SymbolKind::CLASS,
+            tags: None,
+            container_name: None,
+            location: lsp_types::OneOf::Left(Location::new(
+                FileMgr::pathname2uri("/x.py"),
+                Range::new(Position::new(0, 0), Position::new(0, 0)),
+            )),
+            data: None,
+        }
+    }
+
+    fn rank(name: &str, query: &str) -> u8 {
+        match_rank(name, &prepare_query(query))
+    }
+
+    #[test]
+    fn rank_prefers_closer_matches() {
+        assert_eq!(rank("Partner", "partner"), 0);
+        assert_eq!(rank("\"res.partner\"", "res.partner"), 0);
+        assert_eq!(rank("PartnerWizard", "partner"), 1);
+        assert_eq!(rank("\"res.partner.bank\"", "res.partner"), 1);
+        assert_eq!(rank("ResPartner", "partner"), 2);
+        assert_eq!(rank("pa_rt_ner", "partner"), 3);
+        assert_eq!(rank("anything", ""), 1);
+    }
+
+    #[test]
+    fn rank_ignores_the_quotes_of_the_query() {
+        assert_eq!(rank("\"res.partner\"", "\"res.partner\""), 0);
+        assert_eq!(rank("\"res.partner\"", "\"res.p"), 1);
+        assert_eq!(rank("\"res.partner.bank\"", "\"res.partner\""), 1);
+    }
+
+    #[test]
+    fn best_matches_orders_by_rank_and_keeps_found_order_among_equals() {
+        let names = ["xPartnerB", "p_a_r_t_n_e_r", "PartnerA", "partner", "xPartnerA", "PartnerB"];
+        let found = names.iter().map(|name| symbol(name)).collect();
+        let ranked: Vec<_> = WorkspaceSymbolFeature::best_matches(found, "partner", 100)
+            .into_iter()
+            .map(|symbol| symbol.name)
+            .collect();
+        assert_eq!(ranked, ["partner", "PartnerA", "PartnerB", "xPartnerB", "xPartnerA", "p_a_r_t_n_e_r"]);
+    }
+
+    #[test]
+    fn best_matches_cuts_the_worst_ones() {
+        let names = ["p_a_r_t_n_e_r", "xPartner", "Partner2", "partner"];
+        let found = names.iter().map(|name| symbol(name)).collect();
+        let ranked: Vec<_> = WorkspaceSymbolFeature::best_matches(found, "partner", 3)
+            .into_iter()
+            .map(|symbol| symbol.name)
+            .collect();
+        assert_eq!(ranked, ["partner", "Partner2", "xPartner"]);
+    }
 }
