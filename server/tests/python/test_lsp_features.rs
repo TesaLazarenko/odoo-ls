@@ -1,13 +1,15 @@
 use std::env;
 use std::path::Path;
 
+use lsp_types::request::GotoImplementationParams;
 use lsp_types::{
-    DocumentHighlightParams, FoldingRangeKind, FoldingRangeParams, PartialResultParams, Position, SignatureHelpParams,
+    DocumentHighlightParams, GotoDefinitionResponse, FoldingRangeKind, FoldingRangeParams, PartialResultParams, Position, SignatureHelpParams,
     TextDocumentIdentifier, TextDocumentPositionParams, WorkDoneProgressParams,
 };
 use odoo_ls_server::core::file_mgr::FileMgr;
 use odoo_ls_server::features::document_highlight::DocumentHighlightFeature;
 use odoo_ls_server::features::folding_range::FoldingRangeFeature;
+use odoo_ls_server::features::hierarchy::HierarchyFeature;
 use odoo_ls_server::features::signature_help::SignatureHelpFeature;
 use odoo_ls_server::threads::SessionInfo;
 use odoo_ls_server::utils::PathSanitizer as _;
@@ -144,6 +146,34 @@ fn renamed(session: &mut SessionInfo, path: &str, position: Position, new_name: 
 
 /// The narrowing of an attribute (`isinstance(box.content, Dog)`) changes its type only: renames, references and
 /// definition see the attribute and the name it is read from.
+/// Go to implementation follows the subclasses of a class through others, each once; a rename reaches the calls and
+/// patterns of those that inherit the member, not of those behind a class that defines its own.
+pub fn test_subclasses(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/subclasses.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let _ = odoo_ls_server::core::odoo::SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path));
+    let content = std::fs::read_to_string(&path).unwrap();
+    let mut implementations = |needle: &str, delta: u32| -> Vec<u32> {
+        let response = HierarchyFeature::implementation(&mut session, GotoImplementationParams {
+            text_document_position_params: document_position(&path, position(&content, needle, delta)),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        });
+        let Some(GotoDefinitionResponse::Array(locations)) = response else { panic!("implementations of {needle}") };
+        let mut lines: Vec<u32> = locations.iter().map(|location| location.range.start.line + 1).collect();
+        lines.sort();
+        lines
+    };
+    // Square, Round, Rounded (reached twice), Tile, Custom, CustomTile
+    assert_eq!(implementations("class Shape", 7), [11, 15, 20, 25, 29, 34]);
+    // the definitions of `area` in Shape, Round and Rounded
+    assert_eq!(implementations("def area", 5), [7, 16, 21]);
+    // the keyword of `Tile(width=…)`, not those of the classes with an `__init__` of their own
+    assert_eq!(renamed(&mut session, &path, position(&content, "def __init__(self, width", 19), "breadth"), [(3, 23), (4, 21), (42, 5), (46, 11)]);
+    // the patterns of the subclasses, not of an unrelated class
+    assert_eq!(renamed(&mut session, &path, position(&content, "size = 1", 0), "extent"), [(1, 4), (47, 14), (49, 16)]);
+}
+
 pub fn test_attribute_narrowing(mut session: SessionInfo) {
     use odoo_ls_server::core::odoo::SyncOdoo;
     let path = env::current_dir().unwrap().join("tests/data/python/expressions/attribute_narrowing_lsp.py").sanitize();

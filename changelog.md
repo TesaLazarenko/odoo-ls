@@ -40,6 +40,7 @@
 
 ### Fixes
 
+- Go to implementation on `models.Model` or a method of `BaseModel` no longer takes half a minute (and holds every other request) once many modules are loaded: all classes were read again for each subclass found.
 - Only the files of the workspace, of their own entry or open in the editor report diagnostics: the JS and templates of every loaded module did, wherever it was (1409 diagnostics of Odoo's own files for a project of 50 modules with Odoo 18's addons, also with Odoo in a deb layout).
 - The narrowing of a body covers its first statement; a property setter no longer hides its getter; lambdas and walrus targets in the iterable of a `for` have symbols; `mapped('field')` gives the records of the comodel; special forms imported through stubs not yet evaluated are recognized; a call is no reference to the variable the function returns.
 - An XML id built after a file that waits for it (`base`, built first, calling `web.html_container`): the waiting file and the built id both name it with its module now, so the file is validated again (OLS05073 on `base`'s reports, `web` being installed with `base`, on Odoo 18/19/20); CSV references too.

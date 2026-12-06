@@ -11,7 +11,7 @@
 //!
 //! The items carry no state: a later request finds their symbol again at their name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem, CallHierarchyOutgoingCall,
@@ -127,14 +127,25 @@ impl HierarchyFeature {
 
     /// The classes that have `class` as a base, also through others.
     fn python_subclasses(session: &SessionInfo, class: ClassKey) -> Vec<ClassKey> {
+        Self::subclasses(session.st(), class, |_| true)
+    }
+
+    /// The classes that have `class` as a base, also through others, of those that `keep` accepts: through a class it
+    /// refuses, none is reached.
+    fn subclasses(st: &SymbolTable, class: ClassKey, keep: impl Fn(ClassKey) -> bool) -> Vec<ClassKey> {
+        // all classes are read once, not once per subclass: `models.Model` has thousands
+        let mut by_base: HashMap<ClassKey, Vec<ClassKey>> = HashMap::new();
+        for candidate in st.iter_all_classes() {
+            for base in st[candidate].bases.iter().filter_map(|base| base.upgrade(st)) {
+                by_base.entry(base).or_default().push(candidate);
+            }
+        }
+        let mut seen = HashSet::from([class]);
         let mut found = vec![];
         let mut queue = vec![class];
         while let Some(current) = queue.pop() {
-            for candidate in session.st().iter_all_classes() {
-                if found.contains(&candidate) || candidate == class {
-                    continue;
-                }
-                if session.st()[candidate].bases.iter().any(|base| base.upgrade(session.st()) == Some(current)) {
+            for &candidate in by_base.get(&current).into_iter().flatten() {
+                if keep(candidate) && seen.insert(candidate) {
                     found.push(candidate);
                     queue.push(candidate);
                 }
@@ -168,18 +179,7 @@ impl HierarchyFeature {
     pub(crate) fn inheriting_member(session: &SessionInfo, class: ClassKey, name: &str) -> Vec<ClassKey> {
         let st = session.st();
         let redefines = |class: ClassKey| st.try_as_symbol_mgr(class.into()).is_some_and(|scope| scope.symbols().contains_key(name));
-        let mut found = vec![];
-        let mut queue = vec![class];
-        while let Some(current) = queue.pop() {
-            for candidate in st.iter_all_classes() {
-                if candidate != class && !found.contains(&candidate) && !redefines(candidate)
-                    && st[candidate].bases.iter().any(|base| base.upgrade(st) == Some(current)) {
-                        found.push(candidate);
-                        queue.push(candidate);
-                    }
-            }
-        }
-        found
+        Self::subclasses(st, class, |candidate| !redefines(candidate))
     }
 
     /// The declarations of the member `symbol` of a class that are the same member: those of its name in the classes of

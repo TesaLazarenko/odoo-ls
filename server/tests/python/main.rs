@@ -94,6 +94,7 @@ fn test_features() {
         &test_lsp_features::test_document_highlight,
         &test_lsp_features::test_folding_ranges,
         &test_lsp_features::test_rename,
+        &test_lsp_features::test_subclasses,
         &test_lsp_features::test_attribute_narrowing,
         &test_lsp_features::test_aug_assign,
         &test_lsp_features::test_target_names,
