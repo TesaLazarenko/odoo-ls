@@ -8,6 +8,7 @@ use crate::constants::PackageType;
 use crate::core::file_mgr::FileInfoKey;
 use crate::core::symbols::symbol_keys::{ModuleKey, SourceFileKey};
 use crate::features::features_utils;
+use crate::features::manifest_keys;
 use crate::features::features_utils::{SegmentPick, StringResolution};
 use crate::utils::HashSet;
 use crate::{
@@ -169,6 +170,11 @@ impl GotoUtils {
         let Some(py_ast) = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned() else {
             return vec![];
         };
+        // a key of a manifest (`'depends'`): the field of `ir.module.module` and the default Odoo declares for it
+        let path = session.file_mgr()[file_info].uri.clone();
+        if let Some(key) = manifest_keys::key_at(&path, py_ast.get_stmts(), offset as u32) {
+            return manifest_keys::sources(session, &path, &key);
+        }
         let (analyse_ast_result, _range, expr, string_ctx) = AstUtils::get_symbols(session, &py_ast, file_symbol, offset as u32);
         if analyse_ast_result.evaluations.is_empty() {
             return vec![];

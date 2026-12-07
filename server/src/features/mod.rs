@@ -10,6 +10,7 @@ pub mod document_link;
 pub mod document_symbols;
 pub mod folding_range;
 pub mod lsp_requests;
+pub mod manifest_keys;
 pub mod rename;
 pub mod signature_help;
 pub mod features_utils;

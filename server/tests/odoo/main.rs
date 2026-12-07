@@ -18,6 +18,7 @@ mod test_hierarchy;
 mod test_hooks;
 mod test_language;
 mod test_ls;
+mod test_manifest_keys;
 mod test_module_lifecycle;
 mod test_references;
 mod test_semantic_tokens;
@@ -63,6 +64,7 @@ use crate::{
         test_lambda_parameter_scoping, test_model_subscription, test_xml_definition, test_xml_hover,
     },
     test_hooks::test_search_eval_hook,
+    test_manifest_keys::test_manifest_key_definitions,
     test_language::{
         test_config_additional_languages_updates_diagnostics, test_language_validation,
         test_no_false_positives_from_res_lang_csv,
@@ -155,6 +157,7 @@ fn test_features() {
     let (odoo, config) = setup_server(true);
     build_once_run_isolated(odoo, config, &[
         &test_references,
+        &test_manifest_key_definitions,
         &test_references_to_symbol_of_evicted_file,
         &test_workspace_symbols_of_evicted_file,
         &test_semantic_tokens_python,
