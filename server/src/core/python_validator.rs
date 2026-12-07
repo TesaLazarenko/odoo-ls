@@ -150,7 +150,7 @@ impl PythonValidator {
                             _ => {panic!("Wrong statement in validation ast extraction {} ", SymType::FUNCTION)}
                         };
                         let body = &definition.body;
-                        self.values = value_types::values_variables(session, f, definition);
+                        self.values = value_types::values_variables(session, f, definition, self.file);
                         let old_noqa = session.current_noqa.clone();
                         session.current_noqa = session.st().get_noqas(symbol);
                         self.validate_body(session, body);

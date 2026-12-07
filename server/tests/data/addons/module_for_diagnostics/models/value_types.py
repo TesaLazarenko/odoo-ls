@@ -341,3 +341,33 @@ class ValueTypesReferences(models.Model):
         self.create({'parent_id': self.ref_value})
         literal_items = ['a']
         self.create({'parent_id': literal_items[0]})
+
+
+class ValueTypesCreatedByModel(models.Model):
+    _name = 'value_types.created_by_model'
+    _description = 'Value Types Created By Model'
+
+    count = fields.Integer()
+
+    @api.model
+    def create(self, vals):
+        vals["count"] = "abc"
+        vals[0]['count'] = 'x'
+        for one in vals:
+            one['count'] = 'y'
+        return super().create(vals)
+
+
+class ValueTypesCreatedSingle(models.Model):
+    _name = 'value_types.created_single'
+    _description = 'Value Types Created Single'
+
+    count = fields.Integer()
+
+    @api.model_create_single
+    def create(self, vals):
+        vals["count"] = "single"
+        vals[0]['count'] = 'single item'
+        for item in vals:
+            item['count'] = 'single loop'
+        return super().create(vals)

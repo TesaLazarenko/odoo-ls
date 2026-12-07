@@ -14,15 +14,15 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Number, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_text_size::{Ranged, TextSize};
 
-use crate::constants::OYarn;
+use crate::constants::{BuildSteps, OYarn};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationValue};
 use crate::core::evaluation_context::{ContextKey, ContextValue};
-use crate::core::inherited_parameters::find_declaration;
+use crate::core::inherited_parameters::{find_declaration, takes_one_dict};
 use crate::core::python_validator::record_values::model_name_of;
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::ArgumentType;
-use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SymbolKey, VariableKey};
+use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, VariableKey};
 use crate::odoo_version::OdooVersion;
 use crate::threads::SessionInfo;
 use crate::utils::{HashMap, HashSet};
@@ -156,7 +156,7 @@ pub(super) struct ValuesVariables {
     from_module: Option<ModuleKey>,
     access: Access,
     dicts: HashSet<String>,
-    /// The parameter of `create`: a list of dicts of values.
+    /// The parameter of `create`: a list of dicts of values, but for a `create` that takes one dict.
     list: Option<String>,
 }
 
@@ -177,6 +177,7 @@ pub(super) fn values_variables(
     session: &mut SessionInfo,
     function: FunctionKey,
     definition: &StmtFunctionDef,
+    file: SourceFileKey,
 ) -> Option<ValuesVariables> {
     let method = definition.name.as_str();
     let (_, usual_name) = VALUES_PARAMETERS.iter().find(|(name, _)| *name == method)?;
@@ -211,7 +212,9 @@ pub(super) fn values_variables(
         }
     }
     let name = parameter.name().to_string();
-    let list = (method == "create").then(|| name.clone());
+    let list = (method == "create"
+        && !takes_one_dict(session, function, definition, file, BuildSteps::VALIDATION))
+        .then(|| name.clone());
     let mut dicts: HashSet<String> = HashSet::default();
     dicts.insert(name);
     let mut elements_of_list = vec![];

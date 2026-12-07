@@ -154,3 +154,33 @@ class ArchEvalReferences(models.Model):
         ref_mapped = self.mapped("test_reference")
         ref_either = self.test_reference or self.test_reference_two
         return ref_single, ref_two, ref_by_method, ref_mapped, ref_either
+
+
+class ArchEvalCreateByModel(models.Model):
+    _name = "pygls.tests.arch_eval_create_by_model"
+    _description = "create decorated with api.model"
+
+    @api.model
+    def create(self, vals):
+        by_model_vals = vals
+        return super().create(by_model_vals)
+
+
+class ArchEvalCreateSingle(models.Model):
+    _name = "pygls.tests.arch_eval_create_single"
+    _description = "create decorated with api.model_create_single"
+
+    @api.model_create_single
+    def create(self, vals):
+        single_vals = vals
+        return super().create(single_vals)
+
+
+class ArchEvalCreateMulti(models.Model):
+    _name = "pygls.tests.arch_eval_create_multi"
+    _description = "create decorated with api.model_create_multi"
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        multi_vals = vals_list
+        return super().create(multi_vals)

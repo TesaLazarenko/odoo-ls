@@ -5,9 +5,13 @@
 //! The type is that of the nearest overridden method that annotates the parameter: first those
 //! `super()` finds, then those above them. It goes before the type of a default value. An annotation that
 //! says nothing about an override (`object`, `Any`, a type variable of the overridden method) is
-//! not taken, nor that of one of several `@overload`.
+//! not taken, nor that of one of several `@overload`. Up to Odoo 18.0, a `create` decorated with
+//! `@api.model` or `@api.model_create_single` takes one dict of values, not the list `BaseModel.create`
+//! declares: its parameter takes nothing.
 
 use std::collections::VecDeque;
+
+use ruff_python_ast::{ExceptHandler, Stmt, StmtClassDef, StmtFunctionDef};
 
 use crate::constants::BuildSteps;
 use crate::core::build_scheduler::BuildScheduler;
@@ -16,13 +20,14 @@ use crate::core::symbols::function_symbol::{Argument, ArgumentType};
 use crate::core::symbols::storage::symbol_mgr::iter_symbol_keys;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModuleKey, SourceFileKey, SymbolKey};
 use crate::core::symbols::SymbolTable;
+use crate::core::python_arch_eval_hooks::{MODEL_CREATE_SINGLE, PythonArchEvalHooks};
 use crate::core::{decorators, generics};
 use crate::threads::SessionInfo;
 use crate::utils::HashSet;
 
 /// Types the parameters of the methods of `class` from the methods they override. For a class whose
-/// body is evaluated and whose model, when it is one, is registered.
-pub fn inherit_parameter_types(session: &mut SessionInfo, class: ClassKey, file: SourceFileKey, step: BuildSteps) {
+/// body is evaluated and whose model, when it is one, is registered; `class_stmt` is its definition.
+pub fn inherit_parameter_types(session: &mut SessionInfo, class: ClassKey, class_stmt: &StmtClassDef, file: SourceFileKey, step: BuildSteps) {
     let methods: Vec<FunctionKey> = iter_symbol_keys(&session.st()[class])
         .filter_map(|&symbol| match symbol {
             SymbolKey::Function(method) => Some(method),
@@ -31,11 +36,12 @@ pub fn inherit_parameter_types(session: &mut SessionInfo, class: ClassKey, file:
         .collect();
     let from_module = session.st().find_module(class);
     for method in methods {
-        type_parameters_of(session, class, method, from_module, file, step);
+        type_parameters_of(session, class, class_stmt, method, from_module, file, step);
     }
 }
 
-fn type_parameters_of(session: &mut SessionInfo, class: ClassKey, method: FunctionKey, from_module: Option<ModuleKey>, file: SourceFileKey, step: BuildSteps) {
+fn type_parameters_of(session: &mut SessionInfo, class: ClassKey, class_stmt: &StmtClassDef, method: FunctionKey, from_module: Option<ModuleKey>, file: SourceFileKey, step: BuildSteps) {
+    let single = is_single_create(session, class_stmt, method, file, step);
     let function = &session.st()[method];
     // not the object or the class a method is called on
     let receivers = usize::from(!function.is_static);
@@ -44,8 +50,11 @@ fn type_parameters_of(session: &mut SessionInfo, class: ClassKey, method: Functi
         .map(|(index, _)| index)
         .collect();
     for index in untyped {
-        let declared = find_declaration(session, class, method, index, from_module)
-            .and_then(|(base, base_index)| declared_type(session, class, base, base_index, file, step));
+        // a single create: a list that an earlier build took goes too
+        let declared = if single { None } else {
+            find_declaration(session, class, method, index, from_module)
+                .and_then(|(base, base_index)| declared_type(session, class, base, base_index, file, step))
+        };
         let argument = &session.st()[method].args[index];
         // without a default, nothing else types the parameter: what an earlier build took from a
         // method that no longer declares it goes
@@ -57,6 +66,43 @@ fn type_parameters_of(session: &mut SessionInfo, class: ClassKey, method: Functi
         parameter.evaluations = declared.unwrap_or_default();
         parameter.is_default_only = false;
     }
+}
+
+/// Whether `method`, of the class `class_stmt` defines, is a `create` that takes one dict of values.
+fn is_single_create(session: &mut SessionInfo, class_stmt: &StmtClassDef, method: FunctionKey, file: SourceFileKey, step: BuildSteps) -> bool {
+    // the table bounds the versions, this only spares the search
+    if session.st()[method].name != "create" || session.sync_odoo.version >= (19, 0) {
+        return false;
+    }
+    let Some(definition) = definition_of(session.st(), method, &class_stmt.body) else {
+        return false;
+    };
+    takes_one_dict(session, method, definition, file, step)
+}
+
+/// Whether `method`, defined by `definition`, is a `create` decorated so that it takes one dict of values.
+pub(crate) fn takes_one_dict(session: &mut SessionInfo, method: FunctionKey, definition: &StmtFunctionDef, file: SourceFileKey, step: BuildSteps) -> bool {
+    if definition.name.as_str() != "create" || definition.decorator_list.is_empty() || session.sync_odoo.version >= (19, 0) {
+        return false;
+    }
+    let scope = SymbolKey::from(session.st()[method].parent());
+    PythonArchEvalHooks::is_decorated_with(session, definition, scope, file, step, MODEL_CREATE_SINGLE)
+}
+
+/// The `def` of `method` in `body`, the body of its class, under `if`, `try` and `with` too: the one
+/// that starts where the symbol does, as `get_positioned_symbol` finds it.
+fn definition_of<'a>(st: &SymbolTable, method: FunctionKey, body: &'a [Stmt]) -> Option<&'a StmtFunctionDef> {
+    let start = st.range(method.into()).start();
+    let in_body = |body: &'a [Stmt]| definition_of(st, method, body);
+    body.iter().find_map(|statement| match statement {
+        Stmt::FunctionDef(definition) => (definition.range.start() == start).then_some(definition),
+        Stmt::If(statement) => in_body(&statement.body)
+            .or_else(|| statement.elif_else_clauses.iter().find_map(|clause| in_body(&clause.body))),
+        Stmt::Try(statement) => [&statement.body, &statement.orelse, &statement.finalbody].into_iter().find_map(|body| in_body(body))
+            .or_else(|| statement.handlers.iter().find_map(|ExceptHandler::ExceptHandler(handler)| in_body(&handler.body))),
+        Stmt::With(statement) => in_body(&statement.body),
+        _ => None,
+    })
 }
 
 /// The nearest method that `method` of `class` overrides and that annotates the parameter `index`,

@@ -18,6 +18,10 @@ fn test_ols03031_value_types() {
     let inherited = |value: &'static str| if annotated { refused(value) } else { None };
     let refused_by_new = |value: &'static str| if strict_new { refused(value) } else { None };
     let company_column = |value: &'static str| if in_company_columns { refused(value) } else { None };
+    // `create` takes one dict of values up to 18.0 with `@api.model` and `@api.model_create_single`, the
+    // list of them from 19.0 with `@api.model` (`api.model_create_single` is gone from 19.0)
+    let list_by_model = session.sync_odoo.version >= (19, 0);
+    let in_list = |value: &'static str| if list_by_model { refused(value) } else { None };
     let cases: &[(&str, Option<(&str, &str)>)] = &[
         ("records.sequence = \"dfgh\"", refused("\"dfgh\"")),
         // a string of digits, or of unknown content, may be a number
@@ -198,7 +202,22 @@ fn test_ols03031_value_types() {
         // not a method of the ORM, nor a model
         ("vals[\"sequence\"] = \"other method\"", None),
         ("vals[\"sequence\"] = \"plain class\"", None),
+        // `create` decorated with `@api.model`: one dict up to 18.0, a list from 19.0
+        ("vals[\"count\"] = \"abc\"", inherited("\"abc\"")),
+        ("vals[0]['count'] = 'x'", in_list("'x'")),
+        ("one['count'] = 'y'", in_list("'y'")),
     ];
-    let failures = case_failures_in(&mut session, "value_types.py", cases);
+    // `create` decorated with `@api.model_create_single`, which only exists up to 18.0
+    let single: &[(&str, Option<(&str, &str)>)] = if list_by_model {
+        &[]
+    } else {
+        &[
+            ("vals[\"count\"] = \"single\"", inherited("\"single\"")),
+            ("vals[0]['count'] = 'single item'", None),
+            ("item['count'] = 'single loop'", None),
+        ]
+    };
+    let all: Vec<_> = cases.iter().copied().chain(single.iter().copied()).collect();
+    let failures = case_failures_in(&mut session, "value_types.py", &all);
     assert!(failures.is_empty(), "value type diagnostics:\n{}", failures.join("\n"));
 }

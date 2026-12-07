@@ -551,12 +551,32 @@ pub fn test_override_parameters_of_model_methods(mut session: SessionInfo) {
     if session.sync_odoo.version.major >= 18 {
         cases.push(("written = vals", "vals: dict[str, Any]"));
     }
+    // `BaseModel.create` declares a list of values from 18.0. Up to 18.0 `@api.model` and
+    // `@api.model_create_single` make a `create` take one dict, which the list does not type; from 19.0
+    // `@api.model` makes it take the list, and `api.model_create_single` is gone
+    let version = session.sync_odoo.version;
+    let mut untyped = vec![];
+    if version >= (18, 0) {
+        cases.push(("multi_vals = vals_list", "vals_list: list["));
+    } else {
+        untyped.push(("multi_vals = vals_list", "vals_list: Any"));
+    }
+    if version >= (19, 0) {
+        cases.push(("by_model_vals = vals", "vals: list["));
+    } else {
+        untyped.push(("by_model_vals = vals", "vals: Any"));
+        untyped.push(("single_vals = vals", "vals: Any"));
+    }
+    cases.extend(untyped.iter().copied());
     for (line_text, expected) in cases {
         let (line, text) = content.lines().enumerate().find(|(_, l)| l.trim() == line_text)
             .unwrap_or_else(|| panic!("no line `{line_text}`"));
         let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, (text.len() - 1) as u32)
             .unwrap_or_default();
         assert!(hover.contains(expected), "hover at the end of `{line_text}` should show `{expected}`, got: {hover:?}");
+        if untyped.iter().any(|&(untyped_line, _)| untyped_line == line_text) {
+            assert!(!hover.contains("list["), "hover at the end of `{line_text}` should show no list, got: {hover:?}");
+        }
     }
 }
 

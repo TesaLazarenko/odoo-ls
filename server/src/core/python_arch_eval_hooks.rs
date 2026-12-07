@@ -38,7 +38,7 @@ use super::evaluation_context::ContextValue;
 use super::python_arch_eval::PythonArchEval;
 
 type PythonArchEvalHookFile = fn (odoo: &mut SyncOdoo, entry: EntryPointKey, file_symbol: SourceFileKey, symbol: SymbolKey);
-type Version = (u32, u32); // (major, minor)
+pub(crate) type Version = (u32, u32); // (major, minor)
 
 pub fn get_base_model_symbol(odoo: &mut SyncOdoo) -> Option<SymbolKey> {
     let base_model_tree: TreeStrSlice = if odoo.version >= (18, 1) {
@@ -811,6 +811,15 @@ static arch_eval_decorator_hooks: LazyLock<Vec<PythonArchEvalDecoratorHook>> = L
                             PythonArchEvalHooks::handle_api_nested_field_decorator(session, func_sym, arguments)
     }},
 ]});
+
+/// The decorators that make a `create` take one dict of values: `@api.model` on a `create` gives
+/// `model_create_single` up to 18.0 (18.0 `odoo/api.py:430-431`); from 19.0 it gives
+/// `model_create_multi` and `model_create_single` is gone. Not known for saas 18.1 to 18.4, where the
+/// decorators moved to `odoo/orm/decorators.py`: nothing matches there.
+pub(crate) static MODEL_CREATE_SINGLE: &[(Version, Version, TreeStrSlice<'static>)] = &[
+    ((0, 0), (18, 1), (&["odoo", "api"], &["model"])),
+    ((0, 0), (18, 1), (&["odoo", "api"], &["model_create_single"])),
+];
 pub struct PythonArchEvalHooks {
 }
 
@@ -923,21 +932,57 @@ impl PythonArchEvalHooks {
                 };
                 let dec_sym_tree = session.st().get_tree(dec_sym);
                 for hook in arch_eval_decorator_hooks.iter() {
-                    for (min_version, max_version, hook_tree) in hook.trees.iter() {
-                        if session.sync_odoo.version < *min_version || session.sync_odoo.version >= *max_version {
-                            continue; //skip if version not in range
-                        }
-
-                        if dec_sym_tree.0.ends_with_strs(hook_tree.0)
-                        && dec_sym_tree.1.ends_with_strs(hook_tree.1)
-                        && SyncOdoo::is_in_main_entry(session, &dec_sym_tree.0) {
-                            diagnostics.extend((hook.func)(session, func_sym, decorator_args));
-                        }
+                    if Self::matches_trees(session, &dec_sym_tree, &hook.trees) {
+                        diagnostics.extend((hook.func)(session, func_sym, decorator_args));
                     }
                 }
             }
         }
         diagnostics
+    }
+
+    /// Whether `tree`, the tree of a symbol of Odoo itself, is one of `trees` for the version of the session.
+    pub(crate) fn matches_trees(session: &mut SessionInfo, tree: &Tree, trees: &[(Version, Version, TreeStrSlice<'static>)]) -> bool {
+        let version = session.sync_odoo.version;
+        trees.iter().any(|(min_version, max_version, hook_tree)|
+            version >= *min_version && version < *max_version
+            && tree.0.ends_with_strs(hook_tree.0) && tree.1.ends_with_strs(hook_tree.1))
+        && SyncOdoo::is_in_main_entry(session, &tree.0)
+    }
+
+    /// Whether a decorator of `func_stmt`, bare (`@api.model`) or called, is a symbol of `trees`. The
+    /// decorators are evaluated at the def, in `scope`, the scope of the def: when a file builds its
+    /// classes, those of their methods are not applied yet.
+    pub(crate) fn is_decorated_with(
+        session: &mut SessionInfo,
+        func_stmt: &StmtFunctionDef,
+        scope: SymbolKey,
+        file: SourceFileKey,
+        step: BuildSteps,
+        trees: &[(Version, Version, TreeStrSlice<'static>)],
+    ) -> bool {
+        for decorator in func_stmt.decorator_list.iter() {
+            let base = match &decorator.expression {
+                Expr::Call(call) => call.func.as_ref(),
+                expression => expression,
+            };
+            // a level of dependencies per step up to this one: a deeper one cannot be added at this step
+            let mut deps = vec![vec![]; step as usize + 1];
+            let (evaluations, _) = Evaluation::eval_from_ast(session, base, scope, &func_stmt.range.start(), false, &mut deps);
+            session.st_mut().insert_dependencies(file, &deps, step);
+            for evaluation in evaluations {
+                let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+                for target in SymbolTable::follow_ref(&ptr, session, None, true, false, None, None) {
+                    let EvaluationSymbolPtr::WEAK(weak) = target else { continue };
+                    let Some(symbol) = weak.weak.upgrade(session.st()) else { continue };
+                    let tree = session.st().get_tree(symbol);
+                    if Self::matches_trees(session, &tree, trees) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The functions the function hooks apply to in this session: the symbol each tree of
