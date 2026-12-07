@@ -132,6 +132,8 @@ fn test_containers() {
         &test_containers::test_unpacking_and_alternatives,
         &test_containers::test_union_of_names_is_a_type,
         &test_containers::test_unknown_items_give_no_type_arguments,
+        &test_containers::test_literal_items_leave_functions_only_in_a_direct_literal,
+        &test_containers::test_annotated_returns_are_not_literal_items,
     ]);
 }
 

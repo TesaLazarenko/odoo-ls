@@ -608,8 +608,12 @@ pub fn merge_alternatives(session: &SessionInfo, alternatives: Vec<EvaluationSym
         if type_var_of(session, &alternative).is_some() {
             return vec![];
         }
-        if !unique.iter().any(|u| same(u, &alternative)) {
-            unique.push(alternative);
+        match unique.iter_mut().find(|u| same(u, &alternative)) {
+            // a duplicate from a literal marks the one kept, so the result does not depend on the order
+            Some(kept) => if is_literal_item(&alternative) && kept.has_weak() {
+                kept.get_mut_weak().context.insert(ContextKey::LiteralItem, ContextValue::BOOLEAN(true));
+            },
+            None => unique.push(alternative),
         }
     }
     // `items or []`: a class without type arguments (`list`, its items unknown) says nothing more than the same class
@@ -662,6 +666,59 @@ pub fn is_union_alternative(ptr: &EvaluationSymbolPtr) -> bool {
 /// Whether `ptr` is one type of a union with `Any` (see `union_of`).
 pub fn is_open_union_alternative(ptr: &EvaluationSymbolPtr) -> bool {
     ptr.has_weak() && matches!(ptr.get_weak().context.get(ContextKey::UnionAlternative), Some(ContextValue::BOOLEAN(false)))
+}
+
+/// Whether `ptr` is an item type of a literal (see `Evaluation::literal_type_args`).
+pub fn is_literal_item(ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && matches!(ptr.get_weak().context.get(ContextKey::LiteralItem), Some(ContextValue::BOOLEAN(true)))
+}
+
+/// Removes and returns the `LiteralItem` mark of `ptr`.
+fn take_literal_mark(ptr: &mut EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && matches!(ptr.get_mut_weak().context.remove(ContextKey::LiteralItem), Some(ContextValue::BOOLEAN(true)))
+}
+
+/// `ptr` leaving a function (`return`, `yield`, the body of a lambda): item types taken from literals are dropped
+/// from its type arguments, recursively, as the code may have changed the literal (`vals[name] = ...`). A set of
+/// alternatives that lost one says nothing, so the container loses all its type arguments (`dict[str, int]` ->
+/// `dict`): a narrower set would be wrong (`[vals.get(k) for k in ks]` is not `list[None]`).
+/// `direct`: `ptr` is a literal written in the `return` itself, its own type arguments are kept, those below them
+/// are still dropped. Returns whether `ptr` itself is a marked item (`return vals['id']`): the caller then gives
+/// `EvaluationSymbolPtr::ANY` for the whole value. Marks are removed from what is kept. Only `TypeArgs` are walked,
+/// not `TypeBindings` or `ReceiverTypeArgs`.
+pub fn drop_literal_items(ptr: &mut EvaluationSymbolPtr, direct: bool) -> bool {
+    if !ptr.has_weak() {
+        return false;
+    }
+    let marked = take_literal_mark(ptr);
+    if marked && !direct {
+        return true;
+    }
+    drop_nested_literal_items(ptr, direct);
+    marked
+}
+
+fn drop_nested_literal_items(ptr: &mut EvaluationSymbolPtr, keep_own: bool) {
+    if !ptr.has_weak() {
+        return;
+    }
+    let context = &mut ptr.get_mut_weak().context;
+    let Some(ContextValue::TypeArgs(mut args)) = context.remove(ContextKey::TypeArgs) else { return };
+    for alternatives in args.iter_mut() {
+        let before = alternatives.len();
+        alternatives.retain_mut(|alternative| {
+            if take_literal_mark(alternative) && !keep_own {
+                return false;
+            }
+            // an alternative that lost its own arguments is wider, not lost (`dict[str, int]` -> `dict`)
+            drop_nested_literal_items(alternative, false);
+            true
+        });
+        if alternatives.len() < before {
+            return;
+        }
+    }
+    context.insert(ContextKey::TypeArgs, ContextValue::TypeArgs(args));
 }
 
 /// Whether the call binds the first parameter of `f`, from the `context` of its evaluation as

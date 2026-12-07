@@ -105,3 +105,52 @@ pub fn test_unknown_items_give_no_type_arguments(mut session: SessionInfo) {
         );
     }
 }
+
+/// A type without type arguments: `name: dict`, not `name: dict[...]`.
+fn check_bare(session: &mut SessionInfo, cases: &[(&str, &str)]) {
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, bare)| {
+            let shown = hover_of(session, name);
+            let ok = shown.contains(&format!("{name}: {bare}")) && !shown.contains(&format!("{name}: {bare}["));
+            (!ok).then(|| format!("`{name}: {bare}` without type arguments expected, hover: {shown}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The item types of a literal leave a function (`return`, `yield`, the body of a lambda) only when the literal is
+/// written in the exit itself, and then only its own: the code may have changed a literal bound to a name
+/// (`res['b'] = 'x'`, `_read_format` of Odoo 17/18). An item read from such a literal is unknown.
+pub fn test_literal_items_leave_functions_only_in_a_direct_literal(mut session: SessionInfo) {
+    check(&mut session, &[
+        ("lit_direct_out", "dict[str, int]"),
+        ("lit_choices_out", "list[tuple[str, str]]"),
+        ("lit_nested_out", "dict[str, str | dict]"),
+        ("lit_pair_out", "tuple[dict, int]"),
+        ("lit_get_out", "Any"),
+        ("lit_comp_out", "list[dict]"),
+        ("lit_yield_out", "Generator[dict, Any, None]"),
+        ("lit_yield_direct_out", "Generator[dict[str, int], Any, None]"),
+        ("lam_direct", "dict[str, int]"),
+        ("lit_local_kept", "dict[str, int]"),
+        ("read_format_out", "list[dict]"),
+        ("read_format_item", "Any"),
+        ("read_format_direct_out", "list[dict]"),
+    ]);
+    check_bare(&mut session, &[
+        ("lit_changed_out", "dict"),
+        ("lit_reads_out", "dict"),
+        ("lit_spread_out", "dict"),
+        ("lam_out", "dict"),
+        ("lit_get_many_out", "list"),
+        ("merge_first_out", "list"),
+        ("merge_second_out", "list"),
+    ]);
+}
+
+/// A returned union from an annotation (`re.Match.groups()`, `str | MaybeNone`) is not a literal: it leaves the
+/// function as it is.
+pub fn test_annotated_returns_are_not_literal_items(mut session: SessionInfo) {
+    check(&mut session, &[("match_groups_out", "tuple[str | MaybeNone, ...]")]);
+}

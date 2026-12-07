@@ -39,6 +39,13 @@ class EnvRefProbe(models.Model):
         currencies = self.env["res.partner"].mapped("company_id.currency_id")
         return companies, names, currencies
 
+    def read_probe(self):
+        rows = self.search_read([], ["name"])
+        first_name = rows[0]["name"]
+        read_rows = self.read(["name"])
+        read_name = read_rows[0]["name"]
+        return rows, first_name, read_rows, read_name
+
     def amount_probe(self):
         self.search([("probe_amount", ">", 1)])
         return self.env["module_1.env_ref_probe"].probe_amount

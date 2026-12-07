@@ -74,6 +74,9 @@ pub enum ContextKey {
     Signature,
     /// One of the types of a union (`A | B`): the value may be of another one, see `generics::union_of`.
     UnionAlternative,
+    /// An item type taken from a list, set or dict literal (`Evaluation::literal_type_args`): what it held at first,
+    /// cut when the value leaves its function (`generics::drop_literal_items`).
+    LiteralItem,
     /// `*Ts`, `Unpack[Ts]`: a TypeVarTuple unpacked in a type (`tuple[*Ts]`, `*args: *Ts`).
     Unpacked,
     // placeholder after removal (tombstone) - should not be used as key
@@ -131,6 +134,7 @@ impl ContextKey {
             | ContextKey::SearchArgRange
             | ContextKey::SelectionArgRange
             | ContextKey::UnionAlternative
+            | ContextKey::LiteralItem
             | ContextKey::EMPTY => false,
         }
     }

@@ -239,6 +239,35 @@ pub fn test_mapped_gives_the_comodel(mut session: SessionInfo) {
     assert!(names.contains("names: list[str]"), "mapped('name') is a list[str], hover: {names}");
 }
 
+/// The rows of `search_read` and `read` where Odoo does not declare them: `_read_format` adds every asked field to
+/// `{'id': record.id}`, so the values of a row are unknown (`list[dict]`). `read` declares `list[ValuesType]` from
+/// 18, `search_read` from 19.
+pub fn test_read_rows_are_plain_dicts(mut session: SessionInfo) {
+    let test_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("env_ref_probe.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)).unwrap();
+    let major = session.sync_odoo.version.major;
+    let mut cases: Vec<(&str, &str)> = if major >= 19 {
+        vec![("rows", "rows: list[ValuesType]")]
+    } else {
+        vec![("rows", "rows: list[dict]"), ("first_name", "first_name: Any")]
+    };
+    if major >= 18 {
+        cases.push(("read_rows", "read_rows: list[ValuesType]"));
+    } else {
+        cases.extend([("read_rows", "read_rows: list[dict]"), ("read_name", "read_name: Any")]);
+    }
+    let (line, text) = content.lines().enumerate()
+        .find(|(_, l)| l.contains("return rows, first_name, read_rows, read_name")).unwrap();
+    for (variable, expected) in cases {
+        let character = text.find(&format!(" {variable}")).unwrap() as u32 + 2;
+        let shown = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, character).unwrap_or_default();
+        assert!(shown.contains(expected), "`{variable}` should show `{expected}`, hover: {shown}");
+    }
+}
+
 /// The files a manifest names open from it (document links), inside the quotes.
 pub fn test_manifest_document_links(mut session: SessionInfo) {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")

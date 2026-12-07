@@ -5,7 +5,7 @@ use lsp_types::Diagnostic;
 use ruff_python_ast::{AtomicNodeIndex, Expr, ExprCall};
 use ruff_text_size::{TextRange, TextSize};
 
-use crate::{constants::{BuildStatus, BuildSteps, OYarn}, core::{evaluation::{Evaluation}, file_mgr::NoqaInfo, symbols::{SymbolTable, symbol_keys::{FunctionKey, SymbolKey, VariableKey, Wk}}}, oyarn, threads::SessionInfo};
+use crate::{constants::{BuildStatus, BuildSteps, OYarn}, core::{evaluation::{Evaluation, EvaluationSymbolPtr}, generics, file_mgr::NoqaInfo, symbols::{SymbolTable, symbol_keys::{FunctionKey, SymbolKey, VariableKey, Wk}}}, oyarn, threads::SessionInfo};
 use crate::core::evaluation_context::Context;
 
 use super::{symbol_mgr::{SectionRange, SymbolMgr}};
@@ -141,9 +141,14 @@ impl FunctionSymbol {
     }
 
     /*
-    Add evaluations to possible return type of this function
+    Add evaluations to possible return type of this function.
+    `evals` are the values of one exit (`return`, the body of a lambda): item types taken from local literals do not
+    leave the function (`generics::drop_literal_items`), as the code may have changed the literal. `direct_display`:
+    the exit writes the literal itself (`return {'a': 1}`), whose own item types are kept.
      */
-    pub fn add_return_evaluations(function: FunctionKey, session: &mut SessionInfo, evals: Vec<Evaluation>) {
+    pub fn add_return_evaluations(function: FunctionKey, session: &mut SessionInfo, evals: Vec<Evaluation>, direct_display: bool) {
+        let mut returned_values: Vec<Evaluation> = vec![];
+        let mut literal_item = false;
         for new_eval in evals {
             let returned = new_eval.symbol.get_symbol_ptr().upgrade_weak(session.st());
             if let Some(SymbolKey::Variable(v)) = returned {
@@ -155,12 +160,19 @@ impl FunctionSymbol {
                     function_symbol.returned_params.push(index);
                 }
             }
-            let out_scope = new_eval.get_eval_out_of_function_scope(session, function);
-            let function_symbol = &mut session.sync_odoo.symbol_table[function];
-            for new_eval in out_scope {
-                if !function_symbol.evaluations.contains(&new_eval) {
-                    function_symbol.evaluations.push(new_eval);
-                }
+            for mut out_eval in new_eval.get_eval_out_of_function_scope(session, function) {
+                literal_item |= generics::drop_literal_items(out_eval.symbol.get_mut_symbol_ptr(), direct_display) && !direct_display;
+                returned_values.push(out_eval);
+            }
+        }
+        // an item of a local literal (`return vals['id']`, `vals.get('id')`): the whole value is unknown
+        if literal_item {
+            returned_values = vec![Evaluation::eval_from_ptr(&EvaluationSymbolPtr::ANY)];
+        }
+        let function_symbol = &mut session.sync_odoo.symbol_table[function];
+        for new_eval in returned_values {
+            if !function_symbol.evaluations.contains(&new_eval) {
+                function_symbol.evaluations.push(new_eval);
             }
         }
     }

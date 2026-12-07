@@ -405,7 +405,7 @@ impl PythonArchEval {
                     let (eval, diags) = Evaluation::eval_from_ast(session, &lambda_expr.body, lambda_sym, &lambda_expr.body.range().start(), false, &mut deps);
                     self.diagnostics.extend(diags);
                     session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
-                    FunctionSymbol::add_return_evaluations(function_key, session, eval);
+                    FunctionSymbol::add_return_evaluations(function_key, session, eval, Self::is_direct_display(&lambda_expr.body));
                     self.sym_stack.pop();
                     session.st_mut().set_build_status(BuildableSymbolKey::Function(function_key), BuildSteps::ARCH_EVAL, BuildStatus::DONE);
                 }
@@ -2520,9 +2520,9 @@ impl PythonArchEval {
                 if !value.is_none_literal_expr() {
                     session.st_mut()[f].none_may_be_unknown = true;
                 }
-                FunctionSymbol::add_return_evaluations(f, session, eval);
+                FunctionSymbol::add_return_evaluations(f, session, eval, Self::is_direct_display(value));
             } else {
-                FunctionSymbol::add_return_evaluations(f, session, vec![Evaluation::new_none()]);
+                FunctionSymbol::add_return_evaluations(f, session, vec![Evaluation::new_none()], false);
             }
         }
     }
@@ -2783,6 +2783,47 @@ impl PythonArchEval {
     /// A function with `yield` in its own body (not in nested functions) gives a generator, `Generator[Y, Any, R]`:
     /// (`AsyncGenerator[Y, Any]` for an `async def`), `Y` the values of its `yield` (`None` for a bare one; unknown
     /// with `yield from`, or when one is), `R` those of its `return`.
+    /// A list, set or dict written in a `return`, `yield` or lambda body itself (`return {'a': 1}`): its own item types
+    /// are what the code shows, so they leave the function (`generics::drop_literal_items`). Not with `*x`/`**x`,
+    /// which copy the types of another container, nor when an item reads a local container (`vals['id']`,
+    /// `vals.get('id')`, `pop`, `setdefault`), whose types may have changed.
+    fn is_direct_display(expr: &Expr) -> bool {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct ReadsContainer(bool);
+        impl<'a> Visitor<'a> for ReadsContainer {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::Subscript(subscript) if matches!(&*subscript.value, Expr::Name(_)) => self.0 = true,
+                    Expr::Call(call) => {
+                        if let Expr::Attribute(attribute) = &*call.func
+                            && matches!(attribute.attr.as_str(), "get" | "pop" | "setdefault")
+                            && matches!(&*attribute.value, Expr::Name(_)) {
+                            self.0 = true;
+                        }
+                    }
+                    Expr::Lambda(_) => return,
+                    _ => {}
+                }
+                if !self.0 {
+                    visitor::walk_expr(self, expr);
+                }
+            }
+        }
+        let items: Vec<&Expr> = match expr {
+            Expr::List(list) if !list.elts.iter().any(Expr::is_starred_expr) => list.elts.iter().collect(),
+            Expr::Set(set) if !set.elts.iter().any(Expr::is_starred_expr) => set.elts.iter().collect(),
+            Expr::Dict(dict) if dict.iter().all(|item| item.key.is_some()) => {
+                dict.iter().flat_map(|item| item.key.iter().chain(std::iter::once(&item.value))).collect()
+            }
+            _ => return false,
+        };
+        let mut reads = ReadsContainer(false);
+        for item in items {
+            reads.visit_expr(item);
+        }
+        !reads.0
+    }
+
     /// `return x` is not the result of a call (PEP 255): `gen().one()` is no method of `x`.
     fn handle_generator(&mut self, session: &mut SessionInfo, func_stmt: &StmtFunctionDef, f: FunctionKey) {
         use ruff_python_ast::visitor::{self, Visitor};
@@ -2830,10 +2871,11 @@ impl PythonArchEval {
         };
         let mut yielded: Vec<EvaluationSymbolPtr> = vec![];
         if !yields.from {
-            for value in yields.values {
+            'values: for value in yields.values {
                 match value {
                     None => yielded.push(EvaluationSymbolPtr::NONE),
                     Some(value) => {
+                        let direct = Self::is_direct_display(value);
                         let mut deps = self.new_deps();
                         let (evals, _) =
                             Evaluation::eval_from_ast(session, value, f, &value.range().start(), false, &mut deps);
@@ -2848,7 +2890,13 @@ impl PythonArchEval {
                         for eval in evals {
                             let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
                             // the type of the value, not the variable that holds it
-                            for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                            for mut target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                                // a yield leaves the function too: item types of local literals are dropped, and an
+                                // item itself (`yield vals['id']`) is of an unknown type
+                                if generics::drop_literal_items(&mut target, direct) && !direct {
+                                    yielded.clear();
+                                    break 'values;
+                                }
                                 if (target.has_weak() || matches!(target, EvaluationSymbolPtr::NONE)) && !yielded.contains(&target) {
                                     yielded.push(target);
                                 }

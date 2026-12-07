@@ -443,11 +443,15 @@ impl Evaluation {
     /// The item types of a list, set or dict written as a literal (`{'warnings': OrderedSet()}`): what it holds at
     /// first, while code often puts other values in later (`result['value'] = {...}`). Each type is an alternative
     /// of an open union (`generics::union_of`), so hover and definition show it but a call on an item is not reported.
+    /// Each is also marked as `ContextKey::LiteralItem`: the types do not leave the function, where the literal may
+    /// have been changed (`generics::drop_literal_items`).
     fn literal_type_args(args: Option<generics::TypeArgs>) -> Option<generics::TypeArgs> {
         let mut args = args?;
         for ptr in args.iter_mut().flatten() {
             if ptr.has_weak() {
-                ptr.get_mut_weak().context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(false));
+                let context = &mut ptr.get_mut_weak().context;
+                context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(false));
+                context.insert(ContextKey::LiteralItem, ContextValue::BOOLEAN(true));
             }
         }
         Some(args)

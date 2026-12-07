@@ -88,6 +88,10 @@ of a comprehension and of a tuple are exact. A signature shows the name of a typ
 - A tuple of different types (`tuple[int, Item]`) gives its items by unpacking or by an
   integer literal index; iterated, or indexed by another expression, it is unknown.
 - `**kwargs` and `*args` given to a call bind nothing.
+- The item types of a literal (`{"a": 1}`, `[x]`) are marked (`ContextKey::LiteralItem`): code often puts
+  other values in later. They leave a function only through a `return`, `yield` or lambda body that is the
+  literal itself (`generics::drop_literal_items`); otherwise the container is bare (`dict`), or `Any` when the
+  marked value itself is returned. A call on a marked item is not checked.
 - A string in an annotation is a forward reference (`x: "Item"`, `list["Item"]`,
   `Optional["Item"]`, `"Item" | None`, `"list[Item]"`): the expression it holds, evaluated at the
   end of the scope of the annotation, then of its module, as `typing.get_type_hints` does late.
