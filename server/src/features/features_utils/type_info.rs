@@ -89,6 +89,19 @@ fn annotation_text(session: &SessionInfo, symbol: SymbolKey, range: TextRange) -
     Some(unquoted.unwrap_or(&text).split_whitespace().join(" "))
 }
 
+/// `Explicit: TypeAlias = int | str`, `UserId = NewType(...)`: an annotation that is the name of a type alias is
+/// shown by that name, as pyright does, not by the types it stands for. A type variable is not an alias.
+fn names_type_alias(session: &SessionInfo, scope: SymbolKey, name: &str, position: u32) -> bool {
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    let found = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(position)).symbols;
+    !found.is_empty() && found.iter().all(|&symbol| {
+        let resolved = generics::resolve_imports(session, symbol);
+        matches!(resolved, SymbolKey::Variable(v) if !session.st()[v].is_import_variable) && !generics::is_type_var(session, resolved)
+    })
+}
+
 /// `*x: *tuple[int, str]`, `**kw: Unpack[Movie]`: the types of several arguments at once.
 fn is_unpacked_annotation(annotation: &Expr) -> bool {
     match annotation {
@@ -120,6 +133,11 @@ fn argument_presentation(session: &mut SessionInfo, arg: &Argument, bindings: Op
         None => name.clone(),
     };
     if item.is_some() && is_unpacked_annotation(annotation) {
+        return written(session);
+    }
+    if let Expr::Name(alias) = annotation
+        && names_type_alias(session, function.into(), alias.id.as_str(), annotation.range().start().to_u32())
+    {
         return written(session);
     }
     let mut evaluations = session.st()[variable].evaluations.clone();
@@ -162,6 +180,13 @@ fn return_presentation(
     context: Option<&Context>,
     bindings: Option<&Bindings>,
 ) -> String {
+    let written = session.st()[function_key].returns_range
+        .and_then(|range| Some((range, annotation_text(session, function_key.into(), range)?)));
+    if let Some((range, text)) = &written
+        && names_type_alias(session, function_key.into(), text, range.start().to_u32())
+    {
+        return text.clone();
+    }
     let mut types = vec![];
     for eval in session.st()[function_key].evaluations.clone() {
         let eval_symbol = eval.symbol.get_symbol_weak_transformed(session, context, &mut vec![], None);

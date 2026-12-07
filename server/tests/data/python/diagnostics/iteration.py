@@ -15,7 +15,7 @@ def comprehensions():
     {k: v.need() for k, v in mapping().items()} # OLS01007
     list(y.need() for y in items()) # OLS01007
     [x.need(1) for x in items()]
-    [z.need() for w in [items()] for z in w]
+    [z.need() for w in [items()] for z in w] # OLS01007
 
 
 def unpacking(param: tuple[int, Item]):

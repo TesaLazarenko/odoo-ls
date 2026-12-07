@@ -712,7 +712,12 @@ impl PythonArchEval {
                         if !self.file_mode {
                             deps.push(vec![]);
                         }
-                        let mut ann_evaluations = assign.annotation.as_ref().map(|annotation| Evaluation::eval_from_ast(session, annotation, parent, &range.start(), true, &mut deps));
+                        // `Alias: TypeAlias = int | str` is the value: `TypeAlias` is no type of it
+                        let annotation = assign.annotation.as_ref().filter(|annotation| !Self::is_type_alias_annotation(annotation));
+                        if annotation.is_none() && assign.value.is_none() {
+                            continue;
+                        }
+                        let mut ann_evaluations = annotation.map(|annotation| Evaluation::eval_from_ast(session, annotation, parent, &range.start(), true, &mut deps));
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                         // an annotation naming a function or a module (`guess: callable`) is no type: nothing is known
                         if let Some((evaluations, _)) = ann_evaluations.as_mut() {
@@ -768,6 +773,9 @@ impl PythonArchEval {
                         // `a, b = <value>`: the element of the value at the index of the target
                         let eval = match (assign.index, assign.unpacked_len) {
                             (None, _) => eval,
+                            (Some(index), Some(len)) if assign.starred => {
+                                Self::starred_items(session, &eval, index, len, parent.into(), *range)
+                            }
                             (Some(index), Some(len)) => Self::unpacked_items(session, &eval, index, len),
                             (Some(_), None) => vec![],
                         };
@@ -1241,6 +1249,69 @@ impl PythonArchEval {
             }
         }
         result
+    }
+
+    /// Whether `annotation` is `TypeAlias` (`typing.TypeAlias`, `t.TypeAlias`): the annotation of a type alias.
+    fn is_type_alias_annotation(annotation: &Expr) -> bool {
+        match annotation {
+            Expr::Name(name) => name.id.as_str() == "TypeAlias",
+            Expr::Attribute(attribute) => attribute.attr.as_str() == "TypeAlias",
+            _ => false,
+        }
+    }
+
+    /// The value of the `*name` at `index` of `len` targets unpacking `evaluations` (`head, *rest = items`): a list
+    /// of the items it takes, those of the positions it covers in a tuple of known elements, else the items of the
+    /// iterable; a list of unknown items when they are not all known.
+    fn starred_items(
+        session: &mut SessionInfo,
+        evaluations: &[Evaluation],
+        index: usize,
+        len: usize,
+        parent: SymbolKey,
+        range: TextRange,
+    ) -> Vec<Evaluation> {
+        let mut items: Vec<Evaluation> = vec![];
+        let mut known = !evaluations.is_empty();
+        let tuple = session.sync_odoo.get_ts_tuple();
+        let ellipsis = session.sync_odoo.get_ts_ellipsis();
+        for evaluation in evaluations {
+            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
+                if !followed.has_weak() || followed.get_weak().instance != Some(true) {
+                    known = false;
+                    continue;
+                }
+                let args = generics::type_args(&followed).cloned();
+                match args {
+                    Some(args) if followed.upgrade_weak(session.st()) == tuple.upgrade(session.st()) => {
+                        let is_ellipsis = |alternatives: &Vec<EvaluationSymbolPtr>| {
+                            alternatives.iter().all(|a| a.upgrade_weak(session.st()) == ellipsis.upgrade(session.st()))
+                        };
+                        // `tuple[X, ...]`: all are X; `tuple[A, B, C]`: those between the targets before and after
+                        let taken: Vec<EvaluationSymbolPtr> = if args.len() == 2 && is_ellipsis(&args[1]) {
+                            args[0].clone()
+                        } else if args.len() + 1 >= len {
+                            args[index..args.len() + 1 + index - len].iter().flatten().cloned().collect()
+                        } else {
+                            known = false;
+                            continue;
+                        };
+                        items.extend(taken.iter().map(Evaluation::eval_from_ptr));
+                    }
+                    _ => match Self::iterable_items(session, &followed) {
+                        Some(found) if !found.is_empty() => items.extend(found),
+                        _ => known = false,
+                    },
+                }
+            }
+        }
+        let args = if known && !items.is_empty() {
+            Evaluation::item_types(session, &[items], parent).map(|types| vec![types])
+        } else {
+            None
+        };
+        vec![Evaluation::new_list(session.sync_odoo, None, range).with_type_args(args)]
     }
 
     /// `target` (a name, or a tuple or a list of targets `k, v`) of `scope` gets the items `items`: each of them, or
@@ -2294,7 +2365,11 @@ impl PythonArchEval {
                 self.diagnostics.extend(diags);
                 // `for a, b in [pair, other]`: the elements of a value that is no literal
                 if let (Some(index), Some(len)) = (assign.index, assign.unpacked_len) {
-                    let items = Self::unpacked_items(session, &eval_iter_node, index, len);
+                    let items = if assign.starred {
+                        Self::starred_items(session, &eval_iter_node, index, len, scope, for_stmt.target.range())
+                    } else {
+                        Self::unpacked_items(session, &eval_iter_node, index, len)
+                    };
                     session.st_mut()[variable].evaluations.extend(items);
                     continue;
                 }

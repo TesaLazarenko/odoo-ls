@@ -113,8 +113,8 @@ pub fn is_guarded(
 
 /// Whether the code at `offset` of `file` only runs behind a check of a module or a model the server knows nowhere,
 /// neither loaded nor in the module index (Enterprise, outside the addons paths): `ensure_installed('x')`,
-/// `env['ir.module.module']._get('x').state == 'installed'`, `'x.y' in self.env`. Such a check guards only what is
-/// unknown too (`subject`: a model, a field, an XML id the server finds nowhere); without a module index, nothing.
+/// `env['ir.module.module']._get('x').state == 'installed'`, `'x.y' in self.env`, `'x' in records._fields` of a
+/// field known nowhere. Such a check guards only what is unknown too (`subject`: a model, a field, an XML id the server finds nowhere); without a module index, nothing.
 pub fn is_guarded_by_unknown(session: &mut SessionInfo, file: SourceFileKey, from_module: ModuleKey, offset: TextSize, subject: &str, failure: Failure) -> bool {
     session.sync_odoo.module_index.is_some() && guarded(session, file, from_module, offset, "", subject, failure, true)
 }
@@ -189,6 +189,11 @@ impl Proof<'_, '_> {
     /// A name of module the server knows nowhere (not loaded, not in the module index).
     fn unknown_module(&self, name: &str) -> bool {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !self.is_module(name)
+    }
+
+    /// A name of field or method no model of any module declares (`deferred_start_date` without Enterprise).
+    fn unknown_member(&self, name: &str) -> bool {
+        !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') && self.modules_of_member(name).is_empty()
     }
 
     /// A name of model no module declares, loaded or in the module index (`google.drive.config`).
@@ -532,6 +537,12 @@ impl Guards<'_, '_, '_> {
             Expr::Compare(c) if self.proof.unknown && c.ops.len() == 1 && matches!(c.ops[0], CmpOp::In | CmpOp::NotIn)
                 && is_env(&c.comparators()[0])
                 && matches!(c.first_operand(), Expr::StringLiteral(model) if self.proof.unknown_model(model.value.to_str())) => {
+                holds != matches!(c.ops[0], CmpOp::NotIn)
+            },
+            // `'x' in records._fields` of a field known nowhere (Enterprise): the module that declares it is installed
+            Expr::Compare(c) if self.proof.unknown && c.ops.len() == 1 && matches!(c.ops[0], CmpOp::In | CmpOp::NotIn)
+                && matches!(&c.comparators()[0], Expr::Attribute(a) if a.attr.id == "_fields")
+                && matches!(c.first_operand(), Expr::StringLiteral(field) if self.proof.unknown_member(field.value.to_str())) => {
                 holds != matches!(c.ops[0], CmpOp::NotIn)
             },
             Expr::Compare(c) if c.ops.len() == 1 => {

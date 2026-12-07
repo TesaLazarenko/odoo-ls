@@ -135,6 +135,12 @@ class MinorFormsLambda(models.Model):
             self.env['enterprise_only.model'].search([])
             self.write({'enterprise_only_field': 1})
         self.env['enterprise_other.model'].search([])
+        self.write({'enterprise_unchecked_field': 1})
+        if 'name' in self.env['minor_forms.record']._fields:
+            self.write({'known_checked_field': 1})
+        if 'enterprise_checked_field' not in self.env['minor_forms.record']._fields:
+            return
+        self.write({'enterprise_checked_field': 1, 'enterprise_sibling_field': 2})
 
     def unknown_module_checks(self, module):
         if self.env['ir.module.module']._get('ent_one').state == 'installed':

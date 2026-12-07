@@ -612,6 +612,18 @@ pub fn merge_alternatives(session: &SessionInfo, alternatives: Vec<EvaluationSym
             unique.push(alternative);
         }
     }
+    // `items or []`: a class without type arguments (`list`, its items unknown) says nothing more than the same class
+    // with them (`list[Item]`)
+    let parameterized: Vec<(Wk<SymbolKey>, Option<bool>)> = unique
+        .iter()
+        .filter(|u| type_args(u).is_some())
+        .map(|u| (u.get_weak().weak, u.get_weak().instance))
+        .collect();
+    if !parameterized.is_empty() {
+        unique.retain(|u| {
+            !(u.has_weak() && type_args(u).is_none() && parameterized.contains(&(u.get_weak().weak, u.get_weak().instance)))
+        });
+    }
     if unique.iter().filter(|u| !matches!(u, EvaluationSymbolPtr::NONE)).count() > 1 {
         return union_of(session, unique);
     }
@@ -785,8 +797,26 @@ fn structural_bindings(session: &mut SessionInfo, class: SymbolKey, args: Option
         let member_bindings = owner_class(session, class_member.into())
             .map(|owner| bindings_for(session, class, args, owner))
             .unwrap_or_default();
-        SyncOdoo::ensure_generic_func_evaluations(session, class_member);
-        let values: Vec<EvaluationSymbolPtr> = session.st()[class_member].evaluations.clone().iter()
+        // `__getitem__(k: int) -> T` of the protocol is the item of an index, not of a slice: of `list.__getitem__`
+        // only the overloads that take no `slice` (`list[T]` is not an item)
+        let mut overloads = overload_chain(session, class_member);
+        if name == "__getitem__" && overloads.len() > 1 {
+            let slice = session.sync_odoo.get_symbol("", (&["builtins"], &["slice"]), u32::MAX).last().copied();
+            overloads.retain(|&overload| {
+                let takes_slice = param_types(session, overload, 1).is_some_and(|(types, _)| {
+                    types.iter().any(|ptr| ptr.upgrade_weak(session.st()).map(|sym| resolve_imports(session, sym)) == slice)
+                });
+                !takes_slice
+            });
+        } else {
+            overloads = vec![class_member];
+        }
+        let mut evaluations = vec![];
+        for overload in overloads {
+            SyncOdoo::ensure_generic_func_evaluations(session, overload);
+            evaluations.extend(session.st()[overload].evaluations.clone());
+        }
+        let values: Vec<EvaluationSymbolPtr> = evaluations.iter()
             .flat_map(|eval| substitute(session, eval.symbol.get_symbol_ptr(), &member_bindings))
             .filter(|value| type_var_of(session, value).is_none())
             .collect();

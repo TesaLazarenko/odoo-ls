@@ -19,6 +19,13 @@ variables of generic classes and functions. Code: `server/src/core/generics.rs`,
 | Constructors | `Box(Item())`, `Box(value=Item())`, `list(items)`, `dict(pairs)`, `enumerate(items)`, `zip(xs, ys)` | type arguments bound from `__init__`/`__new__` (positional and keyword arguments; the annotated result of `__new__`, `zip[tuple[_T1, _T2]]`) |
 | Special forms | `Optional[X]`, `X \| None`, `type[X]`/`Type[X]`, `List`/`Dict`/`Set`/`Tuple`/`DefaultDict`... | X or None, the class X, `builtins`/`collections` classes |
 | PEP 695 | `class Stack[S]`, `def last[L](xs: list[L]) -> L` | as `Generic[...]` |
+| Comprehensions | `[r for r in rows]`, `{k: v for k, v in d.items()}`, `{t[1] for t in pairs}`, `(x for x in items)` | `list[...]`, `dict[str, ...]`, `set[str]`, `Generator[Item, None, None]`, from the type of the element in the scope of the comprehension (tests: `test_containers.rs`) |
+| Literals | `[1, 2]`, `[1, "a"]`, `("a", 1)`, `{"a": 1}`, `{1.0}`, `{"x": {"y": [1]}}`, `{**other, "b": 1.0}` | `list[int]`, `list[int \| str]`, `tuple[str, int]`, `dict[str, int]`, `set[float]`, nested; with the keys and values of a known mapping `other` |
+| Ternary | `items if flag else []` | the types of both branches, merged as for `a or b`: `list[Item]` |
+| `tuple(items)` | `tuple(h.items())` | `tuple[Item, ...]`, any number of items |
+| Star targets | `head, *rest = items` | `rest`: `list[Item]` (of a `tuple[A, B, C]`, the positions it takes) |
+| Unions of names | `IdType = int \| NewId`, `Alias: TypeAlias = int \| Item`, then `x: IdType` | `int \| NewId`: the classes, also when imported; `TypeAlias` is no type of the alias |
+| Odoo `mapped` | `records.mapped("name")` | `list[str]`: what the `__get__` of the field class gives |
 
 Hover shows the type arguments: `dict[str, Item]`, `tuple[int, Item]`.
 
@@ -39,6 +46,18 @@ Hover shows the type arguments: `dict[str, Item]`, `tuple[int, Item]`.
   binds type variables (`SyncOdoo::ensure_evaluations_for_use`). On a receiver without type
   arguments they give nothing, as before, even when another call already evaluated them:
   the result does not depend on the order of the analysis.
+
+A container built from values has type arguments only when the type of every item is known for sure and is an
+object: `[unknown]`, `[x for x in param]` with `param` not annotated, `[Item, Holder]` (classes) stay a `list`
+without them, as before; `[]` too. With an empty literal in `items or []`, the `list` without type arguments is
+dropped next to `list[Item]` (`merge_alternatives`). A protocol's `__getitem__(int)` (`SupportsLenAndGetItem`,
+`reversed(items)`) binds from the overloads of the class that take no `slice`.
+
+The item types of a literal list, set or dict are what it holds at first, while code often puts other values in
+later (`result = {'warnings': OrderedSet()}`, then `result['value'] = {...}`). They are alternatives of an open union
+(`ContextKey::UnionAlternative`): hover and go to definition show them, a call on an item is not reported. The items
+of a comprehension and of a tuple are exact. A signature shows the name of a type alias it is annotated with
+(`x: Explicit`), not the types it stands for, as pyright does.
 
 ## Limits
 

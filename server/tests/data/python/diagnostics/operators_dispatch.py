@@ -45,7 +45,7 @@ def literals(other):
     (2 * timedelta(1)).bit_length(1)
     n = 3
     (n * timedelta(1)).total_seconds(1) # OLS01007
-    (2 * [1]).index(1, 2, 3, 4)
+    (2 * [1]).index(1, 2, 3, 4) # OLS01007
     (1 + 2.5).is_integer(1) # OLS01007
     (1 + 2).bit_length(1) # OLS01007
     (1 + other).bit_length(1)

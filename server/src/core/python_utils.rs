@@ -14,6 +14,24 @@ pub struct Assign {
     pub index: Option<usize>, //If index is set, it means that value is not unpackable, and that the target should be associated to the 'index' element of value
     /// With `index`: the number of targets unpacked (`a, b = pair()`: 2).
     pub unpacked_len: Option<usize>,
+    /// With `index` and `unpacked_len`: a `*name`, which takes a list of the items not taken by the other targets.
+    pub starred: bool,
+}
+
+/// The `*name` at `index` of `len` targets unpacking `value` (`head, *rest = items`), linked to the list it takes;
+/// a `*` of something other than a name gives nothing known.
+fn starred_assigns(target: &Expr, value: &Expr, index: usize, len: usize) -> Vec<Assign> {
+    match target {
+        Expr::Starred(starred) if let Expr::Name(name) = starred.value.as_ref() => vec![Assign {
+            target: AssignTargetType::Name(name.clone()),
+            annotation: None,
+            value: Some(value.clone()),
+            index: Some(index),
+            unpacked_len: Some(len),
+            starred: true,
+        }],
+        _ => unknown_assigns(target, value),
+    }
 }
 
 /// The names bound by an assignment target, in the order of the text: those of nested and starred targets too
@@ -40,6 +58,7 @@ fn unknown_assigns(target: &Expr, value: &Expr) -> Vec<Assign> {
             value: Some(value.clone()),
             index: Some(0),
             unpacked_len: None,
+            starred: false,
         })
         .collect()
 }
@@ -65,6 +84,7 @@ fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> 
                     value: Some(values.get(index).unwrap().clone()),
                     index: None,
                     unpacked_len: None,
+                    starred: false,
                 });
             }
             Expr::Tuple(expr) => {
@@ -88,9 +108,10 @@ fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> 
                                         value: Some(value.clone()),
                                         index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
+                                starred: false,
                                     });
                                 }
-                                Expr::Starred(_) => res.extend(unknown_assigns(target, value)),
+                                Expr::Starred(_) => res.extend(starred_assigns(target, value, index, expr.elts.len())),
                                 _ => {continue;}
                             }
                         }
@@ -118,9 +139,10 @@ fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> 
                                         value: Some(value.clone()),
                                         index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
+                                starred: false,
                                     });
                                 }
-                                Expr::Starred(_) => res.extend(unknown_assigns(target, value)),
+                                Expr::Starred(_) => res.extend(starred_assigns(target, value, index, expr.elts.len())),
                                 _ => {continue;}
                             }
                         }
@@ -204,6 +226,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             value: Some(value.clone()),
                             index: None,
                     unpacked_len: None,
+                    starred: false,
                         });
                     },
                     None => {
@@ -213,6 +236,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             value: None,
                             index: None,
                     unpacked_len: None,
+                    starred: false,
                         });
                     }
                 }
@@ -227,6 +251,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             value: Some(value.clone()),
                             index: None,
                     unpacked_len: None,
+                    starred: false,
                         });
                     },
                     None => {
@@ -236,6 +261,7 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             value: None,
                             index: None,
                     unpacked_len: None,
+                    starred: false,
                         });
                     }
                 }
@@ -270,9 +296,12 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 value: value.cloned(),
                                 index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
+                                starred: false,
                             });
                         }
-                        Expr::Starred(_) if let Some(value) = value => res.extend(unknown_assigns(target, value)),
+                        Expr::Starred(_) if let Some(value) = value => {
+                            res.extend(starred_assigns(target, value, index, expr.elts.len()))
+                        }
                         _ => {continue;}
                     }
                 }
@@ -305,9 +334,12 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 value: value.cloned(),
                                 index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
+                                starred: false,
                             });
                         }
-                        Expr::Starred(_) if let Some(value) = value => res.extend(unknown_assigns(target, value)),
+                        Expr::Starred(_) if let Some(value) = value => {
+                            res.extend(starred_assigns(target, value, index, expr.elts.len()))
+                        }
                         _ => {continue;}
                     }
                 }

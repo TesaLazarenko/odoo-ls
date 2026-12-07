@@ -233,6 +233,10 @@ pub fn test_mapped_gives_the_comodel(mut session: SessionInfo) {
     assert_eq!(of("companies"), ["res.company"]);
     assert_eq!(of("names"), ["list"]);
     assert_eq!(of("currencies"), ["res.currency"]);
+    // a `Char`: a list of strings
+    let character = text.find("names").unwrap() as u32 + 1;
+    let names = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, character).unwrap_or_default();
+    assert!(names.contains("names: list[str]"), "mapped('name') is a list[str], hover: {names}");
 }
 
 /// The files a manifest names open from it (document links), inside the quotes.

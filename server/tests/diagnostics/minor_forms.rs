@@ -59,6 +59,10 @@ fn test_minor_forms() {
         ("self.env['enterprise_only.model'].search([])", None),
         ("self.write({'enterprise_only_field': 1})", None),
         ("self.env['enterprise_other.model'].search([])", Some(("OLS03002", "'enterprise_other.model'"))),
+        // a check of a field known nowhere guards what is unknown too, only behind it; a check of a known field does not
+        ("self.write({'enterprise_checked_field': 1, 'enterprise_sibling_field': 2})", None),
+        ("self.write({'enterprise_unchecked_field': 1})", Some(("OLS03014", "'enterprise_unchecked_field'"))),
+        ("self.write({'known_checked_field': 1})", Some(("OLS03014", "'known_checked_field'"))),
         // a module known nowhere, checked with its state: only the operand that names it counts
         ("self.env['ent_get.model'].search([])", None),
         ("self.env['ent_search.model'].search([])", None),

@@ -1631,9 +1631,11 @@ impl PythonArchEvalHooks {
             _ => None,
         };
         let mut walker = crate::core::evaluation_utils::DeepFieldEvalWalker::new(model.into(), from_module);
+        let mut fields = vec![];
         for name in path.split('.') {
             let base = walker.get_model_symbol(session)?;
-            if walker.get_model_fields(session, base, name).is_empty() {
+            fields = walker.get_model_fields(session, base, name);
+            if fields.is_empty() {
                 return None;
             }
         }
@@ -1642,7 +1644,39 @@ impl PythonArchEvalHooks {
             return Some(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(Wk::from(comodel), Some(true), false)));
         }
         let &list = session.sync_odoo.get_symbol("", (&["builtins"], &["list"]), u32::MAX).last()?;
-        Some(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(Wk::from(list), Some(true), false)))
+        let list = EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(Wk::from(list), Some(true), false));
+        // `list[str]` for a `Char`: the values of the field
+        Some(match PythonArchEvalHooks::field_value_type(session, &fields) {
+            Some(value) => crate::core::generics::with_type_args(list, vec![vec![value]]),
+            None => list,
+        })
+    }
+
+    /// The type of the value of the Python fields `fields` (the definitions of one field) read on a record (`str` for a
+    /// `Char`): what the `__get__` of their class gives, when it is a class and the same for all.
+    fn field_value_type(session: &mut SessionInfo, fields: &[SymbolKey]) -> Option<EvaluationSymbolPtr> {
+        let mut found: Option<EvaluationSymbolPtr> = None;
+        for &field in fields {
+            let SymbolKey::Variable(variable) = field else { return None };
+            let [evaluation] = session.st()[variable].evaluations.clone().try_into().ok()?;
+            let class = evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st())?;
+            if !matches!(class, SymbolKey::Class(_)) {
+                return None;
+            }
+            let (getters, _) = SymbolTable::get_member_symbol(session, class, "__get__", None, true, false, false, false, false);
+            let &SymbolKey::Function(getter) = getters.first()? else { return None };
+            let [returned] = session.st()[getter].evaluations.clone().try_into().ok()?;
+            let value = returned.symbol.get_symbol(session, None, &mut vec![], None);
+            let is_object = value.has_weak()
+                && value.get_weak().instance == Some(true)
+                && matches!(value.upgrade_weak(session.st()), Some(SymbolKey::Class(_)))
+                && crate::core::generics::type_var_of(session, &value).is_none();
+            if !is_object || found.as_ref().is_some_and(|found| *found != value) {
+                return None;
+            }
+            found = Some(value);
+        }
+        found
     }
 
     fn validation_env_ref(symbol_table: &mut SymbolTable, func_sym: FunctionKey) -> Vec<Diagnostic> {

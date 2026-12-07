@@ -9,6 +9,7 @@ mod test_basics;
 mod test_buildsteps;
 mod test_call_candidates;
 mod test_cached_property;
+mod test_containers;
 mod test_decorators;
 mod test_completion_trigger_kind;
 mod test_delete_dir_while_open;
@@ -119,6 +120,18 @@ fn test_generics() {
         &test_generics::test_bounds_literals_and_unions,
         &test_generics::test_bindings_through_callables,
         &test_generics::test_type_var_tuples,
+    ]);
+}
+
+#[test]
+fn test_containers() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_containers::test_comprehensions_keep_the_item_type,
+        &test_containers::test_literals_keep_the_item_types,
+        &test_containers::test_unpacking_and_alternatives,
+        &test_containers::test_union_of_names_is_a_type,
+        &test_containers::test_unknown_items_give_no_type_arguments,
     ]);
 }
 
