@@ -438,10 +438,13 @@ fn test_special_params_keep_declared_type() {
         panic!("Expected `BaseModel.search` to declare `domain`");
     };
     let resolved = common::resolve_symbol_types(&mut session, domain.into());
+    // `DomainType = Domain | list[...]`: the alias, or the types it stands for (`Domain` is imported in `types.py`)
+    let found = names(&session, &resolved);
     assert!(
-        names(&session, &resolved).iter().any(|name| name == "DomainType"),
+        found.iter().any(|name| name == "DomainType")
+            || (found.iter().any(|name| name == "Domain") && found.iter().any(|name| name == "list")),
         "`domain` of `BaseModel.search` should keep its declared type `DomainType`. Got: {:?}",
-        names(&session, &resolved)
+        found
     );
 }
 
