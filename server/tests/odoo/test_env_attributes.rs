@@ -329,3 +329,47 @@ pub fn test_rename_field_and_model(mut session: SessionInfo) {
     let model_edits = rename(&mut session, position, "pygls.tests.renamed_model");
     assert!(model_edits.iter().filter(|(f, _)| f == "base_test_models.py").count() >= 2, "_name and env[...]: {model_edits:?}");
 }
+
+/// With a function (`mapped(lambda ...)`) or a variable xml_id (`env.ref(xml_id)`) the hooks do not
+/// know the result: it is `Any`, the signature shows Odoo's annotation (19+) or `Any` (17, 18),
+/// and calling the result is not checked (no OLS01007).
+pub fn test_unknown_hook_results(mut session: SessionInfo) {
+    let test_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("env_ref_probe.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    // the build's diagnostics, before anything opens the file again
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &test_file);
+    let line_of = |needle: &str| content.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} in the probe")) as u32;
+    let codes_on = |line: u32| common::diag_on_line(&diagnostics, line).into_iter()
+        .filter_map(|d| match &d.code { Some(lsp_types::NumberOrString::String(code)) => Some(code.clone()), _ => None })
+        .collect::<Vec<_>>();
+    // guard: the file's diagnostics were published
+    let unknown = line_of("self.env.ref(\"module_1.no_such_record\")");
+    assert!(codes_on(unknown).iter().any(|c| c == "OLS05001"), "OLS05001 on the unknown xml_id, file diagnostics: {diagnostics:?}");
+    for needle in ["mapped(lambda p: p.name)(1, 2, 3)", "self.env.ref(xml_id)(1, 2, 3)"] {
+        let codes = codes_on(line_of(needle));
+        assert!(!codes.iter().any(|c| c == "OLS01007"), "{needle}: the call of an unknown result is not checked, got {codes:?}");
+    }
+
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)).unwrap();
+    let mut hover = |needle: &str, word: &str, offset: usize| {
+        let line = line_of(needle);
+        let text = content.lines().nth(line as usize).unwrap();
+        let character = (text.find(word).unwrap() + offset) as u32;
+        let markdown = common::get_hover_markdown(&mut session, file_symbol, file_info, line, character).unwrap_or_default();
+        markdown.lines().map(str::trim).find(|l| l.starts_with('(')).unwrap_or_default().to_string()
+    };
+    assert_eq!(hover("return mapped_any, ref_any", "mapped_any", 1), "(variable) mapped_any: Any");
+    assert_eq!(hover("return mapped_any, ref_any", "ref_any", 1), "(variable) ref_any: Any");
+    let mapped = hover("mapped_any = self.env", ".mapped(", 2);
+    let reference = hover("ref_any = self.env", ".ref(", 2);
+    if session.sync_odoo.version.major >= 19 {
+        assert!(mapped.starts_with("(method) def mapped(self, ") && mapped.ends_with(" -> list | BaseModel"), "mapped: {mapped}");
+        assert!(reference.starts_with("(method) def ref(self, ") && reference.ends_with(" -> BaseModel | None"), "ref: {reference}");
+    } else {
+        assert_eq!(mapped, "(method) def mapped(self, func) -> Any");
+        assert_eq!(reference, "(method) def ref(self, xml_id, raise_if_not_found) -> Any");
+    }
+}
+

@@ -45,7 +45,7 @@ use crate::{
     test_arch_eval_hooks::{
         test_base_model_env_hook, test_ids_and_id_field_hooks, test_ir_rule_global_field_hook,
         test_odoo_init_symbol_hooks, test_registry_hooks, test_relational_field_get_hooks, test_reference_field_get_hooks,
-        test_hover_names_records_by_model, test_override_parameters_of_model_methods, test_relational_field_hover_shows_comodel, test_scalar_field_get_hooks, test_self_returning_chain_hooks,
+        test_hover_names_records_by_model, test_override_parameters_of_model_methods, test_hooked_functions_invariant, test_relational_field_hover_shows_comodel, test_scalar_field_get_hooks, test_self_returning_chain_hooks,
     },
     test_completion::{
         test_compute_sql_kwarg_method_completion, test_depends_kwarg_nested_field_completion,
@@ -55,7 +55,7 @@ use crate::{
         test_ext_symbols_completion, test_call_argument_completion, test_order_completion_with_escape, test_order_completion_by_word, test_order_kwarg_completion, test_order_completion_annotated, test_order_completion_outside_model, test_object_members_completion,
     },
     test_controller::{test_request_env_definition, test_request_env_subscript, test_request_type_hover},
-    test_env_attributes::{test_env_attributes_resolve, test_env_ref_resolves_record_model, test_field_through_class_is_descriptor, test_mapped_gives_the_comodel, test_read_rows_are_plain_dicts, test_manifest_document_links, test_rename_field_and_model, test_env_user_through_variable_resolves},
+    test_env_attributes::{test_env_attributes_resolve, test_env_ref_resolves_record_model, test_field_through_class_is_descriptor, test_mapped_gives_the_comodel, test_unknown_hook_results, test_read_rows_are_plain_dicts, test_manifest_document_links, test_rename_field_and_model, test_env_user_through_variable_resolves},
     test_env_subscript::test_env_subscript_after_getitem_invalidation,
     test_get_symbol::{
         test_csv_quoted_commas, test_csv_ranges_quoted_crlf, test_csv_ranges_quoted_lf, test_csv_ranges_unquoted_crlf,
@@ -92,12 +92,14 @@ fn test_arch_eval_hooks() {
         &test_relational_field_hover_shows_comodel,
         &test_hover_names_records_by_model,
         &test_override_parameters_of_model_methods,
+        &test_hooked_functions_invariant,
         &test_search_eval_hook,
         &test_env_attributes_resolve,
         &test_env_user_through_variable_resolves,
         &test_env_ref_resolves_record_model,
         &test_field_through_class_is_descriptor,
         &test_mapped_gives_the_comodel,
+        &test_unknown_hook_results,
         &test_read_rows_are_plain_dicts,
         &test_manifest_document_links,
         &test_rename_field_and_model,

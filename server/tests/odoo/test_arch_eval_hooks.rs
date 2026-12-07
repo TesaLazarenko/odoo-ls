@@ -2,6 +2,7 @@ use std::env;
 use std::path::Path;
 
 use odoo_ls_server::core::odoo::SyncOdoo;
+use odoo_ls_server::core::python_arch_eval_hooks::PythonArchEvalHooks;
 use odoo_ls_server::core::symbols::symbol_keys::SymbolKey;
 use odoo_ls_server::threads::SessionInfo;
 use odoo_ls_server::tree::TreeStrSlice;
@@ -558,3 +559,50 @@ pub fn test_override_parameters_of_model_methods(mut session: SessionInfo) {
         assert!(hover.contains(expected), "hover at the end of `{line_text}` should show `{expected}`, got: {hover:?}");
     }
 }
+
+/// Every function the function hooks apply to (with its `@overload` stubs on 19, 20) has evaluations once
+/// built, and no hook evaluation has the function itself as base: when the hook gives nothing
+/// (`mapped(lambda ...)`, `env.ref(var)`, a signature), the base is what remains, and a function as the
+/// result of its own call reads as `def mapped(self, func) -> mapped`.
+pub fn test_hooked_functions_invariant(mut session: SessionInfo) {
+    let functions = PythonArchEvalHooks::hooked_functions(&mut session);
+    assert!(!functions.is_empty(), "the function hooks resolve to no function");
+    let mut hooked: Vec<(String, String)> = vec![]; // (class, function) of each definition with a hook evaluation
+    let mut failures: Vec<String> = vec![];
+    for &function in functions.iter() {
+        SyncOdoo::ensure_func_evaluations(&mut session, function);
+        let st = session.st();
+        let name = st.name(function).to_string();
+        let parent = st.parent(function).map(|p| st.name(p).to_string()).unwrap_or_default();
+        let tree = st.get_tree(function);
+        let label = format!(
+            "{}{}",
+            tree.0.iter().chain(tree.1.iter()).map(|y| y.as_str()).collect::<Vec<_>>().join("."),
+            if st[function].is_overloaded { " (overload)" } else { "" }
+        );
+        let evaluations = &st[function].evaluations;
+        if evaluations.is_empty() {
+            failures.push(format!("{label}: no evaluation"));
+            continue;
+        }
+        let mut has_hook = false;
+        for evaluation in evaluations.iter() {
+            let Some(hook) = evaluation.symbol.get_symbol_hook.as_ref() else { continue };
+            has_hook = true;
+            if evaluation.symbol.get_symbol_ptr().upgrade_weak(st) == Some(SymbolKey::from(function)) {
+                failures.push(format!("{label}: the base of hook {:?} is the function itself", hook.name));
+            }
+        }
+        if has_hook {
+            hooked.push((parent, name));
+        }
+    }
+    // not vacuous: the two hooks whose result may be unknown were reached, with their overloads
+    let expected = if session.sync_odoo.version >= (19, 0) { 3 } else { 1 };
+    for (class, function) in [("BaseModel", "mapped"), ("Environment", "ref")] {
+        let count = hooked.iter().filter(|(c, f)| c == class && f == function).count();
+        assert_eq!(count, expected, "`{class}.{function}`: definitions with a hook evaluation");
+    }
+    assert!(failures.is_empty(), "hook invariant broken:\n{}", failures.join("\n"));
+}
+

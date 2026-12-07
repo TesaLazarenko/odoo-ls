@@ -54,3 +54,11 @@ class EnvRefProbe(models.Model):
         if isinstance(self.probe_amount, int):
             return self.probe_amount.bit_length()
         return self.probe_amount
+
+    def unknown_hook_probe(self, xml_id):
+        mapped_any = self.env["res.partner"].mapped(lambda p: p.name)
+        ref_any = self.env.ref(xml_id)
+        self.env["res.partner"].mapped(lambda p: p.name)(1, 2, 3)
+        self.env.ref(xml_id)(1, 2, 3)
+        return mapped_any, ref_any
+

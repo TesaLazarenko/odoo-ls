@@ -5,7 +5,6 @@ use crate::core::evaluation_context::ContextKey;
 use crate::core::evaluation::HookName;
 use crate::core::model::ModelKey;
 use crate::utils::HashMap;
-use lsp_types::Diagnostic;
 use std::sync::LazyLock;
 use ruff_python_ast::Arguments;
 use ruff_python_ast::Expr;
@@ -429,16 +428,8 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
                         ((18, 1), (999, 0), (&["odoo", "orm", "models"], &["BaseModel", "mapped"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
-        odoo.symbol_table[symbol].evaluations = vec![Evaluation {
-            symbol: EvaluationSymbol::new_with_symbol(
-                symbol.into(),
-                Some(true),
-                Context::default(),
-                Some(GetSymbolHook{callable: PythonArchEvalHooks::eval_mapped, name: HookName::EvalMapped})
-            ),
-            value: None,
-            range: None
-        }];
+        // based on nothing: a result the hook cannot tell (`mapped(lambda ...)`) is unknown, not the function
+        PythonArchEvalHooks::set_hook_evaluation(odoo, symbol, PythonArchEvalHooks::eval_mapped, HookName::EvalMapped);
     }},
     PythonArchEvalFunctionHook {
                         odoo_entry: true,
@@ -446,7 +437,8 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
                         ((18, 1), (999, 0), (&["odoo", "orm", "environments"], &["Environment", "ref"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
-        PythonArchEvalHooks::validation_env_ref(&mut odoo.symbol_table, symbol);
+        // based on nothing: a result the hook cannot tell (`env.ref(xml_id)`) is unknown, not the function
+        PythonArchEvalHooks::set_hook_evaluation(odoo, symbol, PythonArchEvalHooks::eval_env_ref, HookName::EvalEnvRef);
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
                         tree: vec![((0, 0), (18, 1), (&["odoo", "fields"], &["Field", "__init__"])),
@@ -946,6 +938,42 @@ impl PythonArchEvalHooks {
             }
         }
         diagnostics
+    }
+
+    /// The functions the function hooks apply to in this session: the symbol each tree of
+    /// `arch_eval_function_hooks` names for the version of the session, with the other definitions of
+    /// its name in the same scope (`@overload` stubs, which `on_function_eval` matches by the same tree).
+    pub fn hooked_functions(session: &mut SessionInfo) -> Vec<FunctionKey> {
+        let mut functions: Vec<FunctionKey> = vec![];
+        let has_main_entry = session.sync_odoo.has_main_entry();
+        let Some(odoo_path) = session.sync_odoo.config.odoo_path() else {
+            return functions;
+        };
+        for hook in arch_eval_function_hooks.iter() {
+            if hook.odoo_entry && !has_main_entry {
+                continue;
+            }
+            for (min_version, max_version, hook_tree) in hook.tree.iter() {
+                if session.sync_odoo.version < *min_version || session.sync_odoo.version >= *max_version {
+                    continue;
+                }
+                for symbol in session.sync_odoo.get_symbol(&odoo_path, *hook_tree, u32::MAX) {
+                    if !matches!(symbol, SymbolKey::Function(_)) {
+                        continue;
+                    }
+                    let st = session.st();
+                    let name = st.name(symbol).clone();
+                    let Some(parent) = st.parent(symbol) else { continue };
+                    let Some((_, sections)) = st.iter_symbols(parent).find(|(n, _)| **n == name) else { continue };
+                    for key in sections.values().flatten() {
+                        if let SymbolKey::Function(function) = *key && !functions.contains(&function) {
+                            functions.push(function);
+                        }
+                    }
+                }
+            }
+        }
+        functions
     }
 
     /// Set the evaluation of a function to a single hook, resolving its symbol at evaluation time.
@@ -1816,22 +1844,6 @@ impl PythonArchEvalHooks {
             found = Some(value);
         }
         found
-    }
-
-    fn validation_env_ref(symbol_table: &mut SymbolTable, func_sym: FunctionKey) -> Vec<Diagnostic> {
-        let diagnostics = vec![];
-        symbol_table[func_sym].evaluations = vec![Evaluation {
-            symbol: EvaluationSymbol::new_with_symbol(
-                func_sym.into(),
-                Some(true),
-                Context::default(),
-                Some(GetSymbolHook{callable: PythonArchEvalHooks::eval_env_ref, name: HookName::EvalEnvRef})
-            ),
-            value: None,
-            range: None
-        }];
-
-        diagnostics
     }
 
 }
