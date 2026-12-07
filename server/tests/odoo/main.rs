@@ -46,7 +46,7 @@ use crate::{
     test_arch_eval_hooks::{
         test_base_model_env_hook, test_ids_and_id_field_hooks, test_ir_rule_global_field_hook,
         test_odoo_init_symbol_hooks, test_registry_hooks, test_relational_field_get_hooks, test_reference_field_get_hooks,
-        test_hover_names_records_by_model, test_override_parameters_of_model_methods, test_hooked_functions_invariant, test_relational_field_hover_shows_comodel, test_scalar_field_get_hooks, test_self_returning_chain_hooks,
+        test_hover_names_records_by_model, test_override_parameters_of_model_methods, test_hooked_functions_invariant, test_override_signatures_of_model_methods, test_relational_field_hover_shows_comodel, test_scalar_field_get_hooks, test_self_returning_chain_hooks,
     },
     test_completion::{
         test_compute_sql_kwarg_method_completion, test_depends_kwarg_nested_field_completion,
@@ -94,6 +94,7 @@ fn test_arch_eval_hooks() {
         &test_hover_names_records_by_model,
         &test_override_parameters_of_model_methods,
         &test_hooked_functions_invariant,
+        &test_override_signatures_of_model_methods,
         &test_search_eval_hook,
         &test_env_attributes_resolve,
         &test_env_user_through_variable_resolves,

@@ -54,7 +54,7 @@ use crate::{
         test_feature_request_on_deleted_open_file_does_not_resurrect_a_phantom_entry,
     },
     test_follow_ref::test_follow_ref,
-    test_inherited_parameters::test_override_parameters_have_the_declared_types,
+    test_inherited_parameters::{test_override_parameters_have_the_declared_types, test_override_signatures_show_the_inherited_types},
     test_standalone_file_lifecycle::{
         test_did_delete_on_never_opened_standalone_file_is_a_noop,
         test_hover_on_unopened_standalone_file_builds_lazily,
@@ -74,6 +74,7 @@ fn test_expressions() {
         &test_cached_and_lazy_property_are_properties,
         &test_follow_ref,
         &test_override_parameters_have_the_declared_types,
+        &test_override_signatures_show_the_inherited_types,
         &test_function_return_type_hint,
         &test_with_statement_type_from_enter,
         &test_unpack,
@@ -145,6 +146,7 @@ fn test_signatures() {
         &test_signatures::test_types_of_star_parameters,
         &test_signatures::test_inlay_hints_show_none,
         &test_signatures::test_signature_help_shows_the_result,
+        &test_signatures::test_overrides_show_the_inherited_types,
     ]);
 }
 

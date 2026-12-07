@@ -159,7 +159,28 @@ pub fn test_signature_help_shows_the_result(mut session: SessionInfo) {
     let fixture = load(&mut session);
     // no annotation of the result: nothing is added
     let label = signature_label(&mut session, &fixture, "self.parameters([]", "parameters(");
-    assert_eq!(label, "parameters(plain: list[str], maybe: Optional[int], either: int | str, bare)");
+    // the parameters as hover shows them
+    assert_eq!(label, "parameters(plain: list[str], maybe: int | None, either: int | str, bare)");
     let label = signature_label(&mut session, &fixture, "called_packed = ", "packed(");
     assert_eq!(label, "packed(*values: *Ts) -> tuple[*Ts]");
 }
+
+/// An override without annotations shows the types of the method it overrides as its parameters' hover prints
+/// them: in the hover of its definition and of a call, and in its signature help.
+pub fn test_overrides_show_the_inherited_types(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let mut failures = vec![];
+    let expected = "(method) def parameters(self, plain: list[str], maybe: int | None, either: int | str, bare) -> int";
+    for line in ["def parameters(self, plain, maybe, either, bare)", "self.parameters([\"x\"]"] {
+        let shown = hover(&mut session, &fixture, line, "parameters");
+        if shown != expected {
+            failures.push(format!("`{line}`: {shown}"));
+        }
+    }
+    let label = signature_label(&mut session, &fixture, "self.parameters([\"x\"]", "parameters(");
+    if label != "parameters(plain: list[str], maybe: int | None, either: int | str, bare)" {
+        failures.push(format!("signature help: {label}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+

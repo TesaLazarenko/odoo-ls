@@ -117,3 +117,19 @@ class Wrapping(Named):
     def __init__(self, record, level=None):
         wrapped = record
         kept_level = level
+
+
+class Copying(Base):
+    def write(self, vals):  # copied in the body
+        vals = dict(vals)
+        return vals
+
+
+class Sorting:
+    def order(self, items: list[Item]):
+        return sorted(items, key=lambda it: id(it))
+
+
+def helper(vals, count=1):
+    return vals
+

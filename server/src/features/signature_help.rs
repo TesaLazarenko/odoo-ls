@@ -14,6 +14,7 @@ use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey};
 use crate::core::symbols::SymbolTable;
 use crate::features::ast_utils::AstUtils;
+use crate::features::features_utils::argument_presentation;
 use crate::features::lsp_requests::opened_file;
 use crate::threads::SessionInfo;
 
@@ -92,34 +93,29 @@ impl SignatureHelpFeature {
     }
 
     /// `name(a: int, b=…, *args, c, **kwargs) -> int`, each parameter with its offsets in the
-    /// label; the annotations as written, none for the result of a constructor.
-    fn signature(session: &SessionInfo, function: FunctionKey, skip_first: bool, constructor: bool) -> SignatureInformation {
+    /// label; the parameters as hover shows them, the result as written, none for a constructor.
+    fn signature(session: &mut SessionInfo, function: FunctionKey, skip_first: bool, constructor: bool) -> SignatureInformation {
         let func = &session.st()[function];
+        let (func_name, args, returns_range, doc_string) = (func.name.to_string(), func.args.clone(), func.returns_range, func.doc_string.clone());
+        let has_vararg = args.iter().any(|a| a.arg_type == ArgumentType::VARARG);
         let file_text = session.st().get_file(function.into())
             .and_then(|file| session.file_mgr().get_file_info(session.st().file_path(file)))
             .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().to_string()));
-        let mut label = format!("{}(", func.name);
+        let mut label = format!("{func_name}(");
         let mut parameters = vec![];
         let mut keyword_only_marked = false;
-        for (index, arg) in func.args.iter().enumerate() {
+        for (index, arg) in args.iter().enumerate() {
             if index == 0 && skip_first {
                 continue;
             }
-            let Some(variable) = arg.symbol.upgrade(session.st()) else { continue };
-            let name = session.st()[variable].name.to_string();
-            let mut text = match arg.arg_type {
-                ArgumentType::VARARG => format!("*{name}"),
-                ArgumentType::KWARG => format!("**{name}"),
-                _ => name.clone(),
-            };
-            if let (Some(annotation), Some(file_text)) = (&arg.annotation, &file_text)
-                && let Some(annotation_text) = file_text.get(annotation.range().start().to_usize()..annotation.range().end().to_usize()) {
-                    text += &format!(": {annotation_text}");
-                }
+            if arg.symbol.upgrade(session.st()).is_none() {
+                continue;
+            }
+            let mut text = argument_presentation(session, function, index, arg, None);
             if arg.default_value.is_some() {
                 text += "=…";
             }
-            if arg.arg_type == ArgumentType::KWORD_ONLY && !keyword_only_marked && !func.args.iter().any(|a| a.arg_type == ArgumentType::VARARG) {
+            if arg.arg_type == ArgumentType::KWORD_ONLY && !keyword_only_marked && !has_vararg {
                 label += "*, ";
                 keyword_only_marked = true;
             }
@@ -129,18 +125,18 @@ impl SignatureHelpFeature {
             let start = label.encode_utf16().count() as u32;
             label += &text;
             let end = label.encode_utf16().count() as u32;
-            parameters.push((name, arg.arg_type.clone(), ParameterInformation { label: ParameterLabel::LabelOffsets([start, end]), documentation: None }));
+            parameters.push(ParameterInformation { label: ParameterLabel::LabelOffsets([start, end]), documentation: None });
         }
         label += ")";
         if !constructor
-            && let (Some(returns), Some(file_text)) = (func.returns_range, &file_text)
+            && let (Some(returns), Some(file_text)) = (returns_range, &file_text)
             && let Some(returns_text) = file_text.get(returns.start().to_usize()..returns.end().to_usize()) {
                 label += &format!(" -> {returns_text}");
             }
         SignatureInformation {
             label,
-            documentation: func.doc_string.clone().map(Documentation::String),
-            parameters: Some(parameters.into_iter().map(|(_, _, p)| p).collect()),
+            documentation: doc_string.map(Documentation::String),
+            parameters: Some(parameters),
             active_parameter: None,
         }
     }

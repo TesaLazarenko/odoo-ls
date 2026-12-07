@@ -119,3 +119,12 @@ class Shapes:
         box = self.boxed()
         box.get()
         self.parameters([], None, 1, 2)
+
+
+class Overriding(Shapes):
+    def parameters(self, plain, maybe, either, bare):
+        return 2
+
+    def overriding_calls(self):
+        self.parameters(["x"], 0, "a", 3)
+

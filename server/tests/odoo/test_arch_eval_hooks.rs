@@ -626,3 +626,45 @@ pub fn test_hooked_functions_invariant(mut session: SessionInfo) {
     assert!(failures.is_empty(), "hook invariant broken:\n{}", failures.join("\n"));
 }
 
+/// The signature of an override of a model method shows the types its parameters take from the overridden one;
+/// the receiver, and the `self` of a lambda of a field, keep their names alone.
+pub fn test_override_signatures_of_model_methods(mut session: SessionInfo) {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons").join("module_1").join("models");
+    let major = session.sync_odoo.version.major;
+    const MODEL: &str = "pygls.tests.arch_eval_hooks_model";
+    let pick = |typed: bool, yes: &str, no: &str| if typed { yes.to_string() } else { no.to_string() };
+    // (file, the line that is exactly this, hover the line above it, hovered word, expected end up to the parameters)
+    let cases = [
+        ("arch_eval_hooks_model.py", "def declared_payload(self, payload):", false, "declared_payload", format!("def declared_payload(self, payload: list[{MODEL}])")),
+        ("arch_eval_hooks_model.py", "written = vals", true, "write", pick(major >= 18, "def write(self, vals: dict[str, Any])", "def write(self, vals)")),
+        // `api.model` on `create`: one dict up to 18, `model_create_multi` from 19
+        ("arch_eval_hooks_model.py", "by_model_vals = vals", true, "create", pick(major >= 19, "def create(self, vals: list[ValuesType])", "def create(self, vals)")),
+        // `api.model_create_single`: one dict up to 18, gone from 19 (the decorator is unknown there)
+        ("arch_eval_hooks_model.py", "single_vals = vals", true, "create", pick(major >= 19, "def create(self, vals: list[ValuesType])", "def create(self, vals)")),
+        ("arch_eval_hooks_model.py", "multi_vals = vals_list", true, "create", pick(major >= 18, "def create(self, vals_list: list[ValuesType])", "def create(self, vals_list)")),
+        // 19+: `field_expr` in BaseModel, `fname` typed by its position
+        ("arch_eval_hooks_model.py", "def _field_to_sql(self, alias, fname, query=None):", false, "_field_to_sql", "def _field_to_sql(self, alias: str, fname: str, query: Query | None)".to_string()),
+        ("arch_eval_hooks_model.py", "filtered_res = self.filtered(lambda r: r.test_int)", false, "lambda", format!("def <lambda>(r: {MODEL})")),
+        ("to_complete.py", "default=lambda self: self.env.company,", false, "lambda", "def <lambda>(self)".to_string()),
+    ];
+    let mut failures = vec![];
+    for (file, probe, above, word, expected) in cases {
+        let path = models.join(file).sanitize();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let file_info = session.file_mgr().get_file_info(&path).unwrap();
+        let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+        let lines: Vec<usize> = content.lines().enumerate().filter(|(_, l)| l.trim() == probe).map(|(i, _)| i).collect();
+        assert_eq!(lines.len(), 1, "`{probe}` must be on exactly one line of {file}");
+        let line = if above { lines[0] - 1 } else { lines[0] };
+        let text = content.lines().nth(line).unwrap();
+        let character = text.find(word).unwrap() + 1;
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, character as u32).unwrap_or_default();
+        let shown = hover.lines().map(str::trim).find(|l| l.starts_with('(')).unwrap_or_default();
+        let shown = shown.split_once(") -> ").map_or_else(|| shown.to_string(), |(p, _)| format!("{p})"));
+        if !shown.ends_with(&expected) {
+            failures.push(format!("`{probe}` (Odoo {major}): expected `{expected}`, got `{shown}`"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+

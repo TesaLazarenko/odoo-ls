@@ -116,9 +116,11 @@ fn is_unpacked_annotation(annotation: &Expr) -> bool {
 }
 
 /// `name: type` for an annotated parameter (`*name: type`, `**name: type` for the starred
-/// ones, with the type of one argument), the name alone for another. A type that is not
-/// understood is shown as the annotation is written.
-fn argument_presentation(session: &mut SessionInfo, arg: &Argument, bindings: Option<&Bindings>) -> String {
+/// ones, with the type of one argument), and for one that took its type from the method it overrides
+/// or from the call of a lambda; the name alone for another. A type that is not understood is shown as
+/// the annotation is written. `index` is that of `arg` in the parameters of `function_key`. Hover,
+/// completion and signature help show parameters with it.
+pub fn argument_presentation(session: &mut SessionInfo, function_key: FunctionKey, index: usize, arg: &Argument, bindings: Option<&Bindings>) -> String {
     let variable = arg.symbol.upgrade(session.st()).unwrap();
     let name = &session.st()[variable].name;
     let (name, item) = match arg.arg_type {
@@ -126,7 +128,12 @@ fn argument_presentation(session: &mut SessionInfo, arg: &Argument, bindings: Op
         ArgumentType::KWARG => (format!("**{name}"), Some(1)),
         _ => (name.to_string(), None),
     };
-    let Some(annotation) = arg.annotation.as_deref() else { return name };
+    let Some(annotation) = arg.annotation.as_deref() else {
+        return match unwritten_type(session, function_key, index, arg, bindings) {
+            Some(types) => format!("{name}: {types}"),
+            None => name,
+        };
+    };
     let function = session.st()[variable].parent();
     let written = |session: &SessionInfo| match annotation_text(session, function.into(), annotation.range()) {
         Some(text) => format!("{name}: {text}"),
@@ -170,6 +177,33 @@ fn argument_presentation(session: &mut SessionInfo, arg: &Argument, bindings: Op
         Some(types) if !types.is_empty() => format!("{name}: {}", types.into_iter().unique().join(" | ")),
         _ => written(session),
     }
+}
+
+/// The type of a parameter without annotation that is not that of its default alone: taken from the method
+/// it overrides (`core::inherited_parameters`) or from the call of a lambda (`filtered(lambda line: ...)`).
+/// `None` for the receiver, a keyword or starred parameter, nothing known, or a type not fully known.
+fn unwritten_type(session: &mut SessionInfo, function_key: FunctionKey, index: usize, arg: &Argument, bindings: Option<&Bindings>) -> Option<String> {
+    // inherited and lambda types go to positional parameters only
+    if !matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG) {
+        return None;
+    }
+    // `self` and `cls` of a method, and `self` of a lambda in a class body: the class itself
+    let function = &session.st()[function_key];
+    let receiver = index == 0 && !function.is_static
+        && matches!(SymbolKey::from(function.parent()), SymbolKey::Class(_));
+    let variable = arg.symbol.upgrade(session.st())?;
+    let parameter = &session.st()[variable];
+    if receiver || parameter.is_default_only || parameter.evaluations.is_empty() {
+        return None;
+    }
+    let mut types = vec![];
+    for evaluation in parameter.evaluations.clone() {
+        let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+        types.extend(signature_types(session, &ptr, None, bindings));
+    }
+    let types: Vec<String> = types.into_iter().collect::<Option<Vec<_>>>()?.into_iter().unique().collect();
+    // `None` alone says nothing of what is given
+    (!types.is_empty() && types.iter().any(|t| t != "None")).then(|| types.join(" | "))
 }
 
 /// What a signature shows after `->`. A result that is not understood is shown as the
@@ -247,7 +281,9 @@ fn get_function_type_info(
     let bindings = generics::bindings(&eval_weak.context).or_else(|| context.and_then(generics::bindings)).cloned();
     let return_type = return_presentation(session, function_key, ctx.as_ref(), bindings.as_ref());
     let args = session.st()[function_key].args.clone();
-    let argument_names = args.iter().map(|arg| argument_presentation(session, arg, bindings.as_ref())).join(", ");
+    let argument_names = args.iter().enumerate()
+        .map(|(index, arg)| argument_presentation(session, function_key, index, arg, bindings.as_ref()))
+        .join(", ");
     TypeInfo::CALLABLE(CallableSignature { arguments: argument_names, return_types: return_type })
 }
 

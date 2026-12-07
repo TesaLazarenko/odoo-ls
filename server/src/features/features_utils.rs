@@ -23,5 +23,5 @@ pub use recordset_args::RecordsetArg;
 pub use special_args::{domain_leaves, values_keys};
 pub use special_args::SpecialArg;
 pub use string_resolution::{resolve_string_symbols, SegmentPick, StringResolution};
-pub use type_info::{get_inferred_types, CallableSignature, TypeInfo};
+pub use type_info::{argument_presentation, get_inferred_types, CallableSignature, TypeInfo};
 pub use order_item::OrderItem;

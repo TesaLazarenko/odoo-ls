@@ -184,3 +184,10 @@ class ArchEvalCreateMulti(models.Model):
     def create(self, vals_list):
         multi_vals = vals_list
         return super().create(multi_vals)
+
+
+class ArchEvalOverridingSql(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    def _field_to_sql(self, alias, fname, query=None):
+        return super()._field_to_sql(alias, fname, query)
