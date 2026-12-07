@@ -173,6 +173,7 @@ pub enum HookName {
     EvalEnvUser,
     EvalEnvCompany,
     EvalMapped,
+    EvalReference,
 }
 
 

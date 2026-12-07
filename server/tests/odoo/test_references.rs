@@ -138,6 +138,11 @@ pub fn test_references(mut session: SessionInfo) {
     assert_in_result(&mut references, "module_for_diagnostics/data/buttons.xml", 20, 29);
     assert!(!references.iter().any(|r| r.uri.as_str().ends_with("buttons.xml") && r.range.start.line == 23),
         "the subview field belongs to bike_parts.wheel");
+    // a `Reference` has no comodel (`comodel_name`): no subview of a model under it
+    use odoo_ls_server::features::xml_ast_utils::XmlAstUtils;
+    assert!(XmlAstUtils::field_comodel(&mut session, "bikes.bike", "wheel_ids").is_some());
+    assert!(XmlAstUtils::field_comodel(&mut session, "reference_values.record", "wheel_ref").is_none(),
+        "a Reference field is not relational");
     // definition from the subview field leads to the field of the comodel
     let buttons_xml = test_addons_path.join("module_for_diagnostics").join("data").join("buttons.xml").sanitize();
     let xml_symbol = odoo_ls_server::core::odoo::SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&buttons_xml)).unwrap();

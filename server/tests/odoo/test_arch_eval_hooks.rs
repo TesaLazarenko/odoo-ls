@@ -283,10 +283,9 @@ pub fn test_base_model_env_hook(mut session: SessionInfo) {
 }
 
 /// Scalar `Field.__get__` hooks (`Boolean`, `Float`, `Monetary`, `Char`, `Text`,
-/// `Html`, `Date`, `Datetime`, `Binary`, `Image`, `Selection`, `Reference`,
-/// `Json`, `Properties`, `PropertiesDefinition`) resolve field access to the
-/// matching builtin/stdlib type (see `update_get_eval_func_level` calls in
-/// `PythonArchEvalHooks`).
+/// `Html`, `Date`, `Datetime`, `Binary`, `Image`, `Selection`, `PropertiesDefinition`) resolve field access to the
+/// matching builtin/stdlib type (see `update_get_eval_func_level` calls in `PythonArchEvalHooks`). `Json` and, up to
+/// 18, `Properties` hold any value (`Any`); `Properties` gives a `Property` from 19.0.
 pub fn test_scalar_field_get_hooks(mut session: SessionInfo) {
     let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
     let test_file = test_addons_path.join("module_1").join("models").join("arch_eval_hooks_model.py").sanitize();
@@ -309,10 +308,7 @@ pub fn test_scalar_field_get_hooks(mut session: SessionInfo) {
         (80, 8, "Binary", (&["builtins"], &["bytes"])),
         (81, 8, "Image", (&["builtins"], &["bytes"])),
         (82, 8, "Selection", (&["builtins"], &["str"])),
-        (83, 8, "Reference", (&["builtins"], &["str"])),
-        (84, 8, "Json", (&["builtins"], &["object"])),
-        (85, 8, "Properties", (&["builtins"], &["object"])),
-        (86, 8, "PropertiesDefinition", (&["builtins"], &["object"])),
+        (86, 8, "PropertiesDefinition", (&["builtins"], &["list"])),
     ];
     for &(line, character, field_kind, expected_tree) in cases {
         let expected = session.sync_odoo.get_symbol("", expected_tree, u32::MAX);
@@ -326,6 +322,56 @@ pub fn test_scalar_field_get_hooks(mut session: SessionInfo) {
             field_kind, expected_tree.1.last().unwrap(), field_kind,
             names(&session, &resolved)
         );
+    }
+    let mut any_cases = vec![(84u32, "json_res: Any")];
+    if session.sync_odoo.version < (19, 0) {
+        any_cases.push((85, "properties_res: Any"));
+    } else {
+        let odoo_path = Path::new(&env::var("COMMUNITY_PATH").unwrap()).sanitize();
+        let property = session.sync_odoo.get_symbol(&odoo_path, (&["odoo", "orm", "fields_properties"], &["Property"]), u32::MAX);
+        assert_eq!(property.len(), 1, "Expected to find `Property`");
+        let resolved = common::get_resolved_symbols_at_position(&mut session, file_symbol, file_info, 85, 8);
+        assert!(resolved.contains(&property[0]), "`Properties` gives a `Property` from 19.0. Got: {:?}", names(&session, &resolved));
+    }
+    for (line, expected) in any_cases {
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line, 8).unwrap_or_default();
+        assert!(hover.contains(expected), "hover should show `{expected}`, got: {hover:?}");
+    }
+}
+
+/// The value of a `Reference` is a record of the models its declarations visible from the module select, any record
+/// (`BaseModel`) or `None` (`convert_to_record`); a selection that cannot be read leaves `BaseModel | None`.
+pub fn test_reference_field_get_hooks(mut session: SessionInfo) {
+    let addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let hover_of = |session: &mut SessionInfo, module: &str, file: &str, line_text: &str| -> String {
+        let path = addons.join(module).join("models").join(file).sanitize();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let file_info = session.file_mgr().get_file_info(&path).unwrap();
+        let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&path)).unwrap();
+        let (line, text) = content.lines().enumerate().find(|(_, l)| l.trim() == line_text)
+            .unwrap_or_else(|| panic!("no line `{line_text}`"));
+        let character = text.find(line_text).unwrap() + 1;
+        common::get_hover_markdown(session, file_symbol, file_info, line as u32, character as u32).unwrap_or_default()
+    };
+    let cases = [
+        ("module_1", "arch_eval_hooks_model.py", "reference_res = self.test_reference", "reference_res: (res.partner | BaseModel | None)"),
+        ("module_1", "arch_eval_hooks_model.py", "ref_single = self.test_reference", "ref_single: (res.partner | BaseModel | None)"),
+        ("module_1", "arch_eval_hooks_model.py", "ref_two = self.test_reference_two", "ref_two: (res.partner | res.users | BaseModel | None)"),
+        ("module_1", "arch_eval_hooks_model.py", "ref_by_method = self.env[\"pygls.tests.display_name_related_model\"].reference", "ref_by_method: (BaseModel | None)"),
+        // the `selection_add` of module_2 is not visible from module_1, it is from module_2
+        ("module_2", "base_test_models.py", "ref_in_module_2 = self.test_reference", "ref_in_module_2: (res.partner | res.users | BaseModel | None)"),
+    ];
+    for (module, file, line_text, expected) in cases {
+        let hover = hover_of(&mut session, module, file, line_text);
+        assert!(hover.contains(expected), "hover on `{line_text}` should show `{expected}`, got: {hover:?}");
+    }
+    // empty records give `None` (`convert_to_record_multi`): a plain list
+    let hover = hover_of(&mut session, "module_1", "arch_eval_hooks_model.py", "ref_mapped = self.mapped(\"test_reference\")");
+    assert!(hover.contains("ref_mapped: list") && !hover.contains("ref_mapped: list["), "got: {hover:?}");
+    // two fields are not merged into one (`FieldName` is part of the identity)
+    let hover = hover_of(&mut session, "module_1", "arch_eval_hooks_model.py", "ref_either = self.test_reference or self.test_reference_two");
+    for part in ["res.partner", "res.users", "BaseModel"] {
+        assert!(hover.contains(part), "`or` of two references should keep `{part}`, got: {hover:?}");
     }
 }
 

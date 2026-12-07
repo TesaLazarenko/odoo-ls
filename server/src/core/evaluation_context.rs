@@ -38,6 +38,9 @@ pub enum ContextKey {
     ConstructingClass,
     Default,
     Delegate,
+    /// Name of the class attribute a `Reference` field is assigned to (`ref = fields.Reference(...)`), set by arch-eval:
+    /// its `__get__` looks for the other declarations of the field (`PythonArchEvalHooks::reference_values`).
+    FieldName,
     FieldParent,
     GroupExpand,
     GroupExpandArgRange,
@@ -72,6 +75,9 @@ pub enum ContextKey {
     ReceiverTypeArgs,
     /// Signature of a callable type (`Callable[[A], R]`), see `generics`.
     Signature,
+    /// Models of one `Reference` declaration (`selection`, `selection_add`): names joined by ',', `*` when they
+    /// cannot be read (`PythonArchEvalHooks::reference_models`).
+    ReferenceModels,
     /// One of the types of a union (`A | B`): the value may be of another one, see `generics::union_of`.
     UnionAlternative,
     /// An item type taken from a list, set or dict literal (`Evaluation::literal_type_args`): what it held at first,
@@ -89,6 +95,8 @@ impl ContextKey {
         // Add all branches manually to force a compiler error if a new key is added and not handled here.
         match self {
             ContextKey::Args
+            | ContextKey::FieldName
+            | ContextKey::ReferenceModels
             | ContextKey::BaseAttr
             | ContextKey::BaseAttrInserted
             | ContextKey::BaseCall

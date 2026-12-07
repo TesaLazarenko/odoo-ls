@@ -791,6 +791,16 @@ impl PythonArchEval {
                             )],
                             None => eval,
                         };
+                        // a `Reference` field declared here (`ref = fields.Reference(...)`): its value looks for the
+                        // other declarations of the field by name (`PythonArchEvalHooks::reference_values`)
+                        let mut eval = eval;
+                        for evaluation in eval.iter_mut() {
+                            if let EvaluationSymbolPtr::WEAK(weak) = evaluation.symbol.get_mut_symbol_ptr()
+                                && weak.context.get(ContextKey::FieldParent).is_some()
+                                && weak.weak.upgrade(session.st()).is_some_and(|class| SymbolTable::is_specific_field_class(session, class, &["Reference"])) {
+                                    weak.context.insert(ContextKey::FieldName, ContextValue::STRING(name_expr.id.to_string()));
+                                }
+                        }
                         let v_mut = &mut session.st_mut()[variable_key];
                         v_mut.evaluations = eval;
                         self.diagnostics.extend(diags);

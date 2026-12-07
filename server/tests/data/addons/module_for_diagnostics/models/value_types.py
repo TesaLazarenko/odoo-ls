@@ -329,3 +329,15 @@ class ValueTypesDelegating(models.Model):
 class ValueTypesPlain:
     def write(self, vals):
         vals["sequence"] = "plain class"
+
+
+class ValueTypesReferences(models.Model):
+    _inherit = 'value_types.record'
+
+    ref_value = fields.Reference(selection=[('value_types.other', 'Other')])
+
+    def reference_assignments(self):
+        self.parent_id = self.ref_value
+        self.create({'parent_id': self.ref_value})
+        literal_items = ['a']
+        self.create({'parent_id': literal_items[0]})

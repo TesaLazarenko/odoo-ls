@@ -27,3 +27,14 @@ class A(common.Form): # OLS01001, OLS03301
 
 
 from odoo.tools import ormcache, cache  # Ok up to 19.x, deprecated since 20.0
+
+
+class ArchEvalReferenceAdd(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    # a 1-tuple only reorders the selection
+    test_reference = fields.Reference(selection_add=[("res.users", "User"), ("res.partner",)])
+
+    def reference_in_module_2(self):
+        ref_in_module_2 = self.test_reference
+        return ref_in_module_2

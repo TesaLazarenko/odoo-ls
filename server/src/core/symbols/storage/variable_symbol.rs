@@ -141,6 +141,11 @@ impl VariableSymbol {
         let variable_symbol = &session.st()[target]; // former method taking self
         let evaluations = variable_symbol.evaluations.clone();
         for eval in evaluations.iter() {
+            // a `Reference` has no comodel: its value is a record of several models
+            if eval.symbol.get_symbol_ptr().upgrade_weak(session.st())
+                .is_some_and(|class| SymbolTable::is_specific_field_class(session, class, &["Reference"])) {
+                continue;
+            }
             let symbol = eval.symbol.get_symbol(session, None, &mut vec![], None);
             let parent: SymbolKey = session.st()[target].parent().into();
             // To be able to follow related fields, we need to have the base_attr set in order to find the __get__ hook in next_refs

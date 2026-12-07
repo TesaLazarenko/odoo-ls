@@ -703,29 +703,35 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
                         tree: vec![((0, 0), (18, 1), (&["odoo", "fields"], &["Reference", "__get__"])),
                         ((18, 1), (999, 0), (&["odoo", "orm", "fields_reference"], &["Reference", "__get__"]))],
                         if_exist_only: true,
-                        func: |odoo: &mut SyncOdoo, entry_point: EntryPointKey, symbol: FunctionKey| {
-        PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, (&["builtins"], &["str"]));
+                        func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
+        PythonArchEvalHooks::update_get_eval_reference(odoo, symbol);
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
                         tree: vec![((0, 0), (18, 1), (&["odoo", "fields"], &["Json", "__get__"])),
                         ((18, 1), (999, 0), (&["odoo", "orm", "fields_misc"], &["Json", "__get__"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, entry_point: EntryPointKey, symbol: FunctionKey| {
-        PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, (&["builtins"], &["object"]));
+        PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, (&["typing"], &["Any"]));
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
                         tree: vec![((0, 0), (18, 1), (&["odoo", "fields"], &["Properties", "__get__"])),
                         ((18, 1), (999, 0), (&["odoo", "orm", "fields_properties"], &["Properties", "__get__"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, entry_point: EntryPointKey, symbol: FunctionKey| {
-        PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, (&["builtins"], &["object"]));
+        // a dict or `False` up to 18.0, a `Property` mapping from 19.0
+        let tree: TreeStrSlice<'static> = if odoo.version < (19, 0) {
+            (&["typing"], &["Any"])
+        } else {
+            (&["odoo", "orm", "fields_properties"], &["Property"])
+        };
+        PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, tree);
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
                         tree: vec![((0, 0), (18, 1), (&["odoo", "fields"], &["PropertiesDefinition", "__get__"])),
                         ((18, 1), (999, 0), (&["odoo", "orm", "fields_properties"], &["PropertiesDefinition", "__get__"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, entry_point: EntryPointKey, symbol: FunctionKey| {
-        PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, (&["builtins"], &["object"]));
+        PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, (&["builtins"], &["list"]));
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
                         tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_decode"]))],
@@ -1156,7 +1162,11 @@ impl PythonArchEvalHooks {
             value: None,
             range: None
         }];
+        Self::copy_field_get_args(odoo, function);
+    }
 
+    /// The parameters of `Field.__get__`, for the `__get__` of a field class that the hooks replace.
+    fn copy_field_get_args(odoo: &mut SyncOdoo, function: FunctionKey) {
         let field_get_tree: TreeStrSlice = if odoo.version < (18, 1) {
             (&["odoo", "fields"], &["Field", "__get__"])
         } else {
@@ -1168,6 +1178,92 @@ impl PythonArchEvalHooks {
         };
         let field_get_args = odoo.symbol_table[field_get].args.clone();
         odoo.symbol_table[function].args = field_get_args;
+    }
+
+    /// `Reference.__get__`: a record of models the declarations of the field name, of any other model (`BaseModel`),
+    /// or `None`. `SymbolTable::next_refs_class` gives these values (`reference_values`) for a field read on a
+    /// record; without the field the value is the base, a `BaseModel` record.
+    fn update_get_eval_reference(odoo: &mut SyncOdoo, function: FunctionKey) {
+        let Some(base_model) = get_base_model_symbol(odoo) else {
+            return;
+        };
+        odoo.symbol_table[function].evaluations = vec![Evaluation {
+            symbol: EvaluationSymbol::new_with_symbol(
+                base_model.into(),
+                Some(true),
+                Context::default(),
+                Some(GetSymbolHook{callable: PythonArchEvalHooks::eval_reference, name: HookName::EvalReference})
+            ),
+            value: None,
+            range: None
+        }];
+        Self::copy_field_get_args(odoo, function);
+    }
+
+    /// Without the field at hand: the base, a `BaseModel` record (see `update_get_eval_reference`).
+    fn eval_reference(_session: &mut SessionInfo, _evaluation_sym: &EvaluationSymbol, _context: Option<&Context>, _diagnostics: &mut Vec<Diag>, _scope: Option<SymbolKey>) -> Option<EvaluationSymbolPtr> {
+        None
+    }
+
+    /// The values of a `Reference` field read on a record (`context`: that of the field, see
+    /// `SymbolTable::next_refs_class`): records of the models its declarations visible from the module name
+    /// (`ContextKey::ReferenceModels`), then any other model (`BaseModel`: `selection_add` of other modules, values
+    /// written without a check), then `None` (an empty value). A declaration whose models cannot be read leaves only
+    /// `BaseModel` and `None`. The alternatives are closed (`generics::union_of`).
+    pub fn reference_values(session: &mut SessionInfo, context: &Context) -> Vec<EvaluationSymbolPtr> {
+        let mut alternatives = vec![];
+        let field_parent = match context.get(ContextKey::FieldParent) {
+            Some(ContextValue::SYMBOL(weak)) => weak.upgrade(session.st()),
+            _ => None,
+        };
+        let from_module = match context.get(ContextKey::Module) {
+            Some(ContextValue::MODULE(module)) => module.upgrade(session.st()),
+            _ => None,
+        }.or_else(|| field_parent.and_then(|parent| session.st().find_module(parent)));
+        if let (Some(parent), Some(ContextValue::STRING(field_name))) = (field_parent, context.get(ContextKey::FieldName)) {
+            let mut walker = crate::core::evaluation_utils::DeepFieldEvalWalker::new(parent, from_module);
+            // the most derived first: the base declaration (`selection`) and its `selection_add` in the order of Odoo
+            let mut declarations = walker.get_model_fields(session, parent, field_name);
+            declarations.reverse();
+            let mut names: Vec<String> = vec![];
+            let mut open = false;
+            'declarations: for declaration in declarations {
+                let SymbolKey::Variable(variable) = declaration else { continue };
+                for evaluation in session.st()[variable].evaluations.iter() {
+                    let ptr = evaluation.symbol.get_symbol_ptr();
+                    if !ptr.has_weak() {
+                        continue;
+                    }
+                    match ptr.get_weak().context.get(ContextKey::ReferenceModels) {
+                        Some(ContextValue::STRING(models)) if models.as_str() == "*" => {
+                            open = true;
+                            break 'declarations;
+                        }
+                        Some(ContextValue::STRING(models)) => {
+                            for model in models.split(',').filter(|model| !model.is_empty()) {
+                                if !names.iter().any(|known| known == model) {
+                                    names.push(model.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !open {
+                for name in &names {
+                    let Some(model) = session.model_mgr().get_model_key(name) else { continue };
+                    if let Some(main) = session.model_mgr()[model].get_main_symbols(session, from_module).next() {
+                        alternatives.push(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak { weak: main.into(), context: Context::default(), instance: Some(true), is_super: false }));
+                    }
+                }
+            }
+        }
+        if let Some(base_model) = get_base_model_symbol(session.sync_odoo) {
+            alternatives.push(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak { weak: base_model.into(), context: Context::default(), instance: Some(true), is_super: false }));
+        }
+        alternatives.push(EvaluationSymbolPtr::NONE);
+        crate::core::generics::union_of(session, alternatives)
     }
 
     /// Copy the parameters of `Selection.__init__` to the `__init__` the arch builder hooks add to `Reference`.
@@ -1288,6 +1384,44 @@ impl PythonArchEvalHooks {
         })
     }
 
+    /// The models of one `Reference` declaration (`ContextKey::ReferenceModels`): the names of the 2-tuples of
+    /// `selection` (first positional or keyword) and `selection_add`, joined by ','; `*` with `related`, `**` or a
+    /// selection that is not a literal list of pairs (a method, a lambda, a name); `None` when none is given.
+    /// 1-tuples of `selection_add` only reorder, and are skipped.
+    fn reference_models(parameters: &Arguments) -> Option<String> {
+        if parameters.keywords.iter().any(|keyword| keyword.arg.is_none()) || parameters.find_keyword("related").is_some() {
+            return Some("*".to_string());
+        }
+        let selections: Vec<&Expr> = parameters.args.first().into_iter()
+            .chain(["selection", "selection_add"].into_iter().filter_map(|name| parameters.find_keyword(name).map(|keyword| &keyword.value)))
+            .collect();
+        if selections.is_empty() {
+            return None;
+        }
+        let mut models: Vec<String> = vec![];
+        for selection in selections {
+            let Expr::List(list) = selection else { return Some("*".to_string()) };
+            for item in list.elts.iter() {
+                let elts = match item {
+                    Expr::Tuple(tuple) => &tuple.elts,
+                    Expr::List(pair) => &pair.elts,
+                    _ => return Some("*".to_string()),
+                };
+                match elts.as_slice() {
+                    [_] => {}
+                    [Expr::StringLiteral(name), _] => {
+                        let name = name.value.to_str().to_string();
+                        if !models.contains(&name) {
+                            models.push(name);
+                        }
+                    }
+                    _ => return Some("*".to_string()),
+                }
+            }
+        }
+        Some(models.join(","))
+    }
+
     /// Whether the arguments of a field surely leave it a column: a computed or related field has one only
     /// with `store=True`, a sparse one never, nor does a company dependent one before 18.0. What else is
     /// given `inverse` or `company_dependent` needs `store=True` too, and `**` may give anything.
@@ -1328,8 +1462,9 @@ impl PythonArchEvalHooks {
                     contexts_to_add.insert(ContextKey::InverseName, (second_param, second_param.range(), "str", ContextKey::InverseNameArgRange));
                 }
         }
-        let selection_field = evaluation_sym.get_weak().weak.upgrade(session.st())
-            .is_some_and(|class| SymbolTable::is_specific_field_class(session, class, &["Selection", "Reference"]));
+        let field_class = evaluation_sym.get_weak().weak.upgrade(session.st());
+        let selection_field = field_class.is_some_and(|class| SymbolTable::is_specific_field_class(session, class, &["Selection", "Reference"]));
+        let reference_field = field_class.is_some_and(|class| SymbolTable::is_specific_field_class(session, class, &["Reference"]));
         if selection_field && let Some(first_param) = parameters.args.first() {
             contexts_to_add.insert(ContextKey::Selection, (first_param, first_param.range(), "str", ContextKey::SelectionArgRange));
         }
@@ -1392,6 +1527,9 @@ impl PythonArchEvalHooks {
             }
         }
 
+        if reference_field && let Some(models) = PythonArchEvalHooks::reference_models(&parameters) {
+            result_context.insert(ContextKey::ReferenceModels, ContextValue::STRING(models));
+        }
         result_context.insert(ContextKey::FieldParent, ContextValue::SYMBOL(parent.into()));
         if !PythonArchEvalHooks::surely_has_column(&parameters, session.sync_odoo.version) {
             result_context.insert(ContextKey::ColumnUnsure, ContextValue::BOOLEAN(true));
@@ -1660,7 +1798,8 @@ impl PythonArchEvalHooks {
             let SymbolKey::Variable(variable) = field else { return None };
             let [evaluation] = session.st()[variable].evaluations.clone().try_into().ok()?;
             let class = evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st())?;
-            if !matches!(class, SymbolKey::Class(_)) {
+            // a `Reference` is a record of several models or `None` for an empty one (`convert_to_record_multi`)
+            if !matches!(class, SymbolKey::Class(_)) || SymbolTable::is_specific_field_class(session, class, &["Reference"]) {
                 return None;
             }
             let (getters, _) = SymbolTable::get_member_symbol(session, class, "__get__", None, true, false, false, false, false);

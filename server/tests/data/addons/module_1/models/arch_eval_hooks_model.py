@@ -140,3 +140,17 @@ class ArchEvalOverridingAgain(models.Model):
     def write(self, vals):
         written = vals
         return super().write(written)
+
+
+class ArchEvalReferences(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    test_reference_two = fields.Reference(selection=[("res.partner", "Partner"), ("res.users", "User")])
+
+    def reference_values(self):
+        ref_single = self.test_reference
+        ref_two = self.test_reference_two
+        ref_by_method = self.env["pygls.tests.display_name_related_model"].reference
+        ref_mapped = self.mapped("test_reference")
+        ref_either = self.test_reference or self.test_reference_two
+        return ref_single, ref_two, ref_by_method, ref_mapped, ref_either

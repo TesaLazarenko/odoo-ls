@@ -13,12 +13,12 @@ use crate::{
         build_scheduler::BuildScheduler,
         diagnostics::{Diag, DiagnosticCode, create_diag},
         entry_point::EntryPointKey,
-        evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak},
+        evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak, HookName},
         evaluation_context::{Context, ContextKey, ContextValue},
         file_mgr::{FileInfo, FileMgr, NoqaInfo},
         model::{Model, ModelClassesWalker, ModelKey},
         odoo::SyncOdoo,
-        python_arch_eval_hooks::get_base_model_symbol,
+        python_arch_eval_hooks::{get_base_model_symbol, PythonArchEvalHooks},
         symbols::{
             Buildable, Dependencies, ModuleSymbol,
             storage::{
@@ -1659,6 +1659,17 @@ impl SymbolTable {
         } else {
             symbol_context
         };
+        // a `Reference`: several values (see `PythonArchEvalHooks::reference_values`)
+        if let [only] = evaluations.as_slice()
+            && only.symbol.get_symbol_hook.as_ref().is_some_and(|hook| hook.name == HookName::EvalReference) {
+                for mut value in PythonArchEvalHooks::reference_values(session, merged_context) {
+                    if let EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) = &mut value {
+                        weak.context.insert(ContextKey::BaseAttr, ContextValue::SYMBOL(base_attr.into()));
+                    }
+                    res.push(value);
+                }
+                return res;
+            }
         for get_method_eval in evaluations.iter() {
             let get_result = get_method_eval.symbol.get_symbol_as_weak(session, Some(merged_context), &mut vec![], None);
             if !get_result.weak.is_expired(session.st()) {

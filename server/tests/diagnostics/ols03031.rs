@@ -190,6 +190,11 @@ fn test_ols03031_value_types() {
             "self.under_constant = \"delegated under a constant\"",
             refused("\"delegated under a constant\""),
         ),
+        // a `Reference` may hold a record of any model (`BaseModel`), not only the selected ones
+        ("self.parent_id = self.ref_value", None),
+        ("self.create({'parent_id': self.ref_value})", None),
+        // the type of a literal item still counts in the values
+        ("self.create({'parent_id': literal_items[0]})", refused("literal_items[0]")),
         // not a method of the ORM, nor a model
         ("vals[\"sequence\"] = \"other method\"", None),
         ("vals[\"sequence\"] = \"plain class\"", None),
