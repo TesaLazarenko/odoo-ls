@@ -42,6 +42,34 @@ use std::sync::Arc;
 pub enum ReferenceTarget {
     Symbols(HashSet<SymbolKey>),
     String(String),
+    /// Every class of a model and every name of a model: what the index of a file holds (see [`ReferenceIndexHit`]).
+    Models,
+}
+
+/// What a hit of the index of a file references: a class of a model, or the name of a model in a string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReferenceIndexKey {
+    Class(SymbolKey),
+    Model(OYarn),
+}
+
+/// A place of a Python file that references a model, as a search for this model alone records it.
+///
+/// A search for a model evaluates every expression of the files that may use it. The index of a file is what this
+/// evaluation finds for every model at once (`ReferenceTarget::Models`): made by the first search that reads the
+/// file, kept in `SymbolTable::reference_index` until the file or one of its functions is built again (what it
+/// depends on changed), and read by the searches that follow, of this model or of another.
+#[derive(Debug, Clone)]
+pub struct ReferenceIndexHit {
+    pub key: ReferenceIndexKey,
+    pub range: lsp_types::Range,
+    /// The start of the expression of an attribute, when the range is that of its name (see `evaluation_locations`).
+    pub anchor: Option<lsp_types::Position>,
+    /// For the name of a model: the classes the expression gave before this string. A search for one of them
+    /// has its reference already, and does not read the string (as the search without index).
+    pub unless: Option<Box<[SymbolKey]>>,
+    /// The file of the place, when it is not the file of the index (found by a build the evaluation needed).
+    pub foreign: Option<Box<lsp_types::Uri>>,
 }
 
 impl ReferenceTarget {
@@ -876,28 +904,69 @@ impl ReferenceFeature {
             }
             _ => None,
         };
-        let mut visitor = ReferenceVisitor {
-            sym_stack: vec![],
-            spelled,
-        };
-        session.sync_odoo.evaluation_locations = vec![];
-        session.sync_odoo.evaluation_search = Some(reference_target.clone());
-        visitor.browse_file(session, file_symbol, py_ast.get_stmts());
-        // what was evaluated may have built a copy of the file in another entry (the entry of an open file that its
-        // module does not import), which drops the FileInfo of a file out of the workspace: it is read again
-        let file_info = match session.file_mgr().get_file_info(session.st().file_path(file_symbol)) {
-            Some(info) if info == file_info => file_info,
-            _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
-        };
-        let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
-        if let Some((scopes, text)) = scopes.as_ref() {
-            for expr in scopes.string_annotations(text) {
-                let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
-                Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
+        // the classes of models are read from the index of the file
+        let indexed = match reference_target {
+            ReferenceTarget::Symbols(targets) if session.sync_odoo.reference_index && !targets.is_empty() => {
+                targets.iter().all(|target| matches!(target, SymbolKey::Class(class) if session.st()[*class]._model.is_some()))
             }
-        }
-        session.sync_odoo.evaluation_search = None;
-        let mut hits = std::mem::take(&mut session.sync_odoo.evaluation_locations);
+            _ => false,
+        };
+        let (file_info, scopes, mut hits) = if indexed {
+            let ReferenceTarget::Symbols(targets) = reference_target else { unreachable!() };
+            let index = ReferenceFeature::file_index(session, file_symbol, &py_ast);
+            let models: HashSet<OYarn> = targets.iter().filter_map(|target| match target {
+                SymbolKey::Class(class) => session.st()[*class]._model.as_ref().map(|model| model.name.clone()),
+                _ => None,
+            }).collect();
+            let uri = FileMgr::pathname2uri(session.st().file_path(file_symbol));
+            let mut hits: Vec<(Location, Option<lsp_types::Position>)> = vec![];
+            for hit in index.iter() {
+                let found = match &hit.key {
+                    ReferenceIndexKey::Class(class) => targets.contains(class),
+                    ReferenceIndexKey::Model(model) => {
+                        models.contains(model)
+                            && !hit.unless.as_ref().is_some_and(|classes| classes.iter().any(|class| targets.contains(class)))
+                    }
+                };
+                if !found {
+                    continue;
+                }
+                let location = Location { uri: hit.foreign.as_deref().cloned().unwrap_or_else(|| uri.clone()), range: hit.range };
+                // an expression that gives two classes of the model is one reference
+                if !hits.iter().rev().take(4).any(|(other, anchor)| *other == location && *anchor == hit.anchor) {
+                    hits.push((location, hit.anchor));
+                }
+            }
+            let file_info = match session.file_mgr().get_file_info(session.st().file_path(file_symbol)) {
+                Some(info) if info == file_info => file_info,
+                _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
+            };
+            let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
+            (file_info, scopes, hits)
+        } else {
+            let mut visitor = ReferenceVisitor {
+                sym_stack: vec![],
+                spelled,
+            };
+            session.sync_odoo.evaluation_locations = vec![];
+            session.sync_odoo.evaluation_search = Some(reference_target.clone());
+            visitor.browse_file(session, file_symbol, py_ast.get_stmts());
+            // what was evaluated may have built a copy of the file in another entry (the entry of an open file that its
+            // module does not import), which drops the FileInfo of a file out of the workspace: it is read again
+            let file_info = match session.file_mgr().get_file_info(session.st().file_path(file_symbol)) {
+                Some(info) if info == file_info => file_info,
+                _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
+            };
+            let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
+            if let Some((scopes, text)) = scopes.as_ref() {
+                for expr in scopes.string_annotations(text) {
+                    let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
+                    Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
+                }
+            }
+            session.sync_odoo.evaluation_search = None;
+            (file_info, scopes, std::mem::take(&mut session.sync_odoo.evaluation_locations))
+        };
         // Innermost expressions are analyzed first: of the hits starting at one position (`Thing()` around `Thing`) the
         // first is the most specific token. The names of attributes are all kept: `a.x.x` holds two references of `x`,
         // both in expressions starting at `a`.
@@ -949,6 +1018,43 @@ impl ReferenceFeature {
             .cmp(&(b.uri.as_str(), b.range.start.line, b.range.start.character)));
         locations.dedup();
         locations
+    }
+
+    /// The places of a Python file that reference a model, of every model (see [`ReferenceIndexHit`]): read from
+    /// the index, made here if the file has none, by the visit a search makes with every model for target.
+    pub fn file_index(
+        session: &mut SessionInfo,
+        file_symbol: SourceFileKey,
+        py_ast: &Arc<IndexedModule>,
+    ) -> Arc<Vec<ReferenceIndexHit>> {
+        if let Some(index) = session.st().reference_index.get(&file_symbol) {
+            return index.clone();
+        }
+        // the file may be reset while its index is made (a build the evaluation needs): it is then not kept
+        let resets = session.st().reference_index_resets;
+        let mut visitor = ReferenceVisitor { sym_stack: vec![], spelled: None };
+        let outer = std::mem::take(&mut session.sync_odoo.evaluation_index);
+        let outer_file = session.sync_odoo.evaluation_index_file.replace(file_symbol);
+        session.sync_odoo.evaluation_search = Some(ReferenceTarget::Models);
+        visitor.browse_file(session, file_symbol, py_ast.get_stmts());
+        let text = session
+            .file_mgr()
+            .get_file_info(session.st().file_path(file_symbol))
+            .and_then(|info| session.file_mgr()[info].text_document().map(|text| text.contents().to_string()));
+        if let Some(text) = text {
+            let scopes = PythonScopes::new(py_ast.get_stmts(), &text);
+            for expr in scopes.string_annotations(&text) {
+                let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
+                Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
+            }
+        }
+        session.sync_odoo.evaluation_search = None;
+        session.sync_odoo.evaluation_index_file = outer_file;
+        let mut index = std::mem::replace(&mut session.sync_odoo.evaluation_index, outer);
+        index.shrink_to_fit();
+        let index = Arc::new(index);
+        session.st_mut().keep_reference_index(file_symbol, index.clone(), resets);
+        index
     }
 
     /// The scopes of a file, and its text, if it spells the name of a target.
@@ -1051,7 +1157,7 @@ impl ReferenceFeature {
                     .collect();
                 (!models.is_empty(), models.contains(&true))
             }
-            ReferenceTarget::String(_) => (false, false),
+            ReferenceTarget::String(_) | ReferenceTarget::Models => (false, false),
         };
         if locations.is_empty() || !is_model && matches!(reference_target, ReferenceTarget::Symbols(_)) {
             return;
@@ -1978,8 +2084,11 @@ impl ReferenceVisitor {
         let Some(eval_search) = session.sync_odoo.evaluation_search.clone() else {
             return;
         };
-        let ReferenceTarget::Symbols(eval_search_syms) = eval_search else {
-            return;
+        let all_models = matches!(eval_search, ReferenceTarget::Models);
+        let eval_search_syms = match eval_search {
+            ReferenceTarget::Symbols(symbols) => symbols,
+            ReferenceTarget::Models => HashSet::default(),
+            ReferenceTarget::String(_) => return,
         };
         for alias in name_aliases.iter() {
             if alias.name.id == "*" {
@@ -1994,6 +2103,20 @@ impl ReferenceVisitor {
             for evaluation in session.st()[variable_key].evaluations.clone() {
                 let eval_sym = evaluation.symbol.get_symbol(session, None, &mut vec![], Some(file_symbol.into()));
                 if !matches!(eval_sym, EvaluationSymbolPtr::WEAK(_)) {
+                    continue;
+                }
+                if all_models {
+                    let ends: Vec<SymbolKey> = SymbolTable::follow_imported_ref(&eval_sym, session, None).iter()
+                        .filter_map(|end_sym| end_sym.upgrade_weak(session.st()))
+                        .filter(|symbol| matches!(symbol, SymbolKey::Class(class) if session.st()[*class]._model.is_some()))
+                        .collect();
+                    let path = session.st().file_path(file_symbol).to_string();
+                    for end in ends {
+                        let range = FileMgr::text_range_to_range(session, &path, alias.range);
+                        session.sync_odoo.evaluation_index.push(ReferenceIndexHit {
+                            key: ReferenceIndexKey::Class(end), range, anchor: None, unless: None, foreign: None,
+                        });
+                    }
                     continue;
                 }
                 if SymbolTable::follow_imported_ref(&eval_sym, session, None).iter().any(|end_sym|

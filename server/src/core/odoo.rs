@@ -221,6 +221,12 @@ pub struct SyncOdoo {
     pub evaluation_search: Option<ReferenceTarget>, //If set, any evaluation will be check against this value. If evaluation matches, location is kept in evaluation_locations
     /// With the start of the expression of an attribute, when the location is that of its name only (`a.b.name`).
     pub evaluation_locations: Vec<(Location, Option<Position>)>,
+    /// The hits of a search for every model (`ReferenceTarget::Models`), and the file they are the index of.
+    pub evaluation_index: Vec<crate::features::references::ReferenceIndexHit>,
+    pub evaluation_index_file: Option<SourceFileKey>,
+    /// A search for a model reads the index of the files (`ReferenceIndexHit`). Unset by the tests that compare it
+    /// with the search that evaluates every file.
+    pub reference_index: bool,
     pub typeshed_weak_cache: TypeshedWeakReferences, //cache of weak references to important typeshed symbols, to avoid having to look for them in the graph for each evaluation
     pub functions_in_build: Vec<FunctionKey>, // functions whose ARCH or ARCH_EVAL is being built, innermost last
     pub member_cache: Option<MemberCache>, // enabled during read-only work, see `MemberCache`
@@ -310,6 +316,9 @@ impl Clone for SyncOdoo {
             symbol_table: self.symbol_table.clone(),
             evaluation_search: self.evaluation_search.clone(),
             evaluation_locations: self.evaluation_locations.clone(),
+            evaluation_index: vec![],
+            evaluation_index_file: None,
+            reference_index: self.reference_index,
             typeshed_weak_cache: self.typeshed_weak_cache.clone(),
             functions_in_build: self.functions_in_build.clone(),
             member_cache: self.member_cache.clone(),
@@ -502,6 +511,9 @@ impl SyncOdoo {
             symbol_table: SymbolTable::new(),
             evaluation_search: None,
             evaluation_locations: vec![],
+            evaluation_index: vec![],
+            evaluation_index_file: None,
+            reference_index: true,
             typeshed_weak_cache: TypeshedWeakReferences::new(),
             languages_by_source: WeakMap::new(),
             language_dependents: WeakSet::new(),

@@ -1243,6 +1243,8 @@ impl SymbolTable {
     /// again before its validation, and the ext symbols it injected if its ARCH_EVAL is reset, as it injects
     /// them again.
     fn reset(session: &mut SessionInfo, symbol: SourceFileKey, step: BuildSteps) {
+        // what is built again may evaluate to something else
+        session.st_mut().drop_reference_index(symbol);
         let already_queued = session.st().build_status(symbol.into(), step) == BuildStatus::PENDING
             && BuildScheduler::is_queued(session, symbol);
         let functions_reset = Self::invalidate_sub_functions(session, symbol);
@@ -1294,6 +1296,8 @@ impl SymbolTable {
     /// Returns true if a function has been reset now (and so may have to be queued again). Always false if
     /// the invalidation is held.
     pub fn invalidate_sub_functions(session: &mut SessionInfo, target: SourceFileKey) -> bool {
+        // its functions are built again, they may evaluate to something else
+        session.st_mut().drop_reference_index(target);
         let pending = session.sync_odoo.build_scheduler.pending_invalidations();
         if pending.are_sub_functions_held() {
             pending.request_sub_functions_invalidation(target);
@@ -1319,6 +1323,26 @@ impl SymbolTable {
         }
         BuildScheduler::queue_functions(session, target);
         reset
+    }
+
+    /// The file is to be built again: its index of references is dropped, the one being made is not kept.
+    pub fn drop_reference_index(&mut self, file: SourceFileKey) {
+        self.reference_index.remove(&file);
+        self.reference_index_resets += 1;
+    }
+
+    /// Keeps the index made for `file`, unless an index was dropped since `resets` was read.
+    pub fn keep_reference_index(
+        &mut self,
+        file: SourceFileKey,
+        index: std::sync::Arc<Vec<crate::features::references::ReferenceIndexHit>>,
+        resets: u64,
+    ) -> bool {
+        let unchanged = self.reference_index_resets == resets;
+        if unchanged {
+            self.reference_index.insert(file, index);
+        }
+        unchanged
     }
 
     pub fn previous_step_done(&self, target: BuildableSymbolKey, step: BuildSteps) -> bool {
@@ -2960,6 +2984,28 @@ mod get_symbol_tests {
         let entry_key = ep_mgr.create_main_entry_for_test(&mut st, "/test");
         let root = ep_mgr[entry_key].root();
         (st, root)
+    }
+
+    /// An index of references made while a file was reset is not kept: what it holds may be stale.
+    #[test]
+    fn reference_index_made_during_a_reset_is_not_kept() {
+        let mut st = SymbolTable::new();
+        let file = SourceFileKey::File(crate::core::symbols::symbol_keys::FileKey::default());
+        let other = SourceFileKey::PythonPackage(crate::core::symbols::symbol_keys::PythonPackageKey::default());
+        let index = std::sync::Arc::new(vec![]);
+        let resets = st.reference_index_resets;
+        assert!(st.keep_reference_index(file, index.clone(), resets));
+        assert!(st.reference_index.contains_key(&file));
+        // a file is reset while the index of another one is made
+        let resets = st.reference_index_resets;
+        st.drop_reference_index(file);
+        assert!(!st.reference_index.contains_key(&file), "the reset drops the index of the file");
+        assert!(!st.keep_reference_index(other, index.clone(), resets));
+        assert!(st.reference_index.is_empty(), "made during a reset: not kept");
+        // made again after it: kept
+        let resets = st.reference_index_resets;
+        assert!(st.keep_reference_index(other, index, resets));
+        assert!(st.reference_index.contains_key(&other));
     }
 
     /// Build a one-character range starting at `start`.

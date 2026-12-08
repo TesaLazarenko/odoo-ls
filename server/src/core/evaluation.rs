@@ -281,6 +281,27 @@ fn record_named_hit(
     true
 }
 
+/// As [`record_named_hit`], for the index of a file (`ReferenceTarget::Models`).
+fn record_index_hit(
+    session: &mut SessionInfo,
+    parent: SymbolKey,
+    range: TextRange,
+    expression: Option<TextRange>,
+    key: crate::features::references::ReferenceIndexKey,
+    unless: &[SymbolKey],
+) {
+    let Some(file) = session.st().get_file(parent) else { return };
+    let file_path = session.st().file_path(file).to_string();
+    let Some(file_info) = session.file_mgr().get_file_info(&file_path) else { return };
+    let range = session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding);
+    let anchor = expression.map(|expression| {
+        session.file_mgr()[file_info].offset_to_position(expression.start().to_u32(), session.sync_odoo.encoding)
+    });
+    let foreign = (session.sync_odoo.evaluation_index_file != Some(file)).then(|| Box::new(FileMgr::pathname2uri(&file_path)));
+    let unless = (!unless.is_empty()).then(|| unless.into());
+    session.sync_odoo.evaluation_index.push(crate::features::references::ReferenceIndexHit { key, range, anchor, unless, foreign });
+}
+
 /// Resolve and filter super class args
 /// Only returns evaluations that are classes, and returns their instance values
 fn resolve_super_class_args(
@@ -3793,6 +3814,51 @@ impl Evaluation {
             },
             ExprOrIdent::Expr(Expr::IpyEscapeCommand(_ipy_escape_command_expr)) =>{},
         }
+        // the index of a file: every class of a model the expression gives and every name of a model
+        if matches!(session.sync_odoo.evaluation_search, Some(ReferenceTarget::Models))
+            && !matches!(ast, ExprOrIdent::Expr(Expr::If(_) | Expr::BoolOp(_) | Expr::Named(_)))
+        {
+            use crate::features::references::ReferenceIndexKey;
+            let is_model = |session: &SessionInfo, symbol: SymbolKey| matches!(symbol, SymbolKey::Class(class) if session.st()[class]._model.is_some());
+            // in the order of the search without index: of each value, its classes then its string
+            let mut classes: Vec<SymbolKey> = vec![];
+            for eval in evals.iter() {
+                let before = classes.clone();
+                if eval.symbol.sym.has_weak() && let Some(weak) = eval.symbol.sym.get_weak().weak.upgrade(session.st()) {
+                    let mut found = vec![];
+                    if is_model(session, weak) {
+                        found.push(weak);
+                    }
+                    if matches!(ast, ExprOrIdent::Expr(Expr::Name(_) | Expr::Attribute(_))) {
+                        for end in SymbolTable::follow_imported_ref(&eval.symbol.sym, session, None) {
+                            if let Some(symbol) = end.upgrade_weak(session.st()) && is_model(session, symbol) {
+                                found.push(symbol);
+                            }
+                        }
+                    }
+                    for class in found {
+                        if classes.contains(&class) {
+                            continue;
+                        }
+                        classes.push(class);
+                        match ast {
+                            ExprOrIdent::Expr(Expr::Attribute(attribute)) => {
+                                record_index_hit(session, parent, attribute.attr.range(), Some(attribute.range()), ReferenceIndexKey::Class(class), &[])
+                            }
+                            _ => record_index_hit(session, parent, ast.range(), None, ReferenceIndexKey::Class(class), &[]),
+                        }
+                    }
+                }
+                if let Some(EvaluationValue::CONSTANT(c)) = eval.value.as_ref()
+                    && let Expr::StringLiteral(constant) = c.as_ref()
+                {
+                    let name = crate::oyarn!("{}", constant.value.to_str());
+                    if session.model_mgr().get_model_key(&name).is_some() {
+                        record_index_hit(session, parent, constant.range, None, ReferenceIndexKey::Model(name), &before);
+                    }
+                }
+            }
+        }
         let evaluation_search = session.sync_odoo.evaluation_search.clone();
         // what one of its parts gives (`a if c else z`, `a or z`, `(x := z)`): the part is the reference
         let of_a_part = matches!(ast, ExprOrIdent::Expr(Expr::If(_) | Expr::BoolOp(_) | Expr::Named(_)));
@@ -3845,6 +3911,7 @@ impl Evaluation {
                                             record_evaluation_hit(session, parent, constant.range);
                                         }
                                 }
+                                ReferenceTarget::Models => {}
                             }
                         }
             }

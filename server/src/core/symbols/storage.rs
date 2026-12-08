@@ -34,6 +34,11 @@ pub use parents::{FileContentParent, FileSystemSymbolParent, JsFileParent, XmlDa
 
 #[derive(Debug, Clone)]
 pub struct SymbolTable {
+    /// The places of a Python file that reference a model (`ReferenceIndexHit`), dropped when the file or one of its functions
+    /// is to be built again.
+    pub reference_index: crate::utils::HashMap<crate::core::symbols::symbol_keys::SourceFileKey, std::sync::Arc<Vec<crate::features::references::ReferenceIndexHit>>>,
+    /// How many times the index of a file was dropped.
+    pub reference_index_resets: u64,
     // slotmaps per symbol type
     roots: SlotMap<RootKey, RootSymbol>,
     disk_dirs: SlotMap<DiskDirKey, DiskDirSymbol>,
@@ -90,6 +95,8 @@ impl Default for SymbolTable {
 impl SymbolTable {
     pub fn new() -> Self {
         Self {
+            reference_index: Default::default(),
+            reference_index_resets: 0,
             roots: SlotMap::with_key(),
             disk_dirs: SlotMap::with_key(),
             namespaces: SlotMap::with_key(),
