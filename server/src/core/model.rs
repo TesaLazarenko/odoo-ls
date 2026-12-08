@@ -311,10 +311,43 @@ impl Model {
         self.classes.iter_valid(symbol_table).map(|(class_key, _)| class_key).collect::<Vec<_>>().into_iter()
     }
 
-    /// Returns all model symbols, python classes first, then XML records
-    fn get_all_symbols(&self, symbol_table: &SymbolTable) -> std::vec::IntoIter<ModelSymbolKey> {
+    /// The Python classes of the model in the order Odoo builds it: the class that declares the
+    /// model, then its extensions by the load order of their modules (the depth in the graph of
+    /// `depends`, then the name), then by file and line within a module.
+    pub fn classes_in_load_order(&self, symbol_table: &SymbolTable) -> Vec<ClassKey> {
+        let mut depths: HashMap<OYarn, u32> = HashMap::default();
         self.classes.iter_valid(symbol_table)
-            .map(|(class_key, _)| ModelSymbolKey::from(class_key))
+            .map(|(class_key, model_class)| {
+                let symbol: SymbolKey = class_key.into();
+                let module = symbol_table.find_module(symbol).map(|module| symbol_table[module].dir_name.clone());
+                let depth = module.as_ref().map(|name| Self::module_depth(symbol_table, name, &mut depths)).unwrap_or(u32::MAX);
+                let path = symbol_table.get_file(symbol).map(|file| symbol_table.file_path(file).to_string());
+                ((!model_class.is_main, depth, module, path, symbol_table.range(symbol).start()), class_key)
+            })
+            .sorted_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, class_key)| class_key)
+            .collect()
+    }
+
+    /// The depth of a module in the graph of `depends`, as Odoo sorts the modules to load: 0
+    /// without dependency, else one more than its deepest dependency.
+    fn module_depth(symbol_table: &SymbolTable, name: &OYarn, depths: &mut HashMap<OYarn, u32>) -> u32 {
+        if let Some(depth) = depths.get(name) {
+            return *depth;
+        }
+        // a cycle of manifests ends here
+        depths.insert(name.clone(), 0);
+        let depth = symbol_table.module_depends.get(name)
+            .map(|depends| depends.iter().map(|depend| Self::module_depth(symbol_table, depend, depths) + 1).max().unwrap_or(0))
+            .unwrap_or(0);
+        depths.insert(name.clone(), depth);
+        depth
+    }
+
+    /// Returns all model symbols, python classes first (see `classes_in_load_order`), then XML records
+    fn get_all_symbols(&self, symbol_table: &SymbolTable) -> std::vec::IntoIter<ModelSymbolKey> {
+        self.classes_in_load_order(symbol_table).into_iter()
+            .map(ModelSymbolKey::from)
             .chain(self.xml_symbols.iter_valid(symbol_table).map(ModelSymbolKey::from))
             .collect::<Vec<_>>()
             .into_iter()

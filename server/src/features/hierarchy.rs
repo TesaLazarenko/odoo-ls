@@ -298,6 +298,14 @@ impl HierarchyFeature {
         }
         let mut seen = std::collections::HashSet::new();
         implementations.retain(|symbol| seen.insert(*symbol));
+        // on a model name, each class of the model brings the others: back to the order of the model
+        if let Some(SymbolKey::Class(first)) = implementations.first().copied() {
+            let order = Self::model_classes(session, first);
+            implementations.sort_by_key(|symbol| match symbol {
+                SymbolKey::Class(class) => order.iter().position(|c| c == class).unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            });
+        }
         let locations: Vec<Location> = implementations.into_iter()
             .filter_map(|symbol| Self::location(session, symbol).map(|(uri, _, selection)| Location { uri, range: selection }))
             .collect();

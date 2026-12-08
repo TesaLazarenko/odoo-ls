@@ -2,7 +2,8 @@ use ruff_text_size::TextRange;
 use itertools::Itertools;
 use crate::core::file_mgr::FileMgr;
 use crate::core::odoo::SyncOdoo;
-use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlDataKey, XmlId, XmlRecordKey};
+use crate::core::model::ModelKey;
+use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlDataKey, XmlId, XmlRecordKey};
 use crate::core::symbols::storage::{SymbolTable, XmlFieldParent};
 use crate::features::ast_utils::StringContext;
 use crate::utils::HashMap;
@@ -95,7 +96,7 @@ pub fn build_markdown_description(
             }
             let mut string_handled = false;
             if let Some(model) = session.model_mgr().get_model_key(str) {
-                let model_main_syms = session.model_mgr()[model].get_main_symbols(session, from_module);
+                let model_main_syms = session.model_mgr()[model].get_main_symbols(session, from_module).collect::<Vec<_>>();
                 let mut block = S!("");
                 for model_main_sym in model_main_syms {
                     match model_main_sym {
@@ -104,34 +105,12 @@ pub fn build_markdown_description(
                             let st = &session.sync_odoo.symbol_table;
                             if let Some(main_class_module) = st.find_module(model_sym) {
                                 block += format!("Model in {}: {}", st[main_class_module].name, st.repr(model_sym)).as_str();
-                                if let Some(doc_string) = st.doc_string(model_sym) {
-                                    block = block + "  \n***  \n" + doc_string;
-                                }
+                                let doc_string = st.doc_string(model_sym).map(|doc| doc.to_string());
                                 block += "  \n***  \n";
-                                block += &session.model_mgr()[model].all_model_classes_dependencies(session, from_module)
-                                    .filter_map(|(sym, needed_module)| {
-                                        if model_sym == sym {
-                                            None // Skip main_class
-                                        } else {
-                                            let module = st.find_module(sym).unwrap();
-                                            Some((st[module].name.clone(), needed_module))
-                                        }
-                                    }).unique_by(|(name, _)| name.clone())
-                                    .sorted_by(|x, y| {
-                                        if x.1.is_none() && y.1.is_some() {
-                                            std::cmp::Ordering::Less
-                                        } else if x.1.is_some() && y.1.is_none() {
-                                            std::cmp::Ordering::Greater
-                                        } else {
-                                            x.0.cmp(&y.0)
-                                        }
-                                    })
-                                    .map(|(mod_name, needed_module)| {
-                                        match needed_module {
-                                            Some(module) => format!("inherited in {} (require {}){}", mod_name, module, get_line_break(session)),
-                                            None => format!("inherited in {}{}", mod_name, get_line_break(session))
-                                        }
-                                    }).collect::<String>();
+                                block += &model_classes_block(session, model, from_module);
+                                if let Some(doc_string) = doc_string {
+                                    block = block + "  \n***  \n" + &doc_string;
+                                }
                             }
                         },
                             ModelSymbolKey::XmlRecord(xml_key) => {
@@ -376,6 +355,31 @@ fn get_doc_string(symbol_table: & SymbolTable, sym: SymbolKey) -> Option<&String
         SymbolKey::Variable(k) => symbol_table[k].doc_string.as_ref(),
         _ => None,
     }
+}
+
+/// The classes of a model in the order Odoo builds it (`Model::classes_in_load_order`), one per
+/// line: the module, what to add to the dependencies to use it, and where the class is.
+fn model_classes_block(session: &mut SessionInfo, model: ModelKey, from_module: Option<ModuleKey>) -> String {
+    let st = session.st();
+    let order = session.model_mgr()[model].classes_in_load_order(st);
+    let needed: HashMap<ClassKey, Option<OYarn>> = session.model_mgr()[model]
+        .all_model_classes_dependencies(session, from_module).collect();
+    let classes: Vec<(OYarn, Option<OYarn>, String, TextRange)> = order.into_iter().filter_map(|class| {
+        let symbol: SymbolKey = class.into();
+        let module = st.find_module(symbol)?;
+        let path = st.file_path(st.get_file(symbol)?).to_string();
+        Some((st[module].dir_name.clone(), needed.get(&class).cloned().flatten(), path, st.range(symbol)))
+    }).collect();
+    let line_break = get_line_break(session);
+    let mut block = S!("Classes, in load order:") + line_break;
+    for (index, (module, needed, path, range)) in classes.into_iter().enumerate() {
+        let line = FileMgr::text_range_to_range(session, &path, range).start.line + 1;
+        // from the directory of the module: `mail/models/mail_thread.py`
+        let shown = path.rfind(&format!("/{}/", module)).map(|at| &path[at + 1..]).unwrap_or(&path);
+        let require = needed.map(|needed| format!(" (require {})", needed)).unwrap_or_default();
+        block += &format!("{}. {}{}: [{}:{}]({}#L{}){}", index + 1, module, require, shown, line, FileMgr::pathname2uri(&path).as_str(), line, line_break);
+    }
+    block
 }
 
 fn get_line_break(session: &SessionInfo) -> &'static str {
