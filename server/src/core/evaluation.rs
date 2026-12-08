@@ -2522,9 +2522,6 @@ impl Evaluation {
                             ) => (*s, *base_is_self),
                             _ => (Wk::null(), false)
                         };
-                        if session.sync_odoo.evaluation_search.is_some() {
-                            Evaluation::search_reference_in_arg(session, expr, parent);
-                        }
                         // What the decorators of `f` made of it (see `decorators`).
                         let decorated = session.st()[f].decorated.as_deref().cloned();
                         let wrapper = match &decorated {
@@ -4655,14 +4652,6 @@ impl Evaluation {
         }
     }
 
-    fn search_reference_in_arg(session: &mut SessionInfo, expr_call: &ExprCall, parent: SymbolKey) {
-        for arg in expr_call.arguments.args.iter() {
-            Evaluation::eval_from_ast(session, arg, parent, &expr_call.range().start(), false, &mut vec![]);
-        }
-        for arg in expr_call.arguments.keywords.iter() {
-            Evaluation::eval_from_ast(session, &arg.value, parent, &expr_call.range().start(), false, &mut vec![]);
-        }
-    }
 }
 
 impl EvaluationSymbol {

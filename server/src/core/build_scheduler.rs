@@ -309,6 +309,10 @@ impl BuildScheduler {
     /// queue again the symbols to rebuild (see `SymbolTable::invalidate`).
     pub fn process_rebuilds(session: &mut SessionInfo, no_validation: bool) -> bool {
         let done = Self::defer_invalidations(session, |session| Self::process_rebuilds_impl(session, no_validation));
+        // work is left: a rebuild was requested (interrupted, or built for a request), it goes on in the same progress
+        let resumed = done && Self::has_work(session) && session.has_delayed_rebuilds()
+            && !session.sync_odoo.need_rebuild && !session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst);
+        crate::progress_reporter::rebuild_stopped(session, resumed);
         // pull diagnostics: the diagnostics of an open file changed, the client pulls them again
         if std::mem::take(&mut session.sync_odoo.diagnostics_refresh_pending) {
             let _ = session.send_request::<(), ()>(<lsp_types::request::WorkspaceDiagnosticRefresh as lsp_types::request::Request>::METHOD, ());
@@ -344,8 +348,7 @@ impl BuildScheduler {
         let mut already_arch_eval_rebuilt: HashMap<Tree, u8> = HashMap::default();
 
         //workdone progress
-        let mut reporter = Self::has_work(session)
-            .then(|| ProgressReporterRemaining::start(session, "Odoo: Indexing"));
+        let mut reporter = ProgressReporterRemaining::new();
         trace!("Starting rebuild: {:?} - {:?} - {:?} - {:?}", bs!(session).rebuild_arch.len(), bs!(session).rebuild_arch_eval.len(), Self::functions_queue_len(session), bs!(session).rebuild_validation.len());
         loop {
             // nothing is being built here: apply the invalidations requested by the previous build
@@ -362,14 +365,9 @@ impl BuildScheduler {
                 trace!("remains: {:?} - {:?} - {:?} - {:?}", bs!(session).rebuild_arch.len(), bs!(session).rebuild_arch_eval.len(), Self::functions_queue_len(session), bs!(session).rebuild_validation.len());
             }
             let queue_size = bs!(session).rebuild_arch.len() * 3 + bs!(session).rebuild_arch_eval.len() * 2 + Self::validation_queue_len(session);
-            if let Some(reporter) = &mut reporter {
-                reporter.report_progress(queue_size);
-            }
+            reporter.report_progress(session, queue_size);
             if session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst){
                 info!("Terminating rebuilds due to server shutdown");
-                if let Some(reporter) = &mut reporter {
-                    reporter.end();
-                }
                 return false;
             }
             FileMgr::enforce_ast_budget(session);
@@ -428,9 +426,6 @@ impl BuildScheduler {
             }
             if no_validation {
                 session.request_delayed_rebuild();
-                if let Some(reporter) = &mut reporter {
-                    reporter.end();
-                }
                 break;
             }
             let sym = BuildScheduler::pop_item(session, BuildSteps::VALIDATION);
@@ -450,9 +445,6 @@ impl BuildScheduler {
         }
         session.sync_odoo.import_cache = None;
         session.sync_odoo.watched_file_updates = 0;
-        if let Some(reporter) = &mut reporter {
-            reporter.end();
-        }
         trace!("Leaving rebuild with remaining tasks: {:?} - {:?} - {:?} - {:?}", bs!(session).rebuild_arch.len(), bs!(session).rebuild_arch_eval.len(), Self::functions_queue_len(session), bs!(session).rebuild_validation.len());
         true
     }

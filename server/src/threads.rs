@@ -173,6 +173,11 @@ impl <'a> SessionInfo<'a> {
         let _ = session.delayed_process_sender.as_ref().unwrap().send(DelayedProcessingMessage::PROCESS(std::time::Instant::now()));
     }
 
+    /// A delayed rebuild can be requested (not in a test or the CLI, which have no thread for it).
+    pub fn has_delayed_rebuilds(&self) -> bool {
+        self.delayed_process_sender.is_some()
+    }
+
     pub fn request_delayed_rebuild(&self) {
         if let Some(sender) = &self.delayed_process_sender {
             let _ = sender.send(DelayedProcessingMessage::PROCESS(std::time::Instant::now()));

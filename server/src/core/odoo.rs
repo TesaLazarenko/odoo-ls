@@ -191,6 +191,7 @@ pub struct SyncOdoo {
     pub stubs_dirs: Vec<String>,
     pub stdlib_dir: String,
     pub progress_token: i32,
+    pub progress: crate::progress_reporter::ProgressState,
     pub file_mgr: FileMgr,
     pub modules: HashMap<OYarn, Wk<ModuleKey>>,
     pub model_mgr: ModelMgr,
@@ -285,6 +286,7 @@ impl Clone for SyncOdoo {
             stubs_dirs: self.stubs_dirs.clone(),
             stdlib_dir: self.stdlib_dir.clone(),
             progress_token: self.progress_token,
+            progress: self.progress.clone(),
             file_mgr: self.file_mgr.clone(),
             modules: self.modules.clone(),
             model_mgr: self.model_mgr.clone(),
@@ -474,6 +476,7 @@ impl SyncOdoo {
             has_valid_python: false,
             main_entry_tree: vec![],
             progress_token: 0,
+            progress: Default::default(),
             file_mgr: FileMgr::new(),
             stubs_dirs: SyncOdoo::default_stubs(),
             stdlib_dir: SyncOdoo::default_stdlib(),
@@ -602,6 +605,7 @@ impl SyncOdoo {
         let start_time = Instant::now();
         session.sync_odoo.state_init = InitState::NOT_READY;
         session.send_notification(OdooNotification::LoadingStatusUpdate, "start");
+        crate::progress_reporter::begin_scope(session);
         session.sync_odoo.config = config;
         session.sync_odoo.js_lint = Arc::new(JsLint::new(
             session.sync_odoo.config.js_lint_config().map(PathBuf::from),
@@ -778,6 +782,7 @@ impl SyncOdoo {
                 ]);},
             }
         }
+        crate::progress_reporter::end_scope(session);
         session.send_notification(OdooNotification::LoadingStatusUpdate, "stop");
         session.log_message(MessageType::INFO, format!("End of initialization. Time taken: {} ms", start_time.elapsed().as_millis()));
     }
@@ -1104,7 +1109,7 @@ impl SyncOdoo {
         // For reporting purposes: progress is split between the two phases of this function: build (arch, arch_eval) and validation.
         const BUILD_PHASE_WEIGHT: u32 = 30; // %
         const VALIDATION_PHASE_WEIGHT: u32 = 100 - BUILD_PHASE_WEIGHT; // %
-        let mut reporter = ProgressReporterPercentage::start(session, "Odoo: Indexing modules");
+        let mut reporter = ProgressReporterPercentage::new("modules");
 
         // Pre-parser: Start reading/parsing files in separate thread.
         crate::memprof::phase("modules");
@@ -1114,7 +1119,7 @@ impl SyncOdoo {
         // Build modules (arch + arch_eval)
         for (i, module) in sorted_modules.into_iter().enumerate() {
             // report progress (n_modules > 0, otherwise loop wouldn't run)
-            reporter.report_progress(i as u32 * BUILD_PHASE_WEIGHT / n_modules as u32);
+            reporter.report_progress(session, i as u32 * BUILD_PHASE_WEIGHT / n_modules as u32);
 
             if let Some(mut builder) = PythonArchBuilder::new(session.st(), main_entry, module.into()) {
                 BuildScheduler::defer_invalidations(session, |session| builder.load_arch(session));
@@ -1148,14 +1153,13 @@ impl SyncOdoo {
             if session.sync_odoo.terminate_rebuild.load(Ordering::Relaxed) { return; }
             let items_left = BuildScheduler::validation_queue_len(session) as u32;
             // report progress (total_items > 0, otherwise loop wouldn't run)
-            reporter.report_progress(BUILD_PHASE_WEIGHT + total_items.saturating_sub(items_left) * (VALIDATION_PHASE_WEIGHT) / total_items);
+            reporter.report_progress(session, BUILD_PHASE_WEIGHT + total_items.saturating_sub(items_left) * (VALIDATION_PHASE_WEIGHT) / total_items);
         }
         session.sync_odoo.import_cache = None;
         let shrink_start = std::time::Instant::now();
         session.sync_odoo.symbol_table.shrink_to_fit();
         info!("Symbol table compacted in {} ms", shrink_start.elapsed().as_millis());
         let modules_count = session.sync_odoo.modules.len();
-        reporter.end();
         let message = match session.sync_odoo.module_index.as_ref() {
             Some(index) => format!(
                 "End building modules. {} modules loaded, of {} in the addons paths",

@@ -509,7 +509,7 @@ fn test_rejected_odoo_path_is_shown_and_progress_ends_once() {
             _ => {},
         }
     }
-    assert!(begins > 0, "a progress is reported");
+    assert_eq!(begins, 1, "the loading is one progress, whatever the number of rebuilds");
     assert_eq!(ends.len(), begins, "every progress ends: {ends:?}");
     assert!(ends.values().all(|&count| count == 1), "a progress ends once: {ends:?}");
     client.request("shutdown", Value::Null);
