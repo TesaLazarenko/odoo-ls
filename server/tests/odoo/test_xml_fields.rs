@@ -33,7 +33,8 @@ fn get_test_data_file_paths() -> HashMap<TestDataFiles, String> {
 
 fn collect_diagnostics(session: &mut SessionInfo, file_paths: &HashMap<TestDataFiles, String>) -> HashMap<TestDataFiles, Vec<Diagnostic>> {
     let paths_to_files = file_paths.iter().map(|(k, v)| (v.as_str(), *k)).collect::<HashMap<_, _>>();
-    let mut diagnostics_map = HashMap::new();
+    // a file without diagnostics is not published
+    let mut diagnostics_map: HashMap<TestDataFiles, Vec<Diagnostic>> = file_paths.keys().map(|&key| (key, vec![])).collect();
     let diags = common::get_diagnostics_for_paths(session, &file_paths.values().cloned().collect::<Vec<_>>());
     for (path, diags) in diags {
         if let Some(&key) = paths_to_files.get(path.as_str()) {

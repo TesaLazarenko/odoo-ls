@@ -1021,8 +1021,14 @@ impl FileInfo {
             return;
         }
         let Some((uri, diagnostics, version)) = Self::lsp_diagnostics(session, key) else { return };
-        session.send_notification(PublishDiagnostics::METHOD, PublishDiagnosticsParams { uri, diagnostics, version });
         session.file_mgr_mut()[key].need_push = false;
+        // an empty list only clears: nothing to send for a file the client shows nothing for (the
+        // thousands of XML, JS and CSV files of Odoo that are validated at load)
+        let path = session.file_mgr()[key].uri.clone();
+        if !session.file_mgr_mut().set_diagnostics_shown(path, !diagnostics.is_empty()) && diagnostics.is_empty() {
+            return;
+        }
+        session.send_notification(PublishDiagnostics::METHOD, PublishDiagnosticsParams { uri, diagnostics, version });
     }
 
     /// Pushes the diagnostics of the file again, even if they did not change (a file the client
@@ -1208,6 +1214,9 @@ pub struct FileMgr {
     untitled_files: HashMap<String, FileInfoKey>, // key: untitled URI or unique name
     workspace_folders: HashSet<(String, Uri)>,
     file_arena: SlotMap<FileInfoKey, FileInfo>,
+    /// The files the client holds pushed diagnostics for. Kept apart from the `FileInfo`s: those
+    /// are dropped and created again (a reset of the server, a file deleted and back).
+    shown_diagnostics: HashSet<String>,
 }
 
 impl Default for FileMgr {
@@ -1255,6 +1264,7 @@ impl FileMgr {
             untitled_files: HashMap::default(),
             workspace_folders: HashSet::default(),
             file_arena: SlotMap::with_key(),
+            shown_diagnostics: HashSet::default(),
         }
     }
 
@@ -1268,6 +1278,16 @@ impl FileMgr {
     }
 
     /// Private to keep deletion safe and localized
+    /// Records whether the client now holds pushed diagnostics for the file; returns whether it
+    /// did until now.
+    pub fn set_diagnostics_shown(&mut self, path: String, shown: bool) -> bool {
+        if shown {
+            !self.shown_diagnostics.insert(path)
+        } else {
+            self.shown_diagnostics.remove(&path)
+        }
+    }
+
     fn drop_file_info(&mut self, file_info: FileInfoKey) {
         self.file_arena.remove(file_info);
     }

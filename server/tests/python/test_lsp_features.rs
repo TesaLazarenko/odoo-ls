@@ -407,6 +407,51 @@ pub fn test_pull_diagnostics(mut session: SessionInfo) {
     session.sync_odoo.pull_diagnostics = false;
 }
 
+/// An empty list of diagnostics only clears: it is pushed once after diagnostics were shown, and
+/// never for a file the client shows nothing for.
+pub fn test_empty_diagnostics_are_pushed_once(mut session: SessionInfo) {
+    use lsp_server::Message;
+    use lsp_types::notification::{Notification, PublishDiagnostics};
+    use lsp_types::{
+        DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, PublishDiagnosticsParams,
+        TextDocumentContentChangeEvent, TextDocumentItem, VersionedTextDocumentIdentifier,
+    };
+    use odoo_ls_server::core::odoo::Odoo;
+
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/ols02001.py").sanitize();
+    let uri = FileMgr::pathname2uri(&path);
+    let pushed = |session: &mut SessionInfo| -> Vec<usize> {
+        odoo_ls_server::core::build_scheduler::BuildScheduler::process_rebuilds(session, false);
+        let mut pushed = vec![];
+        while let Some(message) = session._consume_message() {
+            if let Message::Notification(n) = message && n.method == PublishDiagnostics::METHOD {
+                let params: PublishDiagnosticsParams = serde_json::from_value(n.params).unwrap();
+                if FileMgr::uri2pathname(params.uri.as_str()) == path {
+                    pushed.push(params.diagnostics.len());
+                }
+            }
+        }
+        pushed
+    };
+    let change = |session: &mut SessionInfo, version, text: &str| Odoo::handle_did_change(session, DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier { uri: uri.clone(), version },
+        content_changes: vec![TextDocumentContentChangeEvent { range: None, range_length: None, text: text.to_string() }],
+    });
+    pushed(&mut session);
+    Odoo::handle_did_open(&mut session, DidOpenTextDocumentParams {
+        text_document: TextDocumentItem { uri: uri.clone(), language_id: "python".to_string(), version: 1, text: "import os\n".to_string() },
+    });
+    assert_eq!(pushed(&mut session), Vec::<usize>::new(), "nothing to show, nothing to clear");
+    change(&mut session, 2, "import dscsqdcd\n");
+    assert_eq!(pushed(&mut session).last(), Some(&1), "the diagnostic is pushed");
+    change(&mut session, 3, "import os\n");
+    assert_eq!(pushed(&mut session), vec![0], "fixed: cleared once");
+    change(&mut session, 4, "import os\nimport sys\n");
+    assert_eq!(pushed(&mut session), Vec::<usize>::new(), "still nothing to show");
+    Odoo::handle_did_close(&mut session, DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri: uri.clone() } });
+    pushed(&mut session);
+}
+
 /// Semantic tokens of a range are those of the full file in it; a delta from the last tokens
 /// sent has no edit when nothing changed, and an unknown id gives the full tokens again.
 pub fn test_semantic_tokens_range_and_delta(mut session: SessionInfo) {

@@ -3833,7 +3833,7 @@ impl Odoo {
                             session.sync_odoo.opened_files.push(sanitized_path.to_string());
                             // pull diagnostics: the client pulls those of the file from now on,
                             // the ones pushed while it was closed would show twice
-                            if session.sync_odoo.pull_diagnostics {
+                            if session.sync_odoo.pull_diagnostics && session.file_mgr_mut().set_diagnostics_shown(sanitized_path.to_string(), false) {
                                 use lsp_types::notification::{Notification, PublishDiagnostics};
                                 let cleared = lsp_types::PublishDiagnosticsParams {
                                     uri: FileMgr::pathname2uri(&sanitized_path), diagnostics: vec![], version: None,
