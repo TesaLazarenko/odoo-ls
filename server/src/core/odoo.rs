@@ -3167,6 +3167,7 @@ impl Odoo {
                     return;
                 }
                 session.update_delay_thread_delay_duration(config.auto_refresh_delay());
+                Odoo::show_rejected_configuration(session, &selected_config);
                 SyncOdoo::init(session, config);
                 session.log_message(MessageType::LOG, format!("End building database in {} seconds. {} detected modules.",
                     (std::time::Instant::now() - start).as_secs(),
@@ -3184,6 +3185,20 @@ impl Odoo {
                 ]);
                 error!(e);
             }
+        }
+    }
+
+    /// The values of the selected profile that were rejected and left nothing in use (an
+    /// `odoo_path` that is no Odoo): shown to the user. `$Odoo/setConfiguration` carries them
+    /// too, but only for the clients that know this notification.
+    fn show_rejected_configuration(session: &mut SessionInfo, selected_config: &str) {
+        let Some(config_file) = session.sync_odoo.config_file.as_ref() else { return };
+        let errors: Vec<String> = config_file.diagnostic_messages().into_iter()
+            .filter(|message| message["profile"] == selected_config && message["level"] == 2)
+            .filter_map(|message| message["message"].as_str().map(str::to_string))
+            .collect();
+        for error in errors {
+            session.notify_user(MessageType::ERROR, format!("OdooLS: {error}"));
         }
     }
 

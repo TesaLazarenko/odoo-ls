@@ -3,7 +3,7 @@ use itertools::Itertools;
 use crate::core::file_mgr::FileMgr;
 use crate::core::odoo::SyncOdoo;
 use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, XmlDataKey, XmlId, XmlRecordKey};
-use crate::core::symbols::storage::SymbolTable;
+use crate::core::symbols::storage::{SymbolTable, XmlFieldParent};
 use crate::features::ast_utils::StringContext;
 use crate::utils::HashMap;
 use std::path::Path;
@@ -173,6 +173,17 @@ pub fn build_markdown_description(
         };
         if let Some(xml_data) = symbol.as_xml_data_key() {
             if let Some(block) = format_xml_data_block(session, xml_data) {
+                blocks.push(block);
+            }
+            continue;
+        }
+        // a field of a record has no name of its own (the id cell of a CSV record): what holds it
+        if let SymbolKey::XmlField(field) = symbol {
+            let holder: SymbolKey = match session.st()[field].parent() {
+                XmlFieldParent::XmlRecord(record) => record.into(),
+                XmlFieldParent::XmlAsset(asset) => asset.into(),
+            };
+            if let Some(block) = holder.as_xml_data_key().and_then(|data| format_xml_data_block(session, data)) {
                 blocks.push(block);
             }
             continue;

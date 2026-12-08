@@ -1409,6 +1409,9 @@ pub fn test_hover_csv(mut session: SessionInfo) {
     let (xml_id, on) = hover(1, "base.au").expect("an XML id");
     assert!(xml_id.contains("au"), "{xml_id}");
     assert_eq!(on, "base.au");
+    // the id of a record: the record itself (its id field has no name, and used to panic)
+    let (record, _) = hover(1, "state_au_1000").expect("the id of a record");
+    assert!(record.contains("state_au_1000"), "{record}");
     let (cell, on) = hover(1, "Australian").expect("the cell of a field");
     assert_eq!(cell, name_header, "a cell shows the field of its column");
     assert_eq!(on, "\"Australian Capital Territories\"");

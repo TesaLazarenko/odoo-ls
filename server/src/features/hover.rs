@@ -88,6 +88,13 @@ impl HoverFeature {
             sources = GotoUtils::get_symbols_csv(session, file_symbol, file_info, position.line, position.character);
             range = Some(session.file_mgr()[file_info].text_range_to_range(cell, session.sync_odoo.encoding));
         }
+        // the id of a record comes without the range of its cell
+        if range.is_none() {
+            let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
+            let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
+            range = HoverFeature::csv_column(&data, offset)
+                .map(|(_, cell)| session.file_mgr()[file_info].text_range_to_range(cell, session.sync_odoo.encoding));
+        }
         let evals = sources.iter().filter_map(|source| match source.source {
             GotoSourceType::SymbolKey(symbol) => Some(Evaluation::eval_from_symbol(session.st(), symbol, Some(false))),
             GotoSourceType::Location { .. } => None,

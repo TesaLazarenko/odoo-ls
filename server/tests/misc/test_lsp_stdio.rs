@@ -476,3 +476,43 @@ fn test_personal_lint_config() {
     client.notify("exit", Value::Null);
     assert!(client.child.wait().unwrap().success());
 }
+
+/// An `odoo_path` of the config file that is no Odoo is rejected by the configuration: the user
+/// is told so by `window/showMessage`, that every client shows. And a progress ends once.
+#[cfg(unix)]
+#[test]
+fn test_rejected_odoo_path_is_shown_and_progress_ends_once() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\nodoo_path = \"/nonexistent-odoo-ols\"\n").unwrap();
+    let logs = temp.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut client = Client::start(&logs);
+    client.request("initialize", json!({
+        "processId": null, "rootUri": null,
+        "capabilities": {"workspace": {"configuration": true, "workspaceFolders": true}, "window": {"workDoneProgress": true}},
+        "workspaceFolders": [{"uri": format!("file://{}", workspace.display()), "name": "ws"}],
+    }));
+    client.notify("initialized", json!({}));
+    assert!(client.wait_for(Duration::from_secs(120), |m| m["method"] == "$Odoo/loadingStatusUpdate" && m["params"] == "stop").is_some());
+    // what follows the end of the loading
+    client.wait_for(Duration::from_secs(2), |_| false);
+    let shown: Vec<&str> = client.seen.iter().filter(|m| m["method"] == "window/showMessage").filter_map(|m| m["params"]["message"].as_str()).collect();
+    assert!(shown.iter().any(|message| message.contains("odoo_path") && message.contains("/nonexistent-odoo-ols")), "{shown:?}");
+    let mut ends: HashMap<String, usize> = HashMap::new();
+    let mut begins = 0;
+    for progress in client.seen.iter().filter(|m| m["method"] == "$/progress") {
+        match progress["params"]["value"]["kind"].as_str() {
+            Some("begin") => begins += 1,
+            Some("end") => *ends.entry(progress["params"]["token"].to_string()).or_default() += 1,
+            _ => {},
+        }
+    }
+    assert!(begins > 0, "a progress is reported");
+    assert_eq!(ends.len(), begins, "every progress ends: {ends:?}");
+    assert!(ends.values().all(|&count| count == 1), "a progress ends once: {ends:?}");
+    client.request("shutdown", Value::Null);
+    client.notify("exit", Value::Null);
+    assert!(client.child.wait().unwrap().success());
+}

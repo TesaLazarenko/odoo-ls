@@ -99,6 +99,8 @@ struct Notifier {
     /// progress is created or sent: `window/workDoneProgress/create` would wait for a response
     /// that never comes and, in `--parse` mode, take the oldest message of the channel instead.
     enabled: bool,
+    /// `end` was sent: a token ends once, whether by `end` or by the drop.
+    ended: std::cell::Cell<bool>,
 }
 
 impl Notifier {
@@ -111,6 +113,7 @@ impl Notifier {
             progress_token: session.sync_odoo.progress_token,
             sender: session.clone_sender(),
             enabled,
+            ended: std::cell::Cell::new(false),
         };
         if !enabled {
             return notifier;
@@ -128,6 +131,9 @@ impl Notifier {
     }
 
     fn end(&self) {
+        if self.ended.replace(true) {
+            return;
+        }
         self.send(WorkDoneProgress::End(WorkDoneProgressEnd {
             message: None,
         }))
@@ -153,7 +159,7 @@ impl Notifier {
 /// Automatically sends an "End" notification when dropped.
 impl Drop for Notifier {
     fn drop(&mut self) {
-        self.send(WorkDoneProgress::End(WorkDoneProgressEnd { message: None }));
+        self.end();
     }
 }
 
