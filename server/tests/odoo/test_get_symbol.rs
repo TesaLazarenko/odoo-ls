@@ -1382,3 +1382,37 @@ impl Fixture {
             .into_iter().map(|loc| (loc.target_uri, loc.target_range)).collect()
     }
 }
+
+/// Hovering a CSV file: the field of a header, the record of an XML id, and for any other cell
+/// the field of its column.
+pub fn test_hover_csv(mut session: SessionInfo) {
+    use odoo_ls_server::features::hover::HoverFeature;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_csv").join("data").join("res.country.state.csv").sanitize();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).expect("the symbol of the file");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut hover = |line: u32, needle: &str| -> Option<(String, String)> {
+        let text_line = text.lines().nth(line as usize).unwrap();
+        let character = text_line.find(needle).unwrap() as u32 + 1;
+        let hover = HoverFeature::hover_csv(&mut session, file_symbol, file_info, line, character)?;
+        let lsp_types::HoverContents::Markup(content) = hover.contents else { panic!("markup") };
+        let range = hover.range.expect("the range of the cell");
+        Some((content.value, text_line[range.start.character as usize..range.end.character as usize].to_string()))
+    };
+    // "id","country_id:id","name","code"
+    let (header, _) = hover(0, "country_id").expect("the header of a field");
+    assert!(header.contains("country_id"), "{header}");
+    let (name_header, _) = hover(0, "name").expect("the header of the name");
+    assert!(name_header.contains("name"), "{name_header}");
+    // state_au_1000,"base.au","Australian Capital Territories","ACTS"
+    let (xml_id, on) = hover(1, "base.au").expect("an XML id");
+    assert!(xml_id.contains("au"), "{xml_id}");
+    assert_eq!(on, "base.au");
+    let (cell, on) = hover(1, "Australian").expect("the cell of a field");
+    assert_eq!(cell, name_header, "a cell shows the field of its column");
+    assert_eq!(on, "\"Australian Capital Territories\"");
+    let (code, on) = hover(2, "ALA").expect("the last cell");
+    assert!(code.contains("code"), "{code}");
+    assert_eq!(on, "\"ALA\"");
+}

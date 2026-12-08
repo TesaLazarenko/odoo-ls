@@ -73,6 +73,13 @@ impl <'a> SessionInfo<'a> {
         }
     }
 
+    /// A problem the user has to act on: in the log of the server and in front of the user
+    /// (`window/showMessage`), as a log alone is rarely opened.
+    pub fn notify_user(&self, msg_type: MessageType, msg: String) {
+        self.log_message(msg_type, msg.clone());
+        self.show_message(msg_type, msg);
+    }
+
     pub fn show_message(&self, msg_type: MessageType, msg: String) {
         if let Err(e) = self.sender.send(
             Message::Notification(lsp_server::Notification{

@@ -51,3 +51,27 @@ fn test_regressions() {
         &test_untitled_buffer_close_does_not_crash,
     ]);
 }
+
+/// An `odoo_path` that cannot be loaded is shown to the user (`window/showMessage`), not only
+/// logged: without it the server silently analyses the files one by one.
+#[test]
+fn test_wrong_odoo_path_is_shown_to_the_user() {
+    use lsp_types::notification::{Notification as _, ShowMessage};
+    use odoo_ls_server::core::config::ConfigKey;
+    use odoo_ls_server::utils::PathSanitizer as _;
+    // a folder that exists and holds no Odoo: no odoo/release.py in it
+    let not_odoo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons").sanitize();
+    let (mut odoo, mut config) = setup_server(false);
+    config.set_str(ConfigKey::OdooPath, not_odoo.clone());
+    let session = common::create_init_session(&mut odoo, config);
+    let mut shown = vec![];
+    while let Some(message) = session._consume_message() {
+        if let lsp_server::Message::Notification(notification) = message
+            && notification.method == ShowMessage::METHOD
+        {
+            let params: lsp_types::ShowMessageParams = serde_json::from_value(notification.params).unwrap();
+            shown.push(params.message);
+        }
+    }
+    assert!(shown.iter().any(|message| message.contains("odoo/release.py") && message.contains(&not_odoo)), "{shown:?}");
+}

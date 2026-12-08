@@ -286,6 +286,97 @@ pub fn test_manifest_document_links(mut session: SessionInfo) {
     assert_eq!(&line[link.range.start.character as usize..link.range.end.character as usize], "records/env_ref_probe.xml");
 }
 
+/// A string of Python and an attribute of XML that are the path of a file of a module are links
+/// to it; a path of no file, or of no module, is not.
+pub fn test_document_links_of_python_and_xml(mut session: SessionInfo) {
+    use odoo_ls_server::core::file_mgr::FileMgr;
+    use odoo_ls_server::core::odoo::Odoo;
+    let addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let mut links_of = |file: &str, language: &str, text: String| -> Vec<(String, String)> {
+        let path = addons.join(file).sanitize();
+        let _ = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path));
+        let uri = FileMgr::pathname2uri(&path);
+        let text_document = lsp_types::TextDocumentItem { uri: uri.clone(), language_id: language.to_string(), version: 1, text: text.clone() };
+        Odoo::handle_did_open(&mut session, lsp_types::DidOpenTextDocumentParams { text_document });
+        odoo_ls_server::core::build_scheduler::BuildScheduler::process_rebuilds(&mut session, false);
+        let links = odoo_ls_server::features::document_link::DocumentLinkFeature::get(&mut session, lsp_types::DocumentLinkParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        }).expect("links");
+        links.iter().map(|link| {
+            let line = text.lines().nth(link.range.start.line as usize).unwrap();
+            let target = link.target.as_ref().unwrap().to_string();
+            (line[link.range.start.character as usize..link.range.end.character as usize].to_string(), target.rsplit('/').next().unwrap().to_string())
+        }).collect()
+    };
+    let python = std::fs::read_to_string(addons.join("module_1/models/env_ref_probe.py")).unwrap() + r#"
+SCRIPT = 'module_1/static/src/scoped/shared.js'
+RECORDS = r"""/module_1/records/test_records.xml"""
+MISSING = 'module_1/static/src/scoped/missing.js'
+NO_MODULE = 'no_such_module/static/src/a.js'
+"#;
+    assert_eq!(links_of("module_1/models/env_ref_probe.py", "python", python), [
+        ("module_1/static/src/scoped/shared.js".to_string(), "shared.js".to_string()),
+        ("/module_1/records/test_records.xml".to_string(), "test_records.xml".to_string()),
+    ]);
+    let xml = std::fs::read_to_string(addons.join("module_1/records/env_ref_probe.xml")).unwrap().replacen("</odoo>", r#"    <record id="link_probe" model="ir.attachment">
+        <field name="datas" type="base64" file="module_1/static/src/scoped/shared.js"/>
+        <field name="url">/module_1/static/src/scoped/missing.js</field>
+    </record>
+</odoo>"#, 1);
+    assert_eq!(links_of("module_1/records/env_ref_probe.xml", "xml", xml), [
+        ("module_1/static/src/scoped/shared.js".to_string(), "shared.js".to_string()),
+    ]);
+}
+
+/// The outline selects the name of a function, a class or a record, inside the range of the whole
+/// of it (`selectionRange` of `textDocument/documentSymbol`).
+pub fn test_document_symbols_select_names(mut session: SessionInfo) {
+    use lsp_types::{DocumentSymbol, DocumentSymbolResponse};
+    use odoo_ls_server::features::document_symbols::DocumentSymbolFeature;
+    let addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    fn flatten(symbols: &[DocumentSymbol], all: &mut Vec<DocumentSymbol>) {
+        for symbol in symbols {
+            all.push(symbol.clone());
+            flatten(symbol.children.as_deref().unwrap_or_default(), all);
+        }
+    }
+    let mut selected = |file: &str| -> Vec<(String, String, bool)> {
+        let path = addons.join(file).sanitize();
+        let _ = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path));
+        let info = session.file_mgr().get_file_info(&path).unwrap();
+        let Some(DocumentSymbolResponse::Nested(symbols)) = DocumentSymbolFeature::get_symbols(&mut session, info) else { panic!("no symbols of {file}") };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut all = vec![];
+        flatten(&symbols, &mut all);
+        all.iter().map(|symbol| {
+            let (range, selection) = (symbol.range, symbol.selection_range);
+            let line = text.lines().nth(selection.start.line as usize).unwrap();
+            let inside = (range.start.line, range.start.character) <= (selection.start.line, selection.start.character)
+                && (selection.end.line, selection.end.character) <= (range.end.line, range.end.character);
+            let several_lines = range.end.line > range.start.line;
+            assert!(inside, "{file}: {} selects outside of its range", symbol.name);
+            (symbol.name.clone(), line[selection.start.character as usize..selection.end.character as usize].to_string(), several_lines)
+        }).collect()
+    };
+    let python = selected("module_1/models/env_ref_probe.py");
+    let named: Vec<_> = python.iter().filter(|(name, text, _)| name != text).collect();
+    assert!(named.is_empty(), "{named:?}");
+    assert!(python.iter().any(|(_, _, several_lines)| *several_lines), "no function or class of several lines: {python:?}");
+    let xml = selected("module_1/records/env_ref_probe.xml");
+    assert_eq!(xml[0].1, "odoo");
+    let records: Vec<_> = xml.iter().filter(|(name, _, _)| name.starts_with("[record] ")).collect();
+    assert!(!records.is_empty());
+    for (name, text, _) in records {
+        assert_eq!(name, &format!("[record] {text}"));
+    }
+    let fields: Vec<_> = xml.iter().filter(|(name, _, _)| name.starts_with("[field] ")).collect();
+    for (name, text, _) in fields {
+        assert_eq!(name, &format!("[field] {text}"));
+    }
+}
+
 /// Renaming a field edits its declaration and its uses in Python (attributes, domains) and XML;
 /// renaming a model edits the strings that name it.
 pub fn test_rename_field_and_model(mut session: SessionInfo) {

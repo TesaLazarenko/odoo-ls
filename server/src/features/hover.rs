@@ -1,9 +1,12 @@
 use lsp_types::{Hover, HoverContents, MarkupContent};
+use ruff_text_size::{TextRange, TextSize};
 use tracing::warn;
 use crate::core::evaluation::Evaluation;
 use crate::core::file_mgr::FileInfoKey;
 use crate::core::symbols::symbol_keys::{SourceFileKey};
+use crate::features::csv_ast_utils::CsvFieldIter;
 use crate::features::features_utils;
+use crate::features::goto_utils::{GotoSourceType, GotoUtils};
 use crate::features::xml_ast_utils::XmlAstUtils;
 use crate::threads::SessionInfo;
 use crate::features::ast_utils::AstUtils;
@@ -72,7 +75,53 @@ impl HoverFeature {
         })
     }
 
-    pub fn hover_csv(_session: &mut SessionInfo, _file_symbol: SourceFileKey, _file_info: FileInfoKey, _line: u32, _character: u32) -> Option<Hover> {
+    /// What a cell names: a field of the header, an XML id, the model or a field of an access. For
+    /// any other cell of a record, the field of its column (the header is rarely on screen).
+    pub fn hover_csv(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Hover> {
+        let mut sources = GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character);
+        let mut range = sources.iter().find_map(|source| source.origin_selection_range);
+        if sources.is_empty() {
+            let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
+            let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
+            let (header, cell) = HoverFeature::csv_column(&data, offset)?;
+            let position = session.file_mgr()[file_info].offset_to_position(header as u32, session.sync_odoo.encoding);
+            sources = GotoUtils::get_symbols_csv(session, file_symbol, file_info, position.line, position.character);
+            range = Some(session.file_mgr()[file_info].text_range_to_range(cell, session.sync_odoo.encoding));
+        }
+        let evals = sources.iter().filter_map(|source| match source.source {
+            GotoSourceType::SymbolKey(symbol) => Some(Evaluation::eval_from_symbol(session.st(), symbol, Some(false))),
+            GotoSourceType::Location { .. } => None,
+        }).collect::<Vec<Evaluation>>();
+        if evals.is_empty() {
+            return None;
+        }
+        let uri = session.file_mgr()[file_info].uri.clone();
+        let value = features_utils::build_markdown_description(session, Some(file_symbol), Some(&uri), &evals, &None, None);
+        if value.is_empty() {
+            return None;
+        }
+        Some(Hover { contents:
+            HoverContents::Markup(MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value,
+            }),
+            range,
+        })
+    }
+
+    /// For a cell of a record at `offset`: the start of the header of its column and the range of
+    /// the cell. `None` in the header itself, and outside of the cells.
+    fn csv_column(content: &str, offset: usize) -> Option<(usize, TextRange)> {
+        let mut reader = csv::ReaderBuilder::new().quoting(true).flexible(true).from_reader(content.as_bytes());
+        let header = reader.headers().ok()?.clone();
+        let headers: Vec<TextRange> = CsvFieldIter::new(&header, content)?.map(|(range, _)| range).collect();
+        let cursor = TextSize::new(offset as u32);
+        for record in reader.records().flatten() {
+            let Some(cells) = CsvFieldIter::new(&record, content) else { continue };
+            if let Some((index, (cell, _))) = cells.enumerate().find(|(_, (range, _))| range.contains_inclusive(cursor)) {
+                return headers.get(index).map(|header| (header.start().to_usize(), cell));
+            }
+        }
         None
     }
 

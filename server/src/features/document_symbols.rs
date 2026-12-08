@@ -108,7 +108,7 @@ impl DocumentSymbolFeature {
             #[allow(deprecated)]
             deprecated: None,
             range: session.file_mgr()[file_info].text_range_to_range(stmt_function_def.range(), session.sync_odoo.encoding),
-            selection_range: session.file_mgr()[file_info].text_range_to_range(stmt_function_def.range(), session.sync_odoo.encoding),
+            selection_range: session.file_mgr()[file_info].text_range_to_range(stmt_function_def.name.range(), session.sync_odoo.encoding),
             children: Some(children_symbols)
         });
     }
@@ -129,7 +129,7 @@ impl DocumentSymbolFeature {
             #[allow(deprecated)]
             deprecated: None,
             range: session.file_mgr()[file_info].text_range_to_range(stmt_class_def.range(), session.sync_odoo.encoding),
-            selection_range: session.file_mgr()[file_info].text_range_to_range(stmt_class_def.range(), session.sync_odoo.encoding),
+            selection_range: session.file_mgr()[file_info].text_range_to_range(stmt_class_def.name.range(), session.sync_odoo.encoding),
             children: Some(children_symbols)
         });
     }
@@ -185,7 +185,7 @@ impl DocumentSymbolFeature {
             #[allow(deprecated)]
             deprecated: None,
             range: session.file_mgr()[file_info].text_range_to_range(stmt_type_alias.range(), session.sync_odoo.encoding),
-            selection_range: session.file_mgr()[file_info].text_range_to_range(stmt_type_alias.range(), session.sync_odoo.encoding),
+            selection_range: session.file_mgr()[file_info].text_range_to_range(name.range, session.sync_odoo.encoding),
             children: None
         });
     }
@@ -414,9 +414,32 @@ impl DocumentSymbolFeature {
             #[allow(deprecated)]
             deprecated: None,
             range,
-            selection_range: range,
+            selection_range: DocumentSymbolFeature::xml_name_range(session, &document.root_element(), file_info),
             children: Some(children),
         });
+    }
+
+    /// What names an element in the outline: the value of the attribute its name is taken from
+    /// (`id`, `name` or `model`), else the name of its tag.
+    fn xml_name_range(session: &SessionInfo, node: &roxmltree::Node, file_info: FileInfoKey) -> Range {
+        let attribute = match node.tag_name().name() {
+            "record" | "menuitem" | "template" | "act_window" => Some("id"),
+            "value" | "function" | "report" | "field" => Some("name"),
+            "delete" => Some("model"),
+            _ => None,
+        };
+        let named = attribute.and_then(|name| node.attribute_node(name)).map(|a| a.range_value()).filter(|r| !r.is_empty());
+        // `<tag`: the name starts after the bracket (a prefix included)
+        let tag = || {
+            let start = node.range().start + 1;
+            let prefix = node.tag_name().namespace().and_then(|ns| node.lookup_prefix(ns)).filter(|p| !p.is_empty()).map_or(0, |p| p.len() + 1);
+            start..start + prefix + node.tag_name().name().len()
+        };
+        let range = named.unwrap_or_else(tag);
+        Range {
+            start: session.file_mgr()[file_info].offset_to_position(range.start as u32, session.sync_odoo.encoding),
+            end: session.file_mgr()[file_info].offset_to_position(range.end as u32, session.sync_odoo.encoding),
+        }
     }
 
     fn visit_xml_node(session: &SessionInfo, node: &roxmltree::Node, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey) {
@@ -462,7 +485,7 @@ impl DocumentSymbolFeature {
             #[allow(deprecated)]
             deprecated: None,
             range,
-            selection_range: range,
+            selection_range: DocumentSymbolFeature::xml_name_range(session, node, file_info),
             children: Some(children),
         });
     }

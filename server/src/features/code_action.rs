@@ -1,9 +1,12 @@
 //! `textDocument/codeAction`: quick fixes for the diagnostics of the server.
 //!
-//! - A module outside the dependencies (OLS03001, OLS03003, OLS03028, OLS05078, OLS06001): add it
-//!   to `depends` in the manifest of the module of the file.
-//! - A name that does not exist (OLS03002 model, OLS03011/OLS03014 field, OLS05001 XML id): the
-//!   closest existing names, which the diagnostic carries in its `data`.
+//! - A module outside the dependencies (OLS03001, OLS03003, OLS03004, OLS03015, OLS03028,
+//!   OLS05055, OLS05078, OLS06001): add it to `depends` in the manifest of the module of the file.
+//! - A name that does not exist: the closest existing names. The diagnostic carries them in its
+//!   `data` (OLS03002 model, OLS03011/OLS03014 field, OLS05001 XML id), or they are searched here
+//!   (OLS03016/OLS05056 model, OLS03021/OLS05057 field).
+//! - What is of no use: the `t-name` of a template extension (OLS05077), a module in its own
+//!   `depends` (OLS04006); the manifest key `active`, now `auto_install` (OLS03302).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,10 +20,12 @@ use ruff_text_size::{Ranged, TextSize};
 
 use crate::core::file_mgr::FileMgr;
 use crate::core::symbols::symbol_keys::SymbolKey;
-use crate::core::symbols::ModuleSymbol;
+use crate::core::diagnostics::closest_names;
+use crate::core::symbols::{ModuleSymbol, SymbolTable};
 use crate::features::lsp_requests::opened_file;
 use crate::threads::SessionInfo;
 use crate::utils::PathSanitizer;
+use crate::S;
 
 pub struct CodeActionFeature;
 
@@ -32,7 +37,7 @@ impl CodeActionFeature {
         for diagnostic in params.context.diagnostics.iter() {
             let Some(NumberOrString::String(code)) = &diagnostic.code else { continue };
             match code.as_str() {
-                "OLS03001" | "OLS03003" | "OLS03028" | "OLS05078" | "OLS06001" => {
+                "OLS03001" | "OLS03003" | "OLS03004" | "OLS03015" | "OLS03028" | "OLS05055" | "OLS05078" | "OLS06001" => {
                     for module in Self::missing_modules(session, code, diagnostic, &text) {
                         if let Some(action) = Self::add_dependency(session, &file.path, &module, diagnostic) {
                             actions.push(CodeActionOrCommand::CodeAction(action));
@@ -41,6 +46,14 @@ impl CodeActionFeature {
                 },
                 "OLS03002" | "OLS03011" | "OLS03014" | "OLS05001" => {
                     actions.extend(Self::typo_fixes(&params.text_document.uri, diagnostic, &text).into_iter().map(CodeActionOrCommand::CodeAction));
+                },
+                "OLS03016" | "OLS03021" | "OLS05056" | "OLS05057" => {
+                    if let Some((name, suggestions)) = Self::closest(session, &file.path, code, diagnostic, &text) {
+                        actions.extend(Self::replacements(&params.text_document.uri, diagnostic, &text, &name, suggestions, true).into_iter().map(CodeActionOrCommand::CodeAction));
+                    }
+                },
+                "OLS05077" | "OLS04006" | "OLS03302" => {
+                    actions.extend(Self::cleanup(&params.text_document.uri, code, diagnostic, &text).map(CodeActionOrCommand::CodeAction));
                 },
                 _ => {},
             }
@@ -53,14 +66,120 @@ impl CodeActionFeature {
         message.split('\'').skip(1).step_by(2).map(str::to_string).collect()
     }
 
-    /// The text of `range` in `text` (positions counted in characters, enough for names).
+    /// The offset of `position` in `text` (positions counted in characters, enough for names).
+    fn offset_of(text: &str, position: Position) -> Option<usize> {
+        let line_start = text.split_inclusive('\n').take(position.line as usize).map(str::len).sum::<usize>();
+        let line = text.get(line_start..)?.lines().next().unwrap_or("");
+        Some(line_start + line.char_indices().nth(position.character as usize).map_or(line.len(), |(i, _)| i))
+    }
+
+    /// The text of `range` in `text`.
     fn text_at(text: &str, range: Range) -> Option<String> {
-        let offset = |position: Position| -> Option<usize> {
-            let line_start = text.split_inclusive('\n').take(position.line as usize).map(str::len).sum::<usize>();
-            let line = text.get(line_start..)?.lines().next().unwrap_or("");
-            Some(line_start + line.char_indices().nth(position.character as usize).map_or(line.len(), |(i, _)| i))
+        text.get(Self::offset_of(text, range.start)?..Self::offset_of(text, range.end)?).map(str::to_string)
+    }
+
+    /// The names of the text of a range: its quoted words, else the text itself.
+    fn names_at(text: &str, range: Range) -> Vec<String> {
+        let Some(at) = Self::text_at(text, range) else { return vec![] };
+        let quoted = Self::quoted(&at.replace('"', "'"));
+        if quoted.is_empty() { vec![at.trim().to_string()] } else { quoted }
+    }
+
+    /// The modules declaring the model `name`.
+    fn modules_of_model(session: &mut SessionInfo, name: &str) -> Vec<String> {
+        let Some(model) = session.model_mgr().get_model(name) else { return vec![] };
+        model.get_main_symbols(session, None)
+            .filter_map(|symbol| session.st().find_module(SymbolKey::from(symbol)))
+            .map(|module| session.st()[module].dir_name.to_string())
+            .collect()
+    }
+
+    /// The wrong name of a diagnostic that carries no suggestion, and the closest existing ones.
+    fn closest(session: &mut SessionInfo, path: &str, code: &str, diagnostic: &Diagnostic, text: &str) -> Option<(String, Vec<String>)> {
+        let quoted = Self::quoted(&diagnostic.message);
+        let models = |session: &SessionInfo| -> Vec<String> { session.model_mgr().iter_models().map(|(name, _)| name.to_string()).collect() };
+        let (name, candidates) = match code {
+            // the comodel of a field, named at the range
+            "OLS03016" => (Self::names_at(text, diagnostic.range).into_iter().next()?, models(session)),
+            // "Model '{0}' not found"
+            "OLS05056" => (quoted.first()?.clone(), models(session)),
+            // "Field '{0}' not found in model '{1}'", "Inverse field {0} does not exist on comodel {1}"
+            _ => {
+                let (field, model) = if code == "OLS05057" {
+                    (quoted.first()?.clone(), quoted.get(1)?.clone())
+                } else {
+                    let words: Vec<&str> = diagnostic.message.split_whitespace().collect();
+                    (words.get(2)?.to_string(), words.last()?.to_string())
+                };
+                // a path (`partner_id:id` of a CSV header): its first field
+                let field = field.split([':', '/', '.']).next()?.to_string();
+                let from_module = crate::core::odoo::SyncOdoo::get_symbol_of_opened_file(session, Path::new(path))
+                    .and_then(|file| session.st().find_module(SymbolKey::from(file)));
+                let class = session.model_mgr().get_model(&model)?.get_main_symbols(session, from_module).next()?;
+                let fields = SymbolTable::all_fields(class.into(), session, from_module).into_keys().map(|f| f.to_string()).collect();
+                (field, fields)
+            },
         };
-        text.get(offset(range.start)?..offset(range.end)?).map(str::to_string)
+        let suggestions = closest_names(&name, candidates);
+        (!suggestions.is_empty()).then_some((name, suggestions))
+    }
+
+    /// One edit that removes or renames what the diagnostic is on.
+    fn cleanup(uri: &lsp_types::Uri, code: &str, diagnostic: &Diagnostic, text: &str) -> Option<CodeAction> {
+        let (start, end) = (Self::offset_of(text, diagnostic.range.start)?, Self::offset_of(text, diagnostic.range.end)?);
+        let at = text.get(start..end)?;
+        let (title, from, to, new_text) = match code {
+            // ` t-name="..."`: the attribute and the space before it
+            "OLS05077" => {
+                let from = text[..start].trim_end().len();
+                (S!("Remove the t-name of the extension"), from, end, String::new())
+            },
+            // an item of `depends`, with its comma
+            "OLS04006" => {
+                let after = &text[end..];
+                let before = text[..start].trim_end();
+                if let Some(rest) = after.trim_start_matches([' ', '\t']).strip_prefix(',') {
+                    // up to the next item of the line, else the comma only
+                    let comma = text.len() - rest.len();
+                    let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+                    let line_start = text[..start].rfind('\n').map_or(0, |newline| newline + 1);
+                    let (from, to) = if !rest[spaces..].starts_with(['\n', '\r']) {
+                        (start, comma + spaces)
+                    } else if text[line_start..start].trim().is_empty() {
+                        // alone on its line: the line
+                        let line_end = rest[spaces..].find('\n').map_or(text.len(), |newline| comma + spaces + newline + 1);
+                        (line_start, line_end)
+                    } else {
+                        (start, comma)
+                    };
+                    (S!("Remove the module from its own dependencies"), from, to, String::new())
+                } else if before.ends_with(',') {
+                    (S!("Remove the module from its own dependencies"), before.len() - 1, end, String::new())
+                } else {
+                    (S!("Remove the module from its own dependencies"), start, end, String::new())
+                }
+            },
+            // `'active'`: the key between its quotes
+            _ => {
+                // Odoo reads `active` only without `auto_install` (`load_information_from_description_file`)
+                if text.contains("'auto_install'") || text.contains("\"auto_install\"") {
+                    return None;
+                }
+                let index = at.find("active")?;
+                (S!("Replace 'active' by 'auto_install'"), start + index, start + index + "active".len(), S!("auto_install"))
+            },
+        };
+        let range = Range { start: Self::position_of(text, from), end: Self::position_of(text, to) };
+        Some(CodeAction {
+            title,
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: Some(vec![diagnostic.clone()]),
+            edit: Some(WorkspaceEdit { changes: Some(HashMap::from([(uri.clone(), vec![TextEdit { range, new_text }])])), document_changes: None, change_annotations: None }),
+            command: None,
+            is_preferred: Some(true),
+            disabled: None,
+            data: None,
+        })
     }
 
     fn missing_modules(session: &mut SessionInfo, code: &str, diagnostic: &Diagnostic, text: &str) -> Vec<String> {
@@ -69,14 +188,12 @@ impl CodeActionFeature {
             "OLS05078" | "OLS06001" => quoted.into_iter().take(1).collect(),
             "OLS03028" => quoted.into_iter().nth(1).into_iter().collect(),
             "OLS03003" => diagnostic.message.split_whitespace().next().map(str::to_string).into_iter().collect(),
-            // the modules declaring the model named at the range
-            "OLS03001" => {
-                let Some(at) = Self::text_at(text, diagnostic.range) else { return vec![] };
-                let Some(model_name) = Self::quoted(&at.replace('"', "'")).into_iter().next().or_else(|| Some(at.trim().to_string())) else { return vec![] };
-                let Some(model) = session.model_mgr().get_model(&model_name) else { return vec![] };
-                let mut modules: Vec<String> = model.get_main_symbols(session, None)
-                    .filter_map(|symbol| session.st().find_module(SymbolKey::from(symbol)))
-                    .map(|module| session.st()[module].dir_name.to_string())
+            // "Model '{0}' not found in module '{1}' or its dependencies"
+            "OLS05055" => quoted.first().map(|model| Self::modules_of_model(session, model)).unwrap_or_default(),
+            // the modules declaring the models named at the range
+            "OLS03001" | "OLS03004" | "OLS03015" => {
+                let mut modules: Vec<String> = Self::names_at(text, diagnostic.range).iter()
+                    .flat_map(|model| Self::modules_of_model(session, model))
                     .collect();
                 modules.sort();
                 modules.dedup();
@@ -139,11 +256,21 @@ impl CodeActionFeature {
         let suggestions: Vec<String> = data.get("suggestions").and_then(|s| s.as_array())
             .map(|s| s.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
+        Self::replacements(uri, diagnostic, text, name, suggestions, false)
+    }
+
+    /// One edit for each of `suggestions`, on `name` in the range of the diagnostic: its last
+    /// whole-word occurrence there, or with `first`, its first one, between quotes if any (the
+    /// range is a whole node of XML, the name is in its attribute, before its text).
+    fn replacements(uri: &lsp_types::Uri, diagnostic: &Diagnostic, text: &str, name: &str, suggestions: Vec<String>, first: bool) -> Vec<CodeAction> {
         let Some(at) = Self::text_at(text, diagnostic.range) else { return vec![] };
         let is_name = |c: char| c.is_alphanumeric() || c == '_';
-        let Some((index, _)) = at.match_indices(name).filter(|(index, _)| {
+        let mut occurrences = at.match_indices(name).filter(|(index, _)| {
             !at[..*index].chars().next_back().is_some_and(is_name) && !at[index + name.len()..].chars().next().is_some_and(is_name)
-        }).last() else { return vec![] };
+        });
+        // between quotes before anything else: `<field name="field">`
+        let quoted = || ['"', '\''].into_iter().filter_map(|quote| at.find(&format!("{quote}{name}{quote}"))).min().map(|index| index + 1);
+        let Some(index) = (if first { quoted().or_else(|| occurrences.next().map(|(index, _)| index)) } else { occurrences.last().map(|(index, _)| index) }) else { return vec![] };
         let before = &at[..index];
         let start = match before.rfind('\n') {
             Some(newline) => Position { line: diagnostic.range.start.line + before.matches('\n').count() as u32, character: before[newline + 1..].encode_utf16().count() as u32 },
@@ -163,3 +290,40 @@ impl CodeActionFeature {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cleaned(text: &str, code: &str, target: &str) -> String {
+        let start = text.find(target).unwrap();
+        let range = Range { start: CodeActionFeature::position_of(text, start), end: CodeActionFeature::position_of(text, start + target.len()) };
+        let diagnostic = Diagnostic { range, ..Default::default() };
+        let uri: lsp_types::Uri = "file:///a".parse().unwrap();
+        let action = CodeActionFeature::cleanup(&uri, code, &diagnostic, text).unwrap();
+        let edit = action.edit.unwrap().changes.unwrap().into_values().next().unwrap().remove(0);
+        let (from, to) = (CodeActionFeature::offset_of(text, edit.range.start).unwrap(), CodeActionFeature::offset_of(text, edit.range.end).unwrap());
+        format!("{}{}{}", &text[..from], edit.new_text, &text[to..])
+    }
+
+    #[test]
+    fn t_name_of_an_extension_is_removed_with_its_space() {
+        let text = "<t t-name=\"a.B\" t-inherit=\"a.C\" t-inherit-mode=\"extension\"/>";
+        assert_eq!(cleaned(text, "OLS05077", "t-name=\"a.B\""), "<t t-inherit=\"a.C\" t-inherit-mode=\"extension\"/>");
+        let text = "<t t-inherit=\"a.C\"\n   t-name=\"a.B\"/>";
+        assert_eq!(cleaned(text, "OLS05077", "t-name=\"a.B\""), "<t t-inherit=\"a.C\"/>");
+    }
+
+    #[test]
+    fn own_module_leaves_depends_with_its_comma() {
+        assert_eq!(cleaned("'depends': ['me'],", "OLS04006", "'me'"), "'depends': [],");
+        assert_eq!(cleaned("'depends': ['me', 'base'],", "OLS04006", "'me'"), "'depends': ['base'],");
+        assert_eq!(cleaned("'depends': ['base', 'me'],", "OLS04006", "'me'"), "'depends': ['base'],");
+        assert_eq!(cleaned("[\n    'me',\n    'base',\n]", "OLS04006", "'me'"), "[\n    'base',\n]");
+    }
+
+    #[test]
+    fn active_becomes_auto_install_between_its_quotes() {
+        assert_eq!(cleaned("{\"active\": True}", "OLS03302", "\"active\""), "{\"auto_install\": True}");
+    }
+}

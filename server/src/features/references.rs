@@ -92,10 +92,8 @@ pub struct ReferenceFeature {
 }
 
 impl ReferenceFeature {
-    /*
-    * Get all References to a symbol at the provided line and char
-     */
-    /// TODO: Odoo specific (XML field refs, string-based model refs)
+    /// All the references to what is at the position: the code, the strings naming a model, a
+    /// field or a method (`_inherit`, `env['...']`, `@api.depends`, routes), the XML and CSV data.
     pub fn get_references(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
         // symbols do not change during the search (except through builds, that suspend the cache)
         let member_cache = MemberCache::start(session);

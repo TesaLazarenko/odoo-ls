@@ -915,7 +915,14 @@ impl SyncOdoo {
     fn build_base(session: &mut SessionInfo) -> bool {
         let odoo_path = session.sync_odoo.config.odoo_path().clone();
         let Some(odoo_path) = odoo_path.filter(|odoo_path| Path::new(odoo_path).exists()) else {
-            info!("Odoo path not provided or is not a valid path. Continuing in single file mode");
+            // a path that is configured and wrong is an error of the user; no path at all is a choice
+            match session.sync_odoo.config.odoo_path() {
+                Some(missing) => {
+                    let message = format!("OdooLS: the configured odoo_path '{missing}' does not exist. Odoo features are disabled, files are analysed one by one.");
+                    session.notify_user(MessageType::WARNING, message);
+                },
+                None => info!("Odoo path not provided. Continuing in single file mode"),
+            }
             return false;
         };
         let odoo_sym = EntryPointMgr::set_main_entry(session, odoo_path.clone());
@@ -924,7 +931,7 @@ impl SyncOdoo {
         let release_path = Path::new(&odoo_path).join("odoo/release.py");
         let odoo_addon_path = Path::new(&odoo_path).join("addons");
         if !release_path.exists() {
-            session.log_message(MessageType::ERROR, String::from("Unable to find release.py - Aborting and switching to non-odoo mode"));
+            session.notify_user(MessageType::ERROR, format!("OdooLS: unable to find odoo/release.py in '{odoo_path}'. Check the odoo_path of your config. Odoo features are disabled."));
             return false;
         }
         let version = SyncOdoo::read_version(session, &release_path);
@@ -933,7 +940,7 @@ impl SyncOdoo {
         }
         session.log_message(MessageType::INFO, format!("Odoo version: {}", version));
         if version.major < 14 {
-            session.log_message(MessageType::ERROR, String::from("Odoo version is less than 14. The tool only supports version 14 and above. Aborting and switching to non-odoo mode"));
+            session.notify_user(MessageType::ERROR, format!("OdooLS: Odoo {version} is not supported (version 14 and above only). Odoo features are disabled."));
             return false;
         }
         session.sync_odoo.version = version;
@@ -974,7 +981,7 @@ impl SyncOdoo {
         } else {
             let odoo = session.sync_odoo.get_symbol(&odoo_path, (&["odoo"], &[]), u32::MAX);
             if odoo.is_empty() {
-                session.log_message(MessageType::WARNING, "Odoo not found. Switching to non-odoo mode...".to_string());
+                session.notify_user(MessageType::WARNING, format!("OdooLS: Odoo not found in '{odoo_path}'. Check the odoo_path of your config. Odoo features are disabled."));
                 session.sync_odoo.has_odoo_main_entry = false;
                 return false;
             }
@@ -984,7 +991,7 @@ impl SyncOdoo {
             if let Ok(SymbolKey::Namespace(addons_ns)) = addons_folder {
                 addons_ns
             } else {
-                session.log_message(MessageType::WARNING, "Not able to find odoo/addons. Please check your configuration. Switching to non-odoo mode...".to_string());
+                session.notify_user(MessageType::WARNING, format!("OdooLS: unable to find odoo/addons in '{odoo_path}'. Check the odoo_path of your config. Odoo features are disabled."));
                 session.sync_odoo.has_odoo_main_entry = false;
                 return false;
             }
