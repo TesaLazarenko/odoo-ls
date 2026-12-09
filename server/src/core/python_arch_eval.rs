@@ -2966,12 +2966,14 @@ impl PythonArchEval {
                 func_body.first(),
                 Some(Stmt::Expr(StmtExpr { range: _, value:  x, node_index: _})) if matches!(**x, Expr::EllipsisLiteral(_))
             );
+            // `return f(x)` with a result that is not known: not the `None` of a body without `return`
+            let returns_unknown = func_mut.none_may_be_unknown;
             // a body that ends by raising (an abstract method) returns nothing, which is not `None`
             if matches!(func_body.last(), Some(Stmt::Raise(_))) {
                 func_mut.none_may_be_unknown = true;
             }
             func_mut.evaluations  = vec![
-                if has_implementation {
+                if has_implementation && !returns_unknown {
                     Evaluation::new_none()
                 } else {
                     Evaluation::new_any()

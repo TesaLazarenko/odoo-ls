@@ -93,6 +93,13 @@ pub fn test_hover_of_signatures(mut session: SessionInfo) {
     if shown != "(method) def get(self) -> int" {
         failures.push(format!("`box.get`: {shown}"));
     }
+    // the result of a call: unknown as the signature says, `None` only for a body without `return`
+    for (name, expected) in [("result_unknown", "(variable) result_unknown: Any"), ("result_none", "(variable) result_none: None")] {
+        let shown = hover(&mut session, &fixture, &format!("{name} = "), name);
+        if shown != expected {
+            failures.push(format!("`{name}`: {shown}"));
+        }
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

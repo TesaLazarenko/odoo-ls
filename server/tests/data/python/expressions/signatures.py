@@ -128,3 +128,8 @@ class Overriding(Shapes):
     def overriding_calls(self):
         self.parameters(["x"], 0, "a", 3)
 
+
+    def results(self):
+        result_unknown = self.unknown()
+        result_none = self.no_return()
+        return result_unknown, result_none
