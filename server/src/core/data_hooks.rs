@@ -20,7 +20,8 @@ pub struct RecordCreationHook {
     pub func: RecordCreationHookFn,
 }
 
-/// Registry of all record creation hooks
+/// Registry of all record creation hooks.
+/// A CSV record only has the fields `CsvArchBuilder::is_kept_column` keeps: a hook reading another column adds it there.
 #[allow(non_upper_case_globals)]
 static record_creation_hooks: LazyLock<Vec<RecordCreationHook>> = LazyLock::new(|| {
     vec![

@@ -110,6 +110,14 @@ impl CsvArchBuilder {
         diagnostics
     }
 
+    /// The columns kept as field symbols: the ones read from the symbol table. The other cells are read
+    /// from the text of the file (validation, hover, references).
+    fn is_kept_column(model: &str, column: &str) -> bool {
+        column == "id" // target of go to definition
+            || (model == "res.lang" && column == "code") // `data_hooks`
+            || (model == "ir.model" && column == "model") // model of a `model_id` ref in XML
+    }
+
     fn extract_record(&self, session: &mut SessionInfo, file_symbol: CsvFileKey, model_name: OYarn, record: &StringRecord, content: &str) -> Option<XmlRecordKey> {
         let fields: Vec<_> = CsvFieldIter::new(record, content)?.collect();
         let first_start = fields.first().map_or(TextSize::default(), |(range, _)| range.start());
@@ -117,7 +125,7 @@ impl CsvArchBuilder {
         let mut xml_id = None;
         let record_key = session.st_mut().add_new_xml_record(
             file_symbol.into(),
-            (model_name, core::ops::Range {
+            (model_name.clone(), core::ops::Range {
                 start: 0_usize,
                 end: 1_usize
             }),
@@ -128,6 +136,9 @@ impl CsvArchBuilder {
         // Iterate in reverse order so that the last occurrence of a field is the one that is stored
         for (idx, (range, field)) in fields.into_iter().enumerate().take(headers.len()).rev() {
             let field_name = &headers[idx];
+            if !Self::is_kept_column(&model_name, field_name) {
+                continue;
+            }
             match session.st_mut().add_new_xml_field(record_key.into(),
                 field_name,
                 range,

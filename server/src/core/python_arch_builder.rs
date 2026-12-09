@@ -1344,7 +1344,16 @@ impl PythonArchBuilder {
                 func_sym.doc_string = Some(s.value.to_string())
             }
         }
-        session.st_mut()[function_key].changes_arguments = changes_arguments(func_def);
+        // the function a wrapper wraps is a parameter of the function it is defined in
+        let wrapped: Vec<OYarn> = match session.st().parent(SymbolKey::Function(function_key)) {
+            Some(SymbolKey::Function(outer)) => session.st()[outer].args.iter()
+                .filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
+                .filter_map(|arg| arg.symbol.upgrade(session.st()))
+                .map(|param| session.st().name(param).clone())
+                .collect(),
+            _ => vec![],
+        };
+        session.st_mut()[function_key].changes_arguments = changes_arguments(func_def, &wrapped);
         //add params
         PythonArchBuilder::add_type_params(session, function_key.into(), func_def.type_params.as_deref());
         PythonArchBuilder::handle_func_args(function_key, session, &func_def.parameters);
@@ -2352,11 +2361,17 @@ fn fstring_literal_prefix(fstring: &ruff_python_ast::ExprFString) -> Option<Stri
     None // no interpolation: the server evaluates it
 }
 
-/// Whether `func_def` passes its `*args` on with positional arguments added or removed: a call with `*args`
-/// after other positional arguments than its own parameters in order (`f(cr, *args, **kwargs)`; `f(self, *args)`
-/// in `def wrapper(self, *args)` passes them on unchanged), or with a part of them (`f(*args[1:])`). Nested
-/// functions aside.
-fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
+/// Whether `func_def` passes other arguments on than its `*args` as given. `wrapped`: the parameters of the
+/// function it is defined in, of which one is the function it wraps. It does when:
+/// - `args` is bound again or deleted (`args = (cr,) + args`); reading it changes nothing (`len(args)`);
+/// - a call passes `*args` on otherwise than last, after its own parameters in order: other positional
+///   arguments (`f(cr, *args, **kwargs)`; `f(self, *args)` in `def wrapper(self, *args)` passes them on
+///   unchanged), a part of them (`f(*args[1:])`);
+/// - a call of one of `wrapped` is not this form (`f(cr)`, `f(first, cr, *rest)`), or adds a named keyword
+///   (`f(*args, cr=cr, **kwargs)`).
+///
+/// `**kwargs` is not followed. Nested functions aside. False without `*args`.
+fn changes_arguments(func_def: &StmtFunctionDef, wrapped: &[OYarn]) -> bool {
     use ruff_python_ast::visitor::{self, Visitor};
     let Some(vararg) = func_def
         .parameters
@@ -2376,6 +2391,7 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
     struct Calls<'v> {
         vararg: &'v str,
         own: Vec<&'v str>,
+        wrapped: &'v [OYarn],
         changes: bool,
     }
     impl<'a> Visitor<'a> for Calls<'_> {
@@ -2399,20 +2415,24 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
                     .args
                     .iter()
                     .any(|arg| matches!(arg, Expr::Starred(starred) if mentions(&starred.value)));
-                if forwards {
-                    // its own parameters in order, then `*args`, last
-                    let (last, before) = call.arguments.args.split_last().unwrap();
-                    let is_vararg = |expr: &Expr| matches!(expr, Expr::Name(n) if n.id.as_str() == self.vararg);
-                    let unchanged = matches!(last, Expr::Starred(starred) if is_vararg(&starred.value))
+                // its own parameters in order, then `*args`, last
+                let is_vararg = |expr: &Expr| matches!(expr, Expr::Name(n) if n.id.as_str() == self.vararg);
+                let unchanged = matches!(call.arguments.args.split_last(), Some((Expr::Starred(starred), before))
+                    if is_vararg(&starred.value)
                         && before.len() == self.own.len()
                         && before
                             .iter()
                             .zip(self.own.iter())
-                            .all(|(arg, own)| matches!(arg, Expr::Name(n) if n.id.as_str() == *own));
-                    if !unchanged {
-                        self.changes = true;
-                    }
+                            .all(|(arg, own)| matches!(arg, Expr::Name(n) if n.id.as_str() == *own)));
+                let of_wrapped = matches!(call.func.as_ref(), Expr::Name(n) if self.wrapped.iter().any(|name| name.as_str() == n.id.as_str()));
+                if forwards && !unchanged
+                    || of_wrapped && !(unchanged && call.arguments.keywords.iter().all(|keyword| keyword.arg.is_none()))
+                {
+                    self.changes = true;
                 }
+            }
+            if matches!(expr, Expr::Name(n) if n.id.as_str() == self.vararg && !n.ctx.is_load()) {
+                self.changes = true;
             }
             visitor::walk_expr(self, expr);
         }
@@ -2432,6 +2452,7 @@ fn changes_arguments(func_def: &StmtFunctionDef) -> bool {
     let mut calls = Calls {
         vararg,
         own,
+        wrapped,
         changes: false,
     };
     for stmt in func_def.body.iter() {

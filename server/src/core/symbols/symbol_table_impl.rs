@@ -137,7 +137,7 @@ impl SymbolTable {
         }
     }
 
-    fn try_name(&self, target: SymbolKey) -> Option<&OYarn> {
+    pub(crate) fn try_name(&self, target: SymbolKey) -> Option<&OYarn> {
         match target {
             SymbolKey::Root(k) => Some(&self[k].name),
             SymbolKey::DiskDir(k) => Some(&self[k].name),
@@ -1329,6 +1329,59 @@ impl SymbolTable {
     pub fn drop_reference_index(&mut self, file: SourceFileKey) {
         self.reference_index.remove(&file);
         self.reference_index_resets += 1;
+        self.drop_member_index();
+    }
+
+    /// The symbols changed, or are about to: the index of members, that holds symbols and what expressions gave
+    /// with them, is dropped, the one being made is not kept.
+    pub fn drop_member_index(&mut self) {
+        self.member_index_drops += 1;
+        if !self.member_index.is_empty() {
+            self.member_index = Default::default();
+        }
+    }
+
+    /// The index of `file` for the members named as `key` says.
+    pub fn member_index_of(
+        &mut self,
+        key: &crate::features::references::MemberIndexKey,
+        file: SourceFileKey,
+    ) -> Option<std::sync::Arc<crate::features::references::MemberFileIndex>> {
+        let index = self.member_index.get(key)?.files.get(&file)?.clone();
+        self.member_index_reads += 1;
+        self.member_index.get_mut(key)?.last_read = self.member_index_reads;
+        Some(index)
+    }
+
+    /// Keeps the index made for `file`, unless the index was dropped since `index.built` was read. The least
+    /// recently read names are dropped beyond `MEMBER_INDEX_NAMES` names or `MEMBER_INDEX_PLACES` places.
+    pub fn keep_member_index(
+        &mut self,
+        key: &crate::features::references::MemberIndexKey,
+        file: SourceFileKey,
+        index: std::sync::Arc<crate::features::references::MemberFileIndex>,
+    ) -> bool {
+        use crate::features::references::{MEMBER_INDEX_NAMES, MEMBER_INDEX_PLACES};
+        if self.member_index_drops != index.built {
+            return false;
+        }
+        self.member_index_reads += 1;
+        let reads = self.member_index_reads;
+        let of_name = self.member_index.entry(key.clone()).or_default();
+        of_name.last_read = reads;
+        of_name.places += index.places();
+        if let Some(replaced) = of_name.files.insert(file, index) {
+            of_name.places -= replaced.places();
+        }
+        while self.member_index.len() > 1
+            && (self.member_index.len() > MEMBER_INDEX_NAMES
+                || self.member_index.values().map(|of_name| of_name.places).sum::<usize>() > MEMBER_INDEX_PLACES)
+        {
+            let oldest = self.member_index.iter().filter(|(other, _)| *other != key).min_by_key(|(_, of_name)| of_name.last_read).map(|(other, _)| other.clone());
+            let Some(oldest) = oldest else { break };
+            self.member_index.remove(&oldest);
+        }
+        true
     }
 
     /// Keeps the index made for `file`, unless an index was dropped since `resets` was read.
@@ -3006,6 +3059,46 @@ mod get_symbol_tests {
         let resets = st.reference_index_resets;
         assert!(st.keep_reference_index(other, index, resets));
         assert!(st.reference_index.contains_key(&other));
+    }
+
+    /// The index of the members of a name is dropped as a whole when a file is to be built again or added (when a
+    /// symbol is removed: `storage::lifecycle` tests); one made meanwhile is not kept; the least recently read name
+    /// goes first.
+    #[test]
+    fn member_index_is_dropped_and_bounded() {
+        use crate::features::references::{MemberFileIndex, MemberIndexKey, MEMBER_INDEX_NAMES};
+        let (mut st, root) = empty_table_with_root();
+        let file: SourceFileKey = st.add_new_file(root.into(), "a", "/test/a.py").unwrap().into();
+        let other: SourceFileKey = st.add_new_file(root.into(), "b", "/test/b.py").unwrap().into();
+        let key = |name: &str| MemberIndexKey { name: crate::oyarn!("{}", name), filtered: false };
+        let index = |st: &SymbolTable| std::sync::Arc::new(MemberFileIndex { hits: vec![], strings: vec![], built: st.member_index_drops });
+        let made = index(&st);
+        assert!(st.keep_member_index(&key("x"), file, made));
+        assert!(st.member_index_of(&key("x"), file).is_some());
+        assert!(st.member_index_of(&key("x"), other).is_none());
+        assert!(st.member_index_of(&MemberIndexKey { name: crate::oyarn!("x"), filtered: true }, file).is_none(), "another visit");
+        // another file is reset: what this one gives may have changed; an index made meanwhile is not kept
+        let made = index(&st);
+        st.drop_reference_index(other);
+        assert!(st.member_index_of(&key("x"), file).is_none(), "a reset drops the index");
+        assert!(!st.keep_member_index(&key("x"), file, made), "made during a reset: not kept");
+        // a file added
+        let made = index(&st);
+        assert!(st.keep_member_index(&key("x"), file, made));
+        st.add_new_file(root.into(), "c", "/test/c.py").unwrap();
+        assert!(st.member_index_of(&key("x"), file).is_none(), "a new file drops the index");
+        // more names than kept: the least recently read one is dropped
+        for name in 0..MEMBER_INDEX_NAMES {
+            let made = index(&st);
+            assert!(st.keep_member_index(&key(&format!("n{name}")), file, made));
+        }
+        assert!(st.member_index_of(&key("n0"), file).is_some());
+        let made = index(&st);
+        assert!(st.keep_member_index(&key("last"), file, made));
+        assert_eq!(st.member_index.len(), MEMBER_INDEX_NAMES);
+        assert!(st.member_index_of(&key("n0"), file).is_some(), "read after the others");
+        assert!(st.member_index_of(&key("n1"), file).is_none(), "the least recently read");
+        assert!(st.member_index_of(&key("last"), file).is_some());
     }
 
     /// Build a one-character range starting at `start`.

@@ -2675,6 +2675,15 @@ impl PythonArchEval {
         }
     }
 
+    /// Whether `class` inherits `BaseModel`. No Odoo, no model.
+    fn is_model_class(session: &mut SessionInfo, class: ClassKey) -> bool {
+        if session.sync_odoo.config.odoo_path().is_none() {
+            return false;
+        }
+        matches!(crate::core::python_arch_eval_hooks::get_base_model_symbol(session.sync_odoo),
+            Some(SymbolKey::Class(base_model)) if ClassSymbol::inherits(session, class, base_model, &mut None))
+    }
+
     /// The first parameter of a lambda given to a call gets its type from the call (contextual typing), before the
     /// body of the lambda is evaluated:
     /// - `records.filtered(lambda r: ...)`, `sorted`, `mapped`, `grouped` on records: the records of the model;
@@ -2713,15 +2722,17 @@ impl PythonArchEval {
             {
                 // the records of one model only: a receiver of several (`self[field_name]`) says nothing sure
                 let values = followed_values(session, &attribute.value);
-                let models: Vec<OYarn> = values
-                    .iter()
-                    .filter_map(|ptr| match ptr.upgrade_weak(session.st()) {
-                        Some(SymbolKey::Class(class)) => {
-                            session.st()[class]._model.as_ref().map(|model| model.name.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect();
+                // the model, or the class itself for a model class whose body is in evaluation: its model is
+                // only registered after its body
+                let mut models: Vec<Result<OYarn, ClassKey>> = vec![];
+                for ptr in &values {
+                    let Some(SymbolKey::Class(class)) = ptr.upgrade_weak(session.st()) else { continue };
+                    if let Some(model) = session.st()[class]._model.as_ref() {
+                        models.push(Ok(model.name.clone()));
+                    } else if self.sym_stack.contains(&SymbolKey::Class(class)) && Self::is_model_class(session, class) {
+                        models.push(Err(class));
+                    }
+                }
                 let one_model = models.len() == values.len() && models.windows(2).all(|pair| pair[0] == pair[1]);
                 let records = if one_model { values } else { vec![] };
                 (

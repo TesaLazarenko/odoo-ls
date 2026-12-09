@@ -44,11 +44,11 @@ annotated or has a default (`def hook(func: Callable[..., Any]): return func`).
 | a callable type with the parameters of `f` (`Callable[P, R]`) | `contextlib.contextmanager` | checked against `f`, result of the callable type | of `f` |
 | a callable type with as many positional parameters as `f` | `api.model_create_multi` (Odoo 19/20) | as for `f` itself | of `f` |
 | a wrapper passing its parameters and `*args` on unchanged: made with `functools.wraps` (`def wrapper(self, *args, **kwargs)`), or with no parameter of its own (`def wrapper(*args, **kwargs)`, as pyright reads it) | `http.route` | checked against `f`, result of `f` | of `f` |
-| such a wrapper passing on other arguments than it is given (`f(cr, *args, **kwargs)`, `f(*args[1:])`) | `with_cr` | not checked | of the values |
+| such a wrapper passing on other arguments than it is given: other positional arguments (`f(cr, *args, **kwargs)`), a part of them (`f(*args[1:])`), `args` bound again (`args = (cr,) + args`), the function it wraps (a parameter of the function the wrapper is defined in) called without them (`f(cr)`, `f(first, cr, *rest)`) or with a named keyword added (`f(*args, cr=cr, **kwargs)`). Reading `args` changes nothing (`len(args)`, a log, Odoo `check_identity`); `**kwargs` is not followed (`http.route` filters its own) | `with_cr` | not checked | of the values |
 | another function with parameters of its own, the only possible one | `def wrapper(a, b)` | checked against it (with the `staticmethod`/`classmethod` flags of `f`, reported under the name of `f`), its result when it says something, else that of `f` | of `f` |
 | several possible wrappers | `return first if cond else second` | as for `f` itself | of `f` |
-| an object whose `__call__` passes everything through (`(self, *args, **kwargs)`) | `functools.cache`, `functools.singledispatch` | checked against `f`; result of the object, else of `f` | of the object (`f.cache_clear()`) |
-| another object, or a callable type with other parameters | `Callable[..., int]`, `decorator.decorator` without the stub below | not checked; result of the object (`__call__`) or of the callable type, else of `f` | of the object |
+| an object known to pass everything through: `functools._lru_cache_wrapper`, `functools._SingleDispatchCallable` | `functools.cache`, `functools.lru_cache`, `functools.singledispatch` | checked against `f`; result of the object, else of `f` | of the object (`f.cache_clear()`) |
+| another object (also one with `__call__(self, *args, **kwargs)`: it may add arguments), or a callable type with other parameters | `Callable[..., int]`, `functools.partial(f, cr)`, `decorator.decorator` without the stub below | not checked; result of the object (`__call__`) or of the callable type, else of `f` | of the object |
 
 A candidate whose call is not checked takes no part in the comparison of the candidates
 (OLS01009). When several values give different result types, the result is unknown (as for

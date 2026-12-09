@@ -302,6 +302,25 @@ fn record_index_hit(
     session.sync_odoo.evaluation_index.push(crate::features::references::ReferenceIndexHit { key, range, anchor, unless, foreign });
 }
 
+/// As [`record_named_hit`], for the index of the members of a name (`ReferenceTarget::Named`).
+fn record_member_hit(
+    session: &mut SessionInfo,
+    parent: SymbolKey,
+    range: TextRange,
+    expression: Option<TextRange>,
+    symbols: Vec<SymbolKey>,
+) {
+    let Some(file) = session.st().get_file(parent) else { return };
+    let file_path = session.st().file_path(file).to_string();
+    let Some(file_info) = session.file_mgr().get_file_info(&file_path) else { return };
+    let range = session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding);
+    let anchor = expression.map(|expression| {
+        session.file_mgr()[file_info].offset_to_position(expression.start().to_u32(), session.sync_odoo.encoding)
+    });
+    let foreign = (session.sync_odoo.evaluation_index_file != Some(file)).then(|| Box::new(FileMgr::pathname2uri(&file_path)));
+    session.sync_odoo.evaluation_members.push(crate::features::references::MemberHit { symbols: symbols.into(), range, anchor, foreign });
+}
+
 /// Resolve and filter super class args
 /// Only returns evaluations that are classes, and returns their instance values
 fn resolve_super_class_args(
@@ -3859,6 +3878,41 @@ impl Evaluation {
                 }
             }
         }
+        // the index of the members of a name: every symbol of this name the expression gives, where a search for
+        // some of them has its reference (see below)
+        if let Some(ReferenceTarget::Named(name)) = session.sync_odoo.evaluation_search.as_ref()
+            && !matches!(ast, ExprOrIdent::Expr(Expr::If(_) | Expr::BoolOp(_) | Expr::Named(_)))
+        {
+            let name = name.clone();
+            let mut symbols: Vec<SymbolKey> = vec![];
+            for eval in evals.iter() {
+                if eval.symbol.sym.has_weak() && let Some(weak) = eval.symbol.sym.get_weak().weak.upgrade(session.st())
+                    && !(matches!(ast, ExprOrIdent::Expr(Expr::Call(_))) && matches!(weak, SymbolKey::Variable(_)))
+                {
+                    if session.st().try_name(weak) == Some(&name) && !symbols.contains(&weak) {
+                        symbols.push(weak);
+                    }
+                    if matches!(ast, ExprOrIdent::Expr(Expr::Name(_) | Expr::Attribute(_))) {
+                        for end in SymbolTable::follow_imported_ref(&eval.symbol.sym, session, None) {
+                            if let Some(symbol) = end.upgrade_weak(session.st())
+                                && session.st().try_name(symbol) == Some(&name)
+                                && !symbols.contains(&symbol)
+                            {
+                                symbols.push(symbol);
+                            }
+                        }
+                    }
+                }
+            }
+            if !symbols.is_empty() {
+                match ast {
+                    ExprOrIdent::Expr(Expr::Attribute(attribute)) => {
+                        record_member_hit(session, parent, attribute.attr.range(), Some(attribute.range()), symbols)
+                    }
+                    _ => record_member_hit(session, parent, ast.range(), None, symbols),
+                }
+            }
+        }
         let evaluation_search = session.sync_odoo.evaluation_search.clone();
         // what one of its parts gives (`a if c else z`, `a or z`, `(x := z)`): the part is the reference
         let of_a_part = matches!(ast, ExprOrIdent::Expr(Expr::If(_) | Expr::BoolOp(_) | Expr::Named(_)));
@@ -3911,7 +3965,7 @@ impl Evaluation {
                                             record_evaluation_hit(session, parent, constant.range);
                                         }
                                 }
-                                ReferenceTarget::Models => {}
+                                ReferenceTarget::Models | ReferenceTarget::Named(_) => {}
                             }
                         }
             }

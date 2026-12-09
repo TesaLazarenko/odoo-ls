@@ -44,6 +44,8 @@ pub enum ReferenceTarget {
     String(String),
     /// Every class of a model and every name of a model: what the index of a file holds (see [`ReferenceIndexHit`]).
     Models,
+    /// Every symbol of this name: what the index of the members of a name holds (see [`MemberFileIndex`]).
+    Named(OYarn),
 }
 
 /// What a hit of the index of a file references: a class of a model, or the name of a model in a string.
@@ -70,6 +72,72 @@ pub struct ReferenceIndexHit {
     pub unless: Option<Box<[SymbolKey]>>,
     /// The file of the place, when it is not the file of the index (found by a build the evaluation needed).
     pub foreign: Option<Box<lsp_types::Uri>>,
+}
+
+/// The names `SymbolTable::member_index` keeps, and the places they hold together.
+pub const MEMBER_INDEX_NAMES: usize = 32;
+pub const MEMBER_INDEX_PLACES: usize = 400_000;
+
+/// The name of the fields and methods searched. `filtered`: the index is made by a visit that passed over the
+/// statements that do not spell the name (every target is a field).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MemberIndexKey {
+    pub name: OYarn,
+    pub filtered: bool,
+}
+
+/// An expression of a Python file that gives symbols of the name: the reference of a search for some of them.
+#[derive(Debug, Clone)]
+pub struct MemberHit {
+    pub symbols: Box<[SymbolKey]>,
+    pub range: lsp_types::Range,
+    /// As `ReferenceIndexHit::anchor`.
+    pub anchor: Option<lsp_types::Position>,
+    /// As `ReferenceIndexHit::foreign`.
+    pub foreign: Option<Box<lsp_types::Uri>>,
+}
+
+/// The name in a string literal, and what go-to-definition gives there.
+#[derive(Debug, Clone)]
+pub struct MemberString {
+    pub sources: Box<[SymbolKey]>,
+    pub range: lsp_types::Range,
+}
+
+/// What the evaluation of a Python file finds for every symbol of a name (`ReferenceTarget::Named`), as a search for
+/// some of them records it.
+///
+/// A search for a field or a method evaluates the files that spell its name. What this evaluation finds is kept
+/// per file for every symbol of the name: made by the first search that reads the file, kept in
+/// `SymbolTable::member_index` until a file is built again, removed or added (any of them: the index holds symbols,
+/// a file built again from its start gets new ones), and read by the searches that follow, of this member or of
+/// another of the same name.
+#[derive(Debug, Clone, Default)]
+pub struct MemberFileIndex {
+    pub hits: Vec<MemberHit>,
+    pub strings: Vec<MemberString>,
+    /// `SymbolTable::member_index_drops` when it was made.
+    pub built: u64,
+}
+
+impl MemberFileIndex {
+    pub fn places(&self) -> usize {
+        self.hits.len() + self.strings.len()
+    }
+
+    /// Whether a place of the index is a reference of one of `targets`.
+    pub fn names(&self, targets: &HashSet<SymbolKey>) -> bool {
+        self.hits.iter().any(|hit| hit.symbols.iter().any(|symbol| targets.contains(symbol)))
+            || self.strings.iter().any(|string| string.sources.iter().any(|source| targets.contains(source)))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MemberNameIndex {
+    pub files: crate::utils::HashMap<SourceFileKey, Arc<MemberFileIndex>>,
+    pub places: usize,
+    /// `SymbolTable::member_index_reads` at its last read.
+    pub last_read: u64,
 }
 
 impl ReferenceTarget {
@@ -880,7 +948,33 @@ impl ReferenceFeature {
         locations
     }
 
+    /// The key of the index of members a search for `reference_target` reads: fields and methods of one name.
+    fn member_index_key(session: &mut SessionInfo, reference_target: &ReferenceTarget) -> Option<MemberIndexKey> {
+        let ReferenceTarget::Symbols(targets) = reference_target else { return None };
+        if !session.sync_odoo.reference_index {
+            return None;
+        }
+        let name = session.st().try_name(*targets.iter().next()?)?.clone();
+        if !targets.iter().all(|&target| {
+            ReferenceFeature::is_field_or_method(session, target) && session.st().try_name(target) == Some(&name)
+        }) {
+            return None;
+        }
+        let filtered = targets.iter().all(|&target| SymbolTable::is_field(session, target));
+        Some(MemberIndexKey { name, filtered })
+    }
+
     fn references_in_file(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, reference_target: &ReferenceTarget) -> Vec<Location> {
+        // fields and methods are read from the index of the file, if it has one: nothing of the file is read
+        // when it holds none of them
+        let member_key = ReferenceFeature::member_index_key(session, reference_target);
+        let mut member_index = None;
+        if let (Some(key), ReferenceTarget::Symbols(targets)) = (member_key.as_ref(), reference_target) {
+            member_index = session.st_mut().member_index_of(key, file_symbol);
+            if member_index.as_ref().is_some_and(|index| !index.names(targets)) {
+                return vec![];
+            }
+        }
         // Rebuild an AST evicted from the AST cache (no-op for external files, whose
         // FileInfo is dropped after validation and which are thus not here).
         if !session.file_mgr()[file_info].file_info_ast.ast.is_built() {
@@ -892,7 +986,7 @@ impl ReferenceFeature {
         // a field has no other name: only the statements that spell it are evaluated
         let spelled = match reference_target {
             ReferenceTarget::Symbols(targets)
-                if targets.iter().all(|&target| SymbolTable::is_field(session, target)) =>
+                if member_index.is_none() && targets.iter().all(|&target| SymbolTable::is_field(session, target)) =>
             {
                 let names: Vec<String> = targets
                     .iter()
@@ -911,6 +1005,7 @@ impl ReferenceFeature {
             }
             _ => false,
         };
+        let mut member_strings: Option<Vec<Location>> = None;
         let (file_info, scopes, mut hits) = if indexed {
             let ReferenceTarget::Symbols(targets) = reference_target else { unreachable!() };
             let index = ReferenceFeature::file_index(session, file_symbol, &py_ast);
@@ -941,6 +1036,23 @@ impl ReferenceFeature {
                 Some(info) if info == file_info => file_info,
                 _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
             };
+            let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
+            (file_info, scopes, hits)
+        } else if let (Some(key), ReferenceTarget::Symbols(targets)) = (member_key.as_ref(), reference_target) {
+            let (index, file_info) = match member_index {
+                Some(index) => (index, file_info),
+                None => ReferenceFeature::member_file_index(session, file_symbol, file_info, &py_ast, key, spelled),
+            };
+            let uri = FileMgr::pathname2uri(session.st().file_path(file_symbol));
+            let hits = index.hits.iter()
+                .filter(|hit| hit.symbols.iter().any(|symbol| targets.contains(symbol)))
+                .map(|hit| (Location { uri: hit.foreign.as_deref().cloned().unwrap_or_else(|| uri.clone()), range: hit.range }, hit.anchor))
+                .collect();
+            let uri = FileMgr::pathname2uri(&session.file_mgr()[file_info].uri);
+            member_strings = Some(index.strings.iter()
+                .filter(|string| string.sources.iter().any(|source| targets.contains(source)))
+                .map(|string| Location { uri: uri.clone(), range: string.range })
+                .collect());
             let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
             (file_info, scopes, hits)
         } else {
@@ -1006,18 +1118,66 @@ impl ReferenceFeature {
             );
         }
         ReferenceFeature::retain_model_names(session, file_info, py_ast.get_stmts(), reference_target, &mut locations);
-        locations.extend(ReferenceFeature::references_in_strings(
-            session,
-            file_symbol,
-            file_info,
-            py_ast.get_stmts(),
-            reference_target,
-        ));
+        match member_strings {
+            Some(strings) => locations.extend(strings),
+            None => locations.extend(ReferenceFeature::references_in_strings(
+                session,
+                file_symbol,
+                file_info,
+                py_ast.get_stmts(),
+                reference_target,
+            )),
+        }
         locations.extend(ReferenceFeature::models_in_routes(session, file_info, py_ast.get_stmts(), reference_target));
         locations.sort_by(|a, b| (a.uri.as_str(), a.range.start.line, a.range.start.character)
             .cmp(&(b.uri.as_str(), b.range.start.line, b.range.start.character)));
         locations.dedup();
         locations
+    }
+
+    /// The index of the file for the members named as `key` says (see [`MemberFileIndex`]), made by the visit a
+    /// search for them makes, with every symbol of the name for target. With the FileInfo of the file after it.
+    fn member_file_index(
+        session: &mut SessionInfo,
+        file_symbol: SourceFileKey,
+        file_info: FileInfoKey,
+        py_ast: &Arc<IndexedModule>,
+        key: &MemberIndexKey,
+        spelled: Option<(Vec<String>, String)>,
+    ) -> (Arc<MemberFileIndex>, FileInfoKey) {
+        // symbols may change while the index is made (a build the evaluation needs): it is then not kept
+        let built = session.st().member_index_drops;
+        let mut visitor = ReferenceVisitor { sym_stack: vec![], spelled };
+        let outer = std::mem::take(&mut session.sync_odoo.evaluation_members);
+        let outer_file = session.sync_odoo.evaluation_index_file.replace(file_symbol);
+        session.sync_odoo.evaluation_search = Some(ReferenceTarget::Named(key.name.clone()));
+        visitor.browse_file(session, file_symbol, py_ast.get_stmts());
+        // as in `references_in_file`: the FileInfo may have been dropped by what was evaluated
+        let file_info = match session.file_mgr().get_file_info(session.st().file_path(file_symbol)) {
+            Some(info) if info == file_info => file_info,
+            _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
+        };
+        let text = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string());
+        if let Some(text) = text.filter(|text| text.contains(key.name.as_str())) {
+            let scopes = PythonScopes::new(py_ast.get_stmts(), &text);
+            for expr in scopes.string_annotations(&text) {
+                let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
+                Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
+            }
+        }
+        session.sync_odoo.evaluation_search = None;
+        session.sync_odoo.evaluation_index_file = outer_file;
+        let mut hits = std::mem::replace(&mut session.sync_odoo.evaluation_members, outer);
+        hits.shrink_to_fit();
+        let names = HashSet::from_iter([key.name.to_string()]);
+        let mut strings: Vec<MemberString> = ReferenceFeature::strings_naming(session, file_symbol, file_info, py_ast.get_stmts(), &names)
+            .into_iter()
+            .map(|(range, sources)| MemberString { sources: sources.into(), range })
+            .collect();
+        strings.shrink_to_fit();
+        let index = Arc::new(MemberFileIndex { hits, strings, built });
+        session.st_mut().keep_member_index(key, file_symbol, index.clone());
+        (index, file_info)
     }
 
     /// The places of a Python file that reference a model, of every model (see [`ReferenceIndexHit`]): read from
@@ -1157,7 +1317,7 @@ impl ReferenceFeature {
                     .collect();
                 (!models.is_empty(), models.contains(&true))
             }
-            ReferenceTarget::String(_) | ReferenceTarget::Models => (false, false),
+            ReferenceTarget::String(_) | ReferenceTarget::Models | ReferenceTarget::Named(_) => (false, false),
         };
         if locations.is_empty() || !is_model && matches!(reference_target, ReferenceTarget::Symbols(_)) {
             return;
@@ -1209,7 +1369,6 @@ impl ReferenceFeature {
         stmts: &[Stmt],
         reference_target: &ReferenceTarget,
     ) -> Vec<Location> {
-        use ruff_python_ast::visitor::{self, Visitor};
         let ReferenceTarget::Symbols(targets) = reference_target else {
             return vec![];
         };
@@ -1221,6 +1380,25 @@ impl ReferenceFeature {
         if names.is_empty() {
             return vec![];
         }
+        let strings = ReferenceFeature::strings_naming(session, file_symbol, file_info, stmts, &names);
+        let uri = FileMgr::pathname2uri(&session.file_mgr()[file_info].uri);
+        strings
+            .into_iter()
+            .filter(|(_, sources)| sources.iter().any(|source| targets.contains(source)))
+            .map(|(range, _)| Location { uri: uri.clone(), range })
+            .collect()
+    }
+
+    /// Each occurrence of one of `names` in a string literal of the file where go-to-definition gives symbols,
+    /// with them.
+    fn strings_naming(
+        session: &mut SessionInfo,
+        file_symbol: SourceFileKey,
+        file_info: FileInfoKey,
+        stmts: &[Stmt],
+        names: &HashSet<String>,
+    ) -> Vec<(lsp_types::Range, Vec<SymbolKey>)> {
+        use ruff_python_ast::visitor::{self, Visitor};
         struct Strings(Vec<TextRange>);
         impl<'a> Visitor<'a> for Strings {
             fn visit_expr(&mut self, expr: &'a Expr) {
@@ -1240,7 +1418,7 @@ impl ReferenceFeature {
         else {
             return vec![];
         };
-        let mut locations = vec![];
+        let mut found = vec![];
         for range in strings.0 {
             let Some(literal) = text.get(range.start().to_usize()..range.end().to_usize()) else {
                 continue;
@@ -1251,29 +1429,29 @@ impl ReferenceFeature {
                     // inside the name: after its first character, which may take several bytes
                     let inside = start + name.chars().next().map_or(0, char::len_utf8) as u32;
                     let position = session.file_mgr()[file_info].offset_to_position(inside, session.sync_odoo.encoding);
-                    let sources = GotoUtils::get_symbols(
+                    let sources: Vec<SymbolKey> = GotoUtils::get_symbols(
                         session,
                         GotoRequest::Definition,
                         file_symbol,
                         file_info,
                         position.line,
                         position.character,
-                    );
-                    let is_target = |source: &GotoSource| {
-                        matches!(source.source, GotoSourceType::SymbolKey(symbol) if targets.contains(&symbol))
-                    };
-                    if sources.iter().any(is_target) {
+                    )
+                    .iter()
+                    .filter_map(|source| match source.source {
+                        GotoSourceType::SymbolKey(symbol) => Some(symbol),
+                        _ => None,
+                    })
+                    .collect();
+                    if !sources.is_empty() {
                         let name_range = TextRange::at(TextSize::new(start), TextSize::new(name.len() as u32));
-                        let file = &session.file_mgr()[file_info];
-                        locations.push(Location {
-                            uri: FileMgr::pathname2uri(&file.uri),
-                            range: file.text_range_to_range(name_range, session.sync_odoo.encoding),
-                        });
+                        let range = session.file_mgr()[file_info].text_range_to_range(name_range, session.sync_odoo.encoding);
+                        found.push((range, sources));
                     }
                 }
             }
         }
-        locations
+        found
     }
 
     /// The models of the converters of routes (`'/shop/<model("product.template"):product>'`).
@@ -2085,9 +2263,13 @@ impl ReferenceVisitor {
             return;
         };
         let all_models = matches!(eval_search, ReferenceTarget::Models);
+        let named = match &eval_search {
+            ReferenceTarget::Named(name) => Some(name.clone()),
+            _ => None,
+        };
         let eval_search_syms = match eval_search {
             ReferenceTarget::Symbols(symbols) => symbols,
-            ReferenceTarget::Models => HashSet::default(),
+            ReferenceTarget::Models | ReferenceTarget::Named(_) => HashSet::default(),
             ReferenceTarget::String(_) => return,
         };
         for alias in name_aliases.iter() {
@@ -2116,6 +2298,20 @@ impl ReferenceVisitor {
                         session.sync_odoo.evaluation_index.push(ReferenceIndexHit {
                             key: ReferenceIndexKey::Class(end), range, anchor: None, unless: None, foreign: None,
                         });
+                    }
+                    continue;
+                }
+                if let Some(name) = named.as_ref() {
+                    let mut ends: Vec<SymbolKey> = vec![];
+                    for end in SymbolTable::follow_imported_ref(&eval_sym, session, None).iter().filter_map(|end_sym| end_sym.upgrade_weak(session.st())) {
+                        if session.st().try_name(end) == Some(name) && !ends.contains(&end) {
+                            ends.push(end);
+                        }
+                    }
+                    if !ends.is_empty() {
+                        let path = session.st().file_path(file_symbol).to_string();
+                        let range = FileMgr::text_range_to_range(session, &path, alias.range);
+                        session.sync_odoo.evaluation_members.push(MemberHit { symbols: ends.into(), range, anchor: None, foreign: None });
                     }
                     continue;
                 }

@@ -213,8 +213,8 @@ fn classify(session: &mut SessionInfo, f: FunctionKey, value: &[EvaluationSymbol
                     wrappers.push(sym);
                 }
             }
-            // `functools.cache`: an object whose `__call__` passes everything through, checked
-            // against `f` like a callable type with its parameters.
+            // `functools.cache`: an object known to pass everything through, checked against `f` like a
+            // callable type with its parameters.
             _ if has_pass_through_call(session, ptr) => typed.push(ptr.clone()),
             _ => loose.push(ptr.clone()),
         }
@@ -232,26 +232,16 @@ fn classify(session: &mut SessionInfo, f: FunctionKey, value: &[EvaluationSymbol
     }
 }
 
-/// An instance of a class whose `__call__` takes anything after `self` (`(self, *args,
-/// **kwargs)`: `functools._lru_cache_wrapper`, `singledispatch`).
+/// An instance of a class known to pass its arguments through to the function it holds:
+/// `functools._lru_cache_wrapper` (`cache`, `lru_cache`), `functools._SingleDispatchCallable`. Another class
+/// with `__call__(self, *args, **kwargs)` may add arguments (`functools.partial`).
 fn has_pass_through_call(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
     if !ptr.has_weak() || ptr.get_weak().instance != Some(true) {
         return false;
     }
     let Some(class @ SymbolKey::Class(_)) = ptr.upgrade_weak(session.st()) else { return false };
-    // `functools.update_wrapper(w, f)`, `wraps(f)(w)`: `_Wrapped`, called with the parameters of `w`
-    if session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["_Wrapped"])) {
-        return false;
-    }
-    let (members, _) = SymbolTable::get_member_symbol(session, class, "__call__", None, true, false, true, false, false);
-    let Some(&SymbolKey::Function(call)) = members.first() else { return false };
-    let args = &session.st()[call].args;
-    let rest = match args.first() {
-        Some(first) if matches!(first.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG) => &args[1..],
-        _ => &args[..],
-    };
-    rest.iter().any(|arg| arg.arg_type == ArgumentType::VARARG)
-        && rest.iter().all(|arg| matches!(arg.arg_type, ArgumentType::VARARG | ArgumentType::KWARG))
+    session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["_lru_cache_wrapper"]))
+        || session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["_SingleDispatchCallable"]))
 }
 
 /// A wrapper called with the arguments of the function it wraps: one passing them all through

@@ -129,6 +129,7 @@ impl SymbolTable {
     }
 
     pub fn add_new_xml_file(&mut self, parent: ModuleKey, name: &str, path: &str) -> Result<XmlFileKey, NameTakenError> {
+        self.drop_member_index();
         self.check_data_symbol_path_vacant(parent, path)?;
         let parent_symbol = &self.modules[parent];
         let mut xml_file_symbol = XmlFileSymbol::new(name, path, parent, parent_symbol.is_external);
@@ -201,6 +202,7 @@ impl SymbolTable {
     }
 
     pub fn add_new_csv_file(&mut self, parent: ModuleKey, name: &str, path: &str) -> Result<CsvFileKey, NameTakenError> {
+        self.drop_member_index();
         self.check_data_symbol_path_vacant(parent, path)?;
         let parent_symbol = &self.modules[parent];
         let mut csv_file_symbol = CsvFileSymbol::new(name, path, parent, parent_symbol.is_external);
@@ -300,6 +302,7 @@ impl SymbolTable {
     }
 
     fn add_to_parent_fs_symbols(&mut self, parent: FileSystemSymbolParent, child: SymbolKey, name: &str, path: &str) {
+        self.drop_member_index();
         // A compiled can only be a parent to another compiled
         if let FileSystemSymbolParent::Compiled(_) = parent && !matches!(child, SymbolKey::Compiled(_)) {
             panic!("Impossible to add a {} to a CompiledSymbol parent", child.typ());
@@ -439,6 +442,7 @@ impl SymbolTable {
 
     /// Remove symbol and descendants from the symbol table.
     fn remove(&mut self, key: SymbolKey) {
+        self.drop_member_index();
         for child in self.children(key) {
             self.remove(child);
         }
@@ -692,6 +696,23 @@ mod tests {
         }
         assert!(f.st.is_key_valid(csv_record), "removing the xml file took the csv records down");
         f.st.assert_no_orphans();
+    }
+
+    /// A removed symbol drops the index of members: it holds symbols (a file built again from its start gets new
+    /// ones). A symbol added by a build does not.
+    #[test]
+    fn removing_a_symbol_drops_the_member_index() -> Result<(), NameTakenError> {
+        use crate::features::references::{MemberFileIndex, MemberIndexKey};
+        let mut f = Fixture::new();
+        let file = f.st.add_new_file(f.module.into(), "models", "/root/ns/mod/models.py")?;
+        let key = MemberIndexKey { name: oyarn!("x"), filtered: false };
+        let made = std::sync::Arc::new(MemberFileIndex { hits: vec![], strings: vec![], built: f.st.member_index_drops });
+        assert!(f.st.keep_member_index(&key, file.into(), made));
+        let variable = f.st.add_new_variable(file, "x", range_at(0));
+        assert!(f.st.member_index_of(&key, file.into()).is_some());
+        f.st.remove(variable.into());
+        assert!(f.st.member_index_of(&key, file.into()).is_none());
+        Ok(())
     }
 
     /// Every family at once, plus the ext symbols hanging off the module's files — the one

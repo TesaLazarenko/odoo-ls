@@ -33,3 +33,8 @@ class DemoModel(models.Model):
         # the comodel is declared by two classes: the path goes through it all the same
         self.env["x_test_model_m2o"].search([("x_twice_id.twice_name", "=", 1), ("x_twice_id.twice_other", "=", 1)])
         self.env["x_test_model_m2o"].search([("x_twice_id.no_such_field", "=", 1)]) # OLS03011
+
+    def csv_ir_model(self):
+        # the field of an `ir.model.fields` record whose `model_id` is an `ir.model` record of a CSV file
+        self.env["x_test_model"].search([("x_csv_ref", "=", "x")])
+        self.env["x_test_model"].search([("x_csv_no_ref", "=", "x")]) # OLS03011

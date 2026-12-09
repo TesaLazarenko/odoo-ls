@@ -1418,4 +1418,12 @@ pub fn test_hover_csv(mut session: SessionInfo) {
     let (code, on) = hover(2, "ALA").expect("the last cell");
     assert!(code.contains("code"), "{code}");
     assert_eq!(on, "\"ALA\"");
+    // only the `id` cell of a record is a symbol: the other cells are read from the text
+    let odoo_ls_server::core::symbols::symbol_keys::SourceFileKey::CsvFile(csv) = file_symbol else { panic!("a CSV file") };
+    let records: Vec<_> = session.st()[csv].data_symbols().iter().filter_map(|data| data.as_xml_record_key()).collect();
+    assert!(!records.is_empty());
+    for record in records {
+        let fields: Vec<_> = session.st()[record].fields().keys().map(|name| name.to_string()).collect();
+        assert_eq!(fields, vec!["id".to_string()]);
+    }
 }

@@ -468,3 +468,224 @@ c_imported()(1).quantize() # OLS01007
 CallsImported()(1).quantize() # OLS01007
 dec1(1).quantize() # OLS01007
 c_imported()(1).quantize(Decimal(1))
+
+
+# A wrapper that does not pass `*args` on as given (bound again, the function called without them, taken apart, a
+# named keyword added): which arguments the function takes is not known, calls are not checked.
+def rebinds(f):
+    def wrapper(*args, **kwargs):
+        args = (1,) + args
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def fills(f):
+    def wrapper(*args, **kwargs):
+        if not args:
+            return f(1)
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def takes_apart(f):
+    def wrapper(*args, **kwargs):
+        first, rest = args[0], args[1:]
+        return f(first, 1, *rest, **kwargs)
+    return wrapper
+
+
+def adds_keyword(f):
+    def wrapper(*args, **kwargs):
+        return f(*args, cr=1, **kwargs)
+    return wrapper
+
+
+def method_rebinds(f):
+    @functools.wraps(f)
+    def wrapper(self, *args, **kwargs):
+        args = (1,) + args
+        return f(self, *args, **kwargs)
+    return wrapper
+
+
+def method_adds_keyword(f):
+    @functools.wraps(f)
+    def wrapper(self, *args, **kwargs):
+        return f(self, *args, cr=1, **kwargs)
+    return wrapper
+
+
+@rebinds
+def rb1(cr, a): ...
+
+
+@fills
+def fl1(a): ...
+
+
+@takes_apart
+def ta1(a, cr, b): ...
+
+
+@adds_keyword
+def ak1(a, cr): ...
+
+
+class NotAsGiven:
+    @method_rebinds
+    def m1(self, cr, a): ...
+
+    @method_adds_keyword
+    def m2(self, a, cr): ...
+
+
+rb1(2)
+fl1()
+ta1(1, 2)
+ak1(1)
+NotAsGiven().m1(2)
+NotAsGiven().m2(1)
+
+
+# A class with `__call__(self, *args, **kwargs)` and `functools.partial` may add arguments: not checked.
+class Injects:
+    def __init__(self, f):
+        self.f = f
+
+    def __call__(self, *args, **kwargs):
+        return self.f(1, *args, **kwargs)
+
+
+def partially(f):
+    return functools.partial(f, 1)
+
+
+@Injects
+def inj1(cr, a): ...
+
+
+@partially
+def part1(cr, a): ...
+
+
+inj1(2)
+part1(2)
+
+
+# A wrapper filtering its keyword arguments passes `*args` on as given (Odoo `http.route`), `lru_cache` and
+# `singledispatch` pass everything through: checked against the function.
+def route_like(f):
+    @functools.wraps(f)
+    def wrapper(self, *args, **params):
+        params_ok = {key: value for key, value in params.items() if key}
+        return f(self, *args, **params_ok)
+    return wrapper
+
+
+class Routed:
+    @route_like
+    def page(self, a): ...
+
+
+@functools.lru_cache
+def lru1(a): ...
+
+
+@functools.singledispatch
+def sd1(a): ...
+
+
+Routed().page(1)
+Routed().page() # OLS01007
+lru1(1)
+lru1(1, 2) # OLS01007
+sd1(1)
+sd1() # OLS01007
+
+
+# A wrapper that reads `*args` (a log, a test, a copy kept as Odoo `check_identity` does) and passes them on as
+# given: checked against the function.
+def identity_checked(fn):
+    @functools.wraps(fn)
+    def wrapped(self, *args, **kwargs):
+        if cond:
+            return fn(self, *args, **kwargs)
+        return {"request": [fn.__name__, args, kwargs]}
+    return wrapped
+
+
+def logs_args(f):
+    @functools.wraps(f)
+    def wrapper(*args, **kwargs):
+        print("call", args, kwargs)
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def counts_args(f):
+    def wrapper(*args, **kwargs):
+        if len(args) > 10:
+            raise ValueError()
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def reads_first(f):
+    @functools.wraps(f)
+    def wrapper(*args, **kwargs):
+        first = args[0]
+        print(*args)
+        return f(*args, **kwargs)
+    return wrapper
+
+
+def never_calls(f):
+    def wrapper(*args, **kwargs):
+        return None
+    return wrapper
+
+
+# the function is called, but not with the arguments given: not checked
+def prints_then_fixed(f):
+    def wrapper(*args, **kwargs):
+        print(*args)
+        return f(1)
+    return wrapper
+
+
+class Checked:
+    @identity_checked
+    def action(self, a): ...
+
+    @reads_first
+    def first(self, a): ...
+
+
+@logs_args
+def la1(a): ...
+
+
+@counts_args
+def ca1(a): ...
+
+
+@never_calls
+def nc1(a): ...
+
+
+@prints_then_fixed
+def pf1(cr): ...
+
+
+Checked().action(1)
+Checked().action() # OLS01007
+Checked().action(1, 2) # OLS01007
+Checked().first(1)
+Checked().first() # OLS01007
+la1(1)
+la1() # OLS01007
+ca1(1)
+ca1() # OLS01007
+nc1(1)
+nc1() # OLS01007
+pf1(1, 2, 3)

@@ -226,3 +226,19 @@ called = Caller()(1)
 called
 partial_called = functools.partial(plain, 1)()
 partial_called
+
+
+# A wrapper that does not pass `*args` on as given: calls are not checked, the result of the function.
+def with_cursor(f):
+    def wrapper(*args, **kwargs):
+        args = (1,) + args
+        return f(*args, **kwargs)
+    return wrapper
+
+
+@with_cursor
+def by_cursor(cr, x) -> Item: ...
+
+
+lw = by_cursor(1)
+lw

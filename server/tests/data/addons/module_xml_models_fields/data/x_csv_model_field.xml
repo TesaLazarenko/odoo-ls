@@ -1,0 +1,8 @@
+<odoo>
+    <!-- the model of the field is the `model` cell of an ir.model record of a CSV file -->
+    <record id="field_csv_ir_model_x_csv_ref" model="ir.model.fields">
+        <field name="model_id" ref="csv_ir_model_record"/>
+        <field name="name">x_csv_ref</field>
+        <field name="ttype">char</field>
+    </record>
+</odoo>

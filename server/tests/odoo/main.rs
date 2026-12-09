@@ -33,6 +33,7 @@ mod test_model_prefix_edit;
 mod test_inherited_parameters_edit;
 mod test_model_load_order;
 mod test_reference_index;
+mod test_member_reference_index;
 mod test_single_create_edit;
 mod test_narrowing_edit;
 mod test_late_xml_ids;

@@ -76,6 +76,7 @@ pub fn test_decorated_call_results(mut session: SessionInfo) {
         ("p", "Item", "a wrapper whose result says nothing: the result of the function"),
         ("wk", "Item", "a class decorator annotated with a base class leaves the class"),
         ("called", "Item", "calling an object: the result of its `__call__`"),
+        ("lw", "Item", "a wrapper not passing `*args` on as given: the result of the function"),
     ];
     let mut failures = vec![];
     for (probe, expected, case) in cases {

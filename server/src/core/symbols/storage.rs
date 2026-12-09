@@ -39,6 +39,14 @@ pub struct SymbolTable {
     pub reference_index: crate::utils::HashMap<crate::core::symbols::symbol_keys::SourceFileKey, std::sync::Arc<Vec<crate::features::references::ReferenceIndexHit>>>,
     /// How many times the index of a file was dropped.
     pub reference_index_resets: u64,
+    /// What the Python files give for the members of a name (`MemberFileIndex`), per name searched. It holds
+    /// symbols, and what an expression gives may change with any symbol: dropped as a whole when a file is to be
+    /// built again, a symbol removed or a file added (`drop_member_index`).
+    pub member_index: crate::utils::HashMap<crate::features::references::MemberIndexKey, crate::features::references::MemberNameIndex>,
+    /// How many times `member_index` was dropped.
+    pub member_index_drops: u64,
+    /// Counts the reads of `member_index`: the least recently read name is dropped first.
+    pub member_index_reads: u64,
     // slotmaps per symbol type
     roots: SlotMap<RootKey, RootSymbol>,
     disk_dirs: SlotMap<DiskDirKey, DiskDirSymbol>,
@@ -97,6 +105,9 @@ impl SymbolTable {
         Self {
             reference_index: Default::default(),
             reference_index_resets: 0,
+            member_index: Default::default(),
+            member_index_drops: 0,
+            member_index_reads: 0,
             roots: SlotMap::with_key(),
             disk_dirs: SlotMap::with_key(),
             namespaces: SlotMap::with_key(),

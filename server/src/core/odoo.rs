@@ -224,8 +224,10 @@ pub struct SyncOdoo {
     /// The hits of a search for every model (`ReferenceTarget::Models`), and the file they are the index of.
     pub evaluation_index: Vec<crate::features::references::ReferenceIndexHit>,
     pub evaluation_index_file: Option<SourceFileKey>,
-    /// A search for a model reads the index of the files (`ReferenceIndexHit`). Unset by the tests that compare it
-    /// with the search that evaluates every file.
+    /// The hits of a search for every member of a name (`ReferenceTarget::Named`).
+    pub evaluation_members: Vec<crate::features::references::MemberHit>,
+    /// A search for a model, a field or a method reads the index of the files (`ReferenceIndexHit`,
+    /// `MemberFileIndex`). Unset by the tests that compare it with the search that evaluates every file.
     pub reference_index: bool,
     pub typeshed_weak_cache: TypeshedWeakReferences, //cache of weak references to important typeshed symbols, to avoid having to look for them in the graph for each evaluation
     pub functions_in_build: Vec<FunctionKey>, // functions whose ARCH or ARCH_EVAL is being built, innermost last
@@ -318,6 +320,7 @@ impl Clone for SyncOdoo {
             evaluation_locations: self.evaluation_locations.clone(),
             evaluation_index: vec![],
             evaluation_index_file: None,
+            evaluation_members: vec![],
             reference_index: self.reference_index,
             typeshed_weak_cache: self.typeshed_weak_cache.clone(),
             functions_in_build: self.functions_in_build.clone(),
@@ -513,6 +516,7 @@ impl SyncOdoo {
             evaluation_locations: vec![],
             evaluation_index: vec![],
             evaluation_index_file: None,
+            evaluation_members: vec![],
             reference_index: true,
             typeshed_weak_cache: TypeshedWeakReferences::new(),
             languages_by_source: WeakMap::new(),
