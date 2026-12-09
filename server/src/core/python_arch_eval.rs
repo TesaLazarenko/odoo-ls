@@ -3,6 +3,7 @@ use crate::core::evaluation_utils::DeepFieldEvalWalker;
 use std::vec;
 
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_python_stdlib::sys::is_known_standard_library;
 use ruff_python_ast::{Alias, AnyRootNodeRef, BoolOp, ExceptHandler, Expr, ExprAttribute, ExprNamed, FStringPartRef, Identifier, Stmt, StmtAnnAssign, StmtAssign, StmtClassDef, StmtExpr, StmtFor, StmtFunctionDef, StmtIf, StmtReturn, StmtTry, StmtWhile, StmtWith};
 use tracing::{debug, trace, warn};
 
@@ -22,6 +23,7 @@ use crate::core::odoo::SyncOdoo;
 use crate::core::evaluation::{Evaluation};
 use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
 use crate::core::python_utils;
+use crate::core::static_condition::StaticTarget;
 use crate::utils::HashSet;
 use crate::core::type_narrowing::{loop_exit_anchor, match_narrowing_checks, narrowing_anchor_after, narrowing_range, IsinstanceCheck};
 use crate::features::ast_utils::AstUtils;
@@ -622,7 +624,7 @@ impl PythonArchEval {
             } else {
                 let mut file_tree = import_result.file_tree.clone();
                 file_tree.extend(import_result.name.split(".").map(|s| oyarn!("{}", s)));
-                if session.sync_odoo.config.diag_missing_imports() != DiagMissingImportsMode::All && BUILT_IN_LIBS.contains(&file_tree[0].as_str()) {
+                if session.sync_odoo.config.diag_missing_imports() != DiagMissingImportsMode::All && is_stdlib_module(StaticTarget::of(session.sync_odoo).version, file_tree[0].as_str()) {
                     continue;
                 }
                 // the deepest symbol found is rebuilt when the missing name is added to it
@@ -2997,5 +2999,86 @@ impl PythonArchEval {
             syms = deep_field_walker.get_model_fields(session, base_symbol, sub_field_name);
         }
         syms
+    }
+}
+
+/// Whether `module` (the first name of an import) is a module of the standard library of the
+/// Python `version` (`sys.version_info[:3]` of the configured interpreter).
+fn is_stdlib_module(version: Option<&[u64]>, module: &str) -> bool {
+    // real modules, that the list of Ruff does not have
+    if matches!(module, "__future__" | "__main__") {
+        return true;
+    }
+    let minor = match version {
+        Some(&[3, minor, ..]) => u8::try_from(minor).ok(),
+        _ => None,
+    };
+    match minor {
+        Some(minor) => is_known_standard_library(minor, module),
+        // Unknown version: a module of any version. These are all the minor versions the list
+        // of Ruff tells apart (`ruff_python_stdlib/src/sys/known_stdlib.rs`); extend the range
+        // when an update of Ruff adds one.
+        None => (7..=15).any(|minor| is_known_standard_library(minor, module)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_stdlib_module;
+
+    const PY310: Option<&[u64]> = Some(&[3, 10, 12]);
+    const PY311: Option<&[u64]> = Some(&[3, 11, 0]);
+    const PY312: Option<&[u64]> = Some(&[3, 12, 3]);
+    const VERSIONS: [Option<&[u64]>; 4] = [PY310, PY311, PY312, None];
+
+    #[test]
+    fn stdlib_module_of_every_version() {
+        for version in VERSIONS {
+            for module in ["os", "sys", "typing", "_io", "posixpath", "cProfile", "encodings"] {
+                assert!(is_stdlib_module(version, module), "{module} {version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stdlib_module_follows_the_version() {
+        assert!(is_stdlib_module(PY311, "distutils"));
+        assert!(!is_stdlib_module(PY312, "distutils"));
+        assert!(is_stdlib_module(None, "distutils"));
+        assert!(!is_stdlib_module(PY310, "tomllib"));
+        assert!(is_stdlib_module(PY311, "tomllib"));
+        assert!(is_stdlib_module(PY312, "tomllib"));
+        assert!(is_stdlib_module(None, "tomllib"));
+        assert!(is_stdlib_module(PY311, "asyncore"));
+        assert!(!is_stdlib_module(PY312, "asyncore"));
+        assert!(is_stdlib_module(None, "zoneinfo"));
+        assert!(is_stdlib_module(None, "graphlib"));
+    }
+
+    #[test]
+    fn future_and_main_are_stdlib_modules() {
+        for version in VERSIONS {
+            assert!(is_stdlib_module(version, "__future__"), "{version:?}");
+            assert!(is_stdlib_module(version, "__main__"), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn not_a_stdlib_module() {
+        for version in VERSIONS {
+            for module in ["test", "IDLE", "2to3", "odoo", "requests", ""] {
+                assert!(!is_stdlib_module(version, module), "{module:?} {version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn version_that_is_no_python_3_minor_counts_as_unknown() {
+        // as an unknown version: the modules of all versions
+        for version in [Some(&[2u64, 7, 18][..]), Some(&[3, 300, 0][..]), Some(&[3][..]), Some(&[][..])] {
+            assert!(is_stdlib_module(version, "tomllib"), "{version:?}");
+            assert!(is_stdlib_module(version, "distutils"), "{version:?}");
+            assert!(!is_stdlib_module(version, "test"), "{version:?}");
+        }
     }
 }

@@ -5,10 +5,12 @@
 //! `name` and `license`, mandatory, only in a comment). Both are given, the field first.
 
 use ruff_python_ast::{Expr, ExprStringLiteral, Stmt};
+use ruff_python_trivia::CommentRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::core::file_mgr::{FileInfo, FileMgr};
 use crate::core::symbols::symbol_keys::SymbolKey;
+use crate::features::folding_range::is_own_line;
 use crate::features::goto_utils::{GotoSource, GotoSourceType};
 use crate::threads::SessionInfo;
 
@@ -107,30 +109,29 @@ fn default_entry(session: &mut SessionInfo, name: &str) -> Option<GotoSourceType
     }).or_else(|| {
         // `#name, mandatory`, `#license, mandatory`: in a comment between the entries
         let text = session.file_mgr()[file_info].text_document()?.contents().to_string();
-        commented_key(&text, dict.range(), name)
+        commented_key(&text, CommentRanges::from(py_ast.parsed.tokens()).comments_in_range(dict.range()), name)
     })?;
     Some(GotoSourceType::Location { uri: module_path, range })
 }
 
-/// The range of `name` in a comment line `#name, ...`, `# name: ...` or `# - name` within `range` of `text`.
-fn commented_key(text: &str, range: TextRange, name: &str) -> Option<TextRange> {
-    let start = range.start().to_usize();
-    let body = text.get(start..range.end().to_usize())?;
-    let mut offset = start;
-    for line in body.split_inclusive('\n') {
-        let indent = line.len() - line.trim_start().len();
-        if let Some(comment) = line.trim_start().strip_prefix('#') {
-            // `# - name` from Odoo 19: an item of the list of mandatory keys
-            let rest = comment.trim_start();
-            let rest = rest.strip_prefix('-').map(str::trim_start).unwrap_or(rest);
-            let gap = comment.len() - rest.len();
-            let follows = rest.strip_prefix(name).and_then(|after| after.chars().next());
-            if matches!(follows, Some(',' | ':' | ' ' | '\n' | '\r')) {
-                let at = offset + indent + 1 + gap;
-                return Some(TextRange::new(TextSize::new(at as u32), TextSize::new((at + name.len()) as u32)));
-            }
+/// The range of `name` in a comment line `#name, ...`, `# name: ...` or `# - name`, among the comment tokens
+/// `comments` of `text`. A comment after code on its line (`'bootstrap': False,  # web`) does not name a key.
+fn commented_key(text: &str, comments: &[TextRange], name: &str) -> Option<TextRange> {
+    for range in comments {
+        if !is_own_line(text, range.start()) {
+            continue;
         }
-        offset += line.len();
+        let Some(comment) = text.get(range.start().to_usize()..range.end().to_usize()).and_then(|c| c.strip_prefix('#')) else { continue };
+        // `# - name` from Odoo 19: an item of the list of mandatory keys
+        let rest = comment.trim_start();
+        let rest = rest.strip_prefix('-').map(str::trim_start).unwrap_or(rest);
+        let gap = comment.len() - rest.len();
+        let Some(after) = rest.strip_prefix(name) else { continue };
+        // the token of a comment ends before the end of the line
+        if matches!(after.chars().next(), None | Some(',' | ':' | ' ')) {
+            let at = range.start().to_usize() + 1 + gap;
+            return Some(TextRange::new(TextSize::new(at as u32), TextSize::new((at + name.len()) as u32)));
+        }
     }
     None
 }
@@ -138,23 +139,47 @@ fn commented_key(text: &str, range: TextRange, name: &str) -> Option<TextRange> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruff_python_ast::PySourceType;
+    use ruff_python_parser::parse_unchecked_source;
+
+    /// As `default_entry` does: the comments within the dictionary assigned in `text`.
+    fn key(text: &str, name: &str) -> Option<TextRange> {
+        let parsed = parse_unchecked_source(text, PySourceType::Python);
+        let dict = TextRange::new(TextSize::new(text.find('{').unwrap() as u32), TextSize::new(text.rfind('}').unwrap() as u32 + 1));
+        commented_key(text, CommentRanges::from(parsed.tokens()).comments_in_range(dict), name)
+    }
 
     #[test]
     fn commented_key_finds_the_mandatory_keys() {
         let text = "X = {\n    'data': [],\n    #name, mandatory\n    # license: mandatory\n    #names_other, no\n}\n";
-        let range = TextRange::new(TextSize::new(4), TextSize::new(text.len() as u32));
-        let found = commented_key(text, range, "name").unwrap();
+        let found = key(text, "name").unwrap();
         assert_eq!(&text[found.start().to_usize()..found.end().to_usize()], "name");
         assert_eq!(found.start().to_usize(), text.find("#name").unwrap() + 1);
-        let found = commented_key(text, range, "license").unwrap();
+        let found = key(text, "license").unwrap();
         assert_eq!(found.start().to_usize(), text.find("license").unwrap());
-        assert!(commented_key(text, range, "names").is_none());
-        assert!(commented_key(text, range, "version").is_none());
-        // Odoo 19 and later
-        let text = "X = {\n    # Mandatory fields (with no defaults):\n    # - author\n    # - license\n    # - name\n    'data': [],\n}\n";
-        let range = TextRange::new(TextSize::new(4), TextSize::new(text.len() as u32));
-        for name in ["author", "license", "name"] {
-            let found = commented_key(text, range, name).unwrap();
-            assert_eq!(&text[found.start().to_usize()..found.end().to_usize()], name);
-        }    }
+        assert!(key(text, "names").is_none());
+        assert!(key(text, "version").is_none());
+        // Odoo 19 and later; `\r\n` ends a line as `\n` does
+        for eol in ["\n", "\r\n"] {
+            let text = "X = {\n    # Mandatory fields (with no defaults):\n    # - author\n    # - license\n    # - name\n    'data': [],\n}\n".replace('\n', eol);
+            for name in ["author", "license", "name"] {
+                let found = key(&text, name).unwrap();
+                assert_eq!(&text[found.start().to_usize()..found.end().to_usize()], name);
+                assert_eq!(found.start().to_usize(), text.find(&format!("- {name}")).unwrap() + 2);
+            }
+            assert!(key(&text, "Mandatory").is_some());
+            assert!(key(&text, "fields").is_none());
+        }
+    }
+
+    #[test]
+    fn commented_key_ignores_strings_and_trailing_comments() {
+        let text = "_DEFAULT_MANIFEST = {\n    'description': \"\"\"\n#name, see below\n\"\"\",\n    'bootstrap': False,  # web\n    #name, mandatory\n}\n# license\n";
+        let found = key(text, "name").unwrap();
+        assert_eq!(found.start().to_usize(), text.find("#name, mandatory").unwrap() + 1);
+        // after code on its line
+        assert!(key(text, "web").is_none());
+        // outside the dictionary
+        assert!(key(text, "license").is_none());
+    }
 }

@@ -4,7 +4,8 @@
 
 use lsp_types::{FoldingRange, FoldingRangeKind, FoldingRangeParams};
 use ruff_python_ast::{Expr, Stmt};
-use ruff_text_size::{Ranged, TextSize};
+use ruff_python_trivia::{is_python_whitespace, CommentRanges};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::core::file_mgr::FileInfoKey;
 use crate::features::lsp_requests::opened_file;
@@ -21,7 +22,7 @@ impl FoldingRangeFeature {
             let ast = session.file_mgr()[file.info].file_info_ast.ast.as_py_ast().cloned()?;
             let line_of = |offset: TextSize| session.file_mgr()[file.info].offset_to_position(offset.to_u32(), session.sync_odoo.encoding).line;
             Self::python_body(ast.get_stmts(), &line_of, &mut ranges);
-            Self::comment_blocks(&text, &mut ranges);
+            Self::comment_blocks(&text, &CommentRanges::from(ast.parsed.tokens()), &line_of, &mut ranges);
         } else if file.path.ends_with(".xml") {
             Self::xml(session, file.info, &text, &mut ranges);
         }
@@ -125,23 +126,23 @@ impl FoldingRangeFeature {
         }
     }
 
-    /// Consecutive lines of comments.
-    fn comment_blocks(text: &str, ranges: &mut Vec<FoldingRange>) {
-        let mut start: Option<u32> = None;
-        let mut last = 0u32;
-        for (index, line) in text.lines().enumerate() {
-            let index = index as u32;
-            if line.trim_start().starts_with('#') {
-                if start.is_none() {
-                    start = Some(index);
-                }
-                last = index;
-            } else if let Some(s) = start.take() {
-                Self::fold(ranges, s, last, Some(FoldingRangeKind::Comment));
-            }
+    /// Consecutive lines of comments: the comment tokens that stand alone on their line. A `#` line inside a string
+    /// is not one, nor a comment after code.
+    fn comment_blocks(text: &str, comments: &[TextRange], line_of: &dyn Fn(TextSize) -> u32, ranges: &mut Vec<FoldingRange>) {
+        let mut block: Option<(u32, u32)> = None;
+        for comment in comments.iter().filter(|comment| is_own_line(text, comment.start())) {
+            let line = line_of(comment.start());
+            block = match block {
+                Some((start, last)) if line == last + 1 => Some((start, line)),
+                Some((start, last)) => {
+                    Self::fold(ranges, start, last, Some(FoldingRangeKind::Comment));
+                    Some((line, line))
+                },
+                None => Some((line, line)),
+            };
         }
-        if let Some(s) = start {
-            Self::fold(ranges, s, last, Some(FoldingRangeKind::Comment));
+        if let Some((start, last)) = block {
+            Self::fold(ranges, start, last, Some(FoldingRangeKind::Comment));
         }
     }
 
@@ -160,5 +161,51 @@ impl FoldingRangeFeature {
                 Self::fold(ranges, start, end, Some(FoldingRangeKind::Comment));
             }
         }
+    }
+}
+
+/// Whether only whitespace precedes `offset` on its line. False for an offset outside `text` (unlike
+/// `CommentRanges::is_own_line`, which panics).
+pub(crate) fn is_own_line(text: &str, offset: TextSize) -> bool {
+    text.get(..offset.to_usize()).is_some_and(|before| {
+        before.chars().rev().take_while(|&c| c != '\n' && c != '\r').all(is_python_whitespace)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruff_python_ast::PySourceType;
+    use ruff_python_parser::parse_unchecked_source;
+
+    fn comment_folds(text: &str) -> Vec<(u32, u32)> {
+        let parsed = parse_unchecked_source(text, PySourceType::Python);
+        let comments = CommentRanges::from(parsed.tokens());
+        let line_of = |offset: TextSize| text[..offset.to_usize()].matches('\n').count() as u32;
+        let mut ranges = vec![];
+        FoldingRangeFeature::comment_blocks(text, &comments, &line_of, &mut ranges);
+        assert!(ranges.iter().all(|r| r.kind == Some(FoldingRangeKind::Comment)));
+        ranges.iter().map(|r| (r.start_line, r.end_line)).collect()
+    }
+
+    #[test]
+    fn comment_blocks_skip_strings() {
+        let text = "{\n    'name': 'X',\n    'description': \"\"\"\n# Title\n## Section\ntext\n\"\"\",\n}\n# real comment 1\n# real comment 2\nx = 1  # trailing\n# single\n";
+        // lines 3-4 are in the string; `# trailing` (line 10) is not a comment line, so `# single` stays alone
+        assert_eq!(comment_folds(text), vec![(8, 9)]);
+    }
+
+    #[test]
+    fn comment_blocks_group_adjacent_lines() {
+        let text = "# a\n# b\n\n    # c\n\t# d\n    # e\nx = 1  # f\n# g\n# h";
+        assert_eq!(comment_folds(text), vec![(0, 1), (3, 5), (7, 8)]);
+        assert!(comment_folds("x = 1\n").is_empty());
+    }
+
+    #[test]
+    fn is_own_line_outside_text() {
+        assert!(is_own_line("  # a", TextSize::new(2)));
+        assert!(!is_own_line("x # a", TextSize::new(2)));
+        assert!(!is_own_line("# a", TextSize::new(40)));
     }
 }

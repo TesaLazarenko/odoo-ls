@@ -3,6 +3,7 @@ use ruff_python_ast::{
     Pattern, Stmt, StmtAnnAssign, StmtAssign, StmtClassDef, StmtFor, StmtFunctionDef, StmtIf,
     StmtMatch, StmtTry, StmtWhile, StmtWith,
 };
+use ruff_python_trivia::{textwrap::dedent, PythonWhitespace};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use slotmap::Key;
 use std::collections::BTreeSet;
@@ -1341,7 +1342,7 @@ impl PythonArchBuilder {
         if func_def.body[0].is_expr_stmt() {
             let expr: &ruff_python_ast::StmtExpr = func_def.body[0].as_expr_stmt().unwrap();
             if let Some(s) = expr.value.as_string_literal_expr() {
-                func_sym.doc_string = Some(s.value.to_string())
+                func_sym.doc_string = Some(clean_doc(s.value.to_str()))
             }
         }
         // the function a wrapper wraps is a parameter of the function it is defined in
@@ -1397,7 +1398,7 @@ impl PythonArchBuilder {
             if expr.value.is_literal_expr() {
                 let const_expr = expr.value.as_literal_expr().unwrap();
                 if let Some(s) = const_expr.as_string_literal() {
-                    session.sync_odoo.symbol_table[class_key].doc_string = Some(s.value.to_string());
+                    session.sync_odoo.symbol_table[class_key].doc_string = Some(clean_doc(s.value.to_str()));
                 }
             }
         }
@@ -2492,5 +2493,70 @@ fn end_bindings(
         .collect();
     for variable in ended {
         session.st_mut()[variable].visibility_mut().until = Some(end);
+    }
+}
+
+/// A docstring without the indentation of its source, as hover and signature help show it: the first line loses its
+/// leading whitespace, the other lines their common indentation, and the blank lines at both ends go. What
+/// `inspect.cleandoc` does, except that a tab counts as one character of indentation (no `expandtabs`) and that a
+/// line of whitespace becomes empty.
+pub(crate) fn clean_doc(doc: &str) -> String {
+    let Some(first_end) = doc.find(['\n', '\r']) else {
+        return doc.trim_whitespace_start().to_string();
+    };
+    // `rest` starts with the end of the first line: its first line is empty and does not count in the indentation
+    let (first, rest) = doc.split_at(first_end);
+    let first = first.trim_whitespace_start();
+    if rest.trim().is_empty() {
+        // `dedent` leaves a text of blank lines as it is
+        return first.to_string();
+    }
+    let cleaned = format!("{first}{}", dedent(rest));
+    cleaned.trim_matches(['\n', '\r']).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_doc;
+
+    #[test]
+    fn clean_doc_matches_cleandoc() {
+        for (raw, clean) in [
+            ("Summary.\n\n    Body line.\n      deeper\n    ", "Summary.\n\nBody line.\n  deeper"),
+            ("\n    Summary.\n\n    Body.\n    ", "Summary.\n\nBody."),
+            ("  Summary.\n    Body.\n", "Summary.\nBody."),
+            ("A\n    b\n  c\n", "A\n  b\nc"),
+            ("  Greets.  ", "Greets.  "),
+            ("Greets.", "Greets."),
+            ("", ""),
+            (" Search records.\n\n        :param domain: a domain,\n            continued\n        Example::\n\n            self.search([])\n        ",
+             "Search records.\n\n:param domain: a domain,\n    continued\nExample::\n\n    self.search([])"),
+        ] {
+            assert_eq!(clean_doc(raw), clean, "{raw:?}");
+        }
+    }
+
+    /// Where the result is not the one of `inspect.cleandoc` (given in the comment).
+    #[test]
+    fn clean_doc_tabs_and_blank_lines() {
+        for (raw, clean) in [
+            // 'A\nb\n    \n\nc'
+            ("A\n    b\n        \n  \n    c\n", "A\nb\n\n\nc"),
+            // 'A\nb\n        c'
+            ("A\n\t\tb\n\t\t\tc\n", "A\nb\n\tc"),
+            // 'A\nb\nc'
+            ("A\n\tb\n        c\n", "A\nb\n       c"),
+            // 'A\n    b\nc'
+            ("A\n    \tb\n    c\n", "A\n\tb\nc"),
+            // 'A\nb   c'
+            ("A\n    b\tc\n", "A\nb\tc"),
+            // 'A\r\nb\r'
+            ("A\r\n    b\r\n    ", "A\r\nb"),
+            // 'Summary.\n    '
+            ("Summary.\n    ", "Summary."),
+            ("\n    \n", ""),
+        ] {
+            assert_eq!(clean_doc(raw), clean, "{raw:?}");
+        }
     }
 }

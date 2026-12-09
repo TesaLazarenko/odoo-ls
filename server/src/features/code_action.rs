@@ -15,8 +15,10 @@ use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, CodeActionResponse,
     Diagnostic, NumberOrString, Position, Range, TextEdit, WorkspaceEdit,
 };
-use ruff_python_ast::{Expr, Stmt};
-use ruff_text_size::{Ranged, TextSize};
+use ruff_python_ast::str::Quote;
+use ruff_python_ast::{Expr, Stmt, StringFlags};
+use ruff_python_codegen::Stylist;
+use ruff_text_size::Ranged;
 
 use crate::core::file_mgr::FileMgr;
 use crate::core::symbols::symbol_keys::SymbolKey;
@@ -214,31 +216,81 @@ impl CodeActionFeature {
         let manifest_text = session.file_mgr().get_file_info(&manifest)
             .and_then(|info| session.file_mgr()[info].text_document().map(|td| td.contents().to_string()))
             .or_else(|| crate::utils::read_source(&manifest).ok())?;
-        let parsed = ruff_python_parser::parse_module(&manifest_text).ok()?;
-        let Some(Stmt::Expr(statement)) = parsed.suite().first() else { return None };
-        let Expr::Dict(dict) = &*statement.value else { return None };
-        let quote = |name: &str| format!("'{name}'");
-        let (offset, insert) = match dict.items.iter().find(|item| matches!(&item.key, Some(Expr::StringLiteral(k)) if k.value.to_str() == "depends")) {
-            Some(item) => match &item.value {
-                Expr::List(list) if !list.elts.is_empty() => (list.elts.last().unwrap().end(), format!(", {}", quote(module))),
-                Expr::List(list) => (list.start() + TextSize::new(1), quote(module)),
-                _ => return None,
-            },
-            None => (dict.start() + TextSize::new(1), format!("\n    'depends': [{}],", quote(module))),
-        };
-        let position = Self::position_of(&manifest_text, offset.to_usize());
-        let edit = TextEdit { range: Range { start: position, end: position }, new_text: insert };
+        let edits: Vec<TextEdit> = Self::dependency_edit(&manifest_text, module)?.into_iter().map(|(offset, insert)| {
+            let position = Self::position_of(&manifest_text, offset);
+            TextEdit { range: Range { start: position, end: position }, new_text: insert }
+        }).collect();
         let own_name = session.st()[own].dir_name.to_string();
         Some(CodeAction {
             title: format!("Add '{module}' to the dependencies of '{own_name}'"),
             kind: Some(CodeActionKind::QUICKFIX),
             diagnostics: Some(vec![diagnostic.clone()]),
-            edit: Some(WorkspaceEdit { changes: Some(HashMap::from([(FileMgr::pathname2uri(&manifest), vec![edit])])), document_changes: None, change_annotations: None }),
+            edit: Some(WorkspaceEdit { changes: Some(HashMap::from([(FileMgr::pathname2uri(&manifest), edits)])), document_changes: None, change_annotations: None }),
             command: None,
             is_preferred: Some(true),
             disabled: None,
             data: None,
         })
+    }
+
+    /// Where and what to insert in the text of a manifest to add `module` to its `depends`, in the
+    /// style of the manifest: the quote of the last item of the list (of the file for an empty
+    /// list or a new key), the indentation and the line ending of the file. An item goes on its
+    /// own line when the last one is alone at the start of its line, and then after the comment
+    /// of that line, which stays with its item. The insertions come in the order of the text.
+    fn dependency_edit(manifest_text: &str, module: &str) -> Option<Vec<(usize, String)>> {
+        let parsed = ruff_python_parser::parse_module(manifest_text).ok()?;
+        let Some(Stmt::Expr(statement)) = parsed.suite().first() else { return None };
+        let Expr::Dict(dict) = &*statement.value else { return None };
+        let stylist = Stylist::from_tokens(parsed.tokens(), manifest_text);
+        let quoted = |quote: Quote| format!("{quote}{module}{quote}");
+        let edits = match dict.items.iter().find(|item| matches!(&item.key, Some(Expr::StringLiteral(k)) if k.value.to_str() == "depends")) {
+            Some(item) => match &item.value {
+                Expr::List(list) => match list.elts.last() {
+                    Some(last) => {
+                        let quote = match last {
+                            Expr::StringLiteral(string) => string.value.iter().last().map_or(stylist.quote(), |part| part.flags.quote_style()),
+                            _ => stylist.quote(),
+                        };
+                        let start = last.start().to_usize();
+                        let line_start = manifest_text[..start].rfind(['\n', '\r']).map_or(0, |newline| newline + 1);
+                        let indent = &manifest_text[line_start..start];
+                        let own_line = line_start > list.start().to_usize() && indent.chars().all(|c| c == ' ' || c == '\t');
+                        let end = last.end().to_usize();
+                        let line_end = manifest_text[end..].find(['\n', '\r']).map_or(manifest_text.len(), |newline| end + newline);
+                        // what follows the item on its line: a comma, a comment, or the rest of the list
+                        let rest = manifest_text[end..line_end].trim_start();
+                        let (comma, after_comma) = match rest.strip_prefix(',') {
+                            Some(after) => (true, after.trim_start()),
+                            None => (false, rest),
+                        };
+                        let line_ending = stylist.line_ending();
+                        let new_line = format!("{}{indent}{}", line_ending.as_str(), quoted(quote));
+                        if !own_line {
+                            vec![(end, format!(", {}", quoted(quote)))]
+                        } else if after_comma.starts_with('#') || (comma && after_comma.is_empty()) {
+                            // the line ends with the item: the new one goes after it, with a comma as the item has
+                            if comma {
+                                vec![(line_end, format!("{new_line},"))]
+                            } else {
+                                vec![(end, S!(",")), (line_end, new_line)]
+                            }
+                        } else {
+                            // right after the item, before its comma
+                            vec![(end, format!(",{new_line}"))]
+                        }
+                    },
+                    None => vec![(list.start().to_usize() + 1, quoted(stylist.quote()))],
+                },
+                _ => return None,
+            },
+            None => {
+                let quote = stylist.quote();
+                let (line_ending, indent) = (stylist.line_ending().as_str(), stylist.indentation().as_str());
+                vec![(dict.start().to_usize() + 1, format!("{line_ending}{indent}{quote}depends{quote}: [{}],", quoted(quote)))]
+            },
+        };
+        Some(edits)
     }
 
     fn position_of(text: &str, offset: usize) -> Position {
@@ -325,5 +377,111 @@ mod tests {
     #[test]
     fn active_becomes_auto_install_between_its_quotes() {
         assert_eq!(cleaned("{\"active\": True}", "OLS03302", "\"active\""), "{\"auto_install\": True}");
+    }
+
+    fn with_dependency(text: &str) -> Option<String> {
+        let mut result = text.to_string();
+        for (offset, insert) in CodeActionFeature::dependency_edit(text, "sale")?.into_iter().rev() {
+            result.insert_str(offset, &insert);
+        }
+        Some(result)
+    }
+
+    fn added(text: &str) -> String {
+        with_dependency(text).unwrap()
+    }
+
+    #[test]
+    fn dependency_in_the_quotes_of_the_manifest() {
+        assert_eq!(added("{\"name\": \"X\", \"depends\": [\"base\"]}"), "{\"name\": \"X\", \"depends\": [\"base\", \"sale\"]}");
+        assert_eq!(added("{\"name\": \"X\", \"depends\": []}"), "{\"name\": \"X\", \"depends\": [\"sale\"]}");
+        assert_eq!(added("{\n    'name': 'X',\n    'depends' : [],\n}"), "{\n    'name': 'X',\n    'depends' : ['sale'],\n}");
+        assert_eq!(added("{'name': 'X', 'depends': ['base']}"), "{'name': 'X', 'depends': ['base', 'sale']}");
+        // the first string of the file is the key, a description in triple quotes is not looked at
+        assert_eq!(added("{\n    'description': \"\"\"a\"\"\",\n    'depends': [],\n}"), "{\n    'description': \"\"\"a\"\"\",\n    'depends': ['sale'],\n}");
+    }
+
+    #[test]
+    fn dependency_in_the_quotes_of_the_last_item() {
+        // a non-empty list: its last item, not the first string of the file
+        assert_eq!(added("{\"name\": 'X', 'depends': ['a']}"), "{\"name\": 'X', 'depends': ['a', 'sale']}");
+        assert_eq!(added("{'name': 'X', 'depends': ['a', \"b\"]}"), "{'name': 'X', 'depends': ['a', \"b\", \"sale\"]}");
+        assert_eq!(added("{\"name\": \"X\", \"depends\": [\"a\", 'b']}"), "{\"name\": \"X\", \"depends\": [\"a\", 'b', 'sale']}");
+        // an empty list and a last item that is not a string: the first string of the file
+        assert_eq!(added("{\"name\": 'X', 'depends': []}"), "{\"name\": 'X', 'depends': [\"sale\"]}");
+        assert_eq!(added("{\"name\": 'X', 'depends': ['a', B]}"), "{\"name\": 'X', 'depends': ['a', B, \"sale\"]}");
+    }
+
+    #[test]
+    fn depends_key_in_the_indentation_of_the_manifest() {
+        assert_eq!(added("{\n    \"name\": \"X\",\n}"), "{\n    \"depends\": [\"sale\"],\n    \"name\": \"X\",\n}");
+        assert_eq!(added("{\n\t'name': 'X',\n}"), "{\n\t'depends': ['sale'],\n\t'name': 'X',\n}");
+        assert_eq!(added("{\n  'name': 'X',\n}"), "{\n  'depends': ['sale'],\n  'name': 'X',\n}");
+        assert_eq!(added("# c\n{\n\t\"name\": \"X\",\n}"), "# c\n{\n\t\"depends\": [\"sale\"],\n\t\"name\": \"X\",\n}");
+    }
+
+    #[test]
+    fn depends_key_with_the_line_ending_of_the_manifest() {
+        assert_eq!(added("{\r\n    'name': 'X',\r\n}"), "{\r\n    'depends': ['sale'],\r\n    'name': 'X',\r\n}");
+        assert_eq!(added("{\r\n    'depends': [],\r\n}"), "{\r\n    'depends': ['sale'],\r\n}");
+    }
+
+    #[test]
+    fn dependency_defaults_without_strings() {
+        assert_eq!(added("{}\n"), "{\n    \"depends\": [\"sale\"],}\n");
+        assert_eq!(added("{'name': 'X'}\n"), "{\n    'depends': ['sale'],'name': 'X'}\n");
+    }
+
+    #[test]
+    fn dependency_not_added_to_what_is_not_a_list() {
+        assert_eq!(with_dependency("{'depends': ('base',)}"), None);
+        assert_eq!(with_dependency("{'depends': BASE + ['mail']}"), None);
+        assert_eq!(with_dependency("['base']"), None);
+        assert_eq!(with_dependency("{'depends': ['base'}"), None);
+        assert_eq!(with_dependency(""), None);
+    }
+
+    #[test]
+    fn dependency_on_its_own_line() {
+        // with and without a trailing comma, as the list has it
+        assert_eq!(
+            added("{\n    'depends': [\n        'base',\n        'mail',\n    ],\n}"),
+            "{\n    'depends': [\n        'base',\n        'mail',\n        'sale',\n    ],\n}",
+        );
+        assert_eq!(added("{\"depends\": [\n    \"base\"\n]}"), "{\"depends\": [\n    \"base\",\n    \"sale\"\n]}");
+        // the indentation and the line ending of the last item
+        assert_eq!(added("{\n\t'depends': [\n\t\t'base',\n\t],\n}"), "{\n\t'depends': [\n\t\t'base',\n\t\t'sale',\n\t],\n}");
+        assert_eq!(added("{\n  'depends': [\n    'base',\n  ],\n}"), "{\n  'depends': [\n    'base',\n    'sale',\n  ],\n}");
+        assert_eq!(added("{\r\n    'depends': [\r\n        'base',\r\n    ],\r\n}"), "{\r\n    'depends': [\r\n        'base',\r\n        'sale',\r\n    ],\r\n}");
+        // the quote of the last item
+        assert_eq!(added("{\n    \"depends\": [\n        \"base\",\n        'mail',\n    ],\n}"), "{\n    \"depends\": [\n        \"base\",\n        'mail',\n        'sale',\n    ],\n}");
+    }
+
+    #[test]
+    fn dependency_stays_inline_when_the_last_item_shares_its_line() {
+        assert_eq!(added("{\n    'depends': ['base', 'mail'],\n}"), "{\n    'depends': ['base', 'mail', 'sale'],\n}");
+        assert_eq!(added("{\n    'depends': [\n        'base', 'mail',\n    ],\n}"), "{\n    'depends': [\n        'base', 'mail', 'sale',\n    ],\n}");
+        assert_eq!(added("{\n    'depends': ['base',\n                'mail'],\n}"), "{\n    'depends': ['base',\n                'mail',\n                'sale'],\n}");
+    }
+
+    #[test]
+    fn dependency_leaves_the_comment_with_its_item() {
+        // an item on its own line keeps the comment of its line
+        assert_eq!(
+            added("{\n    'depends': [\n        'base',  # the core\n    ],\n}"),
+            "{\n    'depends': [\n        'base',  # the core\n        'sale',\n    ],\n}",
+        );
+        assert_eq!(
+            added("{\n    'depends': [\n        'base'  # the core\n    ],\n}"),
+            "{\n    'depends': [\n        'base',  # the core\n        'sale'\n    ],\n}",
+        );
+        assert_eq!(
+            added("{\r\n    'depends': [\r\n        'base',  # the core\r\n    ],\r\n}"),
+            "{\r\n    'depends': [\r\n        'base',  # the core\r\n        'sale',\r\n    ],\r\n}",
+        );
+        // the list closed on the line of the item: before the bracket
+        assert_eq!(added("{\n    'depends': [\n        'base', ]\n}"), "{\n    'depends': [\n        'base',\n        'sale', ]\n}");
+        // inline, the comment is after the list
+        assert_eq!(added("{\n    'depends': ['base'],  # the core\n}"), "{\n    'depends': ['base', 'sale'],  # the core\n}");
     }
 }

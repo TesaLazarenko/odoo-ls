@@ -31,6 +31,8 @@ use crate::threads::SessionInfo;
 use crate::utils::{csv_model_name, is_name_char, word_around, word_indices};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Pattern, Stmt};
+use ruff_python_stdlib::identifiers::is_identifier;
+use ruff_python_stdlib::keyword::is_keyword;
 use ruff_source_file::{LineIndex, PositionEncoding};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -244,17 +246,7 @@ impl RenameFeature {
     pub fn rename(session: &mut SessionInfo, params: RenameParams) -> Option<WorkspaceEdit> {
         let target = Self::target(session, &params.text_document_position)?;
         let position = &target.position;
-        let valid = if target.model {
-            !params.new_name.is_empty() && params.new_name.split('.').all(Self::is_identifier)
-        } else {
-            let name = if target.xml_id {
-                params.new_name.replace('-', "_")
-            } else {
-                params.new_name.clone()
-            };
-            Self::is_identifier(&name) && (target.xml_id || !Self::is_keyword(&params.new_name))
-        };
-        if !valid {
+        if !Self::is_valid_new_name(&params.new_name, target.model, target.xml_id) {
             return None;
         }
         if let Some(scope) = target.local {
@@ -1632,51 +1624,19 @@ impl RenameFeature {
         found
     }
 
-    /// A word of Python, that is no name.
-    fn is_keyword(name: &str) -> bool {
-        matches!(
-            name,
-            "False"
-                | "None"
-                | "True"
-                | "and"
-                | "as"
-                | "assert"
-                | "async"
-                | "await"
-                | "break"
-                | "class"
-                | "continue"
-                | "def"
-                | "del"
-                | "elif"
-                | "else"
-                | "except"
-                | "finally"
-                | "for"
-                | "from"
-                | "global"
-                | "if"
-                | "import"
-                | "in"
-                | "is"
-                | "lambda"
-                | "nonlocal"
-                | "not"
-                | "or"
-                | "pass"
-                | "raise"
-                | "return"
-                | "try"
-                | "while"
-                | "with"
-                | "yield"
-        )
-    }
-
-    fn is_identifier(name: &str) -> bool {
-        let mut chars = name.chars();
-        chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(is_name_char)
+    /// Whether the target may be renamed to `new_name`. A Python name is an identifier that is no
+    /// keyword. The parts of a model name and an XML id are no Python names, so a keyword is
+    /// allowed there (`base_import.import`); an XML id may also have `-`.
+    fn is_valid_new_name(new_name: &str, model: bool, xml_id: bool) -> bool {
+        // `is_identifier` of Ruff refuses the keywords
+        let is_word = |word: &str| is_identifier(word) || is_keyword(word);
+        if model {
+            new_name.split('.').all(is_word)
+        } else if xml_id {
+            is_word(&new_name.replace('-', "_"))
+        } else {
+            is_identifier(new_name)
+        }
     }
 
     /// The name at the position, if it is a symbol of the workspace: an identifier, or the model
@@ -2046,5 +2006,77 @@ impl RenameFeature {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RenameFeature;
+
+    fn name(new_name: &str) -> bool {
+        RenameFeature::is_valid_new_name(new_name, false, false)
+    }
+
+    fn model(new_name: &str) -> bool {
+        RenameFeature::is_valid_new_name(new_name, true, false)
+    }
+
+    fn xml_id(new_name: &str) -> bool {
+        RenameFeature::is_valid_new_name(new_name, false, true)
+    }
+
+    #[test]
+    fn python_name_is_an_identifier_that_is_no_keyword() {
+        assert!(name("total_2"));
+        assert!(name("_x"));
+        assert!(name("сума"));
+        assert!(!name("class"));
+        assert!(!name("import"));
+        assert!(!name("not valid"));
+        assert!(!name("2x"));
+        assert!(!name(""));
+        assert!(!name("a.b"));
+        assert!(!name("a-b"));
+    }
+
+    #[test]
+    fn python_name_follows_xid_and_not_alphanumeric() {
+        // alphanumeric for Rust, but no XID_Start / XID_Continue: `'a²'.isidentifier()` is False
+        assert!(!name("a\u{b2}"));
+        assert!(!name("a\u{2460}"));
+        assert!(!name("\u{24b6}"));
+        // not alphanumeric, but XID_Continue: a combining mark, the middle dot, a connector
+        assert!(name("a\u{301}"));
+        assert!(name("a\u{b7}b"));
+        assert!(name("a\u{203f}b"));
+        // XID_Continue only, not at the start
+        assert!(!name("\u{301}a"));
+    }
+
+    #[test]
+    fn model_name_parts_may_be_keywords() {
+        assert!(model("res.partner"));
+        assert!(model("partner"));
+        assert!(model("base_import.import"));
+        assert!(model("stock.return.picking"));
+        assert!(model("import"));
+        assert!(!model("sale.order.2"));
+        assert!(!model("sale..order"));
+        assert!(!model("sale.order."));
+        assert!(!model(".sale"));
+        assert!(!model(""));
+        assert!(!model("sale order"));
+    }
+
+    #[test]
+    fn xml_id_may_be_a_keyword_and_have_dashes() {
+        assert!(xml_id("import"));
+        assert!(xml_id("class"));
+        assert!(xml_id("view_partner_form"));
+        assert!(xml_id("view-partner-form"));
+        assert!(!xml_id("2view"));
+        assert!(!xml_id(""));
+        assert!(!xml_id("module.view"));
+        assert!(!xml_id("view form"));
     }
 }
