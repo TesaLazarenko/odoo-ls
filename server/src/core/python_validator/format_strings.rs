@@ -1,0 +1,275 @@
+use ruff_python_ast::visitor::{walk_expr, Visitor};
+use ruff_python_ast::{Expr, ExprCall};
+use ruff_text_size::Ranged;
+
+use crate::core::diagnostics::{create_diag, Diag, DiagnosticCode};
+use crate::S;
+use crate::threads::SessionInfo;
+
+/// A conversion of a `%` format string that takes a value (`%%` takes none).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Placeholder {
+    /// The key of `%(key)s`
+    pub key: Option<String>,
+    /// How many positional values it takes: one, and one for each `*` of its width and precision
+    pub values: usize,
+    /// Written the plain way (`%s`, `%r`, `%d`, `%(key)s`), with no flag, width nor precision and not
+    /// after a digit: what a literal percent sign of a text (`100% done`) is not
+    pub plain: bool,
+}
+
+/// The placeholders of the `%` format string `text`, or why Python refuses to format it.
+pub(crate) fn parse_format(text: &str) -> Result<Vec<Placeholder>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut placeholders = vec![];
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            i += 1;
+            continue;
+        }
+        let after_digit = i > 0 && chars[i - 1].is_ascii_digit();
+        i += 1;
+        let mut key = None;
+        if chars.get(i) == Some(&'(') {
+            let start = i + 1;
+            let mut depth = 1;
+            i += 1;
+            while i < chars.len() && depth > 0 {
+                match chars[i] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth > 0 {
+                return Err(S!("incomplete format key"));
+            }
+            key = Some(chars[start..i - 1].iter().collect::<String>());
+        }
+        let mut plain = !after_digit;
+        let mut values = usize::from(key.is_none());
+        while chars.get(i).is_some_and(|c| "#0- +".contains(*c)) {
+            plain = false;
+            i += 1;
+        }
+        // the width, then the precision
+        for part in 0..2 {
+            if part == 1 {
+                if chars.get(i) != Some(&'.') {
+                    break;
+                }
+                plain = false;
+                i += 1;
+            }
+            if chars.get(i) == Some(&'*') {
+                plain = false;
+                values += 1;
+                i += 1;
+            } else {
+                while chars.get(i).is_some_and(char::is_ascii_digit) {
+                    plain = false;
+                    i += 1;
+                }
+            }
+        }
+        if chars.get(i).is_some_and(|c| "hlL".contains(*c)) {
+            i += 1;
+        }
+        let Some(&conversion) = chars.get(i) else {
+            return Err(S!("incomplete format"));
+        };
+        i += 1;
+        if conversion == '%' {
+            continue;
+        }
+        if !"diouxXeEfFgGcrsa".contains(conversion) {
+            return Err(format!("unsupported format character '{conversion}'"));
+        }
+        plain &= key.is_some() || matches!(conversion, 's' | 'r' | 'd');
+        placeholders.push(Placeholder { key, values, plain });
+    }
+    Ok(placeholders)
+}
+
+/// What formats the first arguments of a call with the `%` operator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Formatter {
+    /// `_("...", *args, **kwargs)`, `_lt(...)`, `self.env._(...)`: `source % (args or kwargs)`
+    Translation,
+    /// `_logger.info("...", *args)`: `msg % args`, or `msg % args[0]` for a single mapping
+    Logger,
+}
+
+/// The formatter `call` is, and the index of its format string among the arguments. By name only:
+/// `_` and `_lt` are the translation functions of Odoo by convention, `_logger`, `logger` and `logging`
+/// the loggers.
+fn formatter_of(call: &ExprCall) -> Option<(Formatter, usize)> {
+    match call.func.as_ref() {
+        Expr::Name(name) if matches!(name.id.as_str(), "_" | "_lt") => Some((Formatter::Translation, 0)),
+        Expr::Attribute(attribute) if attribute.attr.as_str() == "_" => match attribute.value.as_ref() {
+            Expr::Name(name) if name.id.as_str() == "env" => Some((Formatter::Translation, 0)),
+            Expr::Attribute(env) if env.attr.as_str() == "env" => Some((Formatter::Translation, 0)),
+            _ => None,
+        },
+        Expr::Attribute(attribute) if matches!(attribute.value.as_ref(), Expr::Name(name) if matches!(name.id.as_str(), "_logger" | "logger" | "logging")) => {
+            match attribute.attr.as_str() {
+                "debug" | "info" | "warning" | "warn" | "error" | "exception" | "critical" | "fatal" => Some((Formatter::Logger, 0)),
+                "log" => Some((Formatter::Logger, 1)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// The diagnostics of the format string of `call`, when it is a call of a translation function or of
+/// a logger with a literal format string: OLS03032 for what fails at run time, OLS03033 for what is
+/// formatted but not as written. A call that spreads arguments (`*args`, `**kwargs`) is not checked,
+/// nor a translation without arguments: it is not formatted, and often is later (`_("%s") % value`).
+fn check_call(session: &SessionInfo, call: &ExprCall, diagnostics: &mut Vec<Diag>) {
+    let Some((formatter, index)) = formatter_of(call) else { return };
+    let arguments = &call.arguments;
+    if arguments.args.iter().any(Expr::is_starred_expr) || arguments.keywords.iter().any(|keyword| keyword.arg.is_none()) {
+        return;
+    }
+    let Some(Expr::StringLiteral(message)) = arguments.args.get(index) else { return };
+    let positional = &arguments.args[index + 1..];
+    let text = message.value.to_str();
+    let fails = |diagnostics: &mut Vec<Diag>, what: &str| diagnostics.extend(create_diag(session, DiagnosticCode::OLS03032, &[what], message.range()));
+    let given = positional.len();
+    match formatter {
+        Formatter::Translation => {
+            let keywords = &arguments.keywords;
+            if given > 0 && !keywords.is_empty() {
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03032, &["positional and keyword arguments cannot be given together"], keywords[0].range()));
+                return;
+            }
+            if given == 0 && keywords.is_empty() {
+                return;
+            }
+            let placeholders = match parse_format(text) {
+                Ok(placeholders) => placeholders,
+                Err(error) => return fails(diagnostics, &error),
+            };
+            let mut keys: Vec<&str> = placeholders.iter().filter_map(|placeholder| placeholder.key.as_deref()).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            if given > 0 {
+                if let Some(key) = keys.first() {
+                    return fails(diagnostics, &format!("'%({key})s' takes a keyword argument, positional ones are given"));
+                }
+                let expected: usize = placeholders.iter().map(|placeholder| placeholder.values).sum();
+                if expected != given {
+                    fails(diagnostics, &format!("it takes {expected} argument{}, {given} given", plural(expected)));
+                }
+                return;
+            }
+            let names: Vec<&str> = keywords.iter().filter_map(|keyword| keyword.arg.as_ref().map(|name| name.as_str())).collect();
+            for key in keys.iter().filter(|key| !names.contains(key)) {
+                fails(diagnostics, &format!("no argument '{key}' for '%({key})s'"));
+            }
+            for keyword in keywords.iter() {
+                let Some(name) = keyword.arg.as_ref() else { continue };
+                if !keys.contains(&name.as_str()) {
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS03033, &[&format!("argument '{name}' is not used in it")], keyword.range()));
+                }
+            }
+        }
+        Formatter::Logger => {
+            let placeholders = match parse_format(text) {
+                Ok(placeholders) => placeholders,
+                // without arguments the text is logged as it is
+                Err(error) => return if given > 0 { fails(diagnostics, &error) },
+            };
+            if given == 0 {
+                if placeholders.iter().any(|placeholder| placeholder.plain) {
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS03033, &["it has placeholders but no argument is given: it is logged as it is"], message.range()));
+                }
+                return;
+            }
+            let named = placeholders.iter().any(|placeholder| placeholder.key.is_some());
+            // a single mapping is the values of the keys; so is it for a text without key (`"%s" % {...}`)
+            let is_dict = |argument: &Expr| match argument {
+                Expr::Dict(_) | Expr::DictComp(_) => true,
+                Expr::Call(call) => matches!(call.func.as_ref(), Expr::Name(name) if name.id.as_str() == "dict"),
+                _ => false,
+            };
+            if named {
+                if given != 1 {
+                    fails(diagnostics, &format!("its keys take one mapping, {given} arguments given"));
+                }
+                return;
+            }
+            let expected: usize = placeholders.iter().map(|placeholder| placeholder.values).sum();
+            if expected != given && !(given == 1 && expected == 0 && is_dict(&positional[0])) {
+                fails(diagnostics, &format!("it takes {expected} argument{}, {given} given", plural(expected)));
+            }
+        }
+    }
+}
+
+struct FormatCalls<'a, 's> {
+    session: &'a SessionInfo<'s>,
+    diagnostics: Vec<Diag>,
+}
+
+impl<'ast> Visitor<'ast> for FormatCalls<'_, '_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::Call(call) = expr {
+            check_call(self.session, call, &mut self.diagnostics);
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The diagnostics of the format strings of the calls in `expr`: see `check_call`.
+pub(crate) fn check_format_strings(session: &SessionInfo, expr: &Expr) -> Vec<Diag> {
+    let mut visitor = FormatCalls { session, diagnostics: vec![] };
+    visitor.visit_expr(expr);
+    visitor.diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placeholder(key: Option<&str>, values: usize, plain: bool) -> Placeholder {
+        Placeholder { key: key.map(str::to_string), values, plain }
+    }
+
+    #[test]
+    fn placeholders_of_a_format() {
+        assert_eq!(parse_format("no placeholder, 100%% sure"), Ok(vec![]));
+        assert_eq!(parse_format("%s and %r"), Ok(vec![placeholder(None, 1, true), placeholder(None, 1, true)]));
+        assert_eq!(parse_format("%(name)s: %(count)d"), Ok(vec![placeholder(Some("name"), 0, true), placeholder(Some("count"), 0, true)]));
+        assert_eq!(parse_format("%5.2f %-10s %*d %.*f"), Ok(vec![
+            placeholder(None, 1, false), placeholder(None, 1, false), placeholder(None, 2, false), placeholder(None, 2, false),
+        ]));
+        // the key may hold parentheses
+        assert_eq!(parse_format("%(a(b))s"), Ok(vec![placeholder(Some("a(b)"), 0, true)]));
+        assert_eq!(parse_format("%ld"), Ok(vec![placeholder(None, 1, true)]));
+    }
+
+    #[test]
+    fn literal_percent_is_not_plain() {
+        // `% a` is a conversion with the space flag for Python
+        assert_eq!(parse_format("100% analytic"), Ok(vec![placeholder(None, 1, false)]));
+        assert_eq!(parse_format("50%done"), Ok(vec![placeholder(None, 1, false)]));
+        assert_eq!(parse_format("%f"), Ok(vec![placeholder(None, 1, false)]));
+    }
+
+    #[test]
+    fn formats_python_refuses() {
+        assert_eq!(parse_format("origin/%"), Err("incomplete format".to_string()));
+        assert_eq!(parse_format("50%, done"), Err("unsupported format character ','".to_string()));
+        assert_eq!(parse_format("%(name"), Err("incomplete format key".to_string()));
+        assert_eq!(parse_format("%(name)"), Err("incomplete format".to_string()));
+        assert_eq!(parse_format("$(name)s %y"), Err("unsupported format character 'y'".to_string()));
+    }
+}

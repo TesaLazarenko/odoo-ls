@@ -580,6 +580,22 @@ pub fn test_override_parameters_of_model_methods(mut session: SessionInfo) {
     }
 }
 
+/// `_for_xml_id` of an action gives a `dict` (`_get_action_dict()` of the record of the xml id), whether the xml id
+/// is a literal or not: the body of the method reads the record with `self.env.ref(full_xml_id)`, which tells nothing.
+pub fn test_for_xml_id_gives_a_dict(mut session: SessionInfo) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("arch_eval_hooks_model.py").sanitize();
+    let content = std::fs::read_to_string(&path).unwrap();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+    for (start, expected) in [("action_by_literal = ", "action_by_literal: dict"), ("action_by_variable = ", "action_by_variable: dict")] {
+        let (line, text) = content.lines().enumerate().find(|(_, l)| l.trim().starts_with(start)).unwrap();
+        let character = text.find(start).unwrap() + 1;
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, character as u32).unwrap_or_default();
+        assert!(hover.contains(expected), "hover should show `{expected}`, got: {hover:?}");
+    }
+}
+
 /// Every function the function hooks apply to (with its `@overload` stubs on 19, 20) has evaluations once
 /// built, and no hook evaluation has the function itself as base: when the hook gives nothing
 /// (`mapped(lambda ...)`, `env.ref(var)`, a signature), the base is what remains, and a function as the

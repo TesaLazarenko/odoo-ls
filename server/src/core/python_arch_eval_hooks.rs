@@ -440,6 +440,19 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
         // based on nothing: a result the hook cannot tell (`env.ref(xml_id)`) is unknown, not the function
         PythonArchEvalHooks::set_hook_evaluation(odoo, symbol, PythonArchEvalHooks::eval_env_ref, HookName::EvalEnvRef);
     }},
+    // `ir.actions.actions._for_xml_id`: the class is `IrActions` up to Odoo 18, `IrActionsActions` after
+    PythonArchEvalFunctionHook {odoo_entry: true,
+                        tree: vec![((0, 0), (999, 0), (&["odoo", "addons", "base", "models", "ir_actions"], &["IrActions", "_for_xml_id"]))],
+                        if_exist_only: true,
+                        func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
+        PythonArchEvalHooks::set_hook_evaluation(odoo, symbol, PythonArchEvalHooks::eval_for_xml_id, HookName::EvalForXmlId);
+    }},
+    PythonArchEvalFunctionHook {odoo_entry: true,
+                        tree: vec![((0, 0), (999, 0), (&["odoo", "addons", "base", "models", "ir_actions"], &["IrActionsActions", "_for_xml_id"]))],
+                        if_exist_only: true,
+                        func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
+        PythonArchEvalHooks::set_hook_evaluation(odoo, symbol, PythonArchEvalHooks::eval_for_xml_id, HookName::EvalForXmlId);
+    }},
     PythonArchEvalFunctionHook {odoo_entry: true,
                         tree: vec![((0, 0), (18, 1), (&["odoo", "fields"], &["Field", "__init__"])),
                         ((18, 1), (999, 0), (&["odoo", "orm", "fields"], &["Field", "__init__"]))],
@@ -1831,6 +1844,14 @@ impl PythonArchEvalHooks {
     /// `records.mapped('a.b')`: the records of the comodel of the last field when it is
     /// relational, else a list (`BaseModel._mapped_func` and `mapped` in Odoo). With a function
     /// the result depends on what it returns: unknown.
+    /// `_for_xml_id(xml_id)` of an action gives the `dict` of `_get_action_dict()` of the record of
+    /// the xml id: the record is not known from the body of the method (`self.env.ref(full_xml_id)`),
+    /// the `dict` is the same for every action.
+    fn eval_for_xml_id(session: &mut SessionInfo, _evaluation_sym: &EvaluationSymbol, _context: Option<&Context>, _diagnostics: &mut Vec<Diag>, _scope: Option<SymbolKey>) -> Option<EvaluationSymbolPtr> {
+        let &dict = session.sync_odoo.get_symbol("", (&["builtins"], &["dict"]), u32::MAX).last()?;
+        Some(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(Wk::from(dict), Some(true), false)))
+    }
+
     fn eval_mapped(session: &mut SessionInfo, _evaluation_sym: &EvaluationSymbol, context: Option<&Context>, _diagnostics: &mut Vec<Diag>, _scope: Option<SymbolKey>) -> Option<EvaluationSymbolPtr> {
         let context = context?;
         let parameters = context.get(ContextKey::Parameters).map(|ps| ps.as_arguments())?;

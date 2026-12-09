@@ -224,6 +224,27 @@ OLS03030, DiagnosticSetting::Error, "Invalid search domain field: {0}",
 */
 OLS03031, DiagnosticSetting::Error, "Field '{0}' of model '{1}' is {2}: it cannot take {3}",
 /**
+* The format string of a translation (`_("...", ...)`, `_lt(...)`, `self.env._(...)`) or of a logger
+* (`_logger.info("...", ...)`) cannot be formatted with the arguments given: Python refuses the string, the
+* number of arguments is not the number of its placeholders, a key has no argument, or positional and
+* keyword arguments are mixed. The translation raises; the logger prints a logging error instead of the message.
+* Only a literal string is checked, and not a call that spreads its arguments (`*args`, `**kwargs`).
+*/
+OLS03032, DiagnosticSetting::Warning, "Format string: {0}",
+/**
+* The format string of a translation or of a logger is formatted, but not as written: a keyword argument
+* of a translation is not used in the string, or the string of a logger has placeholders and no argument,
+* and is logged as it is.
+*/
+OLS03033, DiagnosticSetting::Warning, "Format string: {0}",
+/**
+* The attribute read on records is no member of their model: no field, method nor attribute of the model, of the
+* models it inherits and of their Python classes, in any module the server knows. Disabled by default.
+* Reported only when the model is known entirely: not on an abstract model (its methods run on the records
+* of the models that inherit it), nor when a base class is not found, nor on a name of a manual field (`x_...`).
+*/
+OLS03034, DiagnosticSetting::Disabled, "'{0}' is not a member of model '{1}'",
+/**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */
 OLS03301, DiagnosticSetting::Warning, "Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form",

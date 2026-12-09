@@ -173,6 +173,7 @@ pub enum HookName {
     EvalEnvUser,
     EvalEnvCompany,
     EvalMapped,
+    EvalForXmlId,
     EvalReference,
 }
 
@@ -1150,6 +1151,88 @@ impl Evaluation {
             known.insert(variable);
         }
         may
+    }
+
+    /// The name of the model of `class` when `name`, which is no member of it, cannot be one at run time either:
+    /// the model is not abstract (the methods of an abstract model run on the records of the models that inherit
+    /// it), every class of the model and of the models it inherits is known with all its bases, none takes any
+    /// attribute (`__getattr__`), the name is not that of a manual field nor written as a string in the file
+    /// (`hasattr(self, 'name')`), and the code at `offset` of `scope` is not behind a check of the member.
+    fn model_missing_member(
+        session: &mut SessionInfo,
+        class: ClassKey,
+        name: &str,
+        scope: SymbolKey,
+        from_module: ModuleKey,
+        offset: TextSize,
+    ) -> Option<String> {
+        let model_name = session.st()[class]._model.as_ref()?.name.to_string();
+        // what Odoo sets on the class of the registry when it builds the model
+        const REGISTRY_ATTRIBUTES: [&str; 8] = [
+            "_original_module", "_inherit_module", "_inherit_children", "_inherits_children",
+            "_fields__", "_base_classes__", "_local_sql_constraints", "_setup_done",
+        ];
+        // `_Class__name`: the mangled name of a private attribute
+        let mangled = name.starts_with('_') && name[1..].contains("__");
+        if crate::core::odoo::is_manual_name(name) || name.starts_with("__") || mangled || REGISTRY_ATTRIBUTES.contains(&name) {
+            return None;
+        }
+        // the name as a string in the file: `hasattr(self, 'name')`, `setattr`, `'name' in self._fields`
+        if let Some(file) = session.st().get_file(scope) {
+            let path = session.st().file_path(file).to_string();
+            if let Some(info) = session.file_mgr().get_file_info(&path)
+                && let Some(document) = session.file_mgr()[info].text_document()
+            {
+                let text = document.contents();
+                // `Form` of the tests gives proxies of the fields, not records
+                if text.contains("Form(") || text.contains("Form.") || text.contains(&format!("'{name}'")) || text.contains(&format!("\"{name}\"")) {
+                    return None;
+                }
+            }
+        }
+        let model_key = session.model_mgr().get_model_key(&model_name)?;
+        let mut walker = crate::core::model::ModelClassesWalker::new(model_key);
+        let mut pending: Vec<ClassKey> = vec![class];
+        while let Some((classes, _)) = walker.next_model(session, None) {
+            // an inherited model that no class declares
+            if classes.is_empty() {
+                return None;
+            }
+            pending.extend(classes.into_iter().map(|(class, _)| class));
+        }
+        // every model inherits `base`, whatever the module that extends it
+        if let Some(base) = session.model_mgr().get_model("base") {
+            pending.extend(base.get_python_symbols(session.st()));
+        }
+        let mut seen: HashSet<ClassKey> = HashSet::default();
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class) {
+                continue;
+            }
+            // declared in a class the lookup does not reach from here (`super()` in the module `base` for a
+            // method `web` adds to the model `base`)
+            if !session.st().get_symbol(class.into(), (&[] as &[&str], &[name]), u32::MAX).is_empty() {
+                return None;
+            }
+            let symbol = &session.st()[class];
+            if symbol.unknown_bases || symbol.uncertain_bases || symbol._model.as_ref().is_some_and(|model| model.is_abstract && model.name == model_name) {
+                return None;
+            }
+            for base in symbol.bases.iter() {
+                pending.push(base.upgrade(session.st())?);
+            }
+        }
+        let takes_any = !SymbolTable::get_member_symbol(session, class.into(), "__getattr__", None, false, false, false, true, false).0.is_empty();
+        if takes_any {
+            return None;
+        }
+        if let Some(file) = session.st().get_file(scope)
+            && crate::core::test_guards::is_guarded_by_unknown(
+                session, file, from_module, offset, name, crate::core::test_guards::Failure::AttributeError)
+        {
+            return None;
+        }
+        Some(model_name)
     }
 
     /// The attribute `expr` (`self.x`, evaluated to `evals`) narrowed by `isinstance(self.x, T)`: its narrowings, which
@@ -2825,6 +2908,10 @@ impl Evaluation {
                 if base_evals.is_empty() {
                     return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                 }
+                // the types of the base, and the models among them that cannot have the attribute
+                let mut base_count = 0usize;
+                let mut models_without: Vec<String> = vec![];
+                let mut orm_bases = 0usize;
                 for base_eval in base_evals.iter() {
                     let base_ref = base_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent));
                     if base_ref.is_expired_if_weak(session.st())
@@ -2858,6 +2945,7 @@ impl Evaluation {
                         })
                         .collect();
                     for ibase in bases.iter() {
+                        base_count += 1;
                         let base_is_self = matches!(ibase, EvaluationSymbolPtr::SELF(_));
                         let base_loc = ibase.upgrade_weak(session.st());
                         if let Some(base_loc) = base_loc {
@@ -2974,10 +3062,36 @@ impl Evaluation {
                                         let names = [expr.attr.as_str(), dir_name.as_str()];
                                         let diag = create_diag(session, DiagnosticCode::OLS03028, &names, expr.range());
                                         diagnostics.extend(diag);
+                                    } else if !deferred
+                                        && indirect_syms.is_empty()
+                                        && expr.ctx.is_load()
+                                        && ibase.get_weak().instance == Some(true)
+                                        && let (SymbolKey::Class(class), Some(from_module)) = (base_loc, module)
+                                    {
+                                        // beside the comodel of a relational field, its other types: the class of
+                                        // the field (read on the class of the model) and `BaseModel`, whose members
+                                        // every model has. A class of the ORM that is no model adds no member
+                                        let orm_class = session.st()[class]._model.is_none()
+                                            && session.st().get_file(class.into()).is_some_and(|file| {
+                                                let path = session.st().file_path(file).replace('\\', "/");
+                                                path.ends_with("/odoo/fields.py") || path.ends_with("/odoo/models.py") || path.contains("/odoo/orm/")
+                                            });
+                                        if orm_class {
+                                            orm_bases += 1;
+                                        } else if let Some(model_name) = Evaluation::model_missing_member(
+                                            session, class, &expr.attr, parent, from_module, expr.range().start())
+                                        {
+                                            models_without.push(model_name);
+                                        }
                                     }
                                 }
                         }
                     }
+                }
+                // no type of the base has the attribute, and all are records of models known entirely
+                if evals.is_empty() && !models_without.is_empty() && models_without.len() + orm_bases == base_count {
+                    let names = [expr.attr.as_str(), models_without[0].as_str()];
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS03034, &names, expr.attr.range()));
                 }
                 if !for_annotation
                     && let Some(narrowed) =

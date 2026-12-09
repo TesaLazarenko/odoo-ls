@@ -50,6 +50,8 @@ pub mod ols03014_record_values;
 pub mod ols03025_to_27;
 pub mod ols03030;
 pub mod ols03031;
+pub mod ols03032;
+pub mod ols03034;
 pub mod ols03028;
 pub mod ols03029;
 pub mod ols03301;

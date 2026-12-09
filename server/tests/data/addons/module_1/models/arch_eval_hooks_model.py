@@ -191,3 +191,14 @@ class ArchEvalOverridingSql(models.Model):
 
     def _field_to_sql(self, alias, fname, query=None):
         return super()._field_to_sql(alias, fname, query)
+
+
+class ArchEvalActionDict(models.Model):
+    _name = "pygls.tests.arch_eval_action_dict"
+    _description = "_for_xml_id gives the dict of the action"
+
+    def actions(self, xml_id):
+        action_by_literal = self.env["ir.actions.act_window"]._for_xml_id("base.action_partner_form")
+        action_by_variable = self.env["ir.actions.actions"]._for_xml_id(xml_id)
+        action_domain = action_by_literal.get("domain")
+        return action_by_literal, action_by_variable, action_domain

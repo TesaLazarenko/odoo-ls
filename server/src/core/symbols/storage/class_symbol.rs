@@ -26,6 +26,9 @@ pub struct ClassSymbol {
     /// A base was taken among several definitions of different classes (`if TYPE_CHECKING: B = Protocol` /
     /// `else: B = object`): which one runs is not known, so `super()` gives nothing to check calls against.
     pub uncertain_bases: bool,
+    /// A base is not known: not found, not a class, or a compiled class whose members are not loaded. The
+    /// members of the class are not all known then.
+    pub unknown_bases: bool,
     /// The classes the bases may be at run time instead of those taken.
     pub other_bases: Vec<Wk<SymbolKey>>,
     /// A `typing.Protocol` (a base `Protocol` or `Protocol[T]`): an `isinstance` check against it is structural.
@@ -69,6 +72,7 @@ impl ClassSymbol {
             symbols: HashMap::default(),
             bases: vec![],
             uncertain_bases: false,
+            unknown_bases: false,
             other_bases: vec![],
             is_protocol: false,
             values_keys: None,

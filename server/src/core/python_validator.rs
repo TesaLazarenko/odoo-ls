@@ -24,6 +24,7 @@ use super::import_resolver::manual_import;
 use super::python_arch_eval::PythonArchEval;
 use value_types::ValuesVariables;
 
+mod format_strings;
 mod order;
 mod record_values;
 mod value_types;
@@ -888,6 +889,7 @@ impl PythonValidator {
         let (_, diags) = Evaluation::eval_from_ast(session, expr, *self.sym_stack.last().unwrap(), max_infer, false, &mut deps);
         session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, BuildSteps::VALIDATION);
         self.diagnostics.extend(diags);
+        self.diagnostics.extend(format_strings::check_format_strings(session, expr));
     }
 
     fn visit_type_alias(&mut self, session: &mut SessionInfo<'_>, stmt_type_alias: &StmtTypeAlias) {

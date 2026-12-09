@@ -133,6 +133,13 @@ impl ConfigEntry {
         );
         self.values.insert(key, ConfigValue::u64(value));
     }
+    /// Set the level of one diagnostic code, keeping the other ones.
+    pub fn set_diagnostic_setting(&mut self, code: DiagnosticCode, setting: DiagnosticSetting) {
+        let entry = self.values.entry(ConfigKey::DiagnosticSettings).or_insert_with(|| ConfigValue::DiagSettings(HashMap::default()));
+        if let ConfigValue::DiagSettings(settings) = entry {
+            settings.insert(code, Sourced::new(setting, "$override"));
+        }
+    }
     pub fn set_string_list(&mut self, key: ConfigKey, items: impl IntoIterator<Item = String>) {
         debug_assert!(
             matches!(key.kind(), ConfigFieldSpecKind::StrList),

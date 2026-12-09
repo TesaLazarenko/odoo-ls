@@ -1542,6 +1542,7 @@ impl PythonArchEval {
     fn load_base_classes(&mut self, session: &mut SessionInfo, loc_sym: ClassKey, class_stmt: &StmtClassDef) {
         session.st_mut()[loc_sym].bases.clear();
         session.st_mut()[loc_sym].uncertain_bases = false;
+        session.st_mut()[loc_sym].unknown_bases = false;
         session.st_mut()[loc_sym].other_bases.clear();
         session.st_mut()[loc_sym].is_protocol = false;
         session.st_mut()[loc_sym].generics = None;
@@ -1575,6 +1576,7 @@ impl PythonArchEval {
             if eval_base.is_empty() {
                 //TODO build tree for not_found_path
                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01001, &[&AstUtils::flatten_expr(base)], base.range()));
+                session.st_mut()[loc_sym].unknown_bases = true;
                 continue;
             }
             // Several definitions of the base (`try: from a import X` / `except ImportError: from b import X`,
@@ -1606,8 +1608,14 @@ impl PythonArchEval {
             let (symbol, eval_type_args) = match (chosen, not_class) {
                 (Some(chosen), _) => chosen,
                 (None, Some(symbol)) => (symbol, None),
-                (None, None) => continue,
+                (None, None) => {
+                    session.st_mut()[loc_sym].unknown_bases = true;
+                    continue;
+                }
             };
+            if !matches!(symbol, SymbolKey::Class(_)) {
+                session.st_mut()[loc_sym].unknown_bases = true;
+            }
             if matches!(symbol, SymbolKey::Compiled(_)) {
                 continue; //Compiled classes do not have their bases loaded
             }

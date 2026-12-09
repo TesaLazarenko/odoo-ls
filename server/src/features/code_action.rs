@@ -7,6 +7,8 @@
 //!   (OLS03016/OLS05056 model, OLS03021/OLS05057 field).
 //! - What is of no use: the `t-name` of a template extension (OLS05077), a module in its own
 //!   `depends` (OLS04006); the manifest key `active`, now `auto_install` (OLS03302).
+//! - A name imported from a deprecated place: imported from the new one (OLS03304 `ormcache` from
+//!   `odoo.api`, OLS03301 `Form` from `odoo.tests`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,9 +18,10 @@ use lsp_types::{
     Diagnostic, NumberOrString, Position, Range, TextEdit, WorkspaceEdit,
 };
 use ruff_python_ast::str::Quote;
-use ruff_python_ast::{Expr, Stmt, StringFlags};
+use ruff_python_ast::visitor::{walk_stmt, Visitor};
+use ruff_python_ast::{Expr, Stmt, StmtImportFrom, StringFlags};
 use ruff_python_codegen::Stylist;
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::core::file_mgr::FileMgr;
 use crate::core::symbols::symbol_keys::SymbolKey;
@@ -53,6 +56,10 @@ impl CodeActionFeature {
                     if let Some((name, suggestions)) = Self::closest(session, &file.path, code, diagnostic, &text) {
                         actions.extend(Self::replacements(&params.text_document.uri, diagnostic, &text, &name, suggestions, true).into_iter().map(CodeActionOrCommand::CodeAction));
                     }
+                },
+                "OLS03304" | "OLS03301" => {
+                    let (name, target) = if code == "OLS03304" { ("ormcache", "odoo.api") } else { ("Form", "odoo.tests") };
+                    actions.extend(Self::move_import(&params.text_document.uri, diagnostic, &text, name, target).map(CodeActionOrCommand::CodeAction));
                 },
                 "OLS05077" | "OLS04006" | "OLS03302" => {
                     actions.extend(Self::cleanup(&params.text_document.uri, code, diagnostic, &text).map(CodeActionOrCommand::CodeAction));
@@ -293,6 +300,100 @@ impl CodeActionFeature {
         Some(edits)
     }
 
+    /// The quick fix of a deprecated import: `name`, imported at the diagnostic, is imported from `target`.
+    fn move_import(uri: &lsp_types::Uri, diagnostic: &Diagnostic, text: &str, name: &str, target: &str) -> Option<CodeAction> {
+        let offset = Self::offset_of(text, diagnostic.range.start)?;
+        let edits = Self::move_import_edits(text, offset, name, target)?.into_iter().map(|(from, to, new_text)| {
+            TextEdit { range: Range { start: Self::position_of(text, from), end: Self::position_of(text, to) }, new_text }
+        }).collect();
+        Some(CodeAction {
+            title: format!("Import '{name}' from '{target}'"),
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: Some(vec![diagnostic.clone()]),
+            edit: Some(WorkspaceEdit { changes: Some(HashMap::from([(uri.clone(), edits)])), document_changes: None, change_annotations: None }),
+            command: None,
+            is_preferred: Some(true),
+            disabled: None,
+            data: None,
+        })
+    }
+
+    /// The replacements (from, to, text), in the order of the text, that import `name` from the module `target`
+    /// instead of the `from ... import` statement that imports it at `offset`:
+    /// - alone in its statement, at any depth: the module of the statement is replaced;
+    /// - among other names, in a statement of the module level: it is taken out of the statement and added to a
+    ///   `from <target> import` that comes before, else imported on a new line after the statement. A comment of
+    ///   its line stays.
+    ///
+    /// Nothing for another name (`cache` is not in `odoo.api`), a relative import, a statement with several
+    /// names that is not at the module level (the new line would need its indentation) or is followed by
+    /// another statement on its line.
+    fn move_import_edits(text: &str, offset: usize, name: &str, target: &str) -> Option<Vec<(usize, usize, String)>> {
+        struct Finder<'a> { offset: TextSize, found: Option<&'a StmtImportFrom> }
+        impl<'a> Visitor<'a> for Finder<'a> {
+            fn visit_stmt(&mut self, statement: &'a Stmt) {
+                if !statement.range().contains_inclusive(self.offset) {
+                    return;
+                }
+                match statement {
+                    Stmt::ImportFrom(import) => self.found = Some(import),
+                    _ => walk_stmt(self, statement),
+                }
+            }
+        }
+        let parsed = ruff_python_parser::parse_module(text).ok()?;
+        let mut finder = Finder { offset: TextSize::try_from(offset).ok()?, found: None };
+        finder.visit_body(parsed.suite());
+        let import = finder.found?;
+        let index = import.names.iter().position(|alias| alias.range().contains_inclusive(finder.offset))?;
+        let alias = &import.names[index];
+        let module = import.module.as_ref()?;
+        if import.level != 0 || alias.name.as_str() != name || module.as_str() == target {
+            return None;
+        }
+        if import.names.len() == 1 {
+            return Some(vec![(module.start().to_usize(), module.end().to_usize(), target.to_string())]);
+        }
+        let position = parsed.suite().iter().position(|statement| matches!(statement, Stmt::ImportFrom(other) if std::ptr::eq(other, import)))?;
+        let imported = &text[alias.range()];
+        // the name out of the list, with one of its commas
+        let (start, end) = (alias.start().to_usize(), alias.end().to_usize());
+        let removal = match import.names.get(index + 1) {
+            Some(next) => {
+                let between = &text[end..next.start().to_usize()];
+                match (between.find('#'), between.find(',')) {
+                    // a comment after the name: it stays, the comma goes
+                    (Some(comment), Some(comma)) if comma < comment => (start, end + comma + 1),
+                    (Some(_), _) => (start, end),
+                    _ => (start, next.start().to_usize()),
+                }
+            },
+            None => (import.names[index - 1].end().to_usize(), end),
+        };
+        let existing = parsed.suite()[..position].iter().rev().find_map(|statement| match statement {
+            Stmt::ImportFrom(other) if other.level == 0
+                && other.module.as_ref().is_some_and(|module| module.as_str() == target)
+                && !other.names.iter().any(|alias| alias.name.as_str() == "*") => other.names.last(),
+            _ => None,
+        });
+        let addition = match existing {
+            Some(last) => (last.end().to_usize(), format!(", {imported}")),
+            None => {
+                let statement_end = import.end().to_usize();
+                let line_end = text[statement_end..].find(['\n', '\r']).map_or(text.len(), |newline| statement_end + newline);
+                let rest = text[statement_end..line_end].trim_start();
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return None;
+                }
+                let line_ending = Stylist::from_tokens(parsed.tokens(), text).line_ending();
+                (line_end, format!("{}from {target} import {imported}", line_ending.as_str()))
+            },
+        };
+        let mut edits = vec![(removal.0, removal.1, String::new()), (addition.0, addition.0, addition.1)];
+        edits.sort_by_key(|edit| edit.0);
+        Some(edits)
+    }
+
     fn position_of(text: &str, offset: usize) -> Position {
         let before = &text[..offset.min(text.len())];
         let line = before.matches('\n').count() as u32;
@@ -356,6 +457,94 @@ mod tests {
         let edit = action.edit.unwrap().changes.unwrap().into_values().next().unwrap().remove(0);
         let (from, to) = (CodeActionFeature::offset_of(text, edit.range.start).unwrap(), CodeActionFeature::offset_of(text, edit.range.end).unwrap());
         format!("{}{}{}", &text[..from], edit.new_text, &text[to..])
+    }
+
+    /// `text` after the quick fix on `name` at its first occurrence after `import`.
+    fn moved(text: &str, name: &str, target: &str) -> Option<String> {
+        let offset = text.find("import")? + text[text.find("import")?..].find(name)?;
+        let mut result = text.to_string();
+        let edits = CodeActionFeature::move_import_edits(text, offset, name, target)?;
+        assert!(edits.windows(2).all(|pair| pair[0].1 <= pair[1].0), "edits overlap: {edits:?}");
+        for (from, to, new_text) in edits.into_iter().rev() {
+            result.replace_range(from..to, &new_text);
+        }
+        assert!(ruff_python_parser::parse_module(&result).is_ok(), "not Python: {result}");
+        Some(result)
+    }
+
+    #[test]
+    fn import_alone_changes_its_module() {
+        assert_eq!(moved("from odoo.tools import ormcache\n", "ormcache", "odoo.api").unwrap(), "from odoo.api import ormcache\n");
+        assert_eq!(moved("from odoo.tools import ormcache as oc\n", "ormcache", "odoo.api").unwrap(), "from odoo.api import ormcache as oc\n");
+        // at any depth
+        assert_eq!(
+            moved("try:\n    from odoo.tools import ormcache\nexcept ImportError:\n    pass\n", "ormcache", "odoo.api").unwrap(),
+            "try:\n    from odoo.api import ormcache\nexcept ImportError:\n    pass\n",
+        );
+        assert_eq!(moved("from odoo.tests.common import Form\n", "Form", "odoo.tests").unwrap(), "from odoo.tests import Form\n");
+    }
+
+    #[test]
+    fn import_among_others_moves_to_a_new_line() {
+        assert_eq!(
+            moved("from odoo.tools import float_round, ormcache\nx = 1\n", "ormcache", "odoo.api").unwrap(),
+            "from odoo.tools import float_round\nfrom odoo.api import ormcache\nx = 1\n",
+        );
+        assert_eq!(
+            moved("from odoo.tools import ormcache as oc, float_round  # tools\n", "ormcache", "odoo.api").unwrap(),
+            "from odoo.tools import float_round  # tools\nfrom odoo.api import ormcache as oc\n",
+        );
+        assert_eq!(
+            moved("from odoo.tools import float_round, ormcache\r\nx = 1\r\n", "ormcache", "odoo.api").unwrap(),
+            "from odoo.tools import float_round\r\nfrom odoo.api import ormcache\r\nx = 1\r\n",
+        );
+        assert_eq!(
+            moved("from odoo.tests.common import Form, TransactionCase\n", "Form", "odoo.tests").unwrap(),
+            "from odoo.tests.common import TransactionCase\nfrom odoo.tests import Form\n",
+        );
+        // the last statement of a file without a final line ending
+        assert_eq!(
+            moved("from odoo.tools import float_round, ormcache", "ormcache", "odoo.api").unwrap(),
+            "from odoo.tools import float_round\nfrom odoo.api import ormcache",
+        );
+    }
+
+    #[test]
+    fn import_in_parentheses_keeps_the_comments() {
+        assert_eq!(
+            moved("from odoo.tools import (\n    float_round,\n    ormcache,\n)\n", "ormcache", "odoo.api").unwrap(),
+            "from odoo.tools import (\n    float_round,\n)\nfrom odoo.api import ormcache\n",
+        );
+        assert_eq!(
+            moved("from odoo.tools import (\n    ormcache,  # the cache\n    float_round,\n)\n", "ormcache", "odoo.api").unwrap(),
+            "from odoo.tools import (\n      # the cache\n    float_round,\n)\nfrom odoo.api import ormcache\n",
+        );
+    }
+
+    #[test]
+    fn import_joins_the_one_of_its_new_module() {
+        assert_eq!(
+            moved("from odoo.api import depends\nfrom odoo.tools import ormcache, float_round\n", "ormcache", "odoo.api").unwrap(),
+            "from odoo.api import depends, ormcache\nfrom odoo.tools import float_round\n",
+        );
+        // one that comes after is not used: the name would be bound later
+        assert_eq!(
+            moved("from odoo.tools import ormcache, float_round\nfrom odoo.api import depends\n", "ormcache", "odoo.api").unwrap(),
+            "from odoo.tools import float_round\nfrom odoo.api import ormcache\nfrom odoo.api import depends\n",
+        );
+    }
+
+    #[test]
+    fn import_not_moved() {
+        // `odoo.api` has no `cache`
+        assert_eq!(CodeActionFeature::move_import_edits("from odoo.tools import cache\n", 23, "ormcache", "odoo.api"), None);
+        // several names in a block: the new line would need the indentation of the block
+        assert_eq!(moved("try:\n    from odoo.tools import ormcache, float_round\nexcept ImportError:\n    pass\n", "ormcache", "odoo.api"), None);
+        // another statement on the line
+        assert_eq!(moved("from odoo.tools import a, ormcache; x = 1\n", "ormcache", "odoo.api"), None);
+        // a relative import, an attribute (`common.Form`)
+        assert_eq!(moved("from .tools import ormcache, a\n", "ormcache", "odoo.api"), None);
+        assert_eq!(CodeActionFeature::move_import_edits("from odoo.tests import common\ncommon.Form(record)\n", 37, "Form", "odoo.tests"), None);
     }
 
     #[test]
