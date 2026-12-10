@@ -470,6 +470,17 @@ pub fn path_has_manual_field(
     false
 }
 
+/// Which modules can hold a reference to the Python symbols that Find References searches.
+pub struct ReferenceScope {
+    /// The modules that define the symbols: only the code that can use them
+    /// (`ModuleIndex::modules_reaching`) can reference them.
+    pub targets: std::collections::HashSet<String>,
+    /// A model, a field or a method of a model: the data files and the strings of the modules
+    /// out of the workspace folders are searched too. The references to another symbol are
+    /// found through the dependencies of the files, which are kept for workspace files only.
+    pub outside_workspace: bool,
+}
+
 impl SyncOdoo {
 
     pub fn new() -> Self {
@@ -1518,19 +1529,33 @@ impl SyncOdoo {
     /// `modules_scope = "dependencies"`, Find References: load the modules that are not loaded
     /// and whose files (Python, XML, CSV; with `js`, their JS files) spell one of `needles` (a
     /// reference spells the name of its target), so that the references found are those of
-    /// `"all"`. True if modules were loaded.
-    pub fn load_modules_mentioning(session: &mut SessionInfo, needles: &[String], js: bool) -> bool {
+    /// `"all"`. With `scope`, only the modules that can hold a reference are read (see
+    /// [`ReferenceScope`]). True if modules were loaded.
+    pub fn load_modules_mentioning(
+        session: &mut SessionInfo,
+        needles: &[String],
+        js: bool,
+        scope: Option<&ReferenceScope>,
+    ) -> bool {
         let (Some(index), Some(addons)) = (
             session.sync_odoo.module_index.as_ref(),
             session.sync_odoo.addons_namespace(),
         ) else {
             return false;
         };
-        let unloaded: Vec<String> = index
+        let mut unloaded: Vec<String> = index
             .iter()
             .filter(|e| SyncOdoo::can_still_load(session, addons, &e.name))
             .map(|e| e.name.clone())
             .collect();
+        if let Some(scope) = scope.filter(|_| !unloaded.is_empty()) {
+            let reaching = index.modules_reaching(&scope.targets);
+            unloaded.retain(|name| {
+                reaching.contains(name)
+                    && (scope.outside_workspace
+                        || index.get(name).is_some_and(|e| session.sync_odoo.file_mgr.is_in_workspace(&e.path)))
+            });
+        }
         let found = index.modules_mentioning(&unloaded, needles, js);
         SyncOdoo::load_index_modules(session, found, "Find References") > 0
     }

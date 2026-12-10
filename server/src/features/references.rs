@@ -332,7 +332,7 @@ impl ReferenceFeature {
     /// are loaded (and built), so that its uses are those of "all".
     fn load_modules_mentioning_template(session: &mut SessionInfo, template_name: &str) {
         if session.sync_odoo.module_index.is_some()
-            && SyncOdoo::load_modules_mentioning(session, &[template_name.to_string()], true)
+            && SyncOdoo::load_modules_mentioning(session, &[template_name.to_string()], true, None)
         {
             BuildScheduler::process_rebuilds(session, true);
         }
@@ -491,6 +491,46 @@ impl ReferenceFeature {
         names
     }
 
+    /// modules_scope = "dependencies": the modules that can hold a reference to the Python symbols
+    /// `def_sources`. A model member is not seen by a module that does not depend on the one
+    /// declaring it, an object of another module is imported from it. None if a definition is
+    /// of another kind or outside the modules of the index (Odoo itself, a library): any
+    /// module may reference it then.
+    fn reference_scope(session: &mut SessionInfo, def_sources: &[GotoSource]) -> Option<crate::core::odoo::ReferenceScope> {
+        let mut scope = crate::core::odoo::ReferenceScope {
+            targets: Default::default(),
+            outside_workspace: false,
+        };
+        for definition in def_sources {
+            let GotoSourceType::SymbolKey(symbol) = definition.source else {
+                return None;
+            };
+            let typ = symbol.typ();
+            if !matches!(typ, SymType::CLASS | SymType::FUNCTION | SymType::VARIABLE | SymType::FILE) {
+                return None;
+            }
+            let module = session.st().find_module(symbol)?;
+            let name = session.st()[module].dir_name.to_string();
+            session.sync_odoo.module_index.as_ref()?.get(&name)?;
+            scope.targets.insert(name);
+            // as the search below: the model whose data files and strings are read
+            let class = match typ {
+                SymType::CLASS => Some(symbol),
+                SymType::FUNCTION => session.st().get_in_parents(symbol, &[SymType::CLASS], true),
+                _ if SymbolTable::is_field(session, symbol) => {
+                    session.st().get_in_parents(symbol, &[SymType::CLASS], true)
+                }
+                _ => None,
+            };
+            if let Some(SymbolKey::Class(class)) = class
+                && session.st()[class]._model.is_some()
+            {
+                scope.outside_workspace = true;
+            }
+        }
+        Some(scope)
+    }
+
     fn get_references_impl(
         session: &mut SessionInfo,
         file_symbol: SourceFileKey,
@@ -505,7 +545,7 @@ impl ReferenceFeature {
             // loaded, so that the import graph that tsserver searches is that of "all"
             if session.sync_odoo.module_index.is_some()
                 && let Some(word) = ReferenceFeature::identifier_at(session, file_info, line, character)
-                && SyncOdoo::load_modules_mentioning(session, &[word], true)
+                && SyncOdoo::load_modules_mentioning(session, &[word], true, None)
             {
                 BuildScheduler::process_rebuilds(session, true);
                 crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
@@ -521,12 +561,18 @@ impl ReferenceFeature {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let mut def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
         // modules_scope = "dependencies": the modules that are not loaded and spell the name of
-        // the target are loaded and built, so that their references are found as with "all"
+        // the target are loaded and built, so that their references are found as with "all".
+        // The other declarations of a member (`members`) may be in modules not known yet.
+        let scope = match members {
+            None => ReferenceFeature::reference_scope(session, &def_sources),
+            Some(_) => None,
+        };
         if session.sync_odoo.module_index.is_some()
             && SyncOdoo::load_modules_mentioning(
                 session,
                 &ReferenceFeature::spelled_names(session, &def_sources),
                 false,
+                scope.as_ref(),
             )
         {
             // validated too: it makes the files that use the target its dependents

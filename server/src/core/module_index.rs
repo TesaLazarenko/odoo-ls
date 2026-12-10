@@ -32,7 +32,8 @@ use crate::core::python_env::write_atomic;
 /// 4: model parts with their members, chained `_name = _description = ...`, `countries` flag.
 /// 5: `_name`/`_inherit` constants, `_inherits` parents, template names.
 /// 6: an element with `t-inherit-mode="extension"` declares no template name.
-pub const INDEX_FORMAT_VERSION: u32 = 6;
+/// 7: the modules that the Python files import (`odoo.addons.<module>`).
+pub const INDEX_FORMAT_VERSION: u32 = 7;
 /// Index files not used for this long are removed from the cache directory.
 const CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 3600);
 /// At most this many index files are kept (the most recently used), one per set of addons paths.
@@ -95,6 +96,10 @@ pub struct ModuleIndexEntry {
     /// The template names (`t-name`) of the module's XML files (data and `static/`), extensions aside.
     #[serde(default)]
     pub templates: Vec<String>,
+    /// The other modules that the module's Python files name as `odoo.addons.<module>` (an
+    /// import, a patch target...), sorted.
+    #[serde(default)]
+    pub imports: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -487,6 +492,26 @@ impl ModuleIndex {
         found
     }
 
+    /// The modules whose code can use what the modules `targets` define: those that depend on
+    /// one of them (transitively) or whose Python files import one of them (`imports`), and
+    /// the modules that reach these in the same way. The targets are included.
+    pub fn modules_reaching(&self, targets: &HashSet<String>) -> HashSet<String> {
+        let mut reaching: HashSet<String> = targets.clone();
+        loop {
+            let more: Vec<String> = self
+                .by_name
+                .values()
+                .filter(|e| !reaching.contains(&e.name))
+                .filter(|e| e.depends.iter().chain(e.imports.iter()).any(|m| reaching.contains(m)))
+                .map(|e| e.name.clone())
+                .collect();
+            if more.is_empty() {
+                return reaching;
+            }
+            reaching.extend(more);
+        }
+    }
+
     /// The modules Odoo would install for `roots`: their transitive dependencies, plus the
     /// `auto_install` modules that this set triggers (repeated until stable). `base` is
     /// always included. Unknown names are ignored. With `skip_country_specific` (Odoo 18.0 and
@@ -797,6 +822,7 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
     let (depends, auto_install, countries) = parse_manifest(&manifest);
     let mut models = vec![];
     let mut parts = vec![];
+    let mut imports = vec![];
     let own_files = module_py_files(dir);
     let mut constants = Constants {
         dirs,
@@ -808,6 +834,7 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
             continue;
         }
         let Ok(source) = fs::read_to_string(file) else { continue };
+        imported_modules(&source, &mut imports);
         // Cheap pre-filter: most files have no model class.
         if !source.contains("_name") && !source.contains("_inherit") {
             continue;
@@ -861,6 +888,9 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
         .collect();
     templates.sort();
     templates.dedup();
+    imports.sort();
+    imports.dedup();
+    imports.retain(|module| *module != name);
     Some(ModuleIndexEntry {
         name,
         path: path_key(dir),
@@ -873,7 +903,32 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
         extra_files,
         extra_signature,
         templates,
+        imports,
     })
+}
+
+/// The modules that `source` (Python) names through the addons namespace: `odoo.addons.<module>`
+/// (an import, the target of a patch in a string) and `from odoo.addons import <module>, ...`.
+/// Code reaches the Python objects of another module only this way.
+fn imported_modules(source: &str, found: &mut Vec<String>) {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (index, _) in source.match_indices("addons") {
+        let rest = &source[index + "addons".len()..];
+        if let Some(rest) = rest.strip_prefix('.') {
+            let end = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+            if end > 0 {
+                found.push(rest[..end].to_string());
+            }
+        } else if let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix("import") {
+            // up to the end of the statement: of the line, or of the parentheses
+            let end = match rest.trim_start_matches([' ', '\t']).starts_with('(') {
+                true => rest.find(')'),
+                false => rest.find('\n'),
+            };
+            let names = &rest[..end.unwrap_or(rest.len())];
+            found.extend(names.split(|c| !is_name(c)).filter(|n| !n.is_empty()).map(str::to_string));
+        }
+    }
 }
 
 /// `depends`, `auto_install` and whether `countries` is set.
@@ -1305,7 +1360,47 @@ mod tests {
             extra_files: vec![],
             extra_signature: 0,
             templates: vec![],
+            imports: vec![],
         }
+    }
+
+    #[test]
+    fn imported_modules_of_a_source() {
+        let source = concat!(
+            "from odoo.addons.sale.models import sale_order\n",
+            "import odoo.addons.web as web\n",
+            "from odoo.addons import mail, account as acc\n",
+            "from odoo.addons import (\n    stock,\n    purchase,\n)\n",
+            "from odoo import addons\n",
+            "@patch('odoo.addons.crm.models.crm_lead.Lead.write')\n",
+            "addons_path = 1\n",
+        );
+        let mut found = vec![];
+        imported_modules(source, &mut found);
+        found.sort();
+        assert_eq!(found, ["acc", "account", "as", "crm", "mail", "purchase", "sale", "stock", "web"]);
+    }
+
+    #[test]
+    fn reaching_follows_depends_and_imports() {
+        let mut importer = mk("importer", &["base"], AutoInstall::No);
+        importer.imports = vec!["target".to_string()];
+        let mut index = ModuleIndex::default();
+        for e in [
+            mk("base", &[], AutoInstall::No),
+            mk("target", &["base"], AutoInstall::No),
+            mk("direct", &["target"], AutoInstall::No),
+            mk("indirect", &["direct"], AutoInstall::No),
+            importer,
+            mk("through_importer", &["importer"], AutoInstall::No),
+            mk("other", &["base"], AutoInstall::No),
+        ] {
+            index.by_name.insert(e.name.clone(), e);
+        }
+        let mut reaching: Vec<String> = index.modules_reaching(&HashSet::from(["target".to_string()])).into_iter().collect();
+        reaching.sort();
+        assert_eq!(reaching, ["direct", "importer", "indirect", "target", "through_importer"]);
+        assert_eq!(index.modules_reaching(&HashSet::from(["base".to_string()])).len(), 7);
     }
 
     #[test]

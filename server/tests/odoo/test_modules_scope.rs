@@ -332,7 +332,8 @@ const IDENTITY_FILES: &[(&str, &str)] = &[
         "    'data': [\n        'data/res.partner.csv',\n        'data/far.model2.csv',\n        'views.xml',\n    ],\n",
         "    'assets': {'web.assets_backend': ['ws_mod/static/src/**/*']},\n}\n",
     )),
-    ("ws/ws_mod/__init__.py", "from . import models\n"),
+    ("ws/ws_mod/__init__.py", "from . import models\nfrom . import helpers\n"),
+    ("ws/ws_mod/helpers.py", "FACTOR = 1\n\n\ndef rdep_helper():\n    return FACTOR\n"),
     ("ws/ws_mod/models/__init__.py", "from . import models\n"),
     // not imported: its model is unknown to the server, whatever the scope
     ("ws/ws_mod/models/orphan.py", "from odoo import models\n\n\nclass Orphan(models.Model):\n    _name = 'ws.orphan'\n    _description = 'not imported'\n"),
@@ -448,6 +449,18 @@ const IDENTITY_FILES: &[(&str, &str)] = &[
     ("lib/rnodep/__manifest__.py", "{'name': 'rnodep', 'depends': ['base']}\n"),
     ("lib/rnodep/__init__.py", "from . import models\n"),
     ("lib/rnodep/models.py", "from odoo import models\n\n\nclass Other(models.Model):\n    _name = 'rnodep.other'\n    _description = 'other'\n"),
+    // spells the name of the field for a field of its own: nothing leads it to the workspace module
+    ("lib/rfar/__manifest__.py", "{'name': 'rfar', 'depends': ['base']}\n"),
+    ("lib/rfar/__init__.py", "from . import models\n"),
+    ("lib/rfar/models.py", "from odoo import fields, models\n\n\nclass Far(models.Model):\n    _name = 'rfar.m'\n    _description = 'far'\n\n    rdep_target = fields.Char()\n\n    def use(self):\n        return self.rdep_target\n\n\ndef rdep_helper():\n    return 2\n"),
+    // reads the field of the workspace model without depending on its module
+    ("lib/rloose/__manifest__.py", "{'name': 'rloose', 'depends': ['base']}\n"),
+    ("lib/rloose/__init__.py", "from . import models\n"),
+    ("lib/rloose/models.py", "from odoo import fields, models\n\n\nclass Loose(models.Model):\n    _name = 'rloose.m'\n    _description = 'loose'\n\n    target_id = fields.Many2one('ws.c')\n\n    def use(self):\n        return self.target_id.rdep_target\n"),
+    // imports the class of the workspace module without depending on it
+    ("lib/rimport/__manifest__.py", "{'name': 'rimport', 'depends': ['base']}\n"),
+    ("lib/rimport/__init__.py", "from . import uses\n"),
+    ("lib/rimport/uses.py", "from odoo.addons.ws_mod.helpers import rdep_helper\n\n\ndef use():\n    return rdep_helper()\n"),
 ];
 
 /// Modules created on disk while a session runs: `later` is referenced by the workspace
@@ -767,6 +780,25 @@ fn test_modules_scope_references() {
     let dependencies = workspace_references(&fx, "dependencies", 35, 4, |s| {
         assert!(loaded(s, "rdep"), "rdep spells the field and is loaded for the references");
         assert!(!loaded(s, "rnodep") && !loaded(s, "unused"), "the modules that do not spell it are not loaded");
+        assert!(!loaded(s, "rfar"), "rfar spells the name for a field of its own model, and cannot see the workspace model");
+        assert!(!loaded(s, "rloose"), "rloose does not depend on the module of the field: its use is no reference");
+    });
+    assert!(!all.iter().any(|r| r.0.contains("rloose/") || r.0.contains("rfar/")), "{all:?}");
+    assert_eq!(all, dependencies);
+}
+
+/// Find References on a function of a workspace module loads no module: a file out of the
+/// workspace folders is not searched for it (with "all" neither), whatever it imports.
+#[test]
+fn test_modules_scope_references_of_function() {
+    let fx = IdentityFixture::new();
+    let helpers = fx.ws().join("ws_mod").join("helpers.py");
+    let all = references_in(&fx, "all", &helpers, 3, 6, |_| {});
+    assert_eq!(all, [("ws/ws_mod/helpers.py".to_string(), 3, 0)]);
+    let dependencies = references_in(&fx, "dependencies", &helpers, 3, 6, |s| {
+        for name in ["rimport", "rfar", "rdep"] {
+            assert!(!loaded(s, name), "{name} is out of the workspace and is not read for a function");
+        }
     });
     assert_eq!(all, dependencies);
 }
