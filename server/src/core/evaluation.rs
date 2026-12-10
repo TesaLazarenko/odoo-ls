@@ -2961,8 +2961,16 @@ impl Evaluation {
                                 }
                             }
                             let is_super = ibase.has_weak() && ibase.get_weak().is_super;
-                            let (attributes, mut attributes_diagnostics) = SymbolTable::get_member_symbol(
+                            let (mut attributes, mut attributes_diagnostics) = SymbolTable::get_member_symbol(
                                 session, base_loc, &expr.attr, module, false, false, false, true, is_super);
+                            // assigned by a method that is evaluated after the one being evaluated
+                            if attributes.is_empty()
+                                && let SymbolKey::Class(class) = base_loc
+                                && BuildScheduler::build_methods_assigning(session, class, &expr.attr)
+                            {
+                                (attributes, attributes_diagnostics) = SymbolTable::get_member_symbol(
+                                    session, base_loc, &expr.attr, module, false, false, false, true, is_super);
+                            }
                             for diagnostic in attributes_diagnostics.iter_mut() {
                                 diagnostic.set_range(expr.range());
                             }

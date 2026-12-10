@@ -23,6 +23,11 @@ pub struct ExtSymbolStore {
     /// owner → target → name → section → [variable keys]
     /// They are all injected by the ARCH_EVAL of the owner, not ARCH, as we need the evaluation of the target
     symbols_by_owner: HashMap<SymbolKey, DeclsByTarget>,
+    /// owner → (target, name, variable) of the symbols it injected before it was reset. They are not found
+    /// any more, but they are kept until the owner is reset again: when its ARCH_EVAL injects the same symbol
+    /// again, at the same place, it takes the same key (`take_retired`), so that what references the symbol
+    /// and is not built again (a file out of the workspace keeps no dependency) still finds it.
+    retired: HashMap<SymbolKey, Vec<(SymbolKey, OYarn, VariableKey)>>,
 }
 
 impl ExtSymbolStore {
@@ -30,6 +35,7 @@ impl ExtSymbolStore {
         Self {
             owners_by_target: HashMap::default(),
             symbols_by_owner: HashMap::default(),
+            retired: HashMap::default(),
         }
     }
 
@@ -64,6 +70,49 @@ impl ExtSymbolStore {
         removed
     }
 
+    /// Unregister the symbols injected by `owner`, which is evaluated again, and keep them aside (see
+    /// `retired`). Returns those kept aside by the previous reset that were not injected again, for removal
+    /// from the symbol table.
+    pub(super) fn retire_owned(&mut self, owner: SymbolKey) -> Vec<VariableKey> {
+        let dropped = self.retired.remove(&owner).unwrap_or_default().into_iter().map(|(_, _, variable)| variable).collect();
+        let mut retired = vec![];
+        if let Some(decls) = self.symbols_by_owner.remove(&owner) {
+            for (target, named) in decls {
+                for (name, sections) in named {
+                    retired.extend(sections.into_values().flatten().map(|variable| (target, name.clone(), variable)));
+                }
+            }
+        }
+        if !retired.is_empty() {
+            self.retired.insert(owner, retired);
+        }
+        dropped
+    }
+
+    /// The symbols `name` that `owner` injected into `target` before it was reset, taken out of those kept aside.
+    pub(super) fn take_retired(&mut self, owner: SymbolKey, target: SymbolKey, name: &str) -> Vec<VariableKey> {
+        let Some(retired) = self.retired.get_mut(&owner) else {
+            return vec![];
+        };
+        let mut taken = vec![];
+        retired.retain(|(of, named, variable)| {
+            let matches = *of == target && named.as_str() == name;
+            if matches {
+                taken.push(*variable);
+            }
+            !matches
+        });
+        if retired.is_empty() {
+            self.retired.remove(&owner);
+        }
+        taken
+    }
+
+    /// Put back a symbol taken with `take_retired` that is not the one injected.
+    pub(super) fn retire(&mut self, owner: SymbolKey, target: SymbolKey, name: &str, variable: VariableKey) {
+        self.retired.entry(owner).or_default().push((target, oyarn!("{}", name), variable));
+    }
+
     /// Considers that the giving key will be deleted, so remove everything related to it (owner or target)
     /// Returns the variable keys (strong keys) removed in the process, for
     /// later removal from the symbol table
@@ -71,6 +120,19 @@ impl ExtSymbolStore {
     pub(super) fn remove(&mut self, key: SymbolKey) -> Vec<VariableKey> {
         // key as owner
         let mut orphaned = self.remove_owned(key);
+        if !self.retired.is_empty() {
+            orphaned.extend(self.retired.remove(&key).unwrap_or_default().into_iter().map(|(_, _, variable)| variable));
+            // key as target of symbols kept aside
+            for retired in self.retired.values_mut() {
+                retired.retain(|(target, _, variable)| {
+                    if *target == key {
+                        orphaned.push(*variable);
+                    }
+                    *target != key
+                });
+            }
+            self.retired.retain(|_, retired| !retired.is_empty());
+        }
 
         // key as target: only the owners listed for it in owners_by_target have it in symbols_by_owner
         if let Some(owners_by_name) = self.owners_by_target.remove(&key) {

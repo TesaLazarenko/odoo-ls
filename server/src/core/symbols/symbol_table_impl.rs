@@ -1253,7 +1253,7 @@ impl SymbolTable {
             return;
         }
         if step <= BuildSteps::ARCH_EVAL {
-            session.st_mut().remove_ext_symbols(symbol.into());
+            session.st_mut().retire_ext_symbols(symbol.into());
         }
         session.st_mut().reset_build_status(symbol.into(), step, BuildStatus::PENDING);
         BuildScheduler::queue(session, symbol);
@@ -1310,7 +1310,7 @@ impl SymbolTable {
                 continue; // already reset: its ext symbols are already removed
             }
             // the ext symbols injected by the function are created again by its ARCH_EVAL
-            session.st_mut().remove_ext_symbols(func_key.into());
+            session.st_mut().retire_ext_symbols(func_key.into());
             let func = &mut session.st_mut()[func_key];
             func.evaluations.clear();
             func.decorated = None;

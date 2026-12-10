@@ -479,6 +479,8 @@ pub struct ReferenceScope {
     /// The modules that define the symbols: only the code that can use them
     /// (`ModuleIndex::modules_reaching`) can reference them.
     pub targets: std::collections::HashSet<String>,
+    /// A symbol in no module (Odoo itself, a library): the code of any module can use it.
+    pub any_module: bool,
     /// A model, a field or a method of a model: the data files and the strings of the modules
     /// out of the workspace folders are searched too. The references to another symbol are
     /// found through the dependencies of the files, which are kept for workspace files only.
@@ -1556,9 +1558,9 @@ impl SyncOdoo {
             .map(|e| e.name.clone())
             .collect();
         if let Some(scope) = scope.filter(|_| !unloaded.is_empty()) {
-            let reaching = index.modules_reaching(&scope.targets);
+            let reaching = (!scope.any_module).then(|| index.modules_reaching(&scope.targets));
             unloaded.retain(|name| {
-                reaching.contains(name)
+                reaching.as_ref().is_none_or(|reaching| reaching.contains(name))
                     && (scope.outside_workspace
                         || index.get(name).is_some_and(|e| session.sync_odoo.file_mgr.is_in_workspace(&e.path)))
             });

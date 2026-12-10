@@ -229,14 +229,33 @@ impl SymbolTable {
         range: TextRange,
         owner: SymbolKey,
     ) -> VariableKey {
-        let (section, variable_key) = self.create_ext_variable(target, name, range, owner);
+        // injected again by its owner, evaluated again: the same key (see `ExtSymbolStore::retired`)
+        let mut reused = None;
+        for variable in self.ext_symbols.take_retired(owner, target, name) {
+            if reused.is_none() && self[variable].range == range {
+                reused = Some(variable);
+            } else {
+                self.ext_symbols.retire(owner, target, name, variable);
+            }
+        }
+        let (section, variable_key) = match reused {
+            Some(variable) => {
+                let parent = FileContentParent::try_from(owner).expect("ext symbol owner should be file-content parent");
+                self[variable] = VariableSymbol::new(name, parent, range, self.is_external(target));
+                let section = parent.as_symbol_mgr(self).get_section_for(range.start().to_u32()).index;
+                (section, variable)
+            }
+            None => self.create_ext_variable(target, name, range, owner),
+        };
         self.ext_symbols.add(target, owner, name, section, variable_key);
         variable_key
     }
 
-    /// Remove the ext symbols injected by `owner`
-    pub(in crate::core::symbols) fn remove_ext_symbols(&mut self, owner: SymbolKey) {
-        for variable in self.ext_symbols.remove_owned(owner) {
+    /// The owner is evaluated again: the ext symbols it injected are not found any more, and those it injects
+    /// again keep their key (see `ExtSymbolStore::retired`).
+    pub(in crate::core::symbols) fn retire_ext_symbols(&mut self, owner: SymbolKey) {
+        self.drop_member_index();
+        for variable in self.ext_symbols.retire_owned(owner) {
             self.remove(variable.into());
         }
     }
@@ -751,10 +770,11 @@ mod tests {
         Ok(())
     }
 
-    /// Ext symbols injected by an ARCH_EVAL are dropped when the owner is evaluated again, but not
-    /// the ones injected by another owner into the same target.
+    /// Ext symbols injected by an ARCH_EVAL are not found any more when the owner is evaluated again, but
+    /// the ones injected by another owner into the same target are. One injected again at the same place
+    /// keeps its key; one that is not is removed by the next re-evaluation.
     #[test]
-    fn eval_ext_symbols_are_removed_on_reevaluation() -> Result<(), NameTakenError> {
+    fn eval_ext_symbols_are_retired_on_reevaluation() -> Result<(), NameTakenError> {
         let mut f = Fixture::new();
         let file = f.st.add_new_file(f.module.into(), "models", "/root/ns/mod/models.py")?;
         let other_file = f.st.add_new_file(f.module.into(), "other", "/root/ns/mod/other.py")?;
@@ -763,11 +783,30 @@ mod tests {
         let from_other = f.st.add_new_ext_symbol(class.into(), "from_other", range_at(20), other_file.into());
         assert_eq!(f.st.get_ext_symbol(class.into(), "from_file"), vec![from_file]);
 
-        f.st.remove_ext_symbols(file.into());
+        let dropped = f.st.add_new_ext_symbol(class.into(), "dropped", range_at(30), file.into());
 
-        assert!(!f.st.is_key_valid(from_file), "the eval ext symbol survived the re-evaluation");
+        f.st.retire_ext_symbols(file.into());
+
         assert!(f.st.get_ext_symbol(class.into(), "from_file").is_empty());
+        assert!(f.st.get_ext_symbol(class.into(), "dropped").is_empty());
         assert_eq!(f.st.get_ext_symbol(class.into(), "from_other"), vec![from_other]);
+        assert!(f.st.is_key_valid(from_file), "what references the symbol lost it before the re-evaluation");
+
+        // the same name at another place is another symbol, at the same place it is the same one
+        let moved = f.st.add_new_ext_symbol(class.into(), "from_file", range_at(40), file.into());
+        let again = f.st.add_new_ext_symbol(class.into(), "from_file", range_at(10), file.into());
+        assert_ne!(moved, from_file);
+        assert_eq!(again, from_file, "the symbol injected again changed its key");
+        assert_eq!(f.st.ext_symbol_target(again), Some(class.into()));
+
+        f.st.retire_ext_symbols(file.into());
+        assert!(!f.st.is_key_valid(dropped), "a symbol that is not injected again survived two re-evaluations");
+        assert!(f.st.is_key_valid(from_file));
+
+        f.st.unlink_from_parent(f.module.into());
+        f.st.remove(f.module.into());
+        assert!(!f.st.is_key_valid(from_file), "a retired ext symbol outlived its owner");
+        assert!(!f.st.is_key_valid(moved));
         f.st.assert_no_orphans();
         Ok(())
     }

@@ -10,7 +10,8 @@ use odoo_ls_server::S;
 use odoo_ls_server::core::build_scheduler::BuildScheduler;
 use odoo_ls_server::core::config::ConfigKey;
 use odoo_ls_server::core::file_mgr::{FileInfo, FileMgr};
-use odoo_ls_server::core::odoo::Odoo;
+use odoo_ls_server::core::odoo::{Odoo, SyncOdoo};
+use odoo_ls_server::core::symbols::SymbolTable;
 use odoo_ls_server::threads::SessionInfo;
 use odoo_ls_server::utils::PathSanitizer;
 
@@ -145,6 +146,59 @@ fn test_files_out_of_the_workspace() {
         fs::write(root.join(file), &new).unwrap();
         event(&mut session, file, FileChangeType::CHANGED);
         assert_eq!(found(&session, &data), unknown, "{new}");
+    }
+}
+
+const TEST_CLASSES: &[(&str, &str)] = &[
+    ("ext/e/__manifest__.py", "{'name': 'e', 'depends': ['base']}\n"),
+    ("ext/e/__init__.py", ""),
+    ("ext/e/tests/__init__.py", "from . import common, test_sub\n"),
+    ("ext/e/tests/common.py", "from odoo.tests import TransactionCase\n\n\nclass Common(TransactionCase):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.partner_b = cls.env['res.partner'].create({'name': 'b'})\n"),
+    ("ext/e/tests/test_sub.py", "from .common import Common\n\n\nclass TestSub(Common):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.other = cls.partner_b\n\n    def test_other(self):\n        self.other.write({})\n"),
+    ("ws/g/__manifest__.py", "{'name': 'g', 'depends': ['e']}\n"),
+    ("ws/g/__init__.py", ""),
+];
+
+/// `cls.other = cls.partner_b` in a test class out of the workspace, where `partner_b` is assigned by the `setUpClass`
+/// of a base class: the methods of the base class are evaluated again (as when modules are loaded), the file of the
+/// subclass is not (out of the workspace, it records no dependency), and `other` is still a partner.
+#[test]
+fn test_attribute_of_a_base_class_evaluated_again() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    for (file, content) in TEST_CLASSES {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), content).unwrap();
+    }
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.join("ext").sanitize(), root.join("ws").sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.join("ws").sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let text = |file: &str| TEST_CLASSES.iter().find(|(name, _)| *name == file).unwrap().1.to_string();
+    let (common, sub) = ("ext/e/tests/common.py", "ext/e/tests/test_sub.py");
+    let uri = |file: &str| FileMgr::pathname2uri(&root.join(file).sanitize());
+    Odoo::handle_did_open(&mut session, DidOpenTextDocumentParams {
+        text_document: TextDocumentItem { uri: uri(sub), language_id: S!("python"), version: 1, text: text(sub) },
+    });
+    BuildScheduler::process_rebuilds(&mut session, false);
+    let hover = |session: &mut SessionInfo| {
+        let path = root.join(sub).sanitize();
+        let file_info = session.file_mgr().get_file_info(&path).expect("the file is read");
+        let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&path)).expect("the file is loaded");
+        // `partner_b` of `cls.other = cls.partner_b`, then `other` of `self.other.write({})`
+        [(7, 27), (10, 14)].map(|(line, character)| {
+            crate::common::get_hover_markdown(session, file_symbol, file_info, line, character).expect("hover")
+        })
+    };
+    let start = hover(&mut session);
+    assert!(start[0].contains("partner_b: res.partner") && start[1].contains("other: res.partner"), "at start: {start:?}");
+    for round in 0..2 {
+        let file = SyncOdoo::get_symbol_of_opened_file(&mut session, &root.join(common)).expect("the file of the base class");
+        SymbolTable::invalidate_sub_functions(&mut session, file);
+        BuildScheduler::process_rebuilds(&mut session, false);
+        assert_eq!(hover(&mut session), start, "round {round}");
     }
 }
 

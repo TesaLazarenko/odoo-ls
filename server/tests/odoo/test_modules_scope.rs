@@ -803,6 +803,23 @@ fn test_modules_scope_references_of_function() {
     assert_eq!(all, dependencies);
 }
 
+/// Find References on a symbol of Odoo itself (`odoo.fields`), which is in no module, loads no module: a file out of
+/// the workspace folders is not searched for it (with "all" neither), and every module spells the name.
+#[test]
+fn test_modules_scope_references_of_odoo_symbol() {
+    let fx = IdentityFixture::new();
+    // `fields` of `from odoo import api, fields, models`
+    let all = workspace_references(&fx, "all", 0, 23, |_| {});
+    // a file in Odoo 18, a package in 19 and 20, for which nothing is searched
+    assert!(all.iter().all(|r| !r.0.starts_with("lib/")), "{all:?}");
+    let dependencies = workspace_references(&fx, "dependencies", 0, 23, |s| {
+        for name in ["rdep", "rfar", "rloose"] {
+            assert!(!loaded(s, name), "{name} is out of the workspace and is not read for a symbol of Odoo");
+        }
+    });
+    assert_eq!(all, dependencies);
+}
+
 /// Find References in a JS file loads the modules whose JS spells the identifier, so that the
 /// files tsserver searches (the roots given by the import graph) are those of "all".
 #[test]

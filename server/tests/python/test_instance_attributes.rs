@@ -57,8 +57,10 @@ fn test_instance_attributes() {
     assert!(hover.contains("extra") && hover.contains("str"), "hover on t.extra should show a str, got: {hover:?}");
 }
 
-/// Invalidating a file removes the ext symbols injected by its methods when the invalidation is
+/// Invalidating a file retires the ext symbols injected by its methods when the invalidation is
 /// applied, between two builds: not while something is being built, as the build may use them.
+/// They are not found any more, and the one injected again is the same symbol: what references it
+/// and is not built again still finds it.
 #[test]
 fn test_ext_symbols_removed_between_builds() {
     let (mut odoo, config) = crate::common::setup_server(false);
@@ -81,10 +83,10 @@ fn test_ext_symbols_removed_between_builds() {
     });
     SymbolTable::apply_pending_invalidations(&mut session);
     assert!(session.st().get_ext_symbol(test_class, "count").is_empty());
-    assert!(!session.st().is_key_valid(count[0]));
+    assert!(session.st().is_key_valid(count[0]), "kept aside until it is injected again");
 
     BuildScheduler::process_rebuilds(&mut session, false);
-    assert_eq!(session.st().get_ext_symbol(test_class, "count").len(), 1, "`self.count` should be injected again");
+    assert_eq!(session.st().get_ext_symbol(test_class, "count"), count, "`self.count` should be injected again, as the same symbol");
 }
 
 /// `base.x = ...` also injects `x` into the functions, files and packages `base` evaluates to,

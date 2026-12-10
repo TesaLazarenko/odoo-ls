@@ -516,26 +516,33 @@ impl ReferenceFeature {
 
     /// modules_scope = "dependencies": the modules that can hold a reference to the Python symbols
     /// `def_sources`. A model member is not seen by a module that does not depend on the one
-    /// declaring it, an object of another module is imported from it. None if a definition is
-    /// of another kind or outside the modules of the index (Odoo itself, a library): any
-    /// module may reference it then.
+    /// declaring it, an object of another module is imported from it. A symbol in no module
+    /// (Odoo itself, a library) can be used by any module, but only the files of the workspace
+    /// folders are searched for it: the others record no dependency. None if a definition is of
+    /// another kind, a model in no module or in a module that is not in the index: any module
+    /// may reference it then.
     fn reference_scope(session: &mut SessionInfo, def_sources: &[GotoSource]) -> Option<crate::core::odoo::ReferenceScope> {
         let mut scope = crate::core::odoo::ReferenceScope {
             targets: Default::default(),
             outside_workspace: false,
+            any_module: false,
         };
         for definition in def_sources {
             let GotoSourceType::SymbolKey(symbol) = definition.source else {
                 return None;
             };
             let typ = symbol.typ();
-            if !matches!(typ, SymType::CLASS | SymType::FUNCTION | SymType::VARIABLE | SymType::FILE) {
+            // a package of Python (`odoo.fields` of Odoo 19): nothing is searched for it
+            if !matches!(
+                typ,
+                SymType::CLASS
+                    | SymType::FUNCTION
+                    | SymType::VARIABLE
+                    | SymType::FILE
+                    | SymType::PACKAGE(PackageType::PYTHON_PACKAGE)
+            ) {
                 return None;
             }
-            let module = session.st().find_module(symbol)?;
-            let name = session.st()[module].dir_name.to_string();
-            session.sync_odoo.module_index.as_ref()?.get(&name)?;
-            scope.targets.insert(name);
             // as the search below: the model whose data files and strings are read
             let class = match typ {
                 SymType::CLASS => Some(symbol),
@@ -545,11 +552,18 @@ impl ReferenceFeature {
                 }
                 _ => None,
             };
-            if let Some(SymbolKey::Class(class)) = class
-                && session.st()[class]._model.is_some()
-            {
-                scope.outside_workspace = true;
+            let of_model = matches!(class, Some(SymbolKey::Class(class)) if session.st()[class]._model.is_some());
+            match session.st().find_module(symbol) {
+                Some(module) => {
+                    let name = session.st()[module].dir_name.to_string();
+                    session.sync_odoo.module_index.as_ref()?.get(&name)?;
+                    scope.targets.insert(name);
+                }
+                // the files that use a model are found through the model, in any module
+                None if of_model => return None,
+                None => scope.any_module = true,
             }
+            scope.outside_workspace |= of_model;
         }
         Some(scope)
     }

@@ -4,7 +4,7 @@ use std::{path::Path, sync::atomic::Ordering};
 use lsp_types::MessageType;
 use tracing::{error, info, trace};
 
-use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet}};
+use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet}};
 
 #[derive(Debug, Clone)]
 pub struct BuildScheduler {
@@ -470,6 +470,70 @@ impl BuildScheduler {
                 }
             }
         }
+    }
+
+    /// The member `name` of `class` is not found: a method of the class or of one of its bases that is not
+    /// evaluated yet may assign it (`cls.partner = ...` in the `setUpClass` of a base class, read by the one of
+    /// a subclass that is evaluated first). The methods whose text assigns an attribute of this name are built
+    /// now, and no other: what a method out of the workspace evaluates to is not evaluated again when the
+    /// models change, so it is built as late as possible. Returns true if one was evaluated.
+    pub fn build_methods_assigning(session: &mut SessionInfo, class: ClassKey, name: &str) -> bool {
+        let mut built = false;
+        let mut visited: HashSet<ClassKey> = HashSet::default();
+        let mut classes = vec![class];
+        while let Some(class) = classes.pop() {
+            if !visited.insert(class) {
+                continue;
+            }
+            classes.extend(session.st()[class].bases.iter().filter_map(|base| base.upgrade(session.st())));
+            let methods: Vec<FunctionKey> = session
+                .st()
+                .all_symbols(class.into())
+                .into_iter()
+                .filter_map(|symbol| match symbol {
+                    SymbolKey::Function(function) => Some(function),
+                    _ => None,
+                })
+                .filter(|&method| {
+                    session.st().build_status(method.into(), BuildSteps::ARCH_EVAL) == BuildStatus::PENDING
+                        && Self::assigns_attribute(session, method, name)
+                })
+                .collect();
+            for method in methods {
+                if session.st().is_key_valid(method) && session.st().ready_for_step(method.into(), BuildSteps::ARCH) {
+                    Self::build_now(session, method, BuildSteps::ARCH);
+                }
+                if session.st().is_key_valid(method)
+                    && session.st().ready_for_step(method.into(), BuildSteps::ARCH_EVAL)
+                {
+                    Self::build_now(session, method, BuildSteps::ARCH_EVAL);
+                    built = true;
+                }
+            }
+        }
+        built
+    }
+
+    /// Whether the text of `function` holds `.name =`: an assignment to an attribute `name`.
+    fn assigns_attribute(session: &SessionInfo, function: FunctionKey, name: &str) -> bool {
+        let Some(file) = session.st().get_file(function.into()) else {
+            return false;
+        };
+        let range = session.st()[function].range;
+        let Some(info) = session.file_mgr().get_file_info(session.st().file_path(file)) else {
+            return false;
+        };
+        let Some(document) = session.file_mgr()[info].text_document() else {
+            return false;
+        };
+        let Some(text) = document.contents().get(range.start().to_usize()..range.end().to_usize()) else {
+            return false;
+        };
+        let attribute = format!(".{name}");
+        text.match_indices(&attribute).any(|(at, _)| {
+            let rest = text[at + attribute.len()..].trim_start_matches([' ', '\t']);
+            rest.starts_with('=') && !rest.starts_with("==")
+        })
     }
 
     /* Ask for an immediate rebuild of the given symbol if possible.

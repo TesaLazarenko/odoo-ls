@@ -122,7 +122,10 @@ these modules until the server restarts (a common name loads most of the addons 
 Python symbol of a module, only the modules that can use it are read: those that depend on its
 module, or whose Python files import it (`odoo.addons.<module>`, recorded in the index), directly
 or through another module; and, unless it is a model, a field or a method of a model, only the
-modules inside the workspace folders, as a file out of them is not searched for such a symbol. So
+modules inside the workspace folders, as a file out of them is not searched for such a symbol. A
+symbol in no module (Odoo itself, a library: `odoo.tools.float_compare`, `UserError`) can be used
+by any module, and the same holds: only the modules inside the workspace folders that spell its
+name are read, unless it is a model. So
 a search on a class or a function of a project usually loads nothing, while a target declared in
 `base` still loads the modules that spell its name. For a function or a variable, the name counts
 as a whole word only (`vat` is not spelled by `private`), and the `auto_install` modules that the
