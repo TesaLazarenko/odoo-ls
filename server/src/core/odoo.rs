@@ -255,6 +255,9 @@ pub struct SyncOdoo {
     /// A module was created after the initial indexing (new dependency, opened file...):
     /// the `auto_install` modules it triggers must be loaded too (`modules_scope = "dependencies"`).
     pub modules_added_at_runtime: bool,
+    /// Find References is loading modules: the `auto_install` modules they trigger are not
+    /// loaded by its rebuild, but by the one that follows the answer.
+    pub auto_install_deferred: bool,
     /// Directory of the persisted module index files; `None`: the index is not persisted.
     pub module_index_cache_dir: Option<PathBuf>,
     /// Modules of the index that the workspace code references and that are not loaded yet:
@@ -338,6 +341,7 @@ impl Clone for SyncOdoo {
             js_lint: self.js_lint.clone(),
             module_index: self.module_index.clone(),
             modules_added_at_runtime: self.modules_added_at_runtime,
+            auto_install_deferred: self.auto_install_deferred,
             module_index_cache_dir: self.module_index_cache_dir.clone(),
             requested_modules: self.requested_modules.clone(),
             workspace_closure: self.workspace_closure.clone(),
@@ -546,6 +550,7 @@ impl SyncOdoo {
             js_lint: Arc::default(),
             module_index: None,
             modules_added_at_runtime: false,
+            auto_install_deferred: false,
             module_index_cache_dir: crate::core::module_index::default_cache_dir(),
             requested_modules: Default::default(),
             workspace_closure: Default::default(),
@@ -1529,12 +1534,14 @@ impl SyncOdoo {
     /// `modules_scope = "dependencies"`, Find References: load the modules that are not loaded
     /// and whose files (Python, XML, CSV; with `js`, their JS files) spell one of `needles` (a
     /// reference spells the name of its target), so that the references found are those of
-    /// `"all"`. With `scope`, only the modules that can hold a reference are read (see
+    /// `"all"`. With `whole_words`, a needle inside a longer word does not count. With `scope`,
+    /// only the modules that can hold a reference are read (see
     /// [`ReferenceScope`]). True if modules were loaded.
     pub fn load_modules_mentioning(
         session: &mut SessionInfo,
         needles: &[String],
         js: bool,
+        whole_words: bool,
         scope: Option<&ReferenceScope>,
     ) -> bool {
         let (Some(index), Some(addons)) = (
@@ -1556,7 +1563,7 @@ impl SyncOdoo {
                         || index.get(name).is_some_and(|e| session.sync_odoo.file_mgr.is_in_workspace(&e.path)))
             });
         }
-        let found = index.modules_mentioning(&unloaded, needles, js);
+        let found = index.modules_mentioning(&unloaded, needles, js, whole_words);
         SyncOdoo::load_index_modules(session, found, "Find References") > 0
     }
 
@@ -1643,7 +1650,8 @@ impl SyncOdoo {
     /// (e.g. `sale_crm` once a module of the workspace depends on both `sale` and `crm`).
     /// Returns true if modules were queued.
     pub fn load_triggered_auto_install(session: &mut SessionInfo) -> bool {
-        if !std::mem::take(&mut session.sync_odoo.modules_added_at_runtime)
+        if session.sync_odoo.auto_install_deferred
+            || !std::mem::take(&mut session.sync_odoo.modules_added_at_runtime)
             || session.sync_odoo.state_init != InitState::ODOO_READY
         {
             return false;

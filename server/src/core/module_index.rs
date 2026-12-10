@@ -465,9 +465,10 @@ impl ModuleIndex {
     }
 
     /// The modules among `names` with a Python, XML or CSV file (not in `static/`, `i18n`,
-    /// `node_modules`, dot directories) that contains one of `needles`, or with `js` a JS or XML
-    /// file (the frontend: `static/`, not `static/lib`), read from disk now, in parallel. Sorted.
-    pub fn modules_mentioning(&self, names: &[String], needles: &[String], js: bool) -> Vec<String> {
+    /// `node_modules`, dot directories) that holds one of `needles`, as a whole word with
+    /// `whole_words` (`spells_word`), or with `js` a JS or XML file (the frontend: `static/`, not
+    /// `static/lib`), read from disk now, in parallel. Sorted.
+    pub fn modules_mentioning(&self, names: &[String], needles: &[String], js: bool, whole_words: bool) -> Vec<String> {
         let dirs: Vec<(String, PathBuf)> = names
             .iter()
             .filter_map(|n| self.by_name.get(n).map(|e| (e.name.clone(), PathBuf::from(&e.path))))
@@ -484,7 +485,12 @@ impl ModuleIndex {
                     } else {
                         x == "py" || x == "xml" || x == "csv"
                     }
-                }) && fs::read_to_string(&file).is_ok_and(|text| needles.iter().any(|n| text.contains(n.as_str())))
+                }) && fs::read_to_string(&file).is_ok_and(|text| {
+                    needles.iter().any(|n| match whole_words {
+                        true => spells_word(&text, n),
+                        false => text.contains(n.as_str()),
+                    })
+                })
             })
         };
         let mut found = par_filter_map(&dirs, |(name, dir)| mentions(dir).then(|| name.clone()));
@@ -680,6 +686,19 @@ fn write_index_file(cache_path: &Path, file: &IndexFile) -> bool {
             false
         }
     }
+}
+
+/// Whether `text` holds `needle` as a whole word: not inside a longer identifier (`vat` in
+/// `private`). An end of the needle that is no identifier character matches anywhere.
+fn spells_word(text: &str, needle: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let (Some(first), Some(last)) = (needle.chars().next(), needle.chars().next_back()) else {
+        return false;
+    };
+    text.match_indices(needle).any(|(at, _)| {
+        !(is_word(first) && text[..at].chars().next_back().is_some_and(is_word))
+            && !(is_word(last) && text[at + needle.len()..].chars().next().is_some_and(is_word))
+    })
 }
 
 /// Calls `found` with the files of `dir` and of the directories below it that `enter` accepts
@@ -1362,6 +1381,19 @@ mod tests {
             templates: vec![],
             imports: vec![],
         }
+    }
+
+    #[test]
+    fn whole_words_only() {
+        assert!(spells_word("partner.vat = 1", "vat"));
+        assert!(spells_word("<field name=\"vat\"/>", "vat"));
+        assert!(spells_word("vat", "vat"));
+        assert!(!spells_word("private = activate", "vat"));
+        assert!(!spells_word("vat_label, _vat, vat2", "vat"));
+        assert!(spells_word("private, self.vat", "vat"));
+        assert!(spells_word("env['sale.order.line']", "sale.order"));
+        assert!(spells_word("t-call=\"web.layout\"", "web.layout"));
+        assert!(!spells_word("anything", ""));
     }
 
     #[test]

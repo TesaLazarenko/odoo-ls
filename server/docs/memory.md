@@ -124,7 +124,15 @@ module, or whose Python files import it (`odoo.addons.<module>`, recorded in the
 or through another module; and, unless it is a model, a field or a method of a model, only the
 modules inside the workspace folders, as a file out of them is not searched for such a symbol. So
 a search on a class or a function of a project usually loads nothing, while a target declared in
-`base` or in Odoo itself still loads the modules that spell its name. Go to
+`base` still loads the modules that spell its name. For a function or a variable, the name counts
+as a whole word only (`vat` is not spelled by `private`), and the `auto_install` modules that the
+loaded modules trigger, which do not spell it, are loaded by the rebuild that follows the answer.
+A class is also referenced without the name of its model (`env.ref('base.be')`): for it, a name
+inside a longer word counts and the `auto_install` modules are loaded before the search, as such
+references were found in the modules loaded this way. For a model, a field or a method of a model,
+the answer does not wait for the validation of the modules loaded, which the rebuild that follows
+does: the search does not need the dependencies that the validation records, it reads the Python
+files that spell the method, and for a model those that name it in a string or call `ref(`. Go to
 definition and hover resolve within the dependencies of the file's module, which are loaded in both
 modes; in a file of no module (a script), the models it names are loaded. In a JS file, the
 modules whose frontend files (JS, XML) spell the identifier are loaded before `tsserver` searches,

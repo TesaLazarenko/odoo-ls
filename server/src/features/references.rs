@@ -332,7 +332,7 @@ impl ReferenceFeature {
     /// are loaded (and built), so that its uses are those of "all".
     fn load_modules_mentioning_template(session: &mut SessionInfo, template_name: &str) {
         if session.sync_odoo.module_index.is_some()
-            && SyncOdoo::load_modules_mentioning(session, &[template_name.to_string()], true, None)
+            && SyncOdoo::load_modules_mentioning(session, &[template_name.to_string()], true, true, None)
         {
             BuildScheduler::process_rebuilds(session, true);
         }
@@ -491,6 +491,29 @@ impl ReferenceFeature {
         names
     }
 
+    /// Whether the references to `def_sources` are found in files that are not validated yet: each
+    /// is a field or a method of a model. The search then reads every Python and data file that
+    /// spells the name in the modules that see the model, and not only those that the validation
+    /// made dependents of the target.
+    fn unvalidated_search(session: &mut SessionInfo, def_sources: &[GotoSource]) -> bool {
+        !def_sources.is_empty()
+            && def_sources.iter().all(|definition| {
+                let GotoSourceType::SymbolKey(symbol) = definition.source else {
+                    return false;
+                };
+                let class = match symbol.typ() {
+                    SymType::CLASS => Some(symbol),
+                    SymType::FUNCTION => session.st().get_in_parents(symbol, &[SymType::CLASS], true),
+                    SymType::VARIABLE if SymbolTable::is_field(session, symbol) => {
+                        session.st().get_in_parents(symbol, &[SymType::CLASS], true)
+                    }
+                    _ => None,
+                };
+                matches!(class, Some(SymbolKey::Class(class)) if session.st()[class]._model.is_some())
+                    && session.st().find_module(symbol).is_some()
+            })
+    }
+
     /// modules_scope = "dependencies": the modules that can hold a reference to the Python symbols
     /// `def_sources`. A model member is not seen by a module that does not depend on the one
     /// declaring it, an object of another module is imported from it. None if a definition is
@@ -545,7 +568,7 @@ impl ReferenceFeature {
             // loaded, so that the import graph that tsserver searches is that of "all"
             if session.sync_odoo.module_index.is_some()
                 && let Some(word) = ReferenceFeature::identifier_at(session, file_info, line, character)
-                && SyncOdoo::load_modules_mentioning(session, &[word], true, None)
+                && SyncOdoo::load_modules_mentioning(session, &[word], true, true, None)
             {
                 BuildScheduler::process_rebuilds(session, true);
                 crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
@@ -553,13 +576,25 @@ impl ReferenceFeature {
             return ReferenceFeature::get_reference_js(session, file_info, line, character, true);
         }
         //We want to search for references of the definition, and not the current symbol. Let's use definition feature for that
-        BuildScheduler::complete_rebuilds(session);
+        // Built without the validation first: it is not awaited for a field or a method of a
+        // model (`unvalidated_search`), as after a search that loaded modules
+        BuildScheduler::process_rebuilds(session, true);
         if session.sync_odoo.is_request_cancelled() {
             return None;
         }
         // the rebuilds may have evicted the AST of this file again
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let mut def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
+        // the files validated later are not searched as dependents of the target, but by their text
+        let unvalidated = members.is_none() && ReferenceFeature::unvalidated_search(session, &def_sources);
+        if !unvalidated {
+            BuildScheduler::complete_rebuilds(session);
+            if session.sync_odoo.is_request_cancelled() {
+                return None;
+            }
+            crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
+            def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
+        }
         // modules_scope = "dependencies": the modules that are not loaded and spell the name of
         // the target are loaded and built, so that their references are found as with "all".
         // The other declarations of a member (`members`) may be in modules not known yet.
@@ -567,16 +602,42 @@ impl ReferenceFeature {
             None => ReferenceFeature::reference_scope(session, &def_sources),
             Some(_) => None,
         };
+        // A function or a variable is referenced by its name, as a whole word. A class is also
+        // referenced without the name of its model (`env.ref('base.be')`): the modules that hold
+        // the name in a longer word are loaded too, and those that the loaded modules trigger
+        // (`auto_install`), as before
+        let named = def_sources.iter().all(|definition| {
+            matches!(
+                definition.source,
+                GotoSourceType::SymbolKey(symbol) if matches!(symbol.typ(), SymType::FUNCTION | SymType::VARIABLE)
+            )
+        });
         if session.sync_odoo.module_index.is_some()
             && SyncOdoo::load_modules_mentioning(
                 session,
                 &ReferenceFeature::spelled_names(session, &def_sources),
                 false,
+                named,
                 scope.as_ref(),
             )
         {
-            // validated too: it makes the files that use the target its dependents
-            BuildScheduler::complete_rebuilds(session);
+            // The `auto_install` modules that these modules trigger do not spell the name: for a
+            // function or a variable they are loaded after the answer
+            session.sync_odoo.auto_install_deferred = named;
+            match unvalidated {
+                // the files that use the target are found by their text: validated after the answer
+                true => {
+                    while BuildScheduler::process_rebuilds(session, true)
+                        && !named
+                        && !session.sync_odoo.is_request_cancelled()
+                        && SyncOdoo::load_triggered_auto_install(session)
+                    {}
+                }
+                // validated too: it makes the files that use the target its dependents
+                false => BuildScheduler::complete_rebuilds(session),
+            }
+            session.sync_odoo.auto_install_deferred = false;
+            session.request_delayed_rebuild();
             if session.sync_odoo.is_request_cancelled() {
                 return None;
             }
@@ -737,7 +798,10 @@ impl ReferenceFeature {
                                     .filter(|file| !files_to_check.contains(file))
                                     .collect::<Vec<_>>()
                                 {
+                                    // a Python file that names a model or a method out of a string is a
+                                    // dependent, once validated
                                     let in_strings = !is_field
+                                        && (!unvalidated || target_typ == SymType::CLASS)
                                         && matches!(
                                             file,
                                             SourceFileKey::File(_)
@@ -750,9 +814,13 @@ impl ReferenceFeature {
                                         .is_some_and(|info| {
                                             session.file_mgr()[info].text_document().is_some_and(
                                                 |document| match in_strings {
-                                                    true => quoted
-                                                        .iter()
-                                                        .any(|quoted| document.contents().contains(quoted.as_str())),
+                                                    true => {
+                                                        quoted
+                                                            .iter()
+                                                            .any(|quoted| document.contents().contains(quoted.as_str()))
+                                                            // a record of the model, by its XML id
+                                                            || (unvalidated && document.contents().contains("ref("))
+                                                    }
                                                     false => document.contents().contains(spelled.as_str()),
                                                 },
                                             )
