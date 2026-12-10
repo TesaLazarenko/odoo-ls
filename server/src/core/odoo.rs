@@ -12,7 +12,7 @@ use crate::core::pre_parser::{PreParseCache, PreParser};
 use crate::core::symbols::{ClassSymbol, ModuleSymbol};
 use crate::core::symbols::storage::{FileSystemSymbolParent, JsFileParent, SymbolTable};
 use crate::core::symbols::storage::metrics::{log_slotmap_capacities, log_symbol_counts, log_memory_usage};
-use crate::core::symbols::symbol_keys::{BuildableSymbolKey, ClassKey, FileSystemSymbolKey, FunctionKey, ModuleKey, NamespaceKey, SourceFileKey, SymbolKey, Wk, XmlId, XmlTemplateKey};
+use crate::core::symbols::symbol_keys::{BuildableSymbolKey, KeyValidator, ClassKey, FileSystemSymbolKey, FunctionKey, ModuleKey, NamespaceKey, SourceFileKey, SymbolKey, Wk, XmlId, XmlTemplateKey};
 use crate::core::symbols::symbol_table_impl::{CreateError, MemberCache};
 use crate::core::tsserver_bridge::{TsDiagnostic, TsServerBridge};
 use crate::core::tsserver_paths::generate_paths_map;
@@ -85,6 +85,31 @@ pub enum Unloaded<'a> {
     Member { model: &'a str, name: &'a str },
     /// A template by name: `static template = "..."`, `t-call`.
     Template(&'a str),
+}
+
+/// A tree searched from no path with what `SyncOdoo::get_symbol` found for it (see `SyncOdoo::tree_symbols`).
+#[derive(Debug)]
+struct TreeSymbols {
+    files: Box<[Box<str>]>,
+    content: Box<[Box<str>]>,
+    symbols: Vec<SymbolKey>,
+}
+
+impl TreeSymbols {
+    fn hash_of(tree: TreeStrSlice) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        tree.0.hash(&mut hasher);
+        tree.1.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn is(&self, tree: TreeStrSlice) -> bool {
+        self.files.len() == tree.0.len()
+            && self.content.len() == tree.1.len()
+            && self.files.iter().zip(tree.0).all(|(mine, other)| **mine == **other)
+            && self.content.iter().zip(tree.1).all(|(mine, other)| **mine == **other)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +254,9 @@ pub struct SyncOdoo {
     /// A search for a model, a field or a method reads the index of the files (`ReferenceIndexHit`,
     /// `MemberFileIndex`). Unset by the tests that compare it with the search that evaluates every file.
     pub reference_index: bool,
+    /// What `get_symbol` found for a tree searched from no path (`typing.Self`, `enum.Enum`, `builtins`), by the
+    /// hash of the tree: these searches, made for many expressions, walk the entry points and the tree each time.
+    tree_symbols: Mutex<HashMap<u64, Vec<TreeSymbols>>>,
     pub typeshed_weak_cache: TypeshedWeakReferences, //cache of weak references to important typeshed symbols, to avoid having to look for them in the graph for each evaluation
     pub functions_in_build: Vec<FunctionKey>, // functions whose ARCH or ARCH_EVAL is being built, innermost last
     pub member_cache: Option<MemberCache>, // enabled during read-only work, see `MemberCache`
@@ -325,6 +353,7 @@ impl Clone for SyncOdoo {
             evaluation_index_file: None,
             evaluation_members: vec![],
             reference_index: self.reference_index,
+            tree_symbols: Mutex::new(HashMap::default()),
             typeshed_weak_cache: self.typeshed_weak_cache.clone(),
             functions_in_build: self.functions_in_build.clone(),
             member_cache: self.member_cache.clone(),
@@ -535,6 +564,7 @@ impl SyncOdoo {
             evaluation_index_file: None,
             evaluation_members: vec![],
             reference_index: true,
+            tree_symbols: Mutex::new(HashMap::default()),
             typeshed_weak_cache: TypeshedWeakReferences::new(),
             languages_by_source: WeakMap::new(),
             language_dependents: WeakSet::new(),
@@ -1946,6 +1976,23 @@ impl SyncOdoo {
 
     //search for a symbol with a tree local to an unknown entrypoint
     pub fn get_symbol(&self, from_path: &str, tree: TreeStrSlice, position: u32) -> Vec<SymbolKey> {
+        // from no path and at no position: the same symbols as long as they exist (their file is not built again)
+        let kept = from_path.is_empty() && position == u32::MAX;
+        let hash = TreeSymbols::hash_of(tree);
+        if kept
+            && let Ok(mut trees) = self.tree_symbols.lock()
+            && let Some(found) = trees.get_mut(&hash)
+        {
+            match found.iter().position(|entry| entry.is(tree)) {
+                Some(at) if found[at].symbols.iter().all(|&symbol| self.symbol_table.is_key_valid(symbol)) => {
+                    return found[at].symbols.clone();
+                }
+                Some(at) => {
+                    found.swap_remove(at);
+                }
+                None => {}
+            }
+        }
         //find which entrypoint to use
         for entry in self.entry_point_mgr.iter_all() {
             let entry_point = &self.entry_point_mgr[entry];
@@ -1957,6 +2004,19 @@ impl SyncOdoo {
                     .collect();
                 let symbols = self.symbol_table.get_symbol(entry_point.root().into(), (&tree_0, tree.1), position);
                 if !symbols.is_empty() {
+                    // kept once their file has all its symbols
+                    let complete = symbols.iter().all(|&symbol| {
+                        self.symbol_table.get_file(symbol).is_some_and(|file| {
+                            self.symbol_table.build_status(file.into(), BuildSteps::ARCH) == BuildStatus::DONE
+                        })
+                    });
+                    if kept && complete && let Ok(mut trees) = self.tree_symbols.lock() {
+                        trees.entry(hash).or_default().push(TreeSymbols {
+                            files: tree.0.iter().map(|part| Box::from(*part)).collect(),
+                            content: tree.1.iter().map(|part| Box::from(*part)).collect(),
+                            symbols: symbols.clone(),
+                        });
+                    }
                     return symbols;
                 }
             }
@@ -2488,6 +2548,12 @@ impl SyncOdoo {
 
     pub fn match_tree_from_any_entry(&self, symbol_key: SymbolKey, tree: TreeStrSlice) -> bool {
         let symbol_table = &self.symbol_table;
+        // the last name of the tree is that of the symbol: most symbols are told apart without their tree
+        if let Some(name) = tree.1.last().or(tree.0.last())
+            && symbol_table.try_name(symbol_key).is_some_and(|own| own.as_str() != *name)
+        {
+            return false;
+        }
         let (mut self_tree, entry) = symbol_table.get_tree_and_entry(symbol_key);
         'outer: for entry in self.entry_point_mgr.iter_for_import(entry) {
             let entry_tree = &self.entry_point_mgr[entry].tree();

@@ -58,7 +58,7 @@ impl FileContentParent {
     }
 
     pub(super) fn add_child(self, st: &mut SymbolTable, name: &str, child: SymbolKey, position: u32) {
-        let section = self.as_symbol_mgr(st).get_section_for(position).index;
+        let section = self.as_symbol_mgr(st).get_section_index_for(position);
         let name = oyarn!("{}", name);
         self.symbols_mut(st).entry(name).or_default().push(section, child);
     } 

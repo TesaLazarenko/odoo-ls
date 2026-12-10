@@ -439,45 +439,67 @@ impl Evaluation {
     ) -> Option<Vec<EvaluationSymbolPtr>> {
         let mut types: Vec<EvaluationSymbolPtr> = vec![];
         for evals in items {
-            let mut known = vec![];
-            for eval in evals {
-                // a constant, a new object: its own type, nothing to follow
-                if eval.symbol.get_symbol_hook.is_none()
-                    && let EvaluationSymbolPtr::WEAK(weak) = &eval.symbol.sym
-                    && weak.instance == Some(true)
-                    && let Some(class @ SymbolKey::Class(_)) = weak.weak.upgrade(session.st())
-                    && !SymbolTable::is_field_class(session, class)
-                    && !generics::is_any(session, &eval.symbol.sym)
-                {
-                    known.push(eval.symbol.sym.clone());
-                    continue;
-                }
-                known.extend(Evaluation::all_known_types(session, std::slice::from_ref(eval), parent, &Context::default())?);
-            }
-            if known.is_empty() {
-                return None;
-            }
-            for ptr in known {
-                let is_object = match &ptr {
-                    EvaluationSymbolPtr::NONE => true,
-                    EvaluationSymbolPtr::WEAK(weak) => {
-                        weak.instance == Some(true) && matches!(weak.weak.upgrade(session.st()), Some(SymbolKey::Class(_)))
-                    }
-                    _ => false,
-                };
-                if !is_object {
-                    return None;
-                }
-                if !types.contains(&ptr) {
-                    types.push(ptr);
-                }
-            }
-            // `{'name': ..., 'partner_id': ..., 'date': ...}`, the values of a record: a union of many types says
-            // little, and each value would be resolved for it
-            if types.len() > MAX_ITEM_TYPES {
+            if !Evaluation::add_item_types(session, evals, parent, &mut types) {
                 return None;
             }
         }
+        Evaluation::merged_item_types(session, types)
+    }
+
+    /// One step of `item_types`: the types of the value `evals` are added to `types`. False when the types of the
+    /// items are not known any more, whatever the items that follow: a literal out of the validation does not
+    /// evaluate them (`item_types_of`).
+    fn add_item_types(
+        session: &mut SessionInfo,
+        evals: &[Evaluation],
+        parent: SymbolKey,
+        types: &mut Vec<EvaluationSymbolPtr>,
+    ) -> bool {
+        let mut known = vec![];
+        for eval in evals {
+            // a constant, a new object: its own type, nothing to follow
+            if eval.symbol.get_symbol_hook.is_none()
+                && let EvaluationSymbolPtr::WEAK(weak) = &eval.symbol.sym
+                && weak.instance == Some(true)
+                && let Some(class @ SymbolKey::Class(_)) = weak.weak.upgrade(session.st())
+                && !SymbolTable::is_field_class(session, class)
+                && !generics::is_any(session, &eval.symbol.sym)
+            {
+                known.push(eval.symbol.sym.clone());
+                continue;
+            }
+            let Some(found) =
+                Evaluation::all_known_types(session, std::slice::from_ref(eval), parent, &Context::default())
+            else {
+                return false;
+            };
+            known.extend(found);
+        }
+        if known.is_empty() {
+            return false;
+        }
+        for ptr in known {
+            let is_object = match &ptr {
+                EvaluationSymbolPtr::NONE => true,
+                EvaluationSymbolPtr::WEAK(weak) => {
+                    weak.instance == Some(true) && matches!(weak.weak.upgrade(session.st()), Some(SymbolKey::Class(_)))
+                }
+                _ => false,
+            };
+            if !is_object {
+                return false;
+            }
+            if !types.contains(&ptr) {
+                types.push(ptr);
+            }
+        }
+        // `{'name': ..., 'partner_id': ..., 'date': ...}`, the values of a record: a union of many types says
+        // little, and each value would be resolved for it
+        types.len() <= MAX_ITEM_TYPES
+    }
+
+    /// The last step of `item_types`: the types found, merged; nothing for no type.
+    fn merged_item_types(session: &mut SessionInfo, types: Vec<EvaluationSymbolPtr>) -> Option<Vec<EvaluationSymbolPtr>> {
         let types = generics::merge_alternatives(session, types);
         (!types.is_empty()).then_some(types)
     }
@@ -534,27 +556,6 @@ impl Evaluation {
             values.extend(value_types.iter().map(Evaluation::eval_from_ptr));
         }
         (!keys.is_empty() && !values.is_empty()).then_some((keys, values))
-    }
-
-    /// The type arguments of a tuple of the values `items`, one for each (`tuple[str, int]`): nothing when one is
-    /// not known (see `item_types`).
-    fn tuple_type_args(session: &mut SessionInfo, items: &[Vec<Evaluation>], parent: SymbolKey) -> Option<generics::TypeArgs> {
-        if items.is_empty() {
-            return None;
-        }
-        items.iter().map(|item| Evaluation::item_types(session, std::slice::from_ref(item), parent)).collect()
-    }
-
-    /// The type arguments of a dict of the keys `keys` and the values `values` (`dict[str, int]`).
-    fn dict_type_args(
-        session: &mut SessionInfo,
-        keys: &[Vec<Evaluation>],
-        values: &[Vec<Evaluation>],
-        parent: SymbolKey,
-    ) -> Option<generics::TypeArgs> {
-        let keys = Evaluation::item_types(session, keys, parent)?;
-        let values = Evaluation::item_types(session, values, parent)?;
-        Some(vec![keys, values])
     }
 
     /// A `typing.Generator` yielding items of the types `items` (a generator expression).
@@ -2223,14 +2224,20 @@ impl Evaluation {
             ExprOrIdent::Expr(Expr::List(expr)) => {
                 let mut all_values = true;
                 let mut values: Vec<ruff_python_ast::Expr> = Vec::new();
-                // the elements, for the type of the items (`list[int]`)
-                let mut items = Vec::with_capacity(expr.elts.len());
+                // the elements, for the type of the items (`list[int]`). Out of the validation, those that follow
+                // the one that leaves the type unknown are not evaluated
+                let every_item = is_in_validation || session.sync_odoo.evaluation_search.is_some();
+                let mut types = Some(vec![]);
                 for e in expr.elts.iter() {
-                    let (item, diags) = Evaluation::eval_from_ast(session, e, parent, max_infer, false, required_dependencies);
-                    if is_in_validation {
-                        diagnostics.extend(diags);
+                    if every_item || types.is_some() {
+                        let (item, diags) = Evaluation::eval_from_ast(session, e, parent, max_infer, false, required_dependencies);
+                        if is_in_validation {
+                            diagnostics.extend(diags);
+                        }
+                        if types.as_mut().is_some_and(|types| !Evaluation::add_item_types(session, &item, parent, types)) {
+                            types = None;
+                        }
                     }
-                    items.push(item);
                     if all_values && e.is_literal_expr() {
                         values.push(e.clone());
                     } else {
@@ -2238,20 +2245,32 @@ impl Evaluation {
                         all_values = false;
                     }
                 }
-                let args = Evaluation::literal_type_args(Evaluation::item_types(session, &items, parent).map(|types| vec![types]));
+                let types = types.and_then(|types| Evaluation::merged_item_types(session, types));
+                let args = Evaluation::literal_type_args(types.map(|types| vec![types]));
                 evals.push(Evaluation::new_list(session.sync_odoo, Some(values), expr.range).with_type_args(args));
             },
             ExprOrIdent::Expr(Expr::Tuple(expr)) => {
                 let mut all_values = true;
                 let mut values: Vec<ruff_python_ast::Expr> = Vec::new();
-                // the elements, for the type of each (`tuple[str, int]`)
-                let mut items = Vec::with_capacity(expr.elts.len());
+                // the elements, for the type of each (`tuple[str, int]`); as for a list, out of the validation
+                // those that follow one of unknown type are not evaluated. `(*a, b)`: the number of elements is
+                // not known
+                let every_item = is_in_validation || session.sync_odoo.evaluation_search.is_some();
+                let starred = expr.elts.iter().any(Expr::is_starred_expr);
+                let mut args: Option<generics::TypeArgs> = (!starred && !expr.elts.is_empty()).then(Vec::new);
                 for e in expr.elts.iter() {
-                    let (item, diags) = Evaluation::eval_from_ast(session, e, parent, max_infer, false, required_dependencies);
-                    if is_in_validation {
-                        diagnostics.extend(diags);
+                    if every_item || args.is_some() {
+                        let (item, diags) = Evaluation::eval_from_ast(session, e, parent, max_infer, false, required_dependencies);
+                        if is_in_validation {
+                            diagnostics.extend(diags);
+                        }
+                        if args.is_some() {
+                            match Evaluation::item_types(session, std::slice::from_ref(&item), parent) {
+                                Some(types) => args.as_mut().unwrap().push(types),
+                                None => args = None,
+                            }
+                        }
                     }
-                    items.push(item);
                     if all_values && e.is_literal_expr() {
                         values.push(e.clone());
                     } else {
@@ -2259,71 +2278,91 @@ impl Evaluation {
                         all_values = false;
                     }
                 }
-                // `(*a, b)`: the number of elements is not known
-                let args = if expr.elts.iter().any(Expr::is_starred_expr) {
-                    None
-                } else {
-                    Evaluation::tuple_type_args(session, &items, parent)
-                };
                 evals.push(Evaluation::new_tuple(session.sync_odoo, Some(values), expr.range).with_type_args(args));
             },
             ExprOrIdent::Expr(Expr::Set(expr)) => {
-                let mut items = Vec::with_capacity(expr.elts.len());
+                let every_item = is_in_validation || session.sync_odoo.evaluation_search.is_some();
+                let mut types = Some(vec![]);
                 for set_item in expr.elts.iter() {
+                    if !every_item && types.is_none() {
+                        break;
+                    }
                     let (item, diags) = Evaluation::eval_from_ast(session, set_item, parent, max_infer, false, required_dependencies);
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    items.push(item);
+                    if types.as_mut().is_some_and(|types| !Evaluation::add_item_types(session, &item, parent, types)) {
+                        types = None;
+                    }
                 }
-                let args = Evaluation::literal_type_args(Evaluation::item_types(session, &items, parent).map(|types| vec![types]));
+                let types = types.and_then(|types| Evaluation::merged_item_types(session, types));
+                let args = Evaluation::literal_type_args(types.map(|types| vec![types]));
                 evals.push(Evaluation::new_set(session.sync_odoo, expr.range).with_type_args(args));
             },
             ExprOrIdent::Expr(Expr::Dict(expr)) => {
                 let mut all_values = true;
                 let mut values: Vec<(ruff_python_ast::Expr, ruff_python_ast::Expr)> = Vec::new();
                 // the keys and the values, for their types (`dict[str, int]`); those of a `**other` mapping too, nothing
-                // when they are not known
-                let mut key_items = Vec::new();
-                let mut value_items = Vec::new();
-                let mut unpacks = false;
+                // when they are not known. As for a list, out of the validation the items that follow one that
+                // leaves the types unknown are not evaluated
+                let every_item = is_in_validation || session.sync_odoo.evaluation_search.is_some();
+                let mut types = Some((vec![], vec![]));
                 for dict_item in expr.iter() {
                     let dict_value = &dict_item.value;
+                    if let Some(key) = dict_item.key.as_ref() {
+                        if all_values && key.is_literal_expr() && dict_value.is_literal_expr() {
+                            values.push((key.clone(), dict_value.clone()));
+                        } else {
+                            all_values = false;
+                        }
+                    } else {
+                        all_values = false;
+                    }
+                    if !every_item && types.is_none() {
+                        continue;
+                    }
                     let (value_evals, diags) = Evaluation::eval_from_ast(session, dict_value, parent, max_infer, false, required_dependencies);
                     if is_in_validation {
                         diagnostics.extend(diags);
                     }
-                    match dict_item.key.as_ref() {
+                    // `value_added`: out of the validation, the key of a value of unknown type is not evaluated
+                    let (key_evals, value_evals, value_added) = match dict_item.key.as_ref() {
                         Some(key) => {
-                            value_items.push(value_evals);
+                            let value_added = !every_item;
+                            if value_added
+                                && let Some((_, value_types)) = types.as_mut()
+                                && !Evaluation::add_item_types(session, &value_evals, parent, value_types)
+                            {
+                                types = None;
+                                continue;
+                            }
                             let (key_evals, diags) = Evaluation::eval_from_ast(session, key, parent, max_infer, false, required_dependencies);
                             if is_in_validation {
                                 diagnostics.extend(diags);
                             }
-                            key_items.push(key_evals);
-                            if all_values && key.is_literal_expr() && dict_value.is_literal_expr() {
-                                values.push((key.clone(), dict_value.clone()));
-                            } else {
-                                all_values = false;
+                            (key_evals, value_evals, value_added)
+                        },
+                        None => match Evaluation::mapping_items(session, &value_evals, parent) {
+                            Some((keys, values)) => (keys, values, false),
+                            None => {
+                                types = None;
+                                continue;
                             }
                         },
-                        None => {
-                            all_values = false;
-                            match Evaluation::mapping_items(session, &value_evals, parent) {
-                                Some((keys, values)) => {
-                                    key_items.push(keys);
-                                    value_items.push(values);
-                                },
-                                None => unpacks = true,
-                            }
-                        }
+                    };
+                    if let Some((key_types, value_types)) = types.as_mut()
+                        && !((value_added || Evaluation::add_item_types(session, &value_evals, parent, value_types))
+                            && Evaluation::add_item_types(session, &key_evals, parent, key_types))
+                    {
+                        types = None;
                     }
                 }
-                let args = if unpacks || key_items.is_empty() {
-                    None
-                } else {
-                    Evaluation::literal_type_args(Evaluation::dict_type_args(session, &key_items, &value_items, parent))
-                };
+                let args = types.and_then(|(key_types, value_types)| {
+                    let keys = Evaluation::merged_item_types(session, key_types)?;
+                    let values = Evaluation::merged_item_types(session, value_types)?;
+                    Some(vec![keys, values])
+                });
+                let args = Evaluation::literal_type_args(args);
                 evals.push(Evaluation::new_dict(session.sync_odoo, Some(values), expr.range).with_type_args(args));
             },
             ExprOrIdent::Expr(Expr::Call(expr)) => {

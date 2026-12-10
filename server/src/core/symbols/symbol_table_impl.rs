@@ -32,7 +32,7 @@ use crate::{
                 BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, ModuleKey, NamespaceKey,
                 RootKey, SourceFileKey, SymbolKey, VariableKey, XmlDataKey, XmlRecordKey,
             },
-            symbol_mgr::{ContentSymbols, SectionIndex, SectionRange, SymbolMgr, iter_symbol_keys},
+            symbol_mgr::{ContentSymbols, SectionIndex, SymbolMgr, iter_symbol_keys},
         },
     }, oyarn, threads::SessionInfo, tree::{OYarnExt, Tree}, utils::{HashMap, HashSet, PathSanitizer}, weak_collections::WeakSet,
 };
@@ -113,6 +113,28 @@ impl MemberCache {
     fn next_generation() -> u64 {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         GENERATION.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// The sections a search for a name went through, each with its way (`SymbolTable::way_of`). Most searches end in
+/// a few sections: these are kept in place, the others in a set.
+#[derive(Default)]
+struct VisitedSections {
+    few: smallvec::SmallVec<[(u32, u64); 16]>,
+    others: HashSet<(u32, u64)>,
+}
+
+impl VisitedSections {
+    fn contains(&self, section: &(u32, u64)) -> bool {
+        self.few.contains(section) || self.others.contains(section)
+    }
+
+    fn insert(&mut self, section: (u32, u64)) {
+        if self.few.len() < self.few.inline_size() {
+            self.few.push(section);
+        } else {
+            self.others.insert(section);
+        }
     }
 }
 
@@ -961,8 +983,8 @@ impl SymbolTable {
         };
         let sections = target_sym_mgr.symbols().get(name);
         let mut content = if let Some(sections) = sections {
-            let section: SectionRange = target_sym_mgr.get_section_for(position);
-            self.get_loc_symbol(target_sym_mgr, sections, position, &SectionIndex::INDEX(section.index))
+            let section = target_sym_mgr.get_section_index_for(position);
+            self.get_loc_symbol(target_sym_mgr, sections, position, &SectionIndex::INDEX(section))
         } else {
             ContentSymbols::default()
         };
@@ -1033,14 +1055,18 @@ impl SymbolTable {
 
     ///given all the sections of a symbol and a position, return all the Symbols that can represent the symbol
     pub fn get_loc_symbol(&self, target: &dyn SymbolMgr, map: &SectionSymbols, position: u32, index: &SectionIndex) -> ContentSymbols {
-        self.get_loc_symbol_through(target, map, position, index, &mut HashSet::default(), &[])
+        self.get_loc_symbol_through(target, map, position, index, &mut VisitedSections::default(), &[])
     }
 
     /// The way a walk of the sections is on: the `SectionIndex::THROUGH` it went through and is not out of yet. A section
     /// gives other names on another way (its previous sections are others), so it is walked once on each.
     fn way_of(redirects: &[(u32, &SectionIndex)]) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        // the usual way: through none
+        if redirects.is_empty() {
+            return 0;
+        }
+        let mut hasher = rustc_hash::FxHasher::default();
         for (start, before) in redirects {
             (start, std::ptr::from_ref(*before) as usize).hash(&mut hasher);
         }
@@ -1048,7 +1074,7 @@ impl SymbolTable {
     }
 
     /// [`Self::get_loc_symbol`], with the sections whose previous sections are others (`SectionIndex::THROUGH`).
-    fn get_loc_symbol_through(&self, target: &dyn SymbolMgr, map: &SectionSymbols, position: u32, index: &SectionIndex, acc: &mut HashSet<(u32, u64)>, redirects: &[(u32, &SectionIndex)]) -> ContentSymbols {
+    fn get_loc_symbol_through(&self, target: &dyn SymbolMgr, map: &SectionSymbols, position: u32, index: &SectionIndex, acc: &mut VisitedSections, redirects: &[(u32, &SectionIndex)]) -> ContentSymbols {
         let mut res = ContentSymbols::default();
         match index {
                 SectionIndex::NONE => { return res; },

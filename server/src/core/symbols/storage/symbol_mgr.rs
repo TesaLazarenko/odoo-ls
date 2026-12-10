@@ -73,6 +73,8 @@ pub trait SymbolMgr {
     fn get_sections(&self) -> &[SectionRange];
     fn symbols(&self) -> &HashMap<OYarn, SectionSymbols>;
     fn get_section_for(&self, position: u32) -> SectionRange;
+    /// The index of `get_section_for(position)`, without a copy of the section.
+    fn get_section_index_for(&self, position: u32) -> u32;
     fn get_last_index(&self) -> u32;
     fn add_section(&mut self, range_start: TextSize, maybe_previous_indexes: Option<SectionIndex>) -> SectionRange;
     fn set_previous_indexes(&mut self, index: u32, previous_indexes: SectionIndex);
@@ -114,6 +116,10 @@ impl SymbolMgr for name {
 
     fn get_section_for(&self, position: u32) -> SectionRange {
         self.sections.iter().rev().find(|section| section.start <= position).unwrap_or(self.sections.last().unwrap()).clone()
+    }
+
+    fn get_section_index_for(&self, position: u32) -> u32 {
+        self.sections.iter().rev().find(|section| section.start <= position).unwrap_or(self.sections.last().unwrap()).index
     }
 
     fn get_last_index(&self) -> u32 {

@@ -242,7 +242,7 @@ impl SymbolTable {
             Some(variable) => {
                 let parent = FileContentParent::try_from(owner).expect("ext symbol owner should be file-content parent");
                 self[variable] = VariableSymbol::new(name, parent, range, self.is_external(target));
-                let section = parent.as_symbol_mgr(self).get_section_for(range.start().to_u32()).index;
+                let section = parent.as_symbol_mgr(self).get_section_index_for(range.start().to_u32());
                 (section, variable)
             }
             None => self.create_ext_variable(target, name, range, owner),
@@ -283,7 +283,7 @@ impl SymbolTable {
             self.is_external(target),
         );
         let variable_key = self.variables.insert(variable_symbol);
-        let section = parent.as_symbol_mgr(self).get_section_for(range.start().to_u32()).index;
+        let section = parent.as_symbol_mgr(self).get_section_index_for(range.start().to_u32());
         (section, variable_key)
     }
 

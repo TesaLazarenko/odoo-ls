@@ -193,7 +193,7 @@ impl ModuleIndex {
             module_dirs.extend(dirs);
         }
         // Fingerprint every module, rescan the ones that changed (in parallel).
-        let signatures: Vec<(PathBuf, u64)> = module_dirs.iter().map(|d| (d.clone(), module_signature(d))).collect();
+        let signatures: Vec<(PathBuf, u64)> = par_filter_map(&module_dirs, |d| Some((d.clone(), module_signature(d))));
         let to_scan: Vec<(PathBuf, u64)> = signatures
             .iter()
             .filter(|(dir, sig)| {
