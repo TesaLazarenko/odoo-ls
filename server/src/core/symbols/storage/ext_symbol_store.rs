@@ -28,6 +28,10 @@ pub struct ExtSymbolStore {
     /// again, at the same place, it takes the same key (`take_retired`), so that what references the symbol
     /// and is not built again (a file out of the workspace keeps no dependency) still finds it.
     retired: HashMap<SymbolKey, Vec<(SymbolKey, OYarn, VariableKey)>>,
+    /// Counts the changes of the symbols injected into anything but a class: those a search by tree finds
+    /// (`SymbolTable::get_sub_symbol`). What was found by tree before the last change may miss a symbol or hold
+    /// one that is not found any more (`SyncOdoo::tree_symbols`).
+    tree_changes: u64,
 }
 
 impl ExtSymbolStore {
@@ -36,11 +40,20 @@ impl ExtSymbolStore {
             owners_by_target: HashMap::default(),
             symbols_by_owner: HashMap::default(),
             retired: HashMap::default(),
+            tree_changes: 0,
         }
+    }
+
+    /// See `tree_changes`.
+    pub fn tree_changes(&self) -> u64 {
+        self.tree_changes
     }
 
     pub fn add(&mut self, target: SymbolKey, owner: SymbolKey, name: &str, section: u32, variable: VariableKey) {
         let name = oyarn!("{}", name);
+        if !matches!(target, SymbolKey::Class(_)) {
+            self.tree_changes += 1;
+        }
         self.owners_by_target
             .entry(target).or_default()
             .entry(name.clone()).or_default()
@@ -84,6 +97,9 @@ impl ExtSymbolStore {
             }
         }
         if !retired.is_empty() {
+            if retired.iter().any(|(target, _, _)| !matches!(target, SymbolKey::Class(_))) {
+                self.tree_changes += 1;
+            }
             self.retired.insert(owner, retired);
         }
         dropped
@@ -165,6 +181,11 @@ impl ExtSymbolStore {
 }
 
 impl SymbolTable {
+
+    /// See `ExtSymbolStore::tree_changes`.
+    pub fn ext_symbol_tree_changes(&self) -> u64 {
+        self.ext_symbols.tree_changes()
+    }
 
     pub fn get_ext_symbol(&self, target: SymbolKey, name: &str) -> Vec<VariableKey> {
         self.get_ext_symbol_of(target, name, |_| true)

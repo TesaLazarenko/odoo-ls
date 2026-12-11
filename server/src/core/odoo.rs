@@ -256,7 +256,7 @@ pub struct SyncOdoo {
     pub reference_index: bool,
     /// What `get_symbol` found for a tree searched from no path (`typing.Self`, `enum.Enum`, `builtins`), by the
     /// hash of the tree: these searches, made for many expressions, walk the entry points and the tree each time.
-    tree_symbols: Mutex<HashMap<u64, Vec<TreeSymbols>>>,
+    tree_symbols: Mutex<(u64, HashMap<u64, Vec<TreeSymbols>>)>,
     pub typeshed_weak_cache: TypeshedWeakReferences, //cache of weak references to important typeshed symbols, to avoid having to look for them in the graph for each evaluation
     pub functions_in_build: Vec<FunctionKey>, // functions whose ARCH or ARCH_EVAL is being built, innermost last
     pub member_cache: Option<MemberCache>, // enabled during read-only work, see `MemberCache`
@@ -353,7 +353,7 @@ impl Clone for SyncOdoo {
             evaluation_index_file: None,
             evaluation_members: vec![],
             reference_index: self.reference_index,
-            tree_symbols: Mutex::new(HashMap::default()),
+            tree_symbols: Mutex::new((0, HashMap::default())),
             typeshed_weak_cache: self.typeshed_weak_cache.clone(),
             functions_in_build: self.functions_in_build.clone(),
             member_cache: self.member_cache.clone(),
@@ -564,7 +564,7 @@ impl SyncOdoo {
             evaluation_index_file: None,
             evaluation_members: vec![],
             reference_index: true,
-            tree_symbols: Mutex::new(HashMap::default()),
+            tree_symbols: Mutex::new((0, HashMap::default())),
             typeshed_weak_cache: TypeshedWeakReferences::new(),
             languages_by_source: WeakMap::new(),
             language_dependents: WeakSet::new(),
@@ -1979,9 +1979,17 @@ impl SyncOdoo {
         // from no path and at no position: the same symbols as long as they exist (their file is not built again)
         let kept = from_path.is_empty() && position == u32::MAX;
         let hash = TreeSymbols::hash_of(tree);
+        // nor are the symbols injected into a module, a function (`ExtSymbolStore::tree_changes`)
+        let injected = self.symbol_table.ext_symbol_tree_changes();
         if kept
             && let Ok(mut trees) = self.tree_symbols.lock()
-            && let Some(found) = trees.get_mut(&hash)
+            && trees.0 != injected
+        {
+            *trees = (injected, HashMap::default());
+        }
+        if kept
+            && let Ok(mut trees) = self.tree_symbols.lock()
+            && let Some(found) = trees.1.get_mut(&hash)
         {
             match found.iter().position(|entry| entry.is(tree)) {
                 Some(at) if found[at].symbols.iter().all(|&symbol| self.symbol_table.is_key_valid(symbol)) => {
@@ -2010,8 +2018,8 @@ impl SyncOdoo {
                             self.symbol_table.build_status(file.into(), BuildSteps::ARCH) == BuildStatus::DONE
                         })
                     });
-                    if kept && complete && let Ok(mut trees) = self.tree_symbols.lock() {
-                        trees.entry(hash).or_default().push(TreeSymbols {
+                    if kept && complete && let Ok(mut trees) = self.tree_symbols.lock() && trees.0 == injected {
+                        trees.1.entry(hash).or_default().push(TreeSymbols {
                             files: tree.0.iter().map(|part| Box::from(*part)).collect(),
                             content: tree.1.iter().map(|part| Box::from(*part)).collect(),
                             symbols: symbols.clone(),
