@@ -136,6 +136,8 @@ fn test_get_symbol() {
         &test_import_found_again_after_rename,
         &test_hover_on_model_field_and_method,
         &test_hover_inverse_name_o2m,
+        &test_get_symbol::test_hover_range_in_chain,
+        &test_get_symbol::test_hover_relational_field_redeclared_without_comodel,
         &test_hover_on_namespace_and_module,
         &test_definition_csv,
         &test_get_symbol::test_hover_csv,

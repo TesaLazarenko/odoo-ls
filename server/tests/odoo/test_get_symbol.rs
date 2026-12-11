@@ -174,6 +174,52 @@ pub fn test_hover_on_model_field_and_method(mut session: SessionInfo) {
 
 }
 
+/// The text a hover answer is about, and its first line of type.
+fn hovered(session: &mut SessionInfo, module: &str, line: u32, character: u32) -> (String, String) {
+    let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let test_file = test_addons_path.join(module).join("models").join("hover_chain_probe.py").sanitize();
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&test_file)).expect("Failed to get file symbol");
+    let hover = odoo_ls_server::features::hover::HoverFeature::hover_python(session, file_symbol, file_info, line, character).expect("no hover");
+    let range = hover.range.expect("no range");
+    assert_eq!(range.start.line, range.end.line);
+    let text = fs::read_to_string(&test_file).unwrap();
+    let source_line = text.lines().nth(range.start.line as usize).unwrap();
+    let about = source_line[range.start.character as usize..range.end.character as usize].to_string();
+    let lsp_types::HoverContents::Markup(markup) = hover.contents else { panic!("no markup") };
+    (about, markup.value)
+}
+
+/// The range of a hover answer is the name it is about: a client keeps the answer while the pointer is in the range,
+/// so a range from the start of the chain hid the answers of the names before the last one hovered.
+pub fn test_hover_range_in_chain(mut session: SessionInfo) {
+    // `name = self.partner_id.country_id.name`
+    for (character, name, of_type) in [(22, "partner_id", "partner_id: res.partner"), (33, "country_id", "country_id: res.country"), (43, "name", "name: str")] {
+        let (about, value) = hovered(&mut session, "module_1", 11, character);
+        assert_eq!(about, name);
+        assert!(value.contains(of_type), "{name}: {value}");
+    }
+    // `names = self.mapped("partner_id.country_id.name")`
+    for (character, name, of_type) in [(30, "partner_id", "partner_id: res.partner"), (41, "country_id", "country_id: res.country"), (51, "name", "name: str")] {
+        let (about, value) = hovered(&mut session, "module_1", 12, character);
+        assert_eq!(about, name);
+        assert!(value.contains(of_type), "{name}: {value}");
+    }
+    // a name that is no attribute keeps its own range
+    assert_eq!(hovered(&mut session, "module_1", 11, 16).0, "self");
+}
+
+/// `parent_id = fields.Many2one(index=True)` in an extension of the model names no comodel: the records are those of
+/// the declaration that names it.
+pub fn test_hover_relational_field_redeclared_without_comodel(mut session: SessionInfo) {
+    for (module, line, character) in [("module_1", 13, 37), ("module_2", 10, 22)] {
+        let (about, value) = hovered(&mut session, module, line, character);
+        assert_eq!(about, "parent_id");
+        assert!(value.contains("parent_id: module_1.hover_chain_probe"), "{module}: {value}");
+        assert!(!value.contains("Many2one"), "{module}: {value}");
+    }
+}
+
 pub fn test_hover_inverse_name_o2m(mut session: SessionInfo) {
     let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
     let test_file = test_addons_path.join("module_1").join("models").join("diagnostics.py").sanitize();

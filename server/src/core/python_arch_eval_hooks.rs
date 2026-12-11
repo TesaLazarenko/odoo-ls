@@ -1446,6 +1446,35 @@ impl PythonArchEvalHooks {
         if let Some(related_field) = context.get(ContextKey::Related) {
             return PythonArchEvalHooks::eval_relational_with_related(session, related_field, context);
         }
+        PythonArchEvalHooks::eval_relational_of_other_declaration(session, context, scope)
+    }
+
+    /// `parent_id = fields.Many2one(tracking=3)` names no comodel: the records are those of another declaration of the
+    /// field in the model, found by name (`ContextKey::FieldName`).
+    fn eval_relational_of_other_declaration(session: &mut SessionInfo, context: &Context, scope: Option<SymbolKey>) -> Option<EvaluationSymbolPtr> {
+        let Some(ContextValue::SYMBOL(parent)) = context.get(ContextKey::FieldParent) else { return None };
+        let Some(ContextValue::STRING(field_name)) = context.get(ContextKey::FieldName) else { return None };
+        let parent = parent.upgrade(session.st())?;
+        let from_module = match context.get(ContextKey::Module) {
+            Some(ContextValue::MODULE(module)) => module.upgrade(session.st()),
+            _ => None,
+        }.or_else(|| session.st().find_module(parent));
+        let mut walker = crate::core::evaluation_utils::DeepFieldEvalWalker::new(parent, from_module);
+        for declaration in walker.get_model_fields(session, parent, field_name) {
+            let SymbolKey::Variable(variable) = declaration else { continue };
+            let other = session.st()[variable].evaluations.iter()
+                .map(|evaluation| evaluation.symbol.get_symbol_ptr())
+                .filter(|ptr| ptr.has_weak())
+                .map(|ptr| ptr.get_weak().context.clone())
+                .find(|other| other.get(ContextKey::ComodelName).is_some() || other.get(ContextKey::Related).is_some());
+            let Some(other) = other else { continue };
+            if let Some(comodel) = other.get(ContextKey::ComodelName) {
+                return PythonArchEvalHooks::eval_relational_with_comodel(session, comodel, context, scope);
+            }
+            if let Some(related_field) = other.get(ContextKey::Related) {
+                return PythonArchEvalHooks::eval_relational_with_related(session, related_field, &other);
+            }
+        }
         None
     }
 

@@ -799,7 +799,14 @@ impl PythonArchEval {
                         for evaluation in eval.iter_mut() {
                             if let EvaluationSymbolPtr::WEAK(weak) = evaluation.symbol.get_mut_symbol_ptr()
                                 && weak.context.get(ContextKey::FieldParent).is_some()
-                                && weak.weak.upgrade(session.st()).is_some_and(|class| SymbolTable::is_specific_field_class(session, class, &["Reference"])) {
+                                && weak.weak.upgrade(session.st()).is_some_and(|class| {
+                                    SymbolTable::is_specific_field_class(session, class, &["Reference"])
+                                    // `parent_id = fields.Many2one(tracking=3)`: the comodel is the one of another
+                                    // declaration of the field (`PythonArchEvalHooks::eval_relational`)
+                                    || (weak.context.get(ContextKey::ComodelName).is_none()
+                                        && weak.context.get(ContextKey::Related).is_none()
+                                        && SymbolTable::is_specific_field_class(session, class, &["Many2one", "One2many", "Many2many"]))
+                                }) {
                                     weak.context.insert(ContextKey::FieldName, ContextValue::STRING(name_expr.id.to_string()));
                                 }
                         }

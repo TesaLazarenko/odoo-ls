@@ -1,11 +1,12 @@
 use lsp_types::{Hover, HoverContents, MarkupContent};
-use ruff_text_size::{TextRange, TextSize};
+use ruff_python_ast::Expr;
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use tracing::warn;
-use crate::core::evaluation::Evaluation;
+use crate::core::evaluation::{Evaluation, ExprOrIdent};
 use crate::core::file_mgr::FileInfoKey;
 use crate::core::symbols::symbol_keys::{SourceFileKey};
 use crate::features::csv_ast_utils::CsvFieldIter;
-use crate::features::features_utils;
+use crate::features::features_utils::{self, SegmentPick, StringResolution};
 use crate::features::goto_utils::{GotoSourceType, GotoUtils};
 use crate::features::xml_ast_utils::XmlAstUtils;
 use crate::threads::SessionInfo;
@@ -20,7 +21,20 @@ impl HoverFeature {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
         let py_ast = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned()?;
-        let (analyse_ast_result, range, _expr, call_expr) = AstUtils::get_symbols(session, &py_ast, file_symbol, offset as u32);
+        let (analyse_ast_result, range, expr, call_expr) = AstUtils::get_symbols(session, &py_ast, file_symbol, offset as u32);
+        // the range is what the answer is about: the name of the attribute and not the whole chain before it, the
+        // segment of a path in a string and not the whole string. A client keeps the answer while the pointer is in it
+        let range = match &expr {
+            Some(ExprOrIdent::Expr(Expr::Attribute(attribute))) if attribute.attr.range().contains_inclusive(TextSize::new(offset as u32)) => Some(attribute.attr.range()),
+            Some(ExprOrIdent::Expr(Expr::StringLiteral(string))) if call_expr.is_some() => {
+                let uri = session.file_mgr()[file_info].uri.clone();
+                match features_utils::resolve_string_symbols(session, file_symbol, &uri, string, call_expr.as_ref(), SegmentPick::Cursor(offset)) {
+                    Some(StringResolution::Members(members)) => members.first().map(|(_, segment)| *segment).or(range),
+                    _ => range,
+                }
+            },
+            _ => range,
+        };
         let evals = analyse_ast_result.evaluations;
         if evals.is_empty() {
             return None;
