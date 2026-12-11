@@ -185,6 +185,65 @@ fn test_function_of_file_owns_what_it_injects() {
     }
 }
 
+/// A name injected at the level of a file (`json.custom = "a"`) is evaluated with the file (ARCH_EVAL): a new
+/// validation keeps it, a reset of the evaluation of the file takes it away and gives it back with its key, and an
+/// edit of the file leaves as many names as the file has assignments, where they are.
+#[test]
+fn test_file_level_injection_follows_the_file() {
+    use assert_fs::prelude::*;
+    use odoo_ls_server::core::file_mgr::FileMgr;
+    use odoo_ls_server::core::odoo::Odoo;
+    let (mut odoo, config) = crate::common::setup_server(false);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let temp = assert_fs::TempDir::new().unwrap();
+    let file = temp.child("level.py");
+    let text = "import json\n\njson.custom = \"a\"\njson.custom\n";
+    file.write_str(text).unwrap();
+    let path = file.path().sanitize();
+    let uri = FileMgr::pathname2uri(&path);
+    Odoo::handle_did_open(&mut session, lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem { uri: uri.clone(), language_id: "python".into(), version: 1, text: text.into() },
+    });
+    BuildScheduler::process_rebuilds(&mut session, false);
+    let tree: (&[&str], &[&str]) = (&["json"], &["custom"]);
+    // the places Go to Definition gives for the read of `json.custom` on `line`
+    let definitions = |session: &mut odoo_ls_server::threads::SessionInfo, line: u32| {
+        let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&path)).unwrap();
+        let file_info = session.file_mgr().get_file_info(&path).unwrap();
+        definition_lines(session, file_symbol, file_info, line, 6)
+    };
+    let custom = session.sync_odoo.get_symbol("", tree, u32::MAX);
+    assert_eq!(custom.len(), 1);
+    assert_eq!(definitions(&mut session, 3), vec![("level.py".to_string(), 2)]);
+
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+    for (step, kept) in [(BuildSteps::VALIDATION, true), (BuildSteps::ARCH_EVAL, false), (BuildSteps::ARCH, false)] {
+        BuildScheduler::defer_invalidations(&mut session, |session| SymbolTable::invalidate(session, file_symbol, step));
+        SymbolTable::apply_pending_invalidations(&mut session);
+        assert_eq!(!session.sync_odoo.get_symbol("", tree, u32::MAX).is_empty(), kept, "{step:?}: reset");
+        BuildScheduler::process_rebuilds(&mut session, false);
+        assert_eq!(session.sync_odoo.get_symbol("", tree, u32::MAX), custom, "{step:?}: given back with its key");
+    }
+
+    // (text, line of the read, lines of the assignments)
+    let edits: [(&str, u32, Vec<u32>); 4] = [
+        ("import json\n\n\njson.custom\n", 3, vec![]),
+        ("import json\n\n\njson.custom = \"a\"\njson.custom\n", 4, vec![3]),
+        ("import json\n\n\njson.custom = \"a\"\njson.custom = \"b\"\njson.custom\n", 5, vec![3, 4]),
+        ("import json\n\n\njson.custom = \"a\"\n\njson.custom\n", 5, vec![3]),
+    ];
+    for (version, (text, read, assigned)) in edits.into_iter().enumerate() {
+        Odoo::handle_did_change(&mut session, lsp_types::DidChangeTextDocumentParams {
+            text_document: lsp_types::VersionedTextDocumentIdentifier { uri: uri.clone(), version: version as i32 + 2 },
+            content_changes: vec![lsp_types::TextDocumentContentChangeEvent { range: None, range_length: None, text: text.into() }],
+        });
+        BuildScheduler::process_rebuilds(&mut session, false);
+        assert_eq!(session.sync_odoo.get_symbol("", tree, u32::MAX).len(), assigned.len(), "{text:?}");
+        let expected: Vec<(String, u32)> = assigned.iter().map(|&line| ("level.py".to_string(), line)).collect();
+        assert_eq!(definitions(&mut session, read), expected, "{text:?}");
+    }
+}
+
 fn definition_lines(session: &mut odoo_ls_server::threads::SessionInfo, file_symbol: odoo_ls_server::core::symbols::symbol_keys::SourceFileKey,
     file_info: FileInfoKey, line: u32, character: u32) -> Vec<(String, u32)> {
     let mut result: Vec<(String, u32)> = crate::common::get_definition_locs(session, file_symbol, file_info, line, character)
