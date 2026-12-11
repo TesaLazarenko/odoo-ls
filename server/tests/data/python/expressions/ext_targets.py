@@ -9,3 +9,8 @@ func.flag
 
 json.custom = "a"
 json.custom
+
+
+class Patcher:
+    def start(self):
+        json.patched = 1

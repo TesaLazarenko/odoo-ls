@@ -114,6 +114,37 @@ fn test_ext_symbols_on_non_class_targets() {
     assert!(hover.contains("custom") && hover.contains("str"), "hover on json.custom should show a str, got: {hover:?}");
 }
 
+/// A symbol looked for by its tree from no path is kept (`SyncOdoo::get_symbol`). A name injected into a package
+/// by a method (`json.patched = 1`) is not found by it any more once its owner is evaluated again, though its key stays valid,
+/// and is found again when it is injected again.
+#[test]
+fn test_symbol_by_tree_follows_injected_names() {
+    let (mut odoo, config) = crate::common::setup_server(false);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let path = env::current_dir()
+        .unwrap()
+        .join("tests/data/python/expressions/ext_targets.py")
+        .sanitize();
+    crate::common::prepare_custom_entry_point(&mut session, path.as_str());
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path))
+        .expect("Failed to get file symbol");
+
+    let tree: (&[&str], &[&str]) = (&["json"], &["patched"]);
+    let patched = session.sync_odoo.get_symbol("", tree, u32::MAX);
+    assert_eq!(patched.len(), 1, "`json.patched` should be found by its tree");
+    assert_eq!(session.sync_odoo.get_symbol("", tree, u32::MAX), patched);
+
+    BuildScheduler::defer_invalidations(&mut session, |session| {
+        SymbolTable::invalidate(session, file_symbol, BuildSteps::VALIDATION);
+    });
+    SymbolTable::apply_pending_invalidations(&mut session);
+    assert!(session.st().is_key_valid(patched[0]), "kept aside until it is injected again");
+    assert!(session.sync_odoo.get_symbol("", tree, u32::MAX).is_empty(), "not injected any more: not found by its tree");
+
+    BuildScheduler::process_rebuilds(&mut session, false);
+    assert_eq!(session.sync_odoo.get_symbol("", tree, u32::MAX), patched, "injected again: found again");
+}
+
 fn definition_lines(session: &mut odoo_ls_server::threads::SessionInfo, file_symbol: odoo_ls_server::core::symbols::symbol_keys::SourceFileKey,
     file_info: FileInfoKey, line: u32, character: u32) -> Vec<(String, u32)> {
     let mut result: Vec<(String, u32)> = crate::common::get_definition_locs(session, file_symbol, file_info, line, character)
