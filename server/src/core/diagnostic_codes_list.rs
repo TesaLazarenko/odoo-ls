@@ -206,7 +206,9 @@ OLS03027, DiagnosticSetting::Error, "Invalid field for operator: 'access'; The f
 OLS03028, DiagnosticSetting::Warning, "'{0}' is only defined through indirect inheritance from module '{1}', which are not declared as a dependency",
 /**
 * Invalid order string, like the `_order` of a model or the `order` of a search method.
-* Either a malformed string or an invalid field/property combination or a wrong keyword
+* Either a malformed string or an invalid field/property combination or a wrong keyword.
+* An item names a field and at most one property of it (`regex_order`).
+* Also the key of `sorted` given as a string: before 19.0 the name of one field, from 19.0 an order.
 */
 OLS03029, DiagnosticSetting::Error, "Invalid order: {0}",
 /**

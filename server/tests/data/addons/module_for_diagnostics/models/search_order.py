@@ -38,6 +38,14 @@ class SearchOrderRecord(models.Model):
         self.search([], order=self._order)
         # The fields of the model searched, not of the class the call is in
         self.env['search_order.kwargs'].search([], order='parent_id')
+        # A field and at most one property of it
+        self.search([], order='name.lang.code desc')
+        self.search([], order='parent_id.parent_id.name')
+        # The key of `sorted`: one field before 19.0, an order from 19.0
+        self.sorted('name')
+        self.sorted('parent_id.name')
+        self.sorted(key='parent_id.parent_id.name desc')
+        self.sorted(key=lambda record: record.name)
         # Not a search method
         return self.with_context(order='unknown_context_field')
 

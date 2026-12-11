@@ -71,6 +71,9 @@ fn test_ols03029_search_order() {
         ("self.search([], order='unknown_search_field')", Some(("OLS03014", "unknown_search_field"))),
         // By position
         ("self.search([], 0, None, 'parent_id.name')", Some(("OLS03029", "name"))),
+        // A field and at most one property of it, whatever the type of the field
+        ("self.search([], order='name.lang.code desc')", Some(("OLS03029", ".code"))),
+        ("self.search([], order='parent_id.parent_id.name')", Some(("OLS03029", ".name"))),
         // The other search methods
         ("self.search_fetch([], ['name'], order='name nulls')", Some(("OLS03029", "nulls"))),
         ("self.search_read([], order='name,,id')", Some(("OLS03029", ","))),
@@ -99,6 +102,26 @@ fn test_ols03029_search_order() {
         "search order diagnostics:\n{}",
         failures.join("\n")
     );
+}
+
+/// Test OLS03029 on the key of `sorted` given as a string. Before 19.0 it is the name of one field, so a path is
+/// reported from its first `.`; from 19.0 it is an order, whose items name a field and at most one property of it.
+#[test]
+fn test_ols03029_sorted_key() {
+    let (mut odoo, config) = setup_server(true);
+    let mut session = create_init_session(&mut odoo, config);
+    let before_19 = session.sync_odoo.version < (19, 0);
+    let cases: &[(&str, Option<(&str, &str)>)] = &[
+        ("self.sorted('name')", None),
+        ("self.sorted('parent_id.name')", before_19.then_some(("OLS03029", ".name"))),
+        (
+            "self.sorted(key='parent_id.parent_id.name desc')",
+            Some(("OLS03029", if before_19 { ".parent_id.name" } else { ".name" })),
+        ),
+        ("self.sorted(key=lambda record: record.name)", None),
+    ];
+    let failures = super::case_failures_in(&mut session, "search_order.py", cases);
+    assert!(failures.is_empty(), "sorted key diagnostics:\n{}", failures.join("\n"));
 }
 
 /// An order that is one multibyte space is reported over the whole character: a range ending inside it would panic.

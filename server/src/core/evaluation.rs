@@ -4930,7 +4930,11 @@ impl Evaluation {
                 )
             }
             // Field class parameters are not validated here
-            Some(SpecialArg::Field(_)) | None => vec![],
+            Some(SpecialArg::Field(_)) => vec![],
+            None => match crate::features::features_utils::RecordsetArg::classify(session, function_key.into(), param, 0, None) {
+                Some(crate::features::features_utils::RecordsetArg::Order) => python_validator::validate_sorted_key(session, arg),
+                _ => vec![],
+            },
         }
     }
 

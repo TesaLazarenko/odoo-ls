@@ -97,6 +97,19 @@ fn check_order_item(
         }
         return;
     };
+    // Odoo reads a field and at most one property of it (`regex_order`), e.g. not `partner_id.country_id.name`
+    if let Some((from, to)) = extra_path(&item) {
+        push_order_diagnostic(
+            session,
+            diagnostics,
+            DiagnosticCode::OLS03029,
+            &[EXTRA_PATH],
+            order_string,
+            from,
+            to,
+        );
+        return;
+    }
     // Odoo needs a property after the dot, e.g. `parent_id.`
     if let Some((word, word_start)) = item.first_word()
         && word.ends_with('.')
@@ -214,6 +227,49 @@ fn check_order_keywords(
 
 /// Report `code` on `order_string[start..end]`, or on the whole string if that piece can't be
 /// found in the file.
+const EXTRA_PATH: &str = "only one `.` is allowed, between a field and its property";
+
+/// The part of the first word of `item` after its property, from the second `.` to the end of the word: `.name` in
+/// `partner_id.country_id.name desc`. An order names a field and at most one property of it.
+fn extra_path(item: &OrderItem) -> Option<(usize, usize)> {
+    let (word, start) = item.first_word()?;
+    let (field, rest) = word.split_once('.')?;
+    let second = rest.find('.')?;
+    Some((start + field.len() + 1 + second, start + word.len()))
+}
+
+/// Validate the `value` given as key to `sorted`, when it is a string literal. Before 19.0 the string is the name of
+/// one field (`itemgetter(key)` reads `self._fields[key]`): it has no `.`. From 19.0 it is an order
+/// (`_sorted_order_to_function`): each item names a field and at most one property of it.
+pub(crate) fn validate_sorted_key(session: &SessionInfo, value: &Expr) -> Vec<Diag> {
+    let Expr::StringLiteral(key) = value else {
+        return vec![];
+    };
+    let text = key.value.to_str();
+    let mut diagnostics = vec![];
+    if session.sync_odoo.version < (19, 0) {
+        if let Some(dot) = text.find('.') {
+            let end = text[dot..].find(|c: char| c.is_whitespace() || c == ',').map_or(text.len(), |end| dot + end);
+            push_order_diagnostic(
+                session,
+                &mut diagnostics,
+                DiagnosticCode::OLS03029,
+                &["`sorted` takes the name of one field before 19.0, not a path"],
+                key,
+                dot,
+                end,
+            );
+        }
+        return diagnostics;
+    }
+    for item in OrderItem::order_items(text) {
+        if let Some((from, to)) = extra_path(&item) {
+            push_order_diagnostic(session, &mut diagnostics, DiagnosticCode::OLS03029, &[EXTRA_PATH], key, from, to);
+        }
+    }
+    diagnostics
+}
+
 fn push_order_diagnostic(
     session: &SessionInfo,
     diagnostics: &mut Vec<Diag>,
