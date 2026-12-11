@@ -181,4 +181,10 @@ impl VariableSymbol {
     pub fn parent(&self) -> FileContentParent {
         self.parent
     }
+
+    /// The function that injected this ext symbol is removed with the content of its file: the file keeps the symbol
+    /// aside until it is injected again (`SymbolTable::hand_over_ext_symbols`).
+    pub(in crate::core::symbols) fn set_parent(&mut self, parent: FileContentParent) {
+        self.parent = parent;
+    }
 }

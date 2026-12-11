@@ -145,6 +145,46 @@ fn test_symbol_by_tree_follows_injected_names() {
     assert_eq!(session.sync_odoo.get_symbol("", tree, u32::MAX), patched, "injected again: found again");
 }
 
+/// A name injected by a function of the file (not a method) is owned by the function, as one injected by a method: the
+/// reset of the function retires it. Owned by the file, with which the body is evaluated the first time, it stayed
+/// while the function, evaluated alone after its reset, injected a second one: two definitions of `box.size`.
+#[test]
+fn test_function_of_file_owns_what_it_injects() {
+    let (mut odoo, config) = crate::common::setup_server(false);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let path = env::current_dir()
+        .unwrap()
+        .join("tests/data/python/expressions/ext_targets.py")
+        .sanitize();
+    crate::common::prepare_custom_entry_point(&mut session, path.as_str());
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path))
+        .expect("Failed to get file symbol");
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+
+    let tree: (&[&str], &[&str]) = (&["json"], &["filled"]);
+    let filled = session.sync_odoo.get_symbol("", tree, u32::MAX);
+    assert_eq!(filled.len(), 1, "`json.filled` should be found by its tree");
+    // injected by a method
+    let method_tree: (&[&str], &[&str]) = (&["json"], &["patched"]);
+    let patched = session.sync_odoo.get_symbol("", method_tree, u32::MAX);
+    assert_eq!(patched.len(), 1);
+    // `return box.size` leads to `box.size = 1`
+    assert_eq!(definition_lines(&mut session, file_symbol, file_info, 28, 16), vec![("ext_targets.py".to_string(), 23)]);
+
+    // ARCH: the functions are removed with the content of the file, that keeps aside what they injected
+    for step in [BuildSteps::VALIDATION, BuildSteps::ARCH_EVAL, BuildSteps::VALIDATION, BuildSteps::ARCH, BuildSteps::VALIDATION] {
+        BuildScheduler::defer_invalidations(&mut session, |session| {
+            SymbolTable::invalidate(session, file_symbol, step);
+        });
+        SymbolTable::apply_pending_invalidations(&mut session);
+        assert!(session.sync_odoo.get_symbol("", tree, u32::MAX).is_empty(), "{step:?}: the function is reset, what it injected is not found");
+        BuildScheduler::process_rebuilds(&mut session, false);
+        assert_eq!(session.sync_odoo.get_symbol("", tree, u32::MAX), filled, "{step:?}: injected again once, with the same key");
+        assert_eq!(session.sync_odoo.get_symbol("", method_tree, u32::MAX), patched, "{step:?}: the name of the method keeps its key");
+        assert_eq!(definition_lines(&mut session, file_symbol, file_info, 28, 16), vec![("ext_targets.py".to_string(), 23)], "{step:?}");
+    }
+}
+
 fn definition_lines(session: &mut odoo_ls_server::threads::SessionInfo, file_symbol: odoo_ls_server::core::symbols::symbol_keys::SourceFileKey,
     file_info: FileInfoKey, line: u32, character: u32) -> Vec<(String, u32)> {
     let mut result: Vec<(String, u32)> = crate::common::get_definition_locs(session, file_symbol, file_info, line, character)

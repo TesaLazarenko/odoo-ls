@@ -105,6 +105,28 @@ impl ExtSymbolStore {
         dropped
     }
 
+    /// `owner`, a function, is removed with the content of its file, that is built again: what it injected, and what
+    /// it kept aside, is kept aside by `heir`, the file. The function of the new content that injects the same symbol
+    /// at the same place takes it (`SymbolTable::add_new_ext_symbol`), with its key. Returns the symbols moved.
+    pub(super) fn hand_over(&mut self, owner: SymbolKey, heir: SymbolKey) -> Vec<VariableKey> {
+        let mut moved = self.retired.remove(&owner).unwrap_or_default();
+        if let Some(decls) = self.symbols_by_owner.remove(&owner) {
+            for (target, named) in decls {
+                if !matches!(target, SymbolKey::Class(_)) {
+                    self.tree_changes += 1;
+                }
+                for (name, sections) in named {
+                    moved.extend(sections.into_values().flatten().map(|variable| (target, name.clone(), variable)));
+                }
+            }
+        }
+        let variables = moved.iter().map(|(_, _, variable)| *variable).collect();
+        if !moved.is_empty() {
+            self.retired.entry(heir).or_default().extend(moved);
+        }
+        variables
+    }
+
     /// The symbols `name` that `owner` injected into `target` before it was reset, taken out of those kept aside.
     pub(super) fn take_retired(&mut self, owner: SymbolKey, target: SymbolKey, name: &str) -> Vec<VariableKey> {
         let Some(retired) = self.retired.get_mut(&owner) else {

@@ -957,9 +957,14 @@ impl PythonArchEval {
 
     /// `base.x = ...`: inject `x` into each symbol `base` evaluates to (`self` in a method, an instance
     /// or a class anywhere, but also a namespace, a package, a file or a function, like `odoo._ = _`),
-    /// as an ext symbol owned by the evaluated symbol (file or function).
+    /// as an ext symbol owned by the function whose body holds the assignment, else by the file.
     fn eval_attribute_ext_symbol(&mut self, session: &mut SessionInfo, assign: &Assign, attr_expr: &ExprAttribute, range: &TextRange) {
-        let owner = self.sym_stack[0];
+        // The body of a function of the file is evaluated with the file the first time, and alone once the function
+        // is reset (`SymbolTable::invalidate_sub_functions`): the function owns the symbol in both cases, so that its
+        // reset retires the symbol. Owned by the file, the symbol stayed and the function injected a second one.
+        let owner = self.sym_stack.iter().copied()
+            .find(|symbol| matches!(symbol, SymbolKey::Function(_)))
+            .unwrap_or(self.sym_stack[0]);
         let scope = *self.sym_stack.last().unwrap();
         let mut deps = vec![vec![], vec![]];
         if !self.file_mode {

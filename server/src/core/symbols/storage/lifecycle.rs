@@ -238,6 +238,18 @@ impl SymbolTable {
                 self.ext_symbols.retire(owner, target, name, variable);
             }
         }
+        // the function that injected it was removed with the content of its file, built again: the file kept it aside
+        // (`hand_over_ext_symbols`)
+        if reused.is_none() && matches!(owner, SymbolKey::Function(_))
+            && let Some(file) = self.get_file(owner).map(SymbolKey::from) {
+                for variable in self.ext_symbols.take_retired(file, target, name) {
+                    if reused.is_none() && self[variable].range == range {
+                        reused = Some(variable);
+                    } else {
+                        self.ext_symbols.retire(file, target, name, variable);
+                    }
+                }
+            }
         let (section, variable_key) = match reused {
             Some(variable) => {
                 let parent = FileContentParent::try_from(owner).expect("ext symbol owner should be file-content parent");
@@ -257,6 +269,17 @@ impl SymbolTable {
         self.drop_member_index();
         for variable in self.ext_symbols.retire_owned(owner) {
             self.remove(variable.into());
+        }
+    }
+
+    /// The content of `file` is removed to be built again: the ext symbols its functions injected are kept aside by
+    /// the file, as those it injected itself (see `ExtSymbolStore::retired`), until its next reset.
+    fn hand_over_ext_symbols(&mut self, file: FileContentParent) {
+        let heir = SymbolKey::from(file);
+        for function in self.iter_inner_functions(heir) {
+            for variable in self.ext_symbols.hand_over(function.into(), heir) {
+                self[variable].set_parent(file);
+            }
         }
     }
 
@@ -433,6 +456,9 @@ impl SymbolTable {
     pub fn unload_content(session: &mut SessionInfo, symbol: SymbolKey) {
         let Ok(symbol) = FileContentParent::try_from(symbol) else { return };
         MemberCache::clear(session);
+        if !matches!(SymbolKey::from(symbol), SymbolKey::Function(_) | SymbolKey::Class(_)) {
+            session.st_mut().hand_over_ext_symbols(symbol);
+        }
         for child in symbol.children(session.st()).collect::<Vec<_>>() {
             Self::unload_recursively(session, child);
             session.st_mut().remove(child);
