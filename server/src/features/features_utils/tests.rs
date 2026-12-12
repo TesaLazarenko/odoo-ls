@@ -117,3 +117,21 @@ fn test_special_params_named() {
     assert_eq!(kinds(v20_0, "init_storage"), [model_method]);
     assert!(kinds(v19_0, "string").is_empty());
 }
+
+#[test]
+fn test_represent_return_types_keeps_order() {
+    use super::type_info::represent_return_types;
+    let repr = |types: &[&str]| {
+        represent_return_types(types.iter().map(|t| t.to_string()).collect())
+    };
+    // Any moves to the end, the other types keep their order
+    assert_eq!(repr(&["Any", "int", "str"]), "(int | str | Any)");
+    assert_eq!(repr(&["int", "Any", "str", "dict"]), "(int | str | dict | Any)");
+    // Lists where Any is already last, or that have at most two types
+    assert_eq!(repr(&["int", "str", "Any"]), "(int | str | Any)");
+    assert_eq!(repr(&["Any", "int"]), "(int | Any)");
+    assert_eq!(repr(&["Any"]), "Any");
+    assert_eq!(repr(&["int"]), "int");
+    assert_eq!(repr(&["int", "str"]), "(int | str)");
+    assert_eq!(repr(&[]), "");
+}

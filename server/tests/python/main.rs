@@ -58,6 +58,8 @@ use crate::{
     test_standalone_file_lifecycle::{
         test_copy_of_an_imported_file_gives_one_definition_level_first,
         test_copy_of_an_imported_file_gives_one_definition_reader_first,
+        test_copy_of_an_open_file_does_not_publish_level_first,
+        test_copy_of_an_open_file_does_not_publish_reader_first,
         test_did_delete_on_never_opened_standalone_file_is_a_noop,
         test_hover_on_unopened_standalone_file_builds_lazily,
         test_standalone_python_create_open_close_lifecycle,
@@ -106,6 +108,7 @@ fn test_features() {
         &test_lsp_features::test_empty_diagnostics_are_pushed_once,
         &test_lsp_features::test_semantic_tokens_range_and_delta,
         &test_lsp_features::test_formatting,
+        &test_lsp_features::test_hover_same_type_keeps_its_value,
     ]);
 }
 
@@ -181,6 +184,8 @@ fn test_file_lifecycle() {
         &test_did_delete_on_never_opened_standalone_file_is_a_noop,
         &test_copy_of_an_imported_file_gives_one_definition_level_first,
         &test_copy_of_an_imported_file_gives_one_definition_reader_first,
+        &test_copy_of_an_open_file_does_not_publish_level_first,
+        &test_copy_of_an_open_file_does_not_publish_reader_first,
     ]);
 }
 

@@ -179,8 +179,11 @@ pub fn build_markdown_description(
         let symbol_name = session.st().name(symbol).clone();
         let from_module = session.st().find_module(symbol);
         let sym_type_tag = get_type_symbol_tag(&session.sync_odoo.symbol_table, symbol);
-        let return_types: Vec<TypeInfo> = evaluation_ptrs.iter().map(|eval| get_inferred_types(session, eval, Some(context), symbol_type)).unique().collect();
-        let inferred_types = evaluation_ptrs.into_iter().zip(return_types).map(|(eval_ptr, eval_info)| InferredType{eval_ptr, eval_info}).collect();
+        // one entry per shown type, with the pointer that produced it; a second value of the same type keeps no docstring or link of its own
+        let inferred_types = evaluation_ptrs.into_iter().map(|eval_ptr| {
+            let eval_info = get_inferred_types(session, &eval_ptr, Some(context), symbol_type);
+            InferredType{eval_ptr, eval_info}
+        }).unique_by(|inferred| inferred.eval_info.clone()).collect();
 
         let decorated = match symbol {
             SymbolKey::Function(f) => session.st()[f].decorated_value.as_deref().map(|values| crate::core::generics::display_values(session, values)),

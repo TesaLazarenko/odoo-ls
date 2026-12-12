@@ -2138,7 +2138,7 @@ impl SyncOdoo {
             // a file that its module does not import is its own entry, with a copy of what it imports
             // (`from .lib import x`): the copy is built again when its text changed (not when the file is opened), the
             // symbols that the other entries hold stay
-            if !session.ep_mgr()[entry].is_valid_for(path) && session.ep_mgr()[entry].typ() == EntryPointType::CUSTOM {
+            if Self::entry_holds_a_copy(session, entry, path) {
                 let tree = session.ep_mgr()[entry].get_tree_for_entry(path);
                 let copy = session
                     .st()
@@ -2589,6 +2589,20 @@ impl SyncOdoo {
             }
         }
         false
+    }
+
+    /// True when the entry is a custom entry that holds a copy of the file at `path`, not the file
+    /// itself: the entry of an open standalone file builds a copy of each file it imports.
+    pub fn entry_holds_a_copy(session: &SessionInfo, entry: EntryPointKey, path: &Path) -> bool {
+        let entry = &session.ep_mgr()[entry];
+        entry.typ() == EntryPointType::CUSTOM && !entry.is_valid_for(path)
+    }
+
+    /// True when the file symbol is a copy built for another custom entry. A copy does not write the
+    /// diagnostics of its path and is not validated: the URI has one publisher, the file's own entry.
+    pub fn is_entry_copy(session: &SessionInfo, file: SourceFileKey) -> bool {
+        let entry = session.st().get_entry(file);
+        Self::entry_holds_a_copy(session, entry, Path::new(session.st().file_path(file)))
     }
 
     pub fn is_in_main_entry(session: &mut SessionInfo, path: &[OYarn]) -> bool{

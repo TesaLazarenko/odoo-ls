@@ -87,6 +87,14 @@ impl PythonValidator {
         if !session.st().ready_for_step(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION) {
             return;
         }
+        // a copy built for another entry is not validated: the FileInfo of its path belongs to the
+        // file's own entry (the copy can be queued again by the invalidation of its dependents)
+        if let Some(file) = symbol.as_source_file_key()
+            && SyncOdoo::is_entry_copy(session, file)
+        {
+            session.st_mut().set_build_status(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::DONE);
+            return;
+        }
         let (file_info_key, loaded) = FileMgr::get_or_recreate_file_info(session, self.file);
         if !loaded {
             session.st_mut().set_build_status(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::INVALID);

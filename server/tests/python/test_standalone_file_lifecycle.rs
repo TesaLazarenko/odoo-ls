@@ -1,6 +1,6 @@
 use std::fs;
 
-use odoo_ls_server::core::file_mgr::FileMgr;
+use odoo_ls_server::core::file_mgr::{FileInfo, FileMgr};
 use odoo_ls_server::core::odoo::Odoo;
 use odoo_ls_server::threads::SessionInfo;
 use odoo_ls_server::utils::PathSanitizer;
@@ -290,4 +290,97 @@ pub fn test_copy_of_an_imported_file_gives_one_definition_level_first(session: S
 
 pub fn test_copy_of_an_imported_file_gives_one_definition_reader_first(session: SessionInfo) {
     check_one_injected_name_per_place(session, false, "reader_first");
+}
+
+/// `level.py` (with a diagnostic) and `reader.py` (which imports it) are open in push mode. The entry of
+/// `reader.py` builds a copy of `level.py` that shares its FileInfo: the copy must not write or publish the
+/// diagnostics of `level.py`. Opening `reader.py` after `level.py` publishes nothing for `level.py`, an edit of
+/// `level.py` publishes what it publishes when `level.py` is open alone (the clear of the edit, then its own
+/// entry's diagnostics), and the diagnostics of `level.py` stay those it has when open alone.
+fn check_copy_does_not_publish(mut session: SessionInfo, level_first: bool, tag: &str) {
+    use lsp_server::Message;
+    use lsp_types::notification::{Notification, PublishDiagnostics};
+
+    let temp_dir = std::env::temp_dir().join(format!("odoo_ls_standalone_copy_diags_{tag}_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
+    let level_content = "import json\nimport missing_module_ols\n\njson.custom = 1\njson.custom\n\ndef f(a):\n    return a\n\nf(1, 2)\n";
+    let reader_content = "import json\nfrom . import level\n\nvalue = json.custom\n";
+    let level_file = temp_dir.join("level.py");
+    let reader_file = temp_dir.join("reader.py");
+    fs::write(&level_file, level_content).expect("Failed to write level.py");
+    fs::write(&reader_file, reader_content).expect("Failed to write reader.py");
+    let level_path = level_file.sanitize();
+    let reader_path = reader_file.sanitize();
+    let level_uri = FileMgr::pathname2uri(&level_path);
+    let reader_uri = FileMgr::pathname2uri(&reader_path);
+
+    // the lengths of the diagnostic lists published for level.py since the last call
+    let published_for_level = |session: &mut SessionInfo| -> Vec<usize> {
+        std::iter::from_fn(|| session._consume_message()).filter_map(|message| match message {
+            Message::Notification(n) if n.method == PublishDiagnostics::METHOD => {
+                let params: lsp_types::PublishDiagnosticsParams = serde_json::from_value(n.params).unwrap();
+                (params.uri == level_uri).then_some(params.diagnostics.len())
+            },
+            _ => None,
+        }).collect()
+    };
+    // the code and range of each diagnostic of level.py, as it would be published
+    let level_diagnostics = |session: &SessionInfo| -> Vec<(String, lsp_types::Range)> {
+        let info = session.file_mgr().get_file_info(&level_path).expect("level.py file info");
+        let (_, diagnostics, _) = FileInfo::lsp_diagnostics(session, info).expect("level.py diagnostics");
+        let mut diagnostics: Vec<_> = diagnostics.into_iter().map(|d| (format!("{:?}", d.code), d.range)).collect();
+        diagnostics.sort_by_key(|(code, range)| (range.start.line, range.start.character, code.clone()));
+        diagnostics
+    };
+
+    // an edit of level.py that keeps its diagnostics (and their ranges)
+    let edited_content = format!("{level_content}\n");
+    let edit_level = |session: &mut SessionInfo, version: i32, text: &str| {
+        Odoo::handle_did_change(session, lsp_types::DidChangeTextDocumentParams {
+            text_document: lsp_types::VersionedTextDocumentIdentifier { uri: level_uri.clone(), version },
+            content_changes: vec![lsp_types::TextDocumentContentChangeEvent { range: None, range_length: None, text: text.to_string() }],
+        });
+    };
+
+    // level.py open alone: its diagnostics, and what an edit publishes for it
+    Odoo::handle_did_open(&mut session, make_py_open_params(level_uri.clone(), level_content));
+    let alone = level_diagnostics(&session);
+    assert!(!alone.is_empty(), "{tag}: level.py has no diagnostic");
+    published_for_level(&mut session);
+    edit_level(&mut session, 2, &edited_content);
+    let alone_edit = published_for_level(&mut session);
+    assert_eq!(alone_edit.last(), Some(&alone.len()), "{tag}: an edit of level.py open alone publishes {alone_edit:?}");
+    assert_eq!(level_diagnostics(&session), alone, "{tag}: the edit changes the diagnostics of level.py");
+
+    // then both files open; level.py is edited back to its first text
+    let next_text = if level_first {
+        Odoo::handle_did_open(&mut session, make_py_open_params(reader_uri.clone(), reader_content));
+        assert_eq!(published_for_level(&mut session), Vec::<usize>::new(), "{tag}: opening reader.py publishes for level.py");
+        level_content.to_string()
+    } else {
+        Odoo::handle_did_close(&mut session, make_py_close_params(level_uri.clone()));
+        Odoo::handle_did_open(&mut session, make_py_open_params(reader_uri.clone(), reader_content));
+        Odoo::handle_did_open(&mut session, make_py_open_params(level_uri.clone(), level_content));
+        published_for_level(&mut session);
+        edited_content.clone()
+    };
+    assert_eq!(level_diagnostics(&session), alone, "{tag}: the diagnostics of level.py change once reader.py is open");
+
+    // the edit publishes for level.py what it publishes when level.py is open alone: only its own entry publishes
+    edit_level(&mut session, 3, &next_text);
+    let published = published_for_level(&mut session);
+    assert_eq!(published, alone_edit, "{tag}: an edit of level.py with reader.py open publishes {published:?}");
+    assert_eq!(level_diagnostics(&session), alone, "{tag}: the diagnostics of level.py change after the edit");
+
+    Odoo::handle_did_close(&mut session, make_py_close_params(level_uri.clone()));
+    Odoo::handle_did_close(&mut session, make_py_close_params(reader_uri.clone()));
+    fs::remove_dir_all(&temp_dir).ok();
+}
+
+pub fn test_copy_of_an_open_file_does_not_publish_level_first(session: SessionInfo) {
+    check_copy_does_not_publish(session, true, "level_first");
+}
+
+pub fn test_copy_of_an_open_file_does_not_publish_reader_first(session: SessionInfo) {
+    check_copy_does_not_publish(session, false, "reader_first");
 }

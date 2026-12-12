@@ -138,7 +138,9 @@ impl PythonArchBuilder {
             FileInfo::prepare_ast(session, file_info_key);
         }
         self.file_info = file_info_key;
-        if self.file_mode {
+        // a copy built for another entry shares the FileInfo of its path: only the file's own entry writes it
+        let is_copy = self.file_mode && SyncOdoo::is_entry_copy(session, self.file);
+        if self.file_mode && !is_copy {
             //diagnostics for functions are stored directly on funcs
             session.file_mgr_mut()[file_info_key].replace_diagnostics(DiagnosticSource::PY_ARCH, self.diagnostics.clone());
         }
@@ -212,7 +214,7 @@ impl PythonArchBuilder {
             if matches!(symbol, SymbolKey::Module(_)) {
                 //even if there is no __init__.py, we need to go to rebuild_arch and validation to validate the manifest
                 BuildScheduler::queue(session, self.sym_stack[0].unwrap_buildable_key());
-            } else {
+            } else if !is_copy {
                 FileInfo::publish_diagnostics(session, file_info_key);
             }
         } else {

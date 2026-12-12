@@ -158,8 +158,11 @@ impl PythonArchEval {
             session.current_noqa = old_noqa;
         }
         let file_path = self.file_path(session);
+        // one URI has one publisher, its own entry: a copy built for another entry neither writes the
+        // diagnostics of its path nor is validated
+        let is_copy = self.file_mode && SyncOdoo::is_entry_copy(session, self.file);
         if self.file_mode {
-            if let Some(file_info_key) = session.file_mgr().get_file_info(&file_path) {
+            if !is_copy && let Some(file_info_key) = session.file_mgr().get_file_info(&file_path) {
                 session.file_mgr_mut()[file_info_key].replace_diagnostics(DiagnosticSource::PY_ARCH_EVAL, self.diagnostics.clone());
             }
             PythonArchEvalHooks::on_file_eval(session, self.entry_point, self.file);
@@ -175,9 +178,13 @@ impl PythonArchEval {
         }
         if session.st().is_external(self.sym_stack[0])
         && let Some(file_info_key) = session.file_mgr().get_file_info(&file_path)
-        && FileMgr::delete_entry_by_key(session, file_info_key, SyncOdoo::is_in_workspace_or_entry(session, &file_path))
+        && FileMgr::delete_entry_by_key(session, file_info_key, !is_copy && SyncOdoo::is_in_workspace_or_entry(session, &file_path))
         {
             // File is external, and deleted, early exit
+            return;
+        }
+        if is_copy {
+            // an open copy is not validated, as a closed one whose FileInfo was deleted above
             return;
         }
         if session.file_mgr().contains_path(&file_path) {

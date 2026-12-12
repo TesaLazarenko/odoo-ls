@@ -386,12 +386,12 @@ pub fn get_inferred_types(
 /// Given a list of return types from evaluations
 /// Combine them into one string, surround with parenthesis
 ///   if there is more than one type.
-/// Always puts the Any type at the end. e.g. `(int | dict | Any)``
-pub(super) fn represent_return_types(return_types: Vec<String>) -> String {
-    let mut return_types = return_types.clone();
+/// Puts Any at the end and keeps the order of the other types,
+///   e.g. [Any, int, dict] -> `(int | dict | Any)`
+pub(super) fn represent_return_types(mut return_types: Vec<String>) -> String {
     if let Some(pos) = return_types.iter().position(|n| n == "Any") {
-        let last_index = return_types.len() - 1;
-        return_types.swap(pos, last_index);
+        let any = return_types.remove(pos);
+        return_types.push(any);
     }
     let return_types_string = return_types.iter().join(" | ");
     if return_types.len() > 1 {

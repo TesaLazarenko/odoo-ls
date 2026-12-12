@@ -533,3 +533,23 @@ pub fn test_formatting(mut session: SessionInfo) {
         text_document: TextDocumentIdentifier { uri }, options, work_done_progress_params: WorkDoneProgressParams::default(),
     }).is_none());
 }
+
+/// Hover on a name whose values give the same type twice: each type is shown once, and each docstring is the one of
+/// the value that gave the type, not the one of the next value.
+pub fn test_hover_same_type_keeps_its_value(mut session: SessionInfo) {
+    use odoo_ls_server::core::odoo::SyncOdoo;
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/hover_same_type.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    // two classes named Pet and a third class: the docstring of the third one is kept
+    let at = position(&content, "return x", 7);
+    let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, at.line, at.character).unwrap();
+    assert!(hover.contains("Pet") && hover.contains("Other"), "{hover}");
+    assert!(hover.contains("Doc A") && hover.contains("Doc C") && !hover.contains("Doc B"), "{hover}");
+    // two functions of one signature: still the `def` form, with the docstring of the first one
+    let at = position(&content, "return g", 7);
+    let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, at.line, at.character).unwrap();
+    assert!(hover.contains("def g(") && hover.contains("Doc of a"), "{hover}");
+}
