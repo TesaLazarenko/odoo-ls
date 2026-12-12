@@ -121,7 +121,7 @@ impl DeepFieldEvalWalker {
 
     /// Whether any field symbol from the previous get_model_fields call has one of these types.
     /// `xml_types` are for fields defined in XML, `field_classes` for fields defined in Python.
-    fn last_field_has_type(
+    pub fn last_field_has_type(
         &self,
         session: &mut SessionInfo,
         xml_types: &[&str],

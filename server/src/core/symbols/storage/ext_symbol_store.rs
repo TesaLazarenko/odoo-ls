@@ -213,7 +213,10 @@ impl SymbolTable {
         self.get_ext_symbol_of(target, name, |_| true)
     }
 
-    /// The ext symbols `name` injected into `target` by the owners `keep` accepts.
+    /// The ext symbols `name` injected into `target` by the owners `keep` accepts, one per place, in source order: by
+    /// the path of the file that injects them, then by the position of the name. The store keeps them in hash order, which
+    /// changes with the keys the symbols were given; hover, completion, the order of definitions and the first
+    /// symbol a lookup keeps (`get_member_symbol` with `all` false) follow the order returned here.
     pub fn get_ext_symbol_of(&self, target: SymbolKey, name: &str, keep: impl Fn(SymbolKey) -> bool) -> Vec<VariableKey> {
         let Some(ext_symbols) = self.ext_symbols.owners_by_target.get(&target) else {
             return vec![];
@@ -227,7 +230,29 @@ impl SymbolTable {
                 }
             }
         }
+        self.canonical_ext_symbols(&mut result);
         result
+    }
+
+    /// Puts ext symbols in source order (by the path of their file, then by the start of their name) and keeps
+    /// one variable per place. A file opened out of the workspace is built again under the entry of each file that
+    /// imports it, so the same injection can come from several File symbols of one path. Among variables at the
+    /// same place, the one of a non-external file is kept, so the file's own entry wins over a copy; a copy is kept
+    /// only when it is the sole source.
+    fn canonical_ext_symbols(&self, symbols: &mut Vec<VariableKey>) {
+        if symbols.len() < 2 {
+            return;
+        }
+        symbols.sort_by_cached_key(|&variable| {
+            let file = self.get_file(variable.into());
+            let path = file.map(|file| self.file_path(file)).unwrap_or("");
+            let is_external = file.is_some_and(|file| self.is_external(file.into()));
+            (path, self[variable].range.start(), is_external)
+        });
+        symbols.dedup_by_key(|&mut variable| {
+            let path = self.get_file(variable.into()).map(|file| self.file_path(file)).unwrap_or("");
+            (path, self[variable].range.start())
+        });
     }
 
     /// What the ext symbol `variable` is injected into. `None` for a variable of its own scope.
@@ -249,9 +274,10 @@ impl SymbolTable {
             if !name.starts_with(name_prefix) {
                 continue;
             }
-            let symbols: Vec<VariableKey> = owners.iter_valid(self)
+            let mut symbols: Vec<VariableKey> = owners.iter_valid(self)
                 .flat_map(|owner| self.ext_symbols.get(owner, target, name))
                 .collect();
+            self.canonical_ext_symbols(&mut symbols);
             if !symbols.is_empty() {
                 result.entry(name.clone()).or_default().extend(symbols);
             }

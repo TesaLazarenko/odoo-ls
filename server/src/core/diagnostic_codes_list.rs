@@ -136,9 +136,9 @@ OLS03012, DiagnosticSetting::Error, "Invalid search domain field: Unknown date g
 */
 OLS03013, DiagnosticSetting::Error, "Invalid search domain field: Invalid dot notation",
 /**
-* In related keyword argument, decorators api.onchange/depends/constrains, the _order of a model or
-* the order of a search method, the field provided should exist and be able to be resolved from
-* current module
+* In related keyword argument, decorators api.onchange/depends/constrains, the _order of a model,
+* the order of a search method or the key of `sorted` given as a string, the field provided should
+* exist and be able to be resolved from current module
 */
 OLS03014, DiagnosticSetting::Error, "Field does not exist on model or not in dependencies",
 /**
@@ -208,7 +208,9 @@ OLS03028, DiagnosticSetting::Warning, "'{0}' is only defined through indirect in
 * Invalid order string, like the `_order` of a model or the `order` of a search method.
 * Either a malformed string or an invalid field/property combination or a wrong keyword.
 * An item names a field and at most one property of it (`regex_order`).
-* Also the key of `sorted` given as a string: before 19.0 the name of one field, from 19.0 an order.
+* Also the key of `sorted` given as a string: before 19.0 the name of one field, nothing else (no
+* direction, `,`, `.` nor space); from 19.0 an order, where an item may add a `:func`, and a relational
+* field must be a many2one, with no property or `.id`. An empty key is invalid in all versions.
 */
 OLS03029, DiagnosticSetting::Error, "Invalid order: {0}",
 /**

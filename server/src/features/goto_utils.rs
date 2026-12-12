@@ -292,6 +292,20 @@ impl GotoUtils {
         CsvAstUtils::get_symbols(session, file_symbol.unwrap_csv_file_key(), &mut csv_reader, &model_name, offset, &data)
     }
 
+    /// Removes the links to a place an earlier link already goes to (same file, same selection range), keeping the
+    /// order. Two sources can name one place, e.g. the same file built under two entries.
+    pub fn dedup_locations(links: &mut Vec<LocationLink>) {
+        let mut seen: Vec<(lsp_types::Uri, lsp_types::Range)> = Vec::with_capacity(links.len());
+        links.retain(|link| {
+            let place = (link.target_uri.clone(), link.target_selection_range);
+            if seen.contains(&place) {
+                return false;
+            }
+            seen.push(place);
+            true
+        });
+    }
+
     pub fn goto_source_to_location(session: &mut SessionInfo, def: &GotoSource) -> Vec<LocationLink> {
         let source = &def.source;
         match source {

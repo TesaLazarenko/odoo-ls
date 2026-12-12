@@ -56,6 +56,8 @@ use crate::{
     test_follow_ref::test_follow_ref,
     test_inherited_parameters::{test_override_parameters_have_the_declared_types, test_override_signatures_show_the_inherited_types},
     test_standalone_file_lifecycle::{
+        test_copy_of_an_imported_file_gives_one_definition_level_first,
+        test_copy_of_an_imported_file_gives_one_definition_reader_first,
         test_did_delete_on_never_opened_standalone_file_is_a_noop,
         test_hover_on_unopened_standalone_file_builds_lazily,
         test_standalone_python_create_open_close_lifecycle,
@@ -177,6 +179,8 @@ fn test_file_lifecycle() {
         &test_watcher_event_of_unchanged_evicted_file_is_not_a_change,
         &test_change_on_disk_during_eviction_is_seen,
         &test_did_delete_on_never_opened_standalone_file_is_a_noop,
+        &test_copy_of_an_imported_file_gives_one_definition_level_first,
+        &test_copy_of_an_imported_file_gives_one_definition_reader_first,
     ]);
 }
 

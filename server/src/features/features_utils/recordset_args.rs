@@ -9,8 +9,9 @@ use super::order;
 use super::special_args::{domain_path, is_base_model_method};
 use super::string_resolution::SegmentPick;
 
-/// A string argument of a method of `BaseModel` naming fields of the model it is called on. Only
-/// for navigation and completion: the validation does not check them.
+/// A string argument of a method of `BaseModel` naming fields of the model it is called on, for
+/// navigation and completion. Of these, only the key of `sorted` (`Order`) is validated
+/// (`validate_sorted_key`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordsetArg {
     /// A field path: `mapped('line_ids.qty')`, `filtered('active')`, `grouped('partner_id')`

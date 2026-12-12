@@ -28,10 +28,11 @@ impl DefinitionFeature {
             AstKind::CsvAst => GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character),
             AstKind::JsAst => {return DefinitionFeature::get_js_definition(session, file_info, line, character);},
         };
-        let links: Vec<LocationLink> = definitions_sources
+        let mut links: Vec<LocationLink> = definitions_sources
             .iter()
             .flat_map(|def| GotoUtils::goto_source_to_location(session, def))
             .collect();
+        GotoUtils::dedup_locations(&mut links);
         if ast_kind == AstKind::XmlAst && links.is_empty()
         && let Some(response) = Self::get_owl_js_definition(session, file_info, line, character) {
             return Some(response);

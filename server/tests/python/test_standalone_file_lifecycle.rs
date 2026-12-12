@@ -215,3 +215,79 @@ pub fn test_did_delete_on_never_opened_standalone_file_is_a_noop(mut session: Se
 
     fs::remove_dir_all(&temp_dir).ok();
 }
+
+/// Two files out of the workspace: `level.py` injects `custom` into `json`, `reader.py` imports `level.py` and
+/// reads `json.custom`. Each open file gets its own entry, and the entry of `reader.py` builds a copy of `level.py`,
+/// so `json` gets `custom` from two File symbols of one path at one place. Go to Definition and Go to Declaration
+/// give one location, from either file, in both open orders and once `level.py` is closed.
+fn check_one_injected_name_per_place(mut session: SessionInfo, level_first: bool, tag: &str) {
+    use odoo_ls_server::core::odoo::SyncOdoo;
+    use odoo_ls_server::features::declaration::DeclarationFeature;
+    use odoo_ls_server::features::definition::DefinitionFeature;
+
+    let temp_dir = std::env::temp_dir().join(format!("odoo_ls_standalone_copy_{tag}_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
+    let level_content = "import json\n\njson.custom = 1\njson.custom\n";
+    let reader_content = "import json\nfrom . import level\n\nvalue = json.custom\n";
+    let level_file = temp_dir.join("level.py");
+    let reader_file = temp_dir.join("reader.py");
+    fs::write(&level_file, level_content).expect("Failed to write level.py");
+    fs::write(&reader_file, reader_content).expect("Failed to write reader.py");
+    let level_path = level_file.sanitize();
+    let reader_path = reader_file.sanitize();
+    let level_uri = FileMgr::pathname2uri(&level_path);
+    let reader_uri = FileMgr::pathname2uri(&reader_path);
+
+    let opens = [(level_uri.clone(), level_content), (reader_uri.clone(), reader_content)];
+    let order: Vec<_> = if level_first { opens.iter().collect() } else { opens.iter().rev().collect() };
+    for (uri, content) in order {
+        Odoo::handle_did_open(&mut session, make_py_open_params(uri.clone(), content));
+    }
+
+    // the links of Go to Definition and Go to Declaration at a position of an open file
+    let links_at = |session: &mut SessionInfo, path: &str, line: u32, character: u32| {
+        let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, std::path::Path::new(path)).expect("open file symbol");
+        let file_info = session.file_mgr().get_file_info(path).expect("open file info");
+        let definitions = match DefinitionFeature::get_location(session, file_symbol, file_info, line, character) {
+            Some(lsp_types::GotoDefinitionResponse::Link(links)) => links,
+            other => panic!("{tag}: unexpected definition response {other:?}"),
+        };
+        let declarations = match DeclarationFeature::get_location(session, file_symbol, file_info, line, character) {
+            Some(lsp_types::request::GotoDeclarationResponse::Link(links)) => links,
+            other => panic!("{tag}: unexpected declaration response {other:?}"),
+        };
+        (definitions, declarations)
+    };
+    let assert_one_link_to_level = |links: &[lsp_types::LocationLink], what: &str| {
+        assert_eq!(links.len(), 1, "{tag}: {what} gives {} locations: {links:?}", links.len());
+        assert_eq!(links[0].target_uri, level_uri, "{tag}: {what} goes to another file");
+        assert_eq!(links[0].target_selection_range.start.line, 2, "{tag}: {what} goes to another line");
+    };
+    let custom_symbols = |session: &SessionInfo| session.sync_odoo.get_symbol("", (&["json"], &["custom"]), u32::MAX).len();
+
+    assert_eq!(custom_symbols(&session), 1, "{tag}: json.custom is more than one symbol");
+    let (definitions, declarations) = links_at(&mut session, &reader_path, 3, 14);
+    assert_one_link_to_level(&definitions, "definition from reader.py");
+    assert_one_link_to_level(&declarations, "declaration from reader.py");
+    let (definitions, declarations) = links_at(&mut session, &level_path, 3, 5);
+    assert_one_link_to_level(&definitions, "definition from level.py");
+    assert_one_link_to_level(&declarations, "declaration from level.py");
+
+    // only the copy built for reader.py is left
+    Odoo::handle_did_close(&mut session, make_py_close_params(level_uri.clone()));
+    assert_eq!(custom_symbols(&session), 1, "{tag}: json.custom is not one symbol once level.py is closed");
+    let (definitions, declarations) = links_at(&mut session, &reader_path, 3, 14);
+    assert_one_link_to_level(&definitions, "definition from reader.py once level.py is closed");
+    assert_one_link_to_level(&declarations, "declaration from reader.py once level.py is closed");
+
+    Odoo::handle_did_close(&mut session, make_py_close_params(reader_uri.clone()));
+    fs::remove_dir_all(&temp_dir).ok();
+}
+
+pub fn test_copy_of_an_imported_file_gives_one_definition_level_first(session: SessionInfo) {
+    check_one_injected_name_per_place(session, true, "level_first");
+}
+
+pub fn test_copy_of_an_imported_file_gives_one_definition_reader_first(session: SessionInfo) {
+    check_one_injected_name_per_place(session, false, "reader_first");
+}

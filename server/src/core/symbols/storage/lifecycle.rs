@@ -837,6 +837,117 @@ mod tests {
         Ok(())
     }
 
+    /// Ext symbols of one name, injected into a class by functions of one file, each at its own place. The
+    /// functions are created from the first to the last place, or from the last to the first.
+    fn ext_symbols_injected_by_functions(reverse: bool) -> Result<Vec<TextSize>, NameTakenError> {
+        let mut f = Fixture::new();
+        let file = f.st.add_new_file(f.module.into(), "models", "/root/ns/mod/models.py")?;
+        let class = f.st.add_new_class(file.into(), "AClass", range_at(0), TextSize::new(0));
+        let mut places: Vec<u32> = (1..=8).map(|i| i * 100).collect();
+        if reverse {
+            places.reverse();
+        }
+        for place in places {
+            let function = f.st.add_new_function(file.into(), &format!("inject_{place}"), range_at(place), TextSize::new(place));
+            f.st.add_new_ext_symbol(class.into(), "x", range_at(place + 10), function.into());
+        }
+        let found = f.st.get_ext_symbol(class.into(), "x");
+        let all = f.st.get_all_ext_symbols(class.into(), "").remove("x").unwrap_or_default();
+        assert_eq!(found, all, "get_all_ext_symbols and get_ext_symbol disagree on the order");
+        Ok(found.into_iter().map(|variable| f.st[variable].range.start()).collect())
+    }
+
+    /// The ext symbols of a name come in the order of their place in the file, whatever the order in which their
+    /// owners were created (and so their keys).
+    #[test]
+    fn ext_symbols_come_in_source_order_whatever_the_creation_order() -> Result<(), NameTakenError> {
+        let expected: Vec<TextSize> = (1..=8).map(|i| TextSize::new(i * 100 + 10)).collect();
+        assert_eq!(ext_symbols_injected_by_functions(false)?, expected);
+        assert_eq!(ext_symbols_injected_by_functions(true)?, expected);
+        Ok(())
+    }
+
+    /// One owner injects a name at places of several sections: they come in the order of their place.
+    #[test]
+    fn ext_symbols_of_one_owner_come_in_source_order_across_sections() -> Result<(), NameTakenError> {
+        use crate::core::symbols::storage::symbol_mgr::SymbolMgr;
+        let mut f = Fixture::new();
+        let file = f.st.add_new_file(f.module.into(), "models", "/root/ns/mod/models.py")?;
+        let class = f.st.add_new_class(file.into(), "AClass", range_at(0), TextSize::new(0));
+        for i in 1..=8 {
+            f.st[file].add_section(TextSize::new(i * 100), None);
+        }
+        // from the last section to the first
+        for i in (1..=8).rev() {
+            f.st.add_new_ext_symbol(class.into(), "x", range_at(i * 100 + 10), file.into());
+        }
+        let starts: Vec<TextSize> = f.st.get_ext_symbol(class.into(), "x").into_iter().map(|variable| f.st[variable].range.start()).collect();
+        let expected: Vec<TextSize> = (1..=8).map(|i| TextSize::new(i * 100 + 10)).collect();
+        assert_eq!(starts, expected);
+        Ok(())
+    }
+
+    /// Ext symbols injected by several files come in the order of the paths of the files, whatever the order in
+    /// which the files were created.
+    #[test]
+    fn ext_symbols_of_several_files_come_in_path_order() -> Result<(), NameTakenError> {
+        let mut f = Fixture::new();
+        let host = f.st.add_new_file(f.module.into(), "host", "/root/ns/mod/host.py")?;
+        let class = f.st.add_new_class(host.into(), "AClass", range_at(0), TextSize::new(0));
+        let mut expected = vec![];
+        for letter in ('a'..='h').rev() {
+            let file = f.st.add_new_file(f.module.into(), &letter.to_string(), &format!("/root/ns/mod/{letter}.py"))?;
+            expected.push(f.st.add_new_ext_symbol(class.into(), "x", range_at(10), file.into()));
+        }
+        expected.reverse();
+        assert_eq!(f.st.get_ext_symbol(class.into(), "x"), expected);
+        assert_eq!(f.st.get_all_ext_symbols(class.into(), "").remove("x").unwrap_or_default(), expected);
+        Ok(())
+    }
+
+    /// A file opened out of the workspace is built again under the entry of each file that imports it. Both File
+    /// symbols have the same path and inject the same name at the same place: lookups give one variable, the one
+    /// of the non-external file, and the copy's once that file is gone.
+    #[test]
+    fn ext_symbols_of_copies_of_one_file_give_one_variable() -> Result<(), NameTakenError> {
+        let mut f = Fixture::new();
+        let target = f.st.add_new_file(f.module.into(), "json", "/root/ns/mod/json.py")?;
+        // the copy is created first, so its key does not decide which one is kept
+        let copy = f.st.add_new_file(f.disk_dir.into(), "level", "/root/ns/mod/level.py")?;
+        f.st[copy].is_external = true;
+        let own = f.st.add_new_file(f.module.into(), "level", "/root/ns/mod/level.py")?;
+        f.st[own].is_external = false;
+        let from_copy = f.st.add_new_ext_symbol(target.into(), "custom", range_at(10), copy.into());
+        let from_own = f.st.add_new_ext_symbol(target.into(), "custom", range_at(10), own.into());
+        assert_ne!(from_copy, from_own);
+
+        assert_eq!(f.st.get_ext_symbol(target.into(), "custom"), vec![from_own]);
+        assert_eq!(f.st.get_all_ext_symbols(target.into(), "").remove("custom").unwrap_or_default(), vec![from_own]);
+
+        f.st.unlink_from_parent(own.into());
+        f.st.remove(own.into());
+        assert_eq!(f.st.get_ext_symbol(target.into(), "custom"), vec![from_copy]);
+        assert_eq!(f.st.get_all_ext_symbols(target.into(), "").remove("custom").unwrap_or_default(), vec![from_copy]);
+        f.st.assert_no_orphans();
+        Ok(())
+    }
+
+    /// Only variables at the same place of the same path are merged: the same name injected at two places of one
+    /// file, or at the same place of two files, gives two variables.
+    #[test]
+    fn ext_symbols_at_different_places_stay_apart() -> Result<(), NameTakenError> {
+        let mut f = Fixture::new();
+        let target = f.st.add_new_file(f.module.into(), "json", "/root/ns/mod/json.py")?;
+        let first = f.st.add_new_file(f.module.into(), "first", "/root/ns/mod/first.py")?;
+        let second = f.st.add_new_file(f.module.into(), "second", "/root/ns/mod/second.py")?;
+        let a = f.st.add_new_ext_symbol(target.into(), "custom", range_at(10), first.into());
+        let b = f.st.add_new_ext_symbol(target.into(), "custom", range_at(40), first.into());
+        let c = f.st.add_new_ext_symbol(target.into(), "custom", range_at(10), second.into());
+        assert_eq!(f.st.get_ext_symbol(target.into(), "custom"), vec![a, b, c]);
+        assert_eq!(f.st.get_all_ext_symbols(target.into(), "").remove("custom").unwrap_or_default(), vec![a, b, c]);
+        Ok(())
+    }
+
     /// `ModuleSymbol` implements four holder traits, which is why `children` is a sequence of
     /// `if let`s over the parent enums instead of a match.
     #[test]

@@ -1,4 +1,4 @@
-# `order` of the search methods, asserted by tests/diagnostics/ols03029.rs: one case per call, found by
+# `order` of the search methods and key of `sorted`, asserted by tests/diagnostics/ols03029.rs: one case per call, found by
 # its line, which must stay unique and ASCII-only.
 from odoo import fields, models
 
@@ -26,6 +26,10 @@ class SearchOrderRecord(models.Model):
 
     name = fields.Char()
     parent_id = fields.Many2one('search_order.record')
+    child_ids = fields.One2many('search_order.record', 'parent_id')
+    concrete_sorted_field = fields.Char()
+    sort_day = fields.Date()
+    sort_moment = fields.Datetime()
 
     def search_orders(self):
         self.search([], order='name desc, parent_id.id')
@@ -46,8 +50,61 @@ class SearchOrderRecord(models.Model):
         self.sorted('parent_id.name')
         self.sorted(key='parent_id.parent_id.name desc')
         self.sorted(key=lambda record: record.name)
+        self.sorted('')
+        self.sorted('name desc')
+        self.sorted('name, id')
+        self.sorted(' name')
+        self.sorted('unknown_sorted_field')
+        self.sorted('Name')
+        self.sorted('name dsc')
+        self.sorted('name nulls  first')
+        self.sorted('name,')
+        self.sorted('name:month')
+        self.sorted('"name"')
+        self.sorted('child_ids')
+        self.sorted('parent_id.id desc')
+        self.sorted('parent_id')
+        self.sorted('x_manual_sorted')
+        self.sorted('id')
+        self.env['search_order.kwargs'].sorted('parent_id')
+        self.sorted('parent_id.')
+        self.sorted('.id')
+        self.sorted('name:')
+        self.sorted('name:m1')
+        self.sorted('child_ids.id')
+        self.sorted('parent_id.ID')
+        self.sorted('name, unknown_sorted_field2')
+        self.sorted('name, child_ids')
+        self.sorted('name.id')
+        self.sorted('sort_day.month_number')
+        self.sorted('sort_day.hour_number')
+        self.sorted('sort_moment.hour_number desc')
+        self.sorted('sort_moment.month')
+        self.sorted('display_name.no_error')
+        self.sorted('parent_id:month')
         # Not a search method
         return self.with_context(order='unknown_context_field')
+
+    def sorted_on_unknown_model(self, model_name):
+        # The model is not known: only the syntax of the key is checked
+        return self.env[model_name].sorted('anything desc')
+
+    def sorted_on_base_records(self, records: models.BaseModel):
+        # Records of any model: only the syntax of the key is checked
+        return records.sorted('any_field desc')
+
+
+class SearchOrderMixin(models.AbstractModel):
+    _name = 'search_order.mixin'
+    _description = 'Search Order Mixin'
+
+    def mixin_sorts(self):
+        # The records are of a concrete model, which may have the field
+        return self.sorted('concrete_sorted_field')
+
+    def mixin_unknown_sorts(self):
+        # No model has this field
+        return self.sorted('unknown_mixin_sorted_field')
 
 
 class SearchOrderPlainClass:

@@ -31,6 +31,7 @@ impl DeclarationFeature {
         for def in definitions_sources.iter() {
             links.extend(GotoUtils::goto_source_to_location(session, def));
         }
+        GotoUtils::dedup_locations(&mut links);
         Some(GotoDeclarationResponse::Link(links))
     }
 
