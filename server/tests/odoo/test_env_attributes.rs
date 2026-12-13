@@ -464,3 +464,51 @@ pub fn test_unknown_hook_results(mut session: SessionInfo) {
     }
 }
 
+
+/// B: on Odoo 19+ a `mapped(...)` / `env.ref(...)` whose result the hook cannot compute falls back to the result
+/// the `@overload`s of Odoo annotate (19.0/20.0 `odoo/orm/models.py` and `environments.py`):
+/// `mapped(str) -> list[Any] | BaseModel`, `mapped(Callable[[Self], T]) -> list[T] | BaseModel`,
+/// `ref(xml_id, raise_if_not_found=True) -> BaseModel`, `ref(xml_id, False) -> BaseModel | None`.
+/// Up to 18 the result stays `Any` by design (D3-a of debates/hover-types/PLAN.md).
+pub fn test_overload_fallback_of_unknown_hook_results(mut session: SessionInfo) {
+    let test_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("env_ref_probe.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)).unwrap();
+    let line = content.lines().position(|l| l.contains("return lambda_result, variable_result")).unwrap() as u32;
+    let text = content.lines().nth(line as usize).unwrap();
+    let mut variable = |name: &str| {
+        let character = (text.find(name).unwrap() + 1) as u32;
+        let markdown = common::get_hover_markdown(&mut session, file_symbol, file_info, line, character).unwrap_or_default();
+        markdown.lines().map(str::trim).find(|l| l.starts_with('(')).unwrap_or_default().to_string()
+    };
+    let lambda_result = variable("lambda_result");
+    let variable_result = variable("variable_result");
+    let ref_variable = variable("ref_variable");
+    let ref_unknown = variable("ref_unknown");
+    let ref_optional = variable("ref_optional");
+    if session.sync_odoo.version.major >= 19 {
+        let mut failures = vec![];
+        // the element type T is bound from the lambda when it can be; at least the shape of the overload is there
+        if !(lambda_result.starts_with("(variable) lambda_result: list[") && lambda_result.ends_with("] | BaseModel")) {
+            failures.push(format!("mapped(lambda): shows `{lambda_result}`, expected `(variable) lambda_result: list[T] | BaseModel`"));
+        }
+        for (shown, expected) in [
+            (&variable_result, "(variable) variable_result: list[Any] | BaseModel"),
+            (&ref_variable, "(variable) ref_variable: BaseModel"),
+            (&ref_unknown, "(variable) ref_unknown: BaseModel"),
+            (&ref_optional, "(variable) ref_optional: BaseModel | None"),
+        ] {
+            if shown != expected {
+                failures.push(format!("shows `{shown}`, expected `{expected}`"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    } else {
+        // guard: unchanged on 17 and 18
+        for (shown, name) in [(&lambda_result, "lambda_result"), (&variable_result, "variable_result"), (&ref_variable, "ref_variable"), (&ref_unknown, "ref_unknown"), (&ref_optional, "ref_optional")] {
+            assert_eq!(shown, &format!("(variable) {name}: Any"));
+        }
+    }
+}

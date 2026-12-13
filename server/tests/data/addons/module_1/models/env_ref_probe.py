@@ -62,3 +62,11 @@ class EnvRefProbe(models.Model):
         self.env.ref(xml_id)(1, 2, 3)
         return mapped_any, ref_any
 
+
+    def overload_fallback_probe(self, xml_id, field_name):
+        lambda_result = self.env["res.partner"].mapped(lambda p: p.name)
+        variable_result = self.env["res.partner"].mapped(field_name)
+        ref_variable = self.env.ref(xml_id)
+        ref_unknown = self.env.ref("module_1.no_such_record_for_fallback")
+        ref_optional = self.env.ref(xml_id, raise_if_not_found=False)
+        return lambda_result, variable_result, ref_variable, ref_unknown, ref_optional

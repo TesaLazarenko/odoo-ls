@@ -21,6 +21,7 @@ mod test_follow_ref;
 mod test_generics;
 mod test_inherited_parameters;
 mod test_signatures;
+mod test_type_display_gaps;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
 mod test_static_conditions;
@@ -239,5 +240,18 @@ fn test_delete_dir_while_open() {
         &test_feature_request_on_deleted_open_file_does_not_resurrect_a_phantom_entry,
         &test_delete_open_file_then_recreate_it_keeps_it,
         &test_directory_delete_with_nested_open_file_is_not_deferred,
+    ]);
+}
+
+#[test]
+fn test_type_display_gaps() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_type_display_gaps::test_gap_positional_self_parameter,
+        &test_type_display_gaps::test_gap_type_of_class_parameter,
+        &test_type_display_gaps::test_gap_abstract_result,
+        &test_type_display_gaps::test_gap_missing_annotation_result,
+        &test_type_display_gaps::test_gap_callable_param_spec,
+        &test_type_display_gaps::test_gap_inlay_hint_after_none_narrowing,
     ]);
 }
