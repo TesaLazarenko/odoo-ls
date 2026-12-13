@@ -18,6 +18,7 @@ mod regression_tests {
 }
 mod test_runner;
 mod test_lsp_stdio;
+mod test_refs_yield;
 
 use crate::common::{build_once_run_isolated, setup_server};
 use crate::regression_tests::{
