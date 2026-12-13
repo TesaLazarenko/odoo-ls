@@ -15,6 +15,7 @@ mod test_cached_property;
 mod test_containers;
 mod test_decorators;
 mod test_completion_trigger_kind;
+mod test_completion_class_objects;
 mod test_delete_dir_while_open;
 mod test_document_symbols;
 mod test_follow_ref;
@@ -280,5 +281,14 @@ fn test_none_narrowing() {
         &test_none_narrowing::test_none_attribute,
         &test_none_narrowing::test_none_not_narrowed_guards,
         &test_none_narrowing::test_none_go_to_definition,
+    ]);
+}
+
+#[test]
+fn test_completion_class_objects() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_completion_class_objects::test_completion_of_imported_class_shows_the_class_name,
+        &test_completion_class_objects::test_completion_of_variable_holding_a_class_follows_hover,
     ]);
 }

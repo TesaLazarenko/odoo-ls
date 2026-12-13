@@ -23,9 +23,9 @@ fn with_file(name: &str, check: impl FnOnce(&mut SessionInfo, SourceFileKey, Fil
 fn check_datetime_hovers(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey) {
     let hover = crate::common::get_hover_markdown(session, file_symbol, file_info, 19, 20).unwrap_or_default();
     assert!(hover.contains("(class) datetime"), "the declared class keeps its block, got: {hover:?}");
-    assert!(hover.contains("(variable) datetime: (datetime | FakeDatetime)"),
+    assert!(hover.contains("(variable) datetime: (type[datetime] | type[FakeDatetime])"),
         "what `datetime.datetime` is declared as comes before what other code assigns to it, got: {hover:?}");
-    assert!(!hover.contains("FakeDatetime | datetime"), "got: {hover:?}");
+    assert!(!hover.contains("type[FakeDatetime] | type[datetime]"), "got: {hover:?}");
 
     let hover = crate::common::get_hover_markdown(session, file_symbol, file_info, 24, 12).unwrap_or_default();
     assert!(hover.contains("(import) imported: (datetime | FakeDatetime)"), "got: {hover:?}");

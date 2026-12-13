@@ -454,7 +454,7 @@ pub fn test_unknown_hook_results(mut session: SessionInfo) {
     };
     // 19+: the result Odoo's `@overload`s annotate (B-T (b): no element type from the lambda); up to 18: `Any`
     let (mapped_text, ref_text) = if major >= 19 {
-        ("(variable) mapped_any: list[Any] | BaseModel", "(variable) ref_any: BaseModel")
+        ("(variable) mapped_any: (list[Any] | BaseModel)", "(variable) ref_any: BaseModel")
     } else {
         ("(variable) mapped_any: Any", "(variable) ref_any: Any")
     };
@@ -506,20 +506,20 @@ pub fn test_overload_fallback_of_unknown_hook_results(mut session: SessionInfo) 
         let mut failures = vec![];
         for (shown, expected) in [
             // B-T (b): the element type of `mapped(lambda)` is `Any`, so both overloads give `list[Any]`
-            (&lambda_result, "(variable) lambda_result: list[Any] | BaseModel"),
-            (&variable_result, "(variable) variable_result: list[Any] | BaseModel"),
+            (&lambda_result, "(variable) lambda_result: (list[Any] | BaseModel)"),
+            (&variable_result, "(variable) variable_result: (list[Any] | BaseModel)"),
             (&ref_variable, "(variable) ref_variable: BaseModel"),
             (&ref_unknown, "(variable) ref_unknown: BaseModel"),
-            (&ref_optional, "(variable) ref_optional: BaseModel | None"),
+            (&ref_optional, "(variable) ref_optional: (BaseModel | None)"),
             // a literal the hook cannot read, a keyword `func`
-            (&mapped_unknown_field, "(variable) mapped_unknown_field: list[Any] | BaseModel"),
-            (&mapped_keyword, "(variable) mapped_keyword: list[Any] | BaseModel"),
+            (&mapped_unknown_field, "(variable) mapped_unknown_field: (list[Any] | BaseModel)"),
+            (&mapped_keyword, "(variable) mapped_keyword: (list[Any] | BaseModel)"),
             // a non-literal flag and a positional `False`: both stubs accept the first, the second selects one
-            (&ref_flag, "(variable) ref_flag: BaseModel | None"),
-            (&ref_positional, "(variable) ref_positional: BaseModel | None"),
+            (&ref_flag, "(variable) ref_flag: (BaseModel | None)"),
+            (&ref_positional, "(variable) ref_positional: (BaseModel | None)"),
             // G7, pins today's imprecision (accepted, not fixed here): overload selection does not tell
             // `Literal[True]` from `Literal[False]`, so `raise_if_not_found=True` also gives the union
-            (&ref_true, "(variable) ref_true: BaseModel | None"),
+            (&ref_true, "(variable) ref_true: (BaseModel | None)"),
         ] {
             if shown != expected {
                 failures.push(format!("shows `{shown}`, expected `{expected}`"));

@@ -129,10 +129,11 @@ pub fn test_gap_inlay_hint_after_none_narrowing(mut session: SessionInfo) {
             _ => None,
         }).collect::<Vec<_>>()
     };
-    let mut cases = vec![];
     // guard: the unnarrowed value shows its None
-    cases.push(("hint of `before`".to_string(), labels_of("before").join("|"), ": Item | None".to_string()));
-    cases.push(("hint of `after`".to_string(), labels_of("after").join("|"), ": Item".to_string()));
-    cases.push(("hover of `after`".to_string(), hover_at(&mut session, &fixture, "after = before", "after", 0), "(variable) after: Item".to_string()));
+    let cases = vec![
+        ("hint of `before`".to_string(), labels_of("before").join("|"), ": Item | None".to_string()),
+        ("hint of `after`".to_string(), labels_of("after").join("|"), ": Item".to_string()),
+        ("hover of `after`".to_string(), hover_at(&mut session, &fixture, "after = before", "after", 0), "(variable) after: Item".to_string()),
+    ];
     check(cases);
 }

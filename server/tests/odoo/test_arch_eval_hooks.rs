@@ -514,7 +514,7 @@ pub fn test_hover_names_records_by_model(mut session: SessionInfo) {
         ("own = self", "self", format!("self: {MODEL}")),
         ("parent = super()", "parent", format!("parent: super[{MODEL}]")),
         ("super().chain_methods()", "()", format!("(super[{MODEL}])")),
-        ("kind = ArchEvalHooksModel", "kind", "kind: ArchEvalHooksModel".to_string()),
+        ("kind = ArchEvalHooksModel", "kind", "kind: type[ArchEvalHooksModel]".to_string()),
         ("partner = self.partner_ids", "partner", "partner: res.partner".to_string()),
         ("partner = self.partner_ids", "partner_ids", "partner_ids: res.partner".to_string()),
         ("either = record if self else partner", "either", format!("either: ({MODEL} | res.partner)")),
