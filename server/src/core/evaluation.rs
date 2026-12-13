@@ -2427,7 +2427,8 @@ impl Evaluation {
                     };
                 }
 
-                let unfit_candidates = Evaluation::unfit_function_candidates(session, &base_eval_ptrs, expr);
+                let shadowed_candidates = Evaluation::shadowed_base_methods(session, &base_eval_ptrs);
+                let unfit_candidates = Evaluation::unfit_function_candidates(session, &base_eval_ptrs, expr, &shadowed_candidates);
                 let overridden_candidates = Evaluation::overridden_model_methods(session, &base_eval_ptrs);
                 let mut call_argument_diagnostics = Vec::new();
                 for (candidate_index, base_eval_ptr) in base_eval_ptrs.iter().enumerate() {
@@ -2705,6 +2706,9 @@ impl Evaluation {
                         if matches!(decorated, Some(Decorated::Loose(_))) || through_uncertain_class {
                             // Not checked: it takes no part in the comparison of the candidates (OLS01009).
                             call_argument_diagnostics.pop();
+                        } else if shadowed_candidates.contains(&candidate_index) {
+                            // Hidden by the MRO of the receiver: Python never calls it.
+                            call_argument_diagnostics.pop();
                         } else if overridden_candidates.contains(&candidate_index) {
                             // Overridden: its arguments are not those of the method called, it takes no part in the
                             // comparison (OLS01009); its other checks (values, domains of `BaseModel.write`) stay.
@@ -2743,7 +2747,7 @@ impl Evaluation {
                             ));
                         }
                         // the arguments do not fit it, but fit another candidate: its result is not one
-                        if unfit_candidates.contains(&candidate_index) {
+                        if unfit_candidates.contains(&candidate_index) || shadowed_candidates.contains(&candidate_index) {
                             continue;
                         }
                         context.insert(ContextKey::BaseCall, ContextValue::SYMBOL(call_parent));
@@ -4487,15 +4491,67 @@ impl Evaluation {
         overridden
     }
 
+    /// The candidates of a call that Python never reaches because the MRO of the receiver hides them: a method of a
+    /// class that another candidate's class inherits, when both are found through the same receiver
+    /// (`FakeDatetime(datetime, FakeDate)`: `date.replace` is behind `datetime.replace`, as `datetime` inherits `date`).
+    /// The lookup merges the bases, so both are candidates; the hidden one takes no part in the comparison of the
+    /// candidates (OLS01009) and gives no result. Classes of a model are left to `overridden_model_methods`.
+    fn shadowed_base_methods(session: &mut SessionInfo, candidates: &[EvaluationSymbolPtr]) -> HashSet<usize> {
+        // (index, owner class, receiver class)
+        let mut definitions: Vec<(usize, ClassKey, ClassKey)> = vec![];
+        for (index, candidate) in candidates.iter().enumerate() {
+            let EvaluationSymbolPtr::WEAK(weak) = candidate else {
+                continue;
+            };
+            let Some(SymbolKey::Function(f)) = weak.weak.upgrade(session.st()) else {
+                continue;
+            };
+            let Some(SymbolKey::Class(owner)) = session.st().get_in_parents(f.into(), &[SymType::CLASS], true) else {
+                continue;
+            };
+            if session.st()[owner]._model.is_some() {
+                continue;
+            }
+            let Some(ContextValue::SYMBOL(receiver)) = weak.context.get(ContextKey::BaseAttr) else {
+                continue;
+            };
+            let Some(SymbolKey::Class(receiver)) = receiver.upgrade(session.st()) else {
+                continue;
+            };
+            definitions.push((index, owner, receiver));
+        }
+        let mut shadowed = HashSet::default();
+        if definitions.len() < 2 {
+            return shadowed;
+        }
+        for &(index, owner, receiver) in definitions.iter() {
+            for &(other_index, other_owner, other_receiver) in definitions.iter() {
+                if other_index != index
+                    && other_owner != owner
+                    && other_receiver == receiver
+                    && ClassSymbol::inherits(session, other_owner, owner, &mut None)
+                {
+                    shadowed.insert(index);
+                    break;
+                }
+            }
+        }
+        shadowed
+    }
+
     fn unfit_function_candidates(
         session: &mut SessionInfo,
         candidates: &[EvaluationSymbolPtr],
         expr_call: &ExprCall,
+        shadowed: &HashSet<usize>,
     ) -> HashSet<usize> {
         let functions: Vec<(usize, FunctionKey, FunctionKey, Option<bool>)> = candidates
             .iter()
             .enumerate()
             .filter_map(|(index, ptr)| {
+                if shadowed.contains(&index) {
+                    return None;
+                }
                 let EvaluationSymbolPtr::WEAK(weak) = ptr else {
                     return None;
                 };
