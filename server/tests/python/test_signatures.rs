@@ -64,7 +64,7 @@ pub fn test_hover_of_signatures(mut session: SessionInfo) {
         ("parameters", "(method) def parameters(self, plain: list[str], maybe: int | None, either: int | str, bare) -> int"),
         ("stars", "(method) def stars(self, *args: int, **kwargs: Item | None) -> None"),
         ("packed", "(method) def packed(self, *values: *Ts) -> tuple[*Ts]"),
-        ("forwarded", "(method) def forwarded(self, function: Callable[..., int], *args: P.args, **kwargs: P.kwargs) -> int"),
+        ("forwarded", "(method) def forwarded(self, function: Callable[P, int], *args: P.args, **kwargs: P.kwargs) -> int"),
         ("movie", "(method) def movie(self, **options: Unpack[Movie]) -> int"),
         // a type that is not understood: as the annotation says it
         ("missing", "(method) def missing(self) -> Missing"),

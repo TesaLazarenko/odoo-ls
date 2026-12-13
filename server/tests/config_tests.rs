@@ -414,7 +414,7 @@ fn addon_path_requires_manifest() {
 // ===========================================================================
 
 /// `ast_cache_size`: RAM budget in MB for the ASTs and texts of the files not open in the editor,
-/// 64 by default, 0 = unbounded.
+/// 128 by default, 0 = unbounded.
 #[test]
 fn ast_cache_size_budget() {
     let budget = |toml: &str| {
@@ -423,7 +423,7 @@ fn ast_cache_size_budget() {
         write_odools(&ws, toml);
         c.default().ast_cache_size_bytes()
     };
-    assert_eq!(budget("[[config]]\nname = \"default\"\n"), Some(64 * 1024 * 1024));
+    assert_eq!(budget("[[config]]\nname = \"default\"\n"), Some(128 * 1024 * 1024));
     assert_eq!(budget("[[config]]\nname = \"default\"\nast_cache_size = 8\n"), Some(8 * 1024 * 1024));
     assert_eq!(budget("[[config]]\nname = \"default\"\nast_cache_size = 0\n"), None);
 }

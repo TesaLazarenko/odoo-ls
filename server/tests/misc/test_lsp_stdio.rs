@@ -655,3 +655,347 @@ fn test_server_exits_when_the_stream_breaks_while_it_waits() {
         }
     }
 }
+
+// ===========================================================================
+// The session of PyCharm (lsp4j): replay of what the IntelliJ platform LSP client sends
+// ===========================================================================
+
+/// A client as lsp4j is: every frame is a header write and a body write (then a flush), request ids are strings, the
+/// answers to the requests of the server echo the id of the server. One thread reads, the test thread writes.
+struct Lsp4jSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    messages: Receiver<Value>,
+    next_id: u64,
+}
+
+impl Drop for Lsp4jSession {
+    /// The child never outlives the test, whatever the way the test ends.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// PyCharm's `Client capabilities:` (log of 2026-12-13 14:09), as JSON.
+fn pycharm_capabilities() -> Value {
+    json!({
+        "workspace": {"workspaceFolders": true, "configuration": true},
+        "textDocument": {
+            "hover": {"contentFormat": ["markdown", "plaintext"]},
+            "references": {},
+            "definition": {},
+            "publishDiagnostics": {},
+        },
+    })
+}
+
+impl Lsp4jSession {
+    fn start(logs: &std::path::Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_odoo_ls_server"))
+            .arg("--logs-directory").arg(logs)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn()
+            .expect("the server binary");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, messages) = channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let line = line.trim();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                if sender.send(serde_json::from_slice::<Value>(&body).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        Lsp4jSession { child, stdin: Some(stdin), messages, next_id: 0 }
+    }
+
+    /// The frame as lsp4j writes it: header, then body, then one flush.
+    fn frame(message: &Value, content_type: bool) -> (Vec<u8>, Vec<u8>) {
+        let body = message.to_string().into_bytes();
+        let extra = if content_type { "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" } else { "" };
+        (format!("Content-Length: {}\r\n{extra}\r\n", body.len()).into_bytes(), body)
+    }
+
+    fn send(&mut self, message: &Value) {
+        let (header, body) = Self::frame(message, false);
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(&header).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    fn request_message(&mut self, method: &str, params: Value) -> (String, Value) {
+        self.next_id += 1;
+        let id = self.next_id.to_string();
+        (id.clone(), json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+    }
+
+    /// Answers what the server asks, until `done` is true of a message (returned) or `timeout` passes.
+    fn pump(&mut self, timeout: Duration, done: impl Fn(&Value) -> bool) -> Option<Value> {
+        let end = Instant::now() + timeout;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let message = self.messages.recv_timeout(left).ok()?;
+            if let (Some(method), Some(id)) = (message.get("method").and_then(Value::as_str), message.get("id")) {
+                let result = if method == "workspace/configuration" { json!([{"selectedProfile": "default"}]) } else { Value::Null };
+                let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                self.send(&answer);
+                continue;
+            }
+            if done(&message) {
+                return Some(message);
+            }
+        }
+    }
+
+    fn await_response(&mut self, id: &str, what: &str) -> Value {
+        match self.pump(Duration::from_secs(120), |m| m.get("method").is_none() && m["id"] == json!(id)) {
+            Some(response) => response,
+            None => panic!("no answer to {what} (id {id}); server status: {:?}", self.child.try_wait()),
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let (id, message) = self.request_message(method, params);
+        self.send(&message);
+        self.await_response(&id, method)
+    }
+
+    fn initialize(&mut self, workspace: &std::path::Path) -> Value {
+        let response = self.request("initialize", json!({
+            "processId": 12345, "rootUri": format!("file://{}", workspace.display()), "capabilities": pycharm_capabilities(),
+            "workspaceFolders": [{"uri": format!("file://{}", workspace.display()), "name": "ws"}],
+        }));
+        assert!(response["result"]["capabilities"].is_object(), "{response}");
+        self.notify("initialized", json!({}));
+        response
+    }
+
+    fn wait_loaded(&mut self) {
+        assert!(
+            self.pump(Duration::from_secs(120), |m| m["method"] == "$Odoo/loadingStatusUpdate" && m["params"] == "stop").is_some(),
+            "the loading did not end"
+        );
+    }
+
+    /// The server is alive and answers a hover on `class Greeter`, whatever was sent before.
+    fn alive(&mut self, uri: &str, stage: &str) {
+        assert!(self.child.try_wait().unwrap().is_none(), "the server has exited after the stage `{stage}`");
+        let response = self.request("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}));
+        assert!(response.get("error").is_none(), "hover after `{stage}`: {response}");
+        assert!(response["result"].to_string().contains("Greeter"), "hover after `{stage}`: {response}");
+    }
+
+    fn wait_exit(&mut self, timeout: Duration, what: &str) -> std::process::ExitStatus {
+        let end = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < end, "the server is alive {timeout:?} after {what}");
+            // the output stays drained, a server may still write
+            while self.messages.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// The workspace of the session tests: `odools.toml` and a Python file with non-ASCII text.
+fn pycharm_workspace(temp: &assert_fs::TempDir) -> (std::path::PathBuf, std::path::PathBuf, String, std::path::PathBuf) {
+    let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
+    let file = workspace.join("script.py");
+    std::fs::write(&file, PYCHARM_TEXT).unwrap();
+    let uri = format!("file://{}", file.display());
+    let logs = temp.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    (workspace, file, uri, logs)
+}
+
+const PYCHARM_TEXT: &str = "# Привіт, світе 🌍 — тест\nclass Greeter:\n    def hello(self):\n        return self.hello()\n";
+
+/// PyCharm's whole session (IntelliJ platform LSP client, lsp4j): framing, string ids, non-ASCII and big texts,
+/// cancellation, traces, odd chunking of the stream, and an orderly end. Characterisation: it passes on 1f9d69cc.
+#[cfg(unix)]
+#[test]
+fn test_lsp_session_of_pycharm() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let (workspace, _file, uri, logs) = pycharm_workspace(&temp);
+    let mut session = Lsp4jSession::start(&logs);
+
+    // 1. initialize with PyCharm's capabilities, initialized
+    session.initialize(&workspace);
+    // 2. (the requests of the server are answered in `pump`: registerCapability, configuration, workDoneProgress/create)
+    session.wait_loaded();
+    session.notify("$/setTrace", json!({"value": "off"}));
+    session.alive(&uri, "initialized, $/setTrace");
+
+    // 3. didOpen with Cyrillic and emoji, then the usual requests
+    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": PYCHARM_TEXT}}));
+    session.alive(&uri, "didOpen non-ASCII");
+    let completion = session.request("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 20}}));
+    assert!(completion.get("error").is_none(), "{completion}");
+    let symbols = session.request("workspace/symbol", json!({"query": "Greeter"}));
+    assert!(symbols.get("error").is_none(), "{symbols}");
+    session.alive(&uri, "completion, workspace/symbol");
+
+    // 4. $/cancelRequest of a request in flight (the answer comes either way, as a result or as a cancellation)
+    let (id, message) = session.request_message("textDocument/completion", json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 20}}));
+    session.send(&message);
+    session.notify("$/cancelRequest", json!({"id": id}));
+    let cancelled = session.await_response(&id, "the cancelled completion");
+    assert!(cancelled.get("result").is_some() || cancelled.get("error").is_some(), "{cancelled}");
+    session.notify("$/cancelRequest", json!({"id": "no-such-request"}));
+    session.alive(&uri, "$/cancelRequest");
+
+    // 5. didChange: full, then incremental with non-ASCII (a line of 'Привіт 🌍' is 9 UTF-16 units + 1 for the emoji)
+    session.notify("textDocument/didChange", json!({
+        "textDocument": {"uri": uri, "version": 2},
+        "contentChanges": [{"text": PYCHARM_TEXT}],
+    }));
+    session.alive(&uri, "didChange full");
+    session.notify("textDocument/didChange", json!({
+        "textDocument": {"uri": uri, "version": 3},
+        "contentChanges": [{"range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 8}}, "text": "Здоров'я 🌍🌍"}],
+    }));
+    session.alive(&uri, "didChange incremental non-ASCII");
+    let created = temp.path().join("ws").join("created.py");
+    std::fs::write(&created, "y = 2\n").unwrap();
+    session.notify("workspace/didChangeWatchedFiles", json!({"changes": [
+        {"uri": format!("file://{}", created.display()), "type": 1},
+        {"uri": uri, "type": 2},
+    ]}));
+    session.alive(&uri, "didChangeWatchedFiles");
+
+    // 6a. a big text (about 3 MB, non-ASCII) opened, answered on, closed
+    let big_uri = format!("file://{}", workspace.join("big.py").display());
+    let line = "value_ = 'Привіт, світе 🌍 — a long line of text that is not short, to fill the size'\n";
+    let big = line.repeat(3 * 1024 * 1024 / line.len());
+    assert!(big.len() > 2_900_000);
+    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": big_uri, "languageId": "python", "version": 1, "text": big}}));
+    session.alive(&uri, "didOpen of 3 MB");
+    session.notify("textDocument/didClose", json!({"textDocument": {"uri": big_uri}}));
+    session.alive(&uri, "didClose of 3 MB");
+
+    // 6b. odd writes: several messages in one write, one message in 1- and 7-byte chunks, the optional Content-Type
+    let hover = |session: &mut Lsp4jSession| session.request_message("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}));
+    let mut glued = vec![];
+    for message in [
+        json!({"jsonrpc": "2.0", "method": "$/setTrace", "params": {"value": "off"}}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 4}, "contentChanges": [{"text": PYCHARM_TEXT}]}}),
+    ] {
+        let (header, body) = Lsp4jSession::frame(&message, false);
+        glued.extend(header);
+        glued.extend(body);
+    }
+    let (glued_id, glued_hover) = hover(&mut session);
+    let (header, body) = Lsp4jSession::frame(&glued_hover, false);
+    glued.extend(header);
+    glued.extend(body);
+    session.stdin.as_mut().unwrap().write_all(&glued).unwrap();
+    session.stdin.as_mut().unwrap().flush().unwrap();
+    let response = session.await_response(&glued_id, "the hover glued to other messages");
+    assert!(response["result"].to_string().contains("Greeter"), "{response}");
+    session.alive(&uri, "glued messages");
+
+    for chunk in [1usize, 7] {
+        let (header, body) = Lsp4jSession::frame(
+            &json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 5},
+                "contentChanges": [{"text": PYCHARM_TEXT}]}}),
+            false,
+        );
+        let (id, request) = hover(&mut session);
+        let (request_header, request_body) = Lsp4jSession::frame(&request, chunk == 7);
+        let bytes: Vec<u8> = [header, body, request_header, request_body].concat();
+        for piece in bytes.chunks(chunk) {
+            let stdin = session.stdin.as_mut().unwrap();
+            stdin.write_all(piece).unwrap();
+            stdin.flush().unwrap();
+        }
+        let response = session.await_response(&id, &format!("the hover written in chunks of {chunk} bytes"));
+        assert!(response["result"].to_string().contains("Greeter"), "chunks of {chunk}: {response}");
+        session.alive(&uri, &format!("chunks of {chunk} bytes"));
+    }
+    // the optional header on a frame of the usual write, and a non-ASCII body split inside a character
+    let (id, request) = session.request_message("textDocument/hover", json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}));
+    let (header, body) = Lsp4jSession::frame(&request, true);
+    let stdin = session.stdin.as_mut().unwrap();
+    stdin.write_all(&header).unwrap();
+    stdin.write_all(&body).unwrap();
+    stdin.flush().unwrap();
+    assert!(session.await_response(&id, "the hover with Content-Type")["result"].to_string().contains("Greeter"));
+    let mut doc = json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 6},
+        "contentChanges": [{"text": PYCHARM_TEXT}]}});
+    doc["params"]["contentChanges"][0]["text"] = json!(PYCHARM_TEXT);
+    let (header, body) = Lsp4jSession::frame(&doc, true);
+    let at = body.iter().position(|b| *b >= 0x80).unwrap() + 1; // between the bytes of the first non-ASCII character
+    let stdin = session.stdin.as_mut().unwrap();
+    stdin.write_all(&header).unwrap();
+    stdin.write_all(&body[..at]).unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    stdin.write_all(&body[at..]).unwrap();
+    stdin.flush().unwrap();
+    session.alive(&uri, "body split inside a character");
+
+    // 7. didClose, then the orderly end
+    session.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}));
+    let (id, message) = session.request_message("shutdown", Value::Null);
+    session.send(&message);
+    let shutdown = session.await_response(&id, "shutdown");
+    assert!(shutdown.get("error").is_none() && shutdown["result"].is_null(), "{shutdown}");
+    session.notify("exit", Value::Null);
+    let status = session.wait_exit(Duration::from_secs(30), "shutdown and exit");
+    assert!(status.success(), "{status:?}");
+}
+
+/// `exit` without `shutdown` ends the server (the status is not asserted: the protocol asks for non-zero).
+#[cfg(unix)]
+#[test]
+fn test_lsp_exit_without_shutdown_ends_the_server() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let (workspace, _file, _uri, logs) = pycharm_workspace(&temp);
+    let mut session = Lsp4jSession::start(&logs);
+    session.initialize(&workspace);
+    session.wait_loaded();
+    session.notify("exit", Value::Null);
+    session.wait_exit(Duration::from_secs(30), "exit without shutdown");
+}
+
+/// A client that dies (stdin closed) right after `initialized` leaves no server behind.
+#[cfg(unix)]
+#[test]
+fn test_lsp_stdin_closed_after_initialized_ends_the_server() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let (workspace, _file, _uri, logs) = pycharm_workspace(&temp);
+    let mut session = Lsp4jSession::start(&logs);
+    session.initialize(&workspace);
+    session.stdin = None;
+    session.wait_exit(Duration::from_secs(60), "the client closed stdin");
+}

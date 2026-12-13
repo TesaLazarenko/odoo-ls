@@ -22,6 +22,7 @@ mod test_generics;
 mod test_inherited_parameters;
 mod test_signatures;
 mod test_type_display_gaps;
+mod test_none_narrowing;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
 mod test_static_conditions;
@@ -251,7 +252,33 @@ fn test_type_display_gaps() {
         &test_type_display_gaps::test_gap_type_of_class_parameter,
         &test_type_display_gaps::test_gap_abstract_result,
         &test_type_display_gaps::test_gap_missing_annotation_result,
+        &test_type_display_gaps::test_gap_body_ending_in_if_keeps_none,
+        &test_type_display_gaps::test_gap_class_name_hover_unchanged,
         &test_type_display_gaps::test_gap_callable_param_spec,
         &test_type_display_gaps::test_gap_inlay_hint_after_none_narrowing,
+    ]);
+}
+
+#[test]
+fn test_none_narrowing() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_none_narrowing::test_none_if_is_none,
+        &test_none_narrowing::test_none_if_is_not_none,
+        &test_none_narrowing::test_none_elif,
+        &test_none_narrowing::test_none_early_exit,
+        &test_none_narrowing::test_none_assign_in_body,
+        &test_none_narrowing::test_none_while,
+        &test_none_narrowing::test_none_conditional_expression,
+        &test_none_narrowing::test_none_and_or,
+        &test_none_narrowing::test_none_not,
+        &test_none_narrowing::test_none_on_the_left,
+        &test_none_narrowing::test_none_assert,
+        &test_none_narrowing::test_none_union_with_more_than_none,
+        &test_none_narrowing::test_none_optional_parameter,
+        &test_none_narrowing::test_none_with_isinstance,
+        &test_none_narrowing::test_none_attribute,
+        &test_none_narrowing::test_none_not_narrowed_guards,
+        &test_none_narrowing::test_none_go_to_definition,
     ]);
 }

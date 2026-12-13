@@ -444,6 +444,7 @@ pub fn test_unknown_hook_results(mut session: SessionInfo) {
 
     let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
     let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)).unwrap();
+    let major = session.sync_odoo.version.major;
     let mut hover = |needle: &str, word: &str, offset: usize| {
         let line = line_of(needle);
         let text = content.lines().nth(line as usize).unwrap();
@@ -451,11 +452,17 @@ pub fn test_unknown_hook_results(mut session: SessionInfo) {
         let markdown = common::get_hover_markdown(&mut session, file_symbol, file_info, line, character).unwrap_or_default();
         markdown.lines().map(str::trim).find(|l| l.starts_with('(')).unwrap_or_default().to_string()
     };
-    assert_eq!(hover("return mapped_any, ref_any", "mapped_any", 1), "(variable) mapped_any: Any");
-    assert_eq!(hover("return mapped_any, ref_any", "ref_any", 1), "(variable) ref_any: Any");
+    // 19+: the result Odoo's `@overload`s annotate (B-T (b): no element type from the lambda); up to 18: `Any`
+    let (mapped_text, ref_text) = if major >= 19 {
+        ("(variable) mapped_any: list[Any] | BaseModel", "(variable) ref_any: BaseModel")
+    } else {
+        ("(variable) mapped_any: Any", "(variable) ref_any: Any")
+    };
+    assert_eq!(hover("return mapped_any, ref_any", "mapped_any", 1), mapped_text);
+    assert_eq!(hover("return mapped_any, ref_any", "ref_any", 1), ref_text);
     let mapped = hover("mapped_any = self.env", ".mapped(", 2);
     let reference = hover("ref_any = self.env", ".ref(", 2);
-    if session.sync_odoo.version.major >= 19 {
+    if major >= 19 {
         assert!(mapped.starts_with("(method) def mapped(self, ") && mapped.ends_with(" -> list | BaseModel"), "mapped: {mapped}");
         assert!(reference.starts_with("(method) def ref(self, ") && reference.ends_with(" -> BaseModel | None"), "ref: {reference}");
     } else {
@@ -476,9 +483,11 @@ pub fn test_overload_fallback_of_unknown_hook_results(mut session: SessionInfo) 
     let content = std::fs::read_to_string(&test_file).unwrap();
     let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
     let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)).unwrap();
-    let line = content.lines().position(|l| l.contains("return lambda_result, variable_result")).unwrap() as u32;
-    let text = content.lines().nth(line as usize).unwrap();
+    // hover on the target of the assignment `name = ...` in `overload_fallback_probe`
     let mut variable = |name: &str| {
+        let prefix = format!("{name} = ");
+        let line = content.lines().position(|l| l.trim_start().starts_with(&prefix)).unwrap_or_else(|| panic!("`{prefix}` in the probe")) as u32;
+        let text = content.lines().nth(line as usize).unwrap();
         let character = (text.find(name).unwrap() + 1) as u32;
         let markdown = common::get_hover_markdown(&mut session, file_symbol, file_info, line, character).unwrap_or_default();
         markdown.lines().map(str::trim).find(|l| l.starts_with('(')).unwrap_or_default().to_string()
@@ -488,17 +497,29 @@ pub fn test_overload_fallback_of_unknown_hook_results(mut session: SessionInfo) 
     let ref_variable = variable("ref_variable");
     let ref_unknown = variable("ref_unknown");
     let ref_optional = variable("ref_optional");
+    let mapped_unknown_field = variable("mapped_unknown_field");
+    let mapped_keyword = variable("mapped_keyword");
+    let ref_flag = variable("ref_flag");
+    let ref_positional = variable("ref_positional");
+    let ref_true = variable("ref_true");
     if session.sync_odoo.version.major >= 19 {
         let mut failures = vec![];
-        // the element type T is bound from the lambda when it can be; at least the shape of the overload is there
-        if !(lambda_result.starts_with("(variable) lambda_result: list[") && lambda_result.ends_with("] | BaseModel")) {
-            failures.push(format!("mapped(lambda): shows `{lambda_result}`, expected `(variable) lambda_result: list[T] | BaseModel`"));
-        }
         for (shown, expected) in [
+            // B-T (b): the element type of `mapped(lambda)` is `Any`, so both overloads give `list[Any]`
+            (&lambda_result, "(variable) lambda_result: list[Any] | BaseModel"),
             (&variable_result, "(variable) variable_result: list[Any] | BaseModel"),
             (&ref_variable, "(variable) ref_variable: BaseModel"),
             (&ref_unknown, "(variable) ref_unknown: BaseModel"),
             (&ref_optional, "(variable) ref_optional: BaseModel | None"),
+            // a literal the hook cannot read, a keyword `func`
+            (&mapped_unknown_field, "(variable) mapped_unknown_field: list[Any] | BaseModel"),
+            (&mapped_keyword, "(variable) mapped_keyword: list[Any] | BaseModel"),
+            // a non-literal flag and a positional `False`: both stubs accept the first, the second selects one
+            (&ref_flag, "(variable) ref_flag: BaseModel | None"),
+            (&ref_positional, "(variable) ref_positional: BaseModel | None"),
+            // G7, pins today's imprecision (accepted, not fixed here): overload selection does not tell
+            // `Literal[True]` from `Literal[False]`, so `raise_if_not_found=True` also gives the union
+            (&ref_true, "(variable) ref_true: BaseModel | None"),
         ] {
             if shown != expected {
                 failures.push(format!("shows `{shown}`, expected `{expected}`"));
@@ -507,7 +528,8 @@ pub fn test_overload_fallback_of_unknown_hook_results(mut session: SessionInfo) 
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     } else {
         // guard: unchanged on 17 and 18
-        for (shown, name) in [(&lambda_result, "lambda_result"), (&variable_result, "variable_result"), (&ref_variable, "ref_variable"), (&ref_unknown, "ref_unknown"), (&ref_optional, "ref_optional")] {
+        for (shown, name) in [(&lambda_result, "lambda_result"), (&variable_result, "variable_result"), (&ref_variable, "ref_variable"), (&ref_unknown, "ref_unknown"), (&ref_optional, "ref_optional"),
+            (&mapped_unknown_field, "mapped_unknown_field"), (&mapped_keyword, "mapped_keyword"), (&ref_flag, "ref_flag"), (&ref_positional, "ref_positional"), (&ref_true, "ref_true")] {
             assert_eq!(shown, &format!("(variable) {name}: Any"));
         }
     }

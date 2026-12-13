@@ -51,6 +51,9 @@ pub fn test_gap_positional_self_parameter(mut session: SessionInfo) {
     check(vec![
         ("usage of `other` in the body".into(), hover_at(&mut session, &fixture, "return shown_other is other", "other", 1), "(parameter) other: Gaps".into()),
         ("`shown_other`".into(), hover_at(&mut session, &fixture, "shown_other = other", "shown_other", 0), "(variable) shown_other: Gaps".into()),
+        // the keyword-only form (after `*`) follows the same rule
+        ("usage of keyword-only `other` in the body".into(), hover_at(&mut session, &fixture, "return shown_kw_other is other", "other", 1), "(parameter) other: Gaps".into()),
+        ("`shown_kw_other`".into(), hover_at(&mut session, &fixture, "shown_kw_other = other", "shown_kw_other", 0), "(variable) shown_kw_other: Gaps".into()),
     ]);
 }
 
@@ -69,6 +72,26 @@ pub fn test_gap_abstract_result(mut session: SessionInfo) {
     let fixture = load(&mut session);
     check(vec![
         ("`from_abstract`".into(), hover_at(&mut session, &fixture, "from_abstract = self.abstract()", "from_abstract", 0), "(variable) from_abstract: Any".into()),
+    ]);
+}
+
+/// C3 guard: a function without `return` whose last statement is an `if` that raises may still return normally:
+/// its result stays `None` (only a body that ends by `raise` becomes `Any`).
+pub fn test_gap_body_ending_in_if_keeps_none(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    check(vec![
+        ("`from_ends_in_if`".into(), hover_at(&mut session, &fixture, "from_ends_in_if = self.ends_in_if(condition)", "from_ends_in_if", 0), "(variable) from_ends_in_if: None".into()),
+    ]);
+}
+
+/// C2 guard (GREEN): a class name in a base list is not a class object value: the hover text of the class
+/// name (local and imported) must not become `type[...]`. Current behaviour, recorded on 1f9d69cc.
+pub fn test_gap_class_name_hover_unchanged(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    check(vec![
+        ("local class in a base list".into(), hover_at(&mut session, &fixture, "class Derived(", "Gaps", 0), "(class) Gaps".into()),
+        ("imported class in a base list".into(), hover_at(&mut session, &fixture, "class Derived(", "OrderedDict", 0), "(import) OrderedDict: OrderedDict".into()),
+        ("class definition".into(), hover_at(&mut session, &fixture, "class Item:", "Item", 0), "(class) Item".into()),
     ]);
 }
 

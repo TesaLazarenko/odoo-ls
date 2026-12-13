@@ -69,4 +69,12 @@ class EnvRefProbe(models.Model):
         ref_variable = self.env.ref(xml_id)
         ref_unknown = self.env.ref("module_1.no_such_record_for_fallback")
         ref_optional = self.env.ref(xml_id, raise_if_not_found=False)
-        return lambda_result, variable_result, ref_variable, ref_unknown, ref_optional
+        # guards of the fallback: the stubs accept these calls
+        mapped_unknown_field = self.env["res.partner"].mapped("no_such_field")
+        mapped_keyword = self.env["res.partner"].mapped(func=field_name)
+        ref_flag = self.env.ref(xml_id, raise_if_not_found=field_name)
+        ref_positional = self.env.ref(xml_id, False)
+        # overload selection does not tell Literal[True] from Literal[False]: today's (imprecise) result
+        ref_true = self.env.ref(xml_id, raise_if_not_found=True)
+        return (lambda_result, variable_result, ref_variable, ref_unknown, ref_optional,
+                mapped_unknown_field, mapped_keyword, ref_flag, ref_positional, ref_true)

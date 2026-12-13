@@ -604,6 +604,7 @@ pub fn test_hooked_functions_invariant(mut session: SessionInfo) {
     let functions = PythonArchEvalHooks::hooked_functions(&mut session);
     assert!(!functions.is_empty(), "the function hooks resolve to no function");
     let mut hooked: Vec<(String, String)> = vec![]; // (class, function) of each definition with a hook evaluation
+    let mut stubs: Vec<(String, String, bool)> = vec![]; // (class, function, has a hook evaluation) of each @overload stub
     let mut failures: Vec<String> = vec![];
     for &function in functions.iter() {
         SyncOdoo::ensure_func_evaluations(&mut session, function);
@@ -629,15 +630,26 @@ pub fn test_hooked_functions_invariant(mut session: SessionInfo) {
                 failures.push(format!("{label}: the base of hook {:?} is the function itself", hook.name));
             }
         }
+        if st[function].is_overloaded {
+            stubs.push((parent.clone(), name.clone(), has_hook));
+        }
         if has_hook {
             hooked.push((parent, name));
         }
     }
-    // not vacuous: the two hooks whose result may be unknown were reached, with their overloads
-    let expected = if session.sync_odoo.version >= (19, 0) { 3 } else { 1 };
+    // not vacuous: the two hooks whose result may be unknown were reached. Exactly one definition of each (the
+    // implementation) carries the hook; on 19+ the `@overload` stubs are reached too, keep the evaluations of
+    // their annotations (checked above: at least one evaluation) and carry no hook
     for (class, function) in [("BaseModel", "mapped"), ("Environment", "ref")] {
         let count = hooked.iter().filter(|(c, f)| c == class && f == function).count();
-        assert_eq!(count, expected, "`{class}.{function}`: definitions with a hook evaluation");
+        assert_eq!(count, 1, "`{class}.{function}`: definitions with a hook evaluation");
+        let of_function: Vec<&(String, String, bool)> = stubs.iter().filter(|(c, f, _)| c == class && f == function).collect();
+        if session.sync_odoo.version >= (19, 0) {
+            assert!(of_function.len() >= 2, "`{class}.{function}`: the @overload stubs were not reached, got {of_function:?}");
+            assert!(of_function.iter().all(|(_, _, has_hook)| !has_hook), "`{class}.{function}`: an @overload stub carries the hook: {of_function:?}");
+        } else {
+            assert!(of_function.is_empty(), "`{class}.{function}`: no overloads up to 18, got {of_function:?}");
+        }
     }
     assert!(failures.is_empty(), "hook invariant broken:\n{}", failures.join("\n"));
 }
