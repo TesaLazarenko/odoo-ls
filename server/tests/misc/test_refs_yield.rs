@@ -25,11 +25,12 @@ use serde_json::{Value, json};
 /// A message of the server with its arrival time.
 type Place = (String, u32, u32);
 
-const WS_MODELS: &str = "from odoo import models\n\n\nclass P(models.Model):\n    _inherit = 'res.partner'\n\n    def probe(self):\n        return self.env['res.partner']\n";
+const WS_MODELS: &str = "from odoo import fields, models\n\n\nclass P(models.Model):\n    _inherit = 'res.partner'\n\n    def probe(self):\n        return self.env['res.partner']\n\n    note = fields.Char()\n";
 /// `res.partner` of `_inherit` (line, column).
 const TARGET: (u32, u32) = (4, 20);
-/// `res.partner` of `probe`.
-const HOVER: (u32, u32) = (7, 28);
+/// `Char` of `note`: a hover text that does not depend on what the request loads on demand
+/// (the text of a model name lists the classes loaded so far, and that list grows).
+const HOVER: (u32, u32) = (9, 19);
 
 type Log = Arc<Mutex<Vec<(Instant, Value)>>>;
 
@@ -348,7 +349,7 @@ fn test_refs_yield_hover_is_answered_during_the_request() {
     let params = session.hover_params();
     let id = session.send_request("textDocument/hover", params.clone());
     let idle = session.answer(id, Duration::from_secs(60)).1;
-    assert!(idle["result"].to_string().contains("Partner"), "the idle hover: {idle}");
+    assert!(idle["result"].to_string().contains("Char"), "the idle hover: {idle}");
 
     let references_params = session.references_params();
     let references_id = session.send_request("textDocument/references", references_params);
