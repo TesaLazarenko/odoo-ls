@@ -1750,6 +1750,17 @@ impl PythonArchEval {
         session.current_noqa = old_noqa;
     }
 
+    /// `other: Self` of a parameter is an object of the class around, as for `*others: Self` and a return annotation.
+    /// Outside a class `Self` stays as evaluated.
+    fn self_as_class(session: &mut SessionInfo, scope: SymbolKey, evals: Vec<Evaluation>) -> Vec<Evaluation> {
+        let Some(class) = session.st().get_in_parents(scope, &[SymType::CLASS], true) else {
+            return evals;
+        };
+        evals.into_iter().map(|eval| {
+            if Evaluation::names_typing_self(session, &eval) { Evaluation::new_self(class, Some(true)) } else { eval }
+        }).collect()
+    }
+
     fn visit_func_def(&mut self, session: &mut SessionInfo, func_stmt: &StmtFunctionDef) {
         let scope = *self.sym_stack.last().unwrap();
         let function_sym = session.st().get_positioned_symbol(scope, &func_stmt.name, &func_stmt.range);
@@ -1796,7 +1807,7 @@ impl PythonArchEval {
                     let arg_name = arg.parameter.name.id.as_str();
                     let arg_sym = session.st()[f].symbols().get(arg_name).unwrap().get(&0).unwrap()[0];
                     let v = arg_sym.unwrap_variable_key();
-                    session.st_mut()[v].evaluations = eval;
+                    session.st_mut()[v].evaluations = Self::self_as_class(session, scope, eval);
                     self.diagnostics.extend(diags);
                 } else if let Some(default) = &arg.default {
                     let mut deps = vec![vec![], vec![]];
@@ -1832,7 +1843,7 @@ impl PythonArchEval {
                 let arg_name = arg.parameter.name.id.as_str();
                 let arg_sym = session.st()[f].symbols().get(arg_name).unwrap().get(&0).unwrap()[0];
                 let v = arg_sym.unwrap_variable_key();
-                session.st_mut()[v].evaluations = eval;
+                session.st_mut()[v].evaluations = if annotated { Self::self_as_class(session, scope, eval) } else { eval };
                 session.st_mut()[v].is_default_only = !annotated;
                 self.diagnostics.extend(diags);
             }
@@ -1929,6 +1940,11 @@ impl PythonArchEval {
             self.resolve_attribute_narrowing(session, check, variable_key, body_start);
             return;
         }
+        if check.none && check.type_exprs.is_empty() && !check.exclude {
+            // `x is None` holds: whatever `x` was declared as, it is `None` here
+            session.st_mut()[variable_key].evaluations = vec![Evaluation::new_none()];
+            return;
+        }
         // the classes the name had before the check (a recordset of `res.partner`, a `Sub`)
         let mut shadowed_classes: Vec<ClassKey> = vec![];
         let narrowed_from = session.st()[variable_key].narrowed_from.clone();
@@ -1992,6 +2008,9 @@ impl PythonArchEval {
                         Some(true),
                     ));
                 }
+            }
+            if check.none {
+                evaluations.push(Evaluation::new_none());
             }
             evaluations
         } else {
@@ -2110,7 +2129,11 @@ impl PythonArchEval {
             .collect();
         // an unknown type excludes nothing
         let known: Vec<ClassKey> = checked.iter().copied().flatten().collect();
-        let sure = !known.is_empty() && (check.exclude || known.len() == checked.len());
+        let sure = if check.exclude {
+            !known.is_empty() || check.none
+        } else {
+            known.len() == checked.len() && (!known.is_empty() || check.none)
+        };
         let mut deps = self.new_deps();
         for &class in known.iter() {
             ClassSymbol::ensure_bases(session, class, self.file, &mut deps);
@@ -2122,6 +2145,7 @@ impl PythonArchEval {
             Box::new(AttributeNarrowing {
                 types: known.into_iter().map(Wk::from).collect(),
                 exclude: check.exclude,
+                none: check.none,
             })
         });
         let variable = &mut session.st_mut()[variable_key];
@@ -2193,7 +2217,8 @@ impl PythonArchEval {
                 let followed = SymbolTable::follow_ref(&symbol, session, None, false, false, None, None);
                 let mut excluded = !followed.is_empty();
                 for value in followed.iter() {
-                    let is_checked = value.has_weak()
+                    let is_checked = (check.none && matches!(value, EvaluationSymbolPtr::NONE))
+                        || value.has_weak()
                         && value.get_weak().instance == Some(true)
                         && matches!(value.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
                             if checked.iter().any(|&b| class == b || ClassSymbol::inherits(session, class, b, &mut None)
@@ -2995,12 +3020,13 @@ impl PythonArchEval {
                 func_body.first(),
                 Some(Stmt::Expr(StmtExpr { range: _, value:  x, node_index: _})) if matches!(**x, Expr::EllipsisLiteral(_))
             );
-            // `return f(x)` with a result that is not known: not the `None` of a body without `return`
-            let returns_unknown = func_mut.none_may_be_unknown;
-            // a body that ends by raising (an abstract method) returns nothing, which is not `None`
+            // a body that ends by raising (an abstract method) returns nothing, which is not `None`: decided before
+            // the flag is read, so that the result is `Any` as the signature shows
             if matches!(func_body.last(), Some(Stmt::Raise(_))) {
                 func_mut.none_may_be_unknown = true;
             }
+            // `return f(x)` with a result that is not known: not the `None` of a body without `return`
+            let returns_unknown = func_mut.none_may_be_unknown;
             func_mut.evaluations  = vec![
                 if has_implementation && !returns_unknown {
                     Evaluation::new_none()

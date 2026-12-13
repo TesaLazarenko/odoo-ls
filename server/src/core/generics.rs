@@ -1162,7 +1162,12 @@ fn display_signature(session: &SessionInfo, callable: &CallableSignature, depth:
             Some(function) => format!("<parameters of {}>", session.st().name(function)),
             None => "...".to_string(),
         },
-        CallableParams::Any | CallableParams::ParamSpec(_) => "...".to_string(),
+        // the ParamSpec variable of `Callable[P, R]`, `...` if it is gone
+        CallableParams::ParamSpec(var) => match var.upgrade(session.st()) {
+            Some(var) => session.st().name(var).to_string(),
+            None => "...".to_string(),
+        },
+        CallableParams::Any => "...".to_string(),
     };
     format!("Callable[{params}, {}]", display_alternatives(session, &callable.returns, depth + 1))
 }

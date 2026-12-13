@@ -428,6 +428,10 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
                         ((18, 1), (999, 0), (&["odoo", "orm", "models"], &["BaseModel", "mapped"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
+        // an `@overload` stub keeps the evaluations of its annotation: a call falls back to them when the hook below gives nothing
+        if odoo.symbol_table[symbol].is_overloaded {
+            return;
+        }
         // based on nothing: a result the hook cannot tell (`mapped(lambda ...)`) is unknown, not the function
         PythonArchEvalHooks::set_hook_evaluation(odoo, symbol, PythonArchEvalHooks::eval_mapped, HookName::EvalMapped);
     }},
@@ -437,6 +441,10 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
                         ((18, 1), (999, 0), (&["odoo", "orm", "environments"], &["Environment", "ref"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
+        // an `@overload` stub keeps the evaluations of its annotation: a call falls back to them when the hook below gives nothing
+        if odoo.symbol_table[symbol].is_overloaded {
+            return;
+        }
         // based on nothing: a result the hook cannot tell (`env.ref(xml_id)`) is unknown, not the function
         PythonArchEvalHooks::set_hook_evaluation(odoo, symbol, PythonArchEvalHooks::eval_env_ref, HookName::EvalEnvRef);
     }},
@@ -1004,7 +1012,8 @@ impl PythonArchEvalHooks {
 
     /// The functions the function hooks apply to in this session: the symbol each tree of
     /// `arch_eval_function_hooks` names for the version of the session, with the other definitions of
-    /// its name in the same scope (`@overload` stubs, which `on_function_eval` matches by the same tree).
+    /// its name in the same scope (`@overload` stubs, which `on_function_eval` matches by the same tree;
+    /// the hooks of `mapped` and `ref` skip the stubs, which keep the evaluations of their annotations).
     pub fn hooked_functions(session: &mut SessionInfo) -> Vec<FunctionKey> {
         let mut functions: Vec<FunctionKey> = vec![];
         let has_main_entry = session.sync_odoo.has_main_entry();

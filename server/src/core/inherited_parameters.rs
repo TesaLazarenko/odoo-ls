@@ -193,7 +193,8 @@ fn declared_type(session: &mut SessionInfo, class: ClassKey, base: FunctionKey, 
     let mut says_something = false;
     for evaluation in evaluations.iter_mut() {
         // `other: Self` is of the class of the override
-        if Evaluation::names_typing_self(session, evaluation) {
+        // (the base stores it as the class around: a `SELF` pointer, or still `typing.Self` outside a class)
+        if matches!(evaluation.symbol.get_symbol_ptr(), EvaluationSymbolPtr::SELF(_)) || Evaluation::names_typing_self(session, evaluation) {
             *evaluation = Evaluation::new_self(class, Some(true));
             says_something = true;
             continue;

@@ -304,6 +304,7 @@ fn get_class_type_info(
     eval_weak: &EvaluationSymbolWeak,
     result_sym_key: SymbolKey,
     class_key: ClassKey,
+    show_class_objects: bool,
 ) -> TypeInfo {
     let is_relational = SymbolTable::is_specific_field_class(session, result_sym_key, &["Many2one", "One2many", "Many2many"]);
     if is_relational
@@ -315,6 +316,9 @@ fn get_class_type_info(
     let name = session.st()[class_key].shown_name(eval_weak.instance == Some(true));
     TypeInfo::VALUE(if eval_weak.is_super {
         format!("super[{name}]")
+    } else if show_class_objects && eval_weak.instance == Some(false) {
+        // a class object (`kind: type[Item]`), not an object of the class
+        format!("type[{}]", generics::display_with_type_args(session, name, &eval_weak.context))
     } else {
         generics::display_with_type_args(session, name, &eval_weak.context)
     })
@@ -338,13 +342,14 @@ fn get_weak_type_info(
     eval_weak: &EvaluationSymbolWeak,
     result_sym_key: SymbolKey,
     context: Option<&Context>,
+    show_class_objects: bool,
 ) -> TypeInfo {
     match result_sym_key {
         SymbolKey::Function(function_key) if !session.st()[function_key].is_property => get_function_type_info(session, eval_weak, result_sym_key, context, function_key),
         SymbolKey::File(_) => TypeInfo::VALUE(S!("File")),
         SymbolKey::PythonPackage(_) | SymbolKey::Module(_) => TypeInfo::VALUE(S!("Module")),
         SymbolKey::Namespace(_) => TypeInfo::VALUE(S!("Namespace")),
-        SymbolKey::Class(class_key) => get_class_type_info(session, eval_weak, result_sym_key, class_key), // TODO: Maybe do something special if it is a descriptor
+        SymbolKey::Class(class_key) => get_class_type_info(session, eval_weak, result_sym_key, class_key, show_class_objects), // TODO: Maybe do something special if it is a descriptor
         SymbolKey::XmlRecord(xml_field_record_key) => {
             let xml_record = &session.st()[xml_field_record_key];
             match xml_record.get_field_text(XmlFieldName::Type, session.st()) {
@@ -359,11 +364,13 @@ fn get_weak_type_info(
 /// Return return type representation of evaluation
 /// for a function evaluation it is typically (_arg: _arg_type, ...) -> (_result_type)
 /// for variable it just shows the type, or Any if it fails to find it
-pub fn get_inferred_types(
+/// `show_class_objects` is false for the name of an import, which shows the class, not `type[...]`.
+pub fn get_inferred_types_shown(
     session: &mut SessionInfo,
     eval: &EvaluationSymbolPtr,
     context: Option<&Context>,
     symbol_type: SymType,
+    show_class_objects: bool,
 ) -> TypeInfo {
     if symbol_type == SymType::CLASS {
         return TypeInfo::VALUE(S!(""));
@@ -372,7 +379,7 @@ pub fn get_inferred_types(
         EvaluationSymbolPtr::WEAK(eval_weak) | EvaluationSymbolPtr::SELF(eval_weak) => {
             match eval.upgrade_weak(session.st()) {
                 Some(result_sym_key) => {
-                    get_weak_type_info(session, eval_weak, result_sym_key, context)
+                    get_weak_type_info(session, eval_weak, result_sym_key, context, show_class_objects)
                 }
                 None => TypeInfo::VALUE(S!("Any")),
             }

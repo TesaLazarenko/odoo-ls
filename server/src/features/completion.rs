@@ -1407,6 +1407,8 @@ fn build_completion_item_from_symbols(session: &mut SessionInfo, symbols: Vec<Sy
         .iter()
         .flat_map(|&symbol| {
             let r#type = symbol.typ();
+            // the name of an import shows the class, not `type[...]`, as hover does
+            let is_import = matches!(symbol, SymbolKey::Variable(v) if session.st()[v].is_import_variable);
             let evaluations = SymbolTable::follow_ref(
                 &EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(symbol, None, false)),
                 session,
@@ -1416,13 +1418,13 @@ fn build_completion_item_from_symbols(session: &mut SessionInfo, symbols: Vec<Sy
                 None,
                 None,
             );
-            evaluations.into_iter().map(move |eval| (eval, r#type))
+            evaluations.into_iter().map(move |eval| (eval, r#type, is_import))
         })
         .collect::<Vec<_>>();
     let type_details = sym_evals
         .into_iter()
-        .map(|(eval, symbol_type)| {
-            features_utils::get_inferred_types(session, &eval, Some(&context_of_symbol), symbol_type)
+        .map(|(eval, symbol_type, is_import)| {
+            features_utils::get_inferred_types_shown(session, &eval, Some(&context_of_symbol), symbol_type, !is_import)
         })
         .unique()
         .collect::<Vec<_>>();

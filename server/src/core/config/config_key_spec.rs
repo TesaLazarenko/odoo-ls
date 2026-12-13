@@ -105,7 +105,7 @@ pub(super) fn specs() -> Vec<FieldSpec> {
         // Budget, in MB, for parsed Python ASTs and source texts kept in RAM for files
         // that are not open in the editor. Least recently used ones are dropped beyond it
         // and re-read/re-parsed from disk on demand. 0 keeps everything (legacy behaviour).
-        FieldSpec::new(AstCacheSize, "ast_cache_size", U64).default(ConfigValue::u64(64)),
+        FieldSpec::new(AstCacheSize, "ast_cache_size", U64).default(ConfigValue::u64(128)),
         // "dependencies" (default): load only the modules that the workspace modules need
         // (their `depends`, recursively, plus the `auto_install` modules they trigger); the
         // others stay on disk, known through the persistent module index (manifests and

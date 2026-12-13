@@ -17,7 +17,7 @@ use crate::threads::SessionInfo;
 use crate::S;
 
 use super::string_resolution::{resolve_string_in_context, SegmentPick, StringResolution};
-use super::type_info::{get_inferred_types, represent_return_types, CallableSignature, TypeInfo};
+use super::type_info::{get_inferred_types_shown, represent_return_types, CallableSignature, TypeInfo};
 
 #[derive(Clone)]
 struct InferredType {
@@ -185,8 +185,9 @@ pub fn build_markdown_description(
         let from_module = session.st().find_module(symbol);
         let sym_type_tag = get_type_symbol_tag(&session.sync_odoo.symbol_table, symbol);
         // one entry per shown type, with the pointer that produced it; a second value of the same type keeps no docstring or link of its own
+        let is_import = matches!(symbol, SymbolKey::Variable(v) if session.st()[v].is_import_variable);
         let inferred_types = evaluation_ptrs.into_iter().map(|eval_ptr| {
-            let eval_info = get_inferred_types(session, &eval_ptr, Some(context), symbol_type);
+            let eval_info = get_inferred_types_shown(session, &eval_ptr, Some(context), symbol_type, !is_import);
             InferredType{eval_ptr, eval_info}
         }).unique_by(|inferred| inferred.eval_info.clone()).collect();
 

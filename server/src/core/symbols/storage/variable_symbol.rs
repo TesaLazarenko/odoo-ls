@@ -30,6 +30,8 @@ pub struct AttributeNarrowing {
     pub types: Vec<Wk<ClassKey>>,
     /// the attribute is none of `types`
     pub exclude: bool,
+    /// `None` is one of the checked types (`self.x is None`)
+    pub none: bool,
 }
 
 #[derive(Debug, Clone)]

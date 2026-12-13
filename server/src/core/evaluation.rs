@@ -1349,9 +1349,18 @@ impl Evaluation {
                     .filter_map(|class| class.upgrade(session.st()))
                     .collect();
                 let kept = match types.exclude {
-                    true => Evaluation::excluded_values(session, &before, &checked),
+                    true => Evaluation::excluded_values(session, &before, &checked, types.none),
+                    // `self.x is None`
+                    false if checked.is_empty() && types.types.is_empty() && types.none => {
+                        Some(vec![EvaluationSymbolPtr::NONE])
+                    }
                     false if checked.len() == types.types.len() => {
-                        Evaluation::checked_values(session, &before, &checked)
+                        Evaluation::checked_values(session, &before, &checked).map(|mut values| {
+                            if types.none && !values.contains(&EvaluationSymbolPtr::NONE) {
+                                values.push(EvaluationSymbolPtr::NONE);
+                            }
+                            values
+                        })
                     }
                     false => None,
                 };
@@ -1422,16 +1431,18 @@ impl Evaluation {
         (!kept.is_empty()).then_some(kept)
     }
 
-    /// The values of an attribute that is an instance of none of `checked`.
+    /// The values of an attribute that is an instance of none of `checked` (and not `None`, when `none`).
     fn excluded_values(
         session: &mut SessionInfo,
         values: &[EvaluationSymbolPtr],
         checked: &[ClassKey],
+        none: bool,
     ) -> Option<Vec<EvaluationSymbolPtr>> {
         let kept: Vec<&EvaluationSymbolPtr> = values
             .iter()
             .filter(|value| {
-                !(value.has_weak()
+                !(none && matches!(value, EvaluationSymbolPtr::NONE))
+                && !(value.has_weak()
                     && value.get_weak().instance == Some(true)
                     && matches!(value.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
                 if checked.iter().any(|&c| class == c || ClassSymbol::inherits(session, class, c, &mut None))))
@@ -2855,6 +2866,16 @@ impl Evaluation {
                                         &mut diagnostics,
                                         Some(session.st().get_file(parent).unwrap().into()),
                                     );
+                                    // A hook that tells nothing (`mapped(lambda ...)`, `env.ref(xml_id)` of an unknown record) on
+                                    // an overloaded function: the result its `@overload` stubs annotate.
+                                    if eval.symbol.get_symbol_hook.is_some()
+                                        && matches!(&eval_ptr, EvaluationSymbolPtr::WEAK(weak) if weak.weak.upgrade(session.st()).is_none())
+                                        && FunctionSymbol::is_func_overloaded(session.st(), overload)
+                                    {
+                                        let receiver = call_parent.upgrade(session.st());
+                                        results.extend(Evaluation::overload_fallback_results(session, overload, expr, on_object, receiver));
+                                        continue;
+                                    }
                                     // `-> Self` on a parameterized object: the object's type arguments.
                                     if matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::SELF(_))
                                         && generics::type_args(&eval_ptr).is_none()
@@ -4537,6 +4558,70 @@ impl Evaluation {
             }
         }
         shadowed
+    }
+
+    /// The result of a call of an overloaded `function` whose hook gave nothing (`BaseModel.mapped(lambda ...)`,
+    /// `Environment.ref(xml_id)` of an unknown record): what the `@overload` stubs of the call annotate
+    /// (`list[Any] | BaseModel`, `BaseModel`, `BaseModel | None`). The overloads that fit the call are taken, minus
+    /// the implementation (it has the hook); a type variable of a result is bound to `typing.Any`, as `list[Any]` of
+    /// the stub for a field name gives, so that the overloads give the same type and `merge_alternatives` keeps one.
+    /// Empty when no stub is left (the result stays `Any`).
+    fn overload_fallback_results(
+        session: &mut SessionInfo,
+        function: FunctionKey,
+        call: &ExprCall,
+        on_object: bool,
+        receiver: Option<SymbolKey>,
+    ) -> Vec<EvaluationSymbolPtr> {
+        fn type_vars(session: &SessionInfo, ptr: &EvaluationSymbolPtr, out: &mut Vec<Wk<SymbolKey>>) {
+            if let Some(var) = generics::type_var_of(session, ptr) {
+                if !out.contains(&var) {
+                    out.push(var);
+                }
+            } else if let Some(args) = generics::type_args(ptr) {
+                args.iter().flatten().for_each(|arg| type_vars(session, arg, out));
+            }
+        }
+        fn find_any(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> Option<EvaluationSymbolPtr> {
+            if generics::is_any(session, ptr) {
+                return Some(ptr.clone());
+            }
+            generics::type_args(ptr)?.iter().flatten().find_map(|arg| find_any(session, arg))
+        }
+        let stubs: Vec<FunctionKey> = generics::select_call_overloads(session, function, &call.arguments, on_object)
+            .into_iter()
+            .filter(|&stub| !session.st()[stub].evaluations.iter().any(|eval| eval.symbol.get_symbol_hook.is_some()))
+            .collect();
+        let mut all: Vec<EvaluationSymbolPtr> = vec![];
+        for stub in stubs {
+            SyncOdoo::ensure_func_evaluations(session, stub);
+            for eval in session.st()[stub].evaluations.clone() {
+                let mut ptr = eval.symbol.get_symbol_ptr().clone();
+                if let Some(receiver) = receiver {
+                    ptr = generics::replace_self_args(ptr, &generics::weak(receiver, Some(true)));
+                }
+                // an import of the stub (`BaseModel`) is followed here: `follow_ref` would else queue it behind `None`,
+                // which is final, and show `None | BaseModel`, not the order of the annotation
+                all.extend(SymbolTable::follow_ref(&ptr, session, None, false, false, None, None));
+            }
+        }
+        let mut vars = vec![];
+        all.iter().for_each(|ptr| type_vars(session, ptr, &mut vars));
+        if !vars.is_empty() {
+            match all.iter().find_map(|ptr| find_any(session, ptr)) {
+                Some(any) => {
+                    let bindings: generics::Bindings = vars.into_iter().map(|var| (var, vec![any.clone()])).collect();
+                    all = generics::substitute_all(session, &all, &bindings);
+                }
+                // no `Any` to bind to: a result with a type variable says nothing
+                None => all.retain(|ptr| {
+                    let mut left = vec![];
+                    type_vars(session, ptr, &mut left);
+                    left.is_empty()
+                }),
+            }
+        }
+        generics::merge_alternatives(session, all)
     }
 
     fn unfit_function_candidates(

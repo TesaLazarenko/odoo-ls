@@ -2,10 +2,11 @@
 //! ARCH_EVAL finds them again *by position*, so every anchor must be derived identically by both.
 
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{BoolOp, Comprehension, ExceptHandler, Expr, ExprAttribute, ExprBoolOp, ExprCall, Operator, Parameters, Pattern, Stmt, StmtFor, StmtImport, StmtImportFrom, StmtWhile, UnaryOp};
+use ruff_python_ast::{BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ExprAttribute, ExprBoolOp, ExprCall, ExprCompare, Operator, Parameters, Pattern, Stmt, StmtFor, StmtImport, StmtImportFrom, StmtWhile, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 /// An `isinstance` check on a plain name, or on a chain of attributes of a name (`self.x`, named `self.x`).
+/// It also stands for `x is None` (see `none`): the check of the name against `NoneType`.
 pub struct IsinstanceCheck<'a> {
     pub target_name: std::borrow::Cow<'a, str>,
     pub target_range: TextRange,
@@ -15,6 +16,8 @@ pub struct IsinstanceCheck<'a> {
     /// The check is known to be false here (`else` of `isinstance(x, B)`, after `if isinstance(x, B): return`): the
     /// name is none of `type_exprs`, which are removed from its known types.
     pub exclude: bool,
+    /// `None` is one of the checked types: `x is None`
+    pub none: bool,
 }
 
 impl IsinstanceCheck<'_> {
@@ -49,7 +52,14 @@ pub fn match_narrowing_checks(test: &Expr, want_negated: bool) -> Vec<Isinstance
     let mut deduped: Vec<IsinstanceCheck<'_>> = Vec::new();
     for check in checks.into_iter().rev() {
         match deduped.iter_mut().find(|kept| kept.target_name == check.target_name) {
-            Some(kept) if kept.exclude && check.exclude => kept.type_exprs.extend(check.type_exprs),
+            Some(kept) if kept.exclude && check.exclude => {
+                kept.type_exprs.extend(check.type_exprs);
+                kept.none |= check.none;
+            },
+            // `isinstance(x, A) and x is not None`: the isinstance check wins over the exclusion of `None`
+            Some(kept) if kept.exclude && kept.none && !check.exclude && !check.none && !check.type_exprs.is_empty() => {
+                *kept = check;
+            },
             Some(_) => {},
             None => deduped.push(check),
         }
@@ -97,6 +107,7 @@ fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, out
                 .chain(same_name.iter().flat_map(|other| other.type_exprs.iter()))
                 .copied().collect(),
             exclude: false,
+            none: check.none || same_name.iter().any(|other| other.none),
         });
     }
 }
@@ -107,9 +118,40 @@ fn match_isinstance_check(test: &Expr) -> Option<(bool, IsinstanceCheck<'_>)> {
         if !matches!(unary.op, UnaryOp::Not) {
             return None;
         }
-        return Some((true, match_isinstance_call(&unary.operand)?));
+        let (negated, check) = match_atomic_check(&unary.operand)?;
+        return Some((!negated, check));
     }
-    Some((false, match_isinstance_call(test)?))
+    match_atomic_check(test)
+}
+
+fn match_atomic_check(expr: &Expr) -> Option<(bool, IsinstanceCheck<'_>)> {
+    if let Expr::Compare(compare) = expr {
+        return match_none_compare(compare);
+    }
+    Some((false, match_isinstance_call(expr)?))
+}
+
+/// `x is None`, `None is x`, `x is not None`, `self.a.b is None`: exactly one operator.
+fn match_none_compare(compare: &ExprCompare) -> Option<(bool, IsinstanceCheck<'_>)> {
+    let ([op], [left, right]) = (compare.ops.as_ref(), compare.operands.as_ref()) else { return None };
+    let negated = match op {
+        CmpOp::Is => false,
+        CmpOp::IsNot => true,
+        _ => return None,
+    };
+    let target = match (left, right) {
+        (target, Expr::NoneLiteral(_)) | (Expr::NoneLiteral(_), target) => target,
+        _ => return None,
+    };
+    let target_name = attribute_path(target)?;
+    Some((negated, IsinstanceCheck {
+        target_name,
+        target_range: target.range(),
+        target,
+        type_exprs: Vec::new(),
+        exclude: false,
+        none: true,
+    }))
 }
 
 fn match_isinstance_call(expr: &Expr) -> Option<IsinstanceCheck<'_>> {
@@ -131,6 +173,7 @@ fn match_isinstance_call(expr: &Expr) -> Option<IsinstanceCheck<'_>> {
         target,
         type_exprs,
         exclude: false,
+        none: false,
     })
 }
 

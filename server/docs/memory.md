@@ -10,7 +10,7 @@ recently lives in RAM; the bulk lives on disk and is reloaded on demand.**
 | Data | Where it lives | Reloaded from | Config |
 |---|---|---|---|
 | Symbol table (classes, functions, variables, models, XML ids…) of the **loaded** modules | RAM, compacted after each build phase | — | — |
-| Parsed Python ASTs and source texts of files **not open** in the editor, and the texts of XML/CSV/JS files (their symbols stay) | RAM, one bounded LRU cache | the source file (re-read, and re-parse for Python, deterministic) | `ast_cache_size` (MB, default 64, 0 = unbounded) |
+| Parsed Python ASTs and source texts of files **not open** in the editor, and the texts of XML/CSV/JS files (their symbols stay) | RAM, one bounded LRU cache | the source file (re-read, and re-parse for Python, deterministic) | `ast_cache_size` (MB, default 128, 0 = unbounded) |
 | ASTs/texts of files **open** in the editor | RAM, never evicted (their content comes from the editor) | — | — |
 | Modules that the workspace does **not** need | disk only, described by the persistent module index | loaded on demand (referenced by the workspace code: a model, a member of a model, an XML id, a template, a JS module; import, new dependency, file opened, workspace folder added, `auto_install` triggered) | `modules_scope = "dependencies"` (default) |
 | Module index (manifests: `depends`, `auto_install`, `countries`; per model class: its model, also named by a constant (`_name = NAME`, imported from another module too), the parent models it adds (`_inherit`, `_inherits`), the names of its members; the template names of the XML files) | disk: `<cache dir>/<hash of addons paths>.json`, the cache dir being `<user cache dir>/odoo-ls/module-index` (`SyncOdoo::module_index_cache_dir`; the tests use none or a temporary one), revalidated per module from file sizes and mtimes (and of the files of other modules a constant was read from); not written into the user cache when an addons path is in the temp dir; index files unused for 60 days or beyond the 16 most recent are removed | rescanned for changed modules only; a module created or changed on disk while the server runs is rescanned at once | built when `modules_scope = "dependencies"` (default) |
@@ -162,6 +162,9 @@ commits; rows marked † come from the earlier measurement of the same day and w
 | `sale` as workspace over all of Odoo | this fork, defaults (`dependencies`, 64 MB cache): 62 of 669 modules | 490 MiB | 4.1 s |
 | a module depending on `sale` that references `crm`, `sale_crm` and a module of another addons path | this fork, `modules_scope = "all"` | 796 MiB | 13.2 s |
 | same | this fork, defaults: 57 modules in the closure, 3 loaded on reference and 11 `auto_install` modules they trigger (76 of 671) | 495 MiB | 4.4 s |
+
+The rows marked "64 MB cache" were measured when the default `ast_cache_size` was 64; the default is now 128, so
+they are not numbers for the current default.
 
 The 64 MB cache costs about a quarter more time when all of Odoo is loaded: the ASTs evicted after
 the build of a module are parsed again for its validation.
