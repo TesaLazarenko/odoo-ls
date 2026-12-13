@@ -2,6 +2,7 @@
 mod common;
 
 mod test_modules_scope;
+mod test_refs_opened_text;
 mod test_inherits_of_mixin;
 mod test_object_members;
 mod test_xml_id_completion;

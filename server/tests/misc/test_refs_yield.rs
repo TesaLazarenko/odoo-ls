@@ -371,3 +371,57 @@ fn test_refs_yield_hover_is_answered_during_the_request() {
     assert_eq!(session.places(&response), expected, "the request with injected hovers");
     session.stop();
 }
+
+/// T4b (PLAN, notes after T4): `textDocument/didSave` and `workspace/didChangeWatchedFiles`
+/// (PyCharm sends the latter for `.idea/workspace.xml` on every IDE save, the former on autosave)
+/// sent during the request do not stop the inline serving: a hover sent after them is answered
+/// during the request, within 1.5 s, with the idle content; the references are the baseline; the
+/// two notifications are applied after the answer (the server keeps answering, no error). Red
+/// until T4b: a buffered mutating notification stops the inline serving, the hover waits.
+#[test]
+fn test_refs_yield_did_save_and_watched_files_do_not_stop_inline_serving() {
+    let _serial = serial();
+    let mut session = Session::start();
+    let expected = baseline().clone();
+    let hover = session.hover_params();
+    let id = session.send_request("textDocument/hover", hover.clone());
+    let idle = session.answer(id, Duration::from_secs(60)).1;
+    assert!(idle["result"].to_string().contains("Char"), "the idle hover: {idle}");
+
+    let references_params = session.references_params();
+    let references_id = session.send_request("textDocument/references", references_params);
+    std::thread::sleep(Duration::from_millis(300));
+    session.still_running(references_id, "didSave");
+    let (uri, text) = (session.uri.clone(), session.text.clone());
+    session.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}, "text": text}));
+    let idea = session.ws.join(".idea");
+    std::fs::create_dir_all(&idea).unwrap();
+    std::fs::write(idea.join("workspace.xml"), "<project/>\n").unwrap();
+    let watched = format!("file://{}", idea.join("workspace.xml").display());
+    session.notify("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": watched, "type": 2}]}));
+    session.still_running(references_id, "the hover");
+
+    for i in 0..2 {
+        let sent = Instant::now();
+        let hover_id = session.send_request("textDocument/hover", hover.clone());
+        let (answered_at, answer) = session.answer(hover_id, Duration::from_secs(300));
+        assert!(
+            session.response(references_id).is_none(),
+            "hover {i} after didSave and didChangeWatchedFiles: answered only after the references request ended ({:?} after it was sent)",
+            answered_at.saturating_duration_since(sent)
+        );
+        assert!(answered_at.saturating_duration_since(sent) < Duration::from_millis(1500), "hover {i}: answered {:?} after it was sent", answered_at.saturating_duration_since(sent));
+        assert_eq!(answer["result"], idle["result"], "hover {i}: not the idle content");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (_, response) = session.answer(references_id, Duration::from_secs(300));
+    assert_eq!(session.places(&response), expected, "the request with didSave and watched files during it");
+    // the notifications were processed after the answer: the server answers, nothing failed
+    let hover_id = session.send_request("textDocument/hover", hover);
+    let after = session.answer(hover_id, Duration::from_secs(60)).1;
+    assert!(after.get("error").is_none(), "hover after the notifications: {after}");
+    assert_eq!(after["result"], idle["result"]);
+    let again = session.references();
+    assert_eq!(session.places(&again), expected, "references after the buffered notifications");
+    session.stop();
+}
