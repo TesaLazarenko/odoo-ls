@@ -2,6 +2,7 @@
 mod common;
 
 mod test_instance_attributes;
+mod test_ext_union_order;
 mod test_ast_cache;
 mod test_isinstance_narrowing;
 mod test_lsp_features;

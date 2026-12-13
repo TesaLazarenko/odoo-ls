@@ -4,6 +4,7 @@
 
 ### Server
 
+- Hover on a name that other code assigns to (`datetime.datetime = FakeDatetime` and `datetime.datetime = real_datetime` in freezegun) lists in the union of what is assigned the type it is declared as first, then the others in source order: `(datetime | FakeDatetime)` on `datetime.datetime`, as on `from datetime import datetime`, and no longer `(FakeDatetime | datetime)`.
 - The diagnostics of an open file out of the workspace (`level.py`) come only from its own entry, no longer also from the copy that another open file importing it builds (`from . import level` in `reader.py`). Before, opening `reader.py` published the diagnostics of `level.py` again, and an edit of `level.py` published them twice, from whichever build ran last. The copy is no longer validated, so an edit of `level.py` builds less.
 - Hover and the documentation of a completion on a name of several values, two of them of one type (two classes named `Pet`, or two classes of one model), show for each type the docstring and the "See also" link of the value that gave it. Before, a value after the repeated type showed the docstring of another value, and the docstring of the last value was lost.
 - A union of types in hover, in the return type of a signature and in the detail of a completion keeps the order of its types when `Any` moves to the end: `(int | str | Any)` and no longer `(str | int | Any)`.

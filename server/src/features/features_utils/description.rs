@@ -47,10 +47,14 @@ pub fn build_markdown_description(
         /// The symbol, and whether it is reached through type arguments (`get` of a `Box[int]`).
         symbol: Option<SymbolKey>,
         bound: bool,
+        /// The evaluated symbol this piece comes from, and what declares it when it is a narrowed attribute.
+        evaluated: Vec<SymbolKey>,
     }
 
     let mut blocks = vec![];
     let mut aggregator: HashMap<SymbolGroupKey, Vec<SymbolInfo>> = HashMap::default();
+    // the symbols the evaluations give, in the order of the evaluations
+    let mut evaluated: Vec<SymbolKey> = vec![];
     for (index, eval) in evals.iter().enumerate() {
         //search for a constant evaluation like a model name or domain field
         if let Some(expr) = eval.value.as_ref().and_then(EvaluationValue::as_string_literal) {
@@ -144,7 +148,7 @@ pub fn build_markdown_description(
             if let EvaluationSymbolPtr::UNBOUND(name) = eval_symbol {
                 aggregator.entry(SymbolGroupKey { name: name.clone(), type_: SymType::VARIABLE }).or_default().push(
                     SymbolInfo {
-                        sym_type_tag: S!("variable"), from_module: None, inferred_types: vec![InferredType{ eval_ptr: EvaluationSymbolPtr::UNBOUND(name.clone()), eval_info: TypeInfo::VALUE(S!("Unbound"))}], decorated: None, symbol: None, bound: false,
+                        sym_type_tag: S!("variable"), from_module: None, inferred_types: vec![InferredType{ eval_ptr: EvaluationSymbolPtr::UNBOUND(name.clone()), eval_info: TypeInfo::VALUE(S!("Unbound"))}], decorated: None, symbol: None, bound: false, evaluated: vec![],
                     }
                 );
             }
@@ -169,6 +173,7 @@ pub fn build_markdown_description(
         }
         let context = &eval_symbol.get_weak().context;
         let evaluation_ptrs = SymbolTable::follow_ref(&eval_symbol, session, Some(context), false, false, None, None);
+        let evaluated_symbol = symbol;
         // a narrowed attribute (`isinstance(self.x, T)`) is shown as what declares it, with the type narrowed
         let symbol = match symbol {
             SymbolKey::Variable(v) if session.st()[v].attribute_narrowing.is_some() =>
@@ -189,8 +194,10 @@ pub fn build_markdown_description(
             SymbolKey::Function(f) => session.st()[f].decorated_value.as_deref().map(|values| crate::core::generics::display_values(session, values)),
             _ => None,
         };
+        let piece_symbols: Vec<SymbolKey> = [evaluated_symbol, symbol].into_iter().unique().collect();
+        evaluated.extend(piece_symbols.iter().copied());
         aggregator.entry(SymbolGroupKey { name: symbol_name.clone(), type_: symbol_type }).or_default().push(
-            SymbolInfo { sym_type_tag, from_module, inferred_types, decorated, symbol: Some(symbol), bound: crate::core::generics::bindings(context).is_some_and(|bindings| !bindings.is_empty()) }
+            SymbolInfo { sym_type_tag, from_module, inferred_types, decorated, symbol: Some(symbol), bound: crate::core::generics::bindings(context).is_some_and(|bindings| !bindings.is_empty()), evaluated: piece_symbols }
         );
     }
     for (id, info_pieces) in aggregator.iter(){
@@ -200,6 +207,11 @@ pub fn build_markdown_description(
         let redundant = |info: &SymbolInfo| !info.bound && info.symbol.is_some_and(|symbol| symbol.typ() == SymType::FUNCTION
             && info_pieces.iter().any(|other| other.bound && other.symbol == info.symbol));
         let inferred_types = info_pieces.iter().filter(|info| !redundant(info)).flat_map(|info| info.inferred_types.clone()).collect::<Vec<_>>();
+        // the evaluated symbols shown in another block: what the name is declared as, when this block holds what other code assigns to it
+        let declared = evaluated.iter().copied()
+            .filter(|symbol| !info_pieces.iter().any(|info| info.evaluated.contains(symbol)))
+            .collect::<Vec<_>>();
+        let inferred_types = declared_first(session, inferred_types, &declared);
         let from_modules = info_pieces.iter().filter_map(|info| info.from_module.map(|mk| session.st()[mk].name.clone())).unique().collect::<Vec<_>>();
         // BLOCK 1: (type) **name** -> inferred_type
         block += build_block_1(session, id.type_, &id.name, sym_type_tag, &inferred_types).as_str();
@@ -216,6 +228,22 @@ pub fn build_markdown_description(
         blocks.push(block);
     }
     blocks.iter().join("  \n***  \n")
+}
+
+/// Puts first the types that are one of the `declared` symbols, in the order of `declared`,
+/// then all the other types in the order they had (source order).
+fn declared_first(session: &SessionInfo, types: Vec<InferredType>, declared: &[SymbolKey]) -> Vec<InferredType> {
+    if declared.is_empty() {
+        return types;
+    }
+    let rank = |typ: &InferredType| typ.eval_ptr.upgrade_weak(session.st())
+        .and_then(|symbol| declared.iter().position(|declared_symbol| *declared_symbol == symbol));
+    let (mut first, others): (Vec<_>, Vec<_>) = types.into_iter()
+        .map(|typ| (rank(&typ), typ))
+        .partition(|(position, _)| position.is_some());
+    // a stable sort: two types of the same declared symbol keep their order
+    first.sort_by_key(|(position, _)| *position);
+    first.into_iter().chain(others).map(|(_, typ)| typ).collect()
 }
 
 fn get_type_symbol_tag(symbol_table: &SymbolTable, symbol_key: SymbolKey) -> String {
