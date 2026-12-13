@@ -1,5 +1,6 @@
 //! The messages of the client and to it. Unlike that of `lsp_server`, the reader goes on after a message it cannot
-//! understand: one bad message of a client (a response without an id, an id of another type) does not stop the server.
+//! understand inside correct framing (a response without an id, an id of another type). A broken frame (a header that
+//! is none, no or an unreadable `Content-Length`) ends the reader, and so the server.
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,46 +13,45 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use lsp_server::{Connection, ErrorCode, Message, RequestId, Response};
 use tracing::{error, warn};
 
-/// The size that a header line gives, also one glued to the rest of a message whose own size was wrong or missing
-/// (`...}Content-Length: 52`, `ngth: 52`): the messages after it are read again.
-fn content_length(line: &str) -> Option<usize> {
-    let name = "content-length:";
-    let lower = line.to_ascii_lowercase();
-    let start = lower.rfind(name).map(|index| index + name.len())
-        // the first bytes of the name were read as those of the message before
-        .or_else(|| (1..name.len()).map(|skipped| &name[skipped..]).find_map(|rest| lower.strip_prefix(rest).map(|_| rest.len())))?;
-    line[start..].trim().parse().ok()
-}
-
-/// The content of the next message, `None` at the end of the input. What is no header is passed over.
+/// The content of the next message, `None` at the end of the input before its first byte. An empty line before the first
+/// header is skipped, the one after a header ends the block. A header is `name:value` with a name of ASCII letters, digits
+/// and `-`; only `Content-Length` is read. A block that is none (a line without `:`, a bad name, an unreadable size, no
+/// `Content-Length`) is `InvalidData`: the stream cannot be read on.
 fn read_content(input: &mut dyn BufRead) -> io::Result<Option<Vec<u8>>> {
+    let invalid = |what: &str, line: &str| {
+        let shown: String = line.chars().take(200).collect();
+        io::Error::new(io::ErrorKind::InvalidData, format!("{what}: {shown}"))
+    };
     let mut size = None;
+    let mut headers = 0;
     let mut line = vec![];
     loop {
         line.clear();
         if input.read_until(b'\n', &mut line)? == 0 {
-            return Ok(None);
+            return match headers {
+                0 => Ok(None),
+                _ => Err(io::ErrorKind::UnexpectedEof.into()),
+            };
         }
         let header = String::from_utf8_lossy(&line);
         let header = header.trim_end_matches(['\r', '\n']);
         if header.is_empty() {
-            match size {
-                Some(_) => break,
-                // a blank line before the headers, or after what is none
-                None => continue,
+            match headers {
+                0 => continue,
+                _ => break,
             }
         }
-        match content_length(header) {
-            Some(length) => size = Some(length),
-            None if header.split_once(':').is_none_or(|(name, _)| !name.trim().eq_ignore_ascii_case("Content-Type")) => {
-                let shown: String = header.chars().take(200).collect();
-                warn!("Not a header, ignored: {shown}");
-            },
-            None => {},
+        headers += 1;
+        let Some((name, value)) = header.split_once(':') else { return Err(invalid("Not a header", header)) };
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err(invalid("Not a header name", header));
+        }
+        if name.eq_ignore_ascii_case("Content-Length") {
+            size = Some(value.trim().parse::<usize>().map_err(|_| invalid("Unreadable Content-Length", header))?);
         }
     }
-    // as it comes: a size may be anything
-    let size = size.unwrap_or_default();
+    let Some(size) = size else { return Err(io::Error::new(io::ErrorKind::InvalidData, "No Content-Length in the headers")) };
+    // read as it comes: a size may be anything
     let mut content = vec![];
     input.take(size as u64).read_to_end(&mut content)?;
     if content.len() < size {
@@ -146,26 +146,33 @@ impl Pending {
         id.to_string().parse().ok()
     }
 
-    /// The response that `content`, which is no JSON (a wrong size, `NaN`, too many brackets), may be: what waits for it is
-    /// told that it cannot be read. That of the request it names, else of the oldest one.
-    fn unreadable(&self, content: &[u8], error: &str) -> Option<Message> {
-        let text = String::from_utf8_lossy(content);
-        // a request or a notification of the client: a response has no method and no params
-        if text.contains("\"method\"") || text.contains("\"params\"") {
-            return None;
-        }
-        // a JSON object, cut anywhere (before its `result` too, or to nothing), behind what is no JSON (a byte order
-        // mark, a NUL, the `[` of a batch), or text that names its result
-        let start = text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\u{feff}' | '\0' | '['));
-        if !start.is_empty() && !start.starts_with('{') && !text.contains("\"result\"") && !text.contains("\"error\"") {
-            return None;
-        }
+    /// The response that a message of the client that cannot be read may be: what waits for it is told that it cannot be
+    /// read. `value` is the JSON when there is one: it counts only when it is an object with `result` or `error` and
+    /// without `method`; content that is no JSON always counts. It fails the pending request that the message names
+    /// (`id` as an integer or a numeric string, for no JSON the number after `"id"`), else, only if it names no id, the
+    /// oldest one. A named id that is not pending fails nothing. No pending request gives `None`.
+    fn unreadable(&self, value: Option<&serde_json::Value>, content: &[u8], error: &str) -> Option<Message> {
+        let ids: Vec<i32> = match value {
+            Some(value) => {
+                let message = value.as_object()?;
+                if message.get("method").is_some() || !(message.contains_key("result") || message.contains_key("error")) {
+                    return None;
+                }
+                match message.get("id") {
+                    Some(serde_json::Value::String(id)) => id.parse().ok(),
+                    Some(id) => id.as_i64().and_then(|id| i32::try_from(id).ok()),
+                    None => None,
+                }.into_iter().collect()
+            },
+            None => {
+                let text = String::from_utf8_lossy(content);
+                text.match_indices("\"id\"").filter_map(|(index, key)| {
+                    let value = text[index + key.len()..].trim_start().strip_prefix(':')?.trim_start().trim_start_matches('"');
+                    value[..value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len())].parse().ok()
+                }).collect()
+            },
+        };
         let pending = self.0.lock().unwrap();
-        // the numbers it gives as ids: one of a request that waits, or none (a message of the client cut after its id)
-        let ids: Vec<i32> = text.match_indices("\"id\"").filter_map(|(index, key)| {
-            let value = text[index + key.len()..].trim_start().strip_prefix(':')?.trim_start().trim_start_matches('"');
-            value[..value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len())].parse().ok()
-        }).collect();
         let id = match ids.iter().find(|id| pending.contains(id)) {
             Some(&id) => id,
             None if ids.is_empty() => pending.first().copied()?,
@@ -176,82 +183,24 @@ impl Pending {
     }
 }
 
-/// The input, after what was read too far and is given back.
-struct Rewound<'a> {
-    back: Vec<u8>,
-    at: usize,
-    input: &'a mut dyn BufRead,
+/// What `unreadable` looks at of `value`: its `id`, and whether it has `method`, `result` and `error`, without their values.
+fn outline(value: &serde_json::Value) -> serde_json::Value {
+    let Some(message) = value.as_object() else { return serde_json::Value::Null };
+    message.iter().filter(|(key, _)| matches!(key.as_str(), "id" | "method" | "result" | "error"))
+        .map(|(key, value)| (key.clone(), if key == "id" { value.clone() } else { serde_json::Value::Null })).collect()
 }
 
-impl Rewound<'_> {
-    fn give_back(&mut self, read: &[u8]) {
-        self.back = [read, &self.back[self.at..]].concat();
-        self.at = 0;
-    }
-}
-
-impl Read for Rewound<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.fill_buf()?.read(buf)?;
-        self.consume(read);
-        Ok(read)
-    }
-}
-
-impl BufRead for Rewound<'_> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        match self.at < self.back.len() {
-            true => Ok(&self.back[self.at..]),
-            false => self.input.fill_buf(),
-        }
-    }
-
-    fn consume(&mut self, amount: usize) {
-        match self.at < self.back.len() {
-            true => self.at += amount,
-            false => self.input.consume(amount),
-        }
-    }
-}
-
-/// Where the JSON value the content starts with ends, when something that is not blank follows it.
-fn whole_value(content: &[u8]) -> Option<usize> {
-    let mut values = serde_json::Deserializer::from_slice(content).into_iter::<serde::de::IgnoredAny>();
-    values.next()?.ok()?;
-    let end = values.byte_offset();
-    (end < content.len() && !content[end..].iter().all(u8::is_ascii_whitespace)).then_some(end)
-}
-
-/// Where the content that cannot be read holds the header of the next message: its size was too long.
-fn next_header(content: &[u8]) -> Option<usize> {
-    let name = b"content-length:";
-    (1..content.len()).find(|&index| content[index..].len() >= name.len() && content[index..index + name.len()].eq_ignore_ascii_case(name))
-}
-
+/// Reads the messages up to `exit`, the end of the input or a stream that is broken (`Err`). A message that cannot be
+/// read inside correct framing is logged and skipped, and fails the request of the server that it may answer.
 fn read_messages(input: &mut dyn BufRead, sender: &Sender<Message>, pending: &Pending) -> io::Result<()> {
-    let mut input = Rewound { back: vec![], at: 0, input };
-    while let Some(mut content) = read_content(&mut input)? {
+    while let Some(content) = read_content(input)? {
         let read = match json(&content) {
-            Ok(value) => parse(value),
-            // a size too long: the content holds the start of the next messages, read again
-            Err(e) => match whole_value(&content) {
-                Some(end) => {
-                    input.give_back(&content[end..]);
-                    // a value that serde does not read (`1e999`, deeper than it reads): as one that is no JSON; a value
-                    // that is no message, as with the right size
-                    match json(&content[..end]) {
-                        Ok(value) => parse(value),
-                        Err(e) => pending.unreadable(&content[..end], &e).ok_or(e),
-                    }
-                },
-                None => {
-                    if let Some(index) = next_header(&content) {
-                        input.give_back(&content[index..]);
-                        content.truncate(index);
-                    }
-                    pending.unreadable(&content, &e).ok_or(e)
-                },
+            Ok(value) => {
+                let outline = outline(&value);
+                // a value that is no message: a response that fails what waits for it, else skipped
+                parse(value).or_else(|e| pending.unreadable(Some(&outline), &[], &e).ok_or(e))
             },
+            Err(e) => pending.unreadable(None, &content, &e).ok_or(e),
         };
         let message = match read {
             Ok(message) => message,
