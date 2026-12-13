@@ -403,8 +403,6 @@ fn test_lsp_of_odd_clients() {
         client.send(message);
     }
     client.stdin.write_all(b"Content-Length: 9\r\n\r\n{not json").unwrap();
-    // a size that is not that of the message: the messages after it are read
-    client.stdin.write_all(b"Content-Length: 20\r\n\r\n{\"jsonrpc\": \"2.0\", \"method\": \"odd/short\", \"params\": {}}").unwrap();
     // half of a character
     client.stdin.write_all(b"Content-Length: 72\r\n\r\n{\"jsonrpc\": \"2.0\", \"method\": \"odd/surrogate\", \"params\": {\"a\": \"\\ud83d\"}}").unwrap();
     // a notification with an id of nothing
@@ -437,6 +435,44 @@ fn test_lsp_of_odd_clients() {
         client.notify("exit", Value::Null);
         assert!(client.child.wait().unwrap().success());
     }
+}
+
+/// A stream whose framing is broken (here a size shorter than the message, so that the rest is no header) cannot be
+/// read on: the reader ends, and so does the server, with success. It does not stay alive waiting for a client that
+/// cannot be understood.
+#[cfg(unix)]
+#[test]
+fn test_broken_framing_ends_the_server() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
+    let logs = temp.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let folder = format!("file://{}", workspace.display());
+    let mut client = Client::start(&logs);
+    client.request("initialize", json!({
+        "processId": null, "rootUri": null, "capabilities": {"workspace": {"configuration": true, "workspaceFolders": true}},
+        "workspaceFolders": [{"uri": folder, "name": "ws"}],
+    }));
+    client.notify("initialized", json!({}));
+    assert!(client.wait_for(Duration::from_secs(120), |m| m["method"] == "$Odoo/loadingStatusUpdate" && m["params"] == "stop").is_some());
+    // 20 bytes of a message of 55: what is left, up to the line end, is no header. The input stays open.
+    client.stdin.write_all(b"Content-Length: 20\r\n\r\n{\"jsonrpc\": \"2.0\", \"method\": \"odd/short\", \"params\": {}}\r\n").unwrap();
+    client.stdin.flush().unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = client.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= end {
+            let _ = client.child.kill();
+            let _ = client.child.wait();
+            panic!("the server is alive 60 s after a frame whose size is shorter than its message");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success(), "{status:?}");
 }
 
 /// The ESLint config of the home directory is that of the projects that have none.
@@ -515,4 +551,107 @@ fn test_rejected_odoo_path_is_shown_and_progress_ends_once() {
     client.request("shutdown", Value::Null);
     client.notify("exit", Value::Null);
     assert!(client.child.wait().unwrap().success());
+}
+
+/// The client leaves a request of the server unanswered and closes the connection while the server waits for
+/// it: the process must exit, not stay alive on a later request nobody will answer (item 2 of rc57-fixes).
+/// The request is the first one after `initialized`, `client/registerCapability`. NOTE: on 8496b409 this is
+/// green, not red: the process stays alive only when ONE item of the main thread sends two requests after the
+/// break (the first one eats the `Shutdown`, the second blocks forever), and no small workspace does that with
+/// the current one-progress-per-scope code (see the hand-back of T2.0). The child is killed at the deadline,
+/// so that a failing run does not hang the suite.
+#[cfg(unix)]
+#[test]
+fn test_server_exits_when_the_stream_breaks_while_it_waits() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
+    std::fs::write(workspace.join("script.py"), "import os\n").unwrap();
+    let logs = temp.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_odoo_ls_server"))
+        .arg("--logs-directory").arg(&logs)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn()
+        .expect("the server binary");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, messages) = channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let line = line.trim();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("Content-Length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            // the output stays drained after the test stops looking at it
+            let _ = sender.send(serde_json::from_slice::<Value>(&body).unwrap());
+        }
+    });
+    let kill_and_fail = |child: &mut Child, why: String| -> ! {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{why}");
+    };
+    write_message(&mut stdin, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "processId": null, "rootUri": null,
+        "capabilities": {
+            "workspace": {"configuration": true, "workspaceFolders": true, "didChangeWatchedFiles": {"dynamicRegistration": true}},
+            "window": {"workDoneProgress": true},
+        },
+        "workspaceFolders": [{"uri": format!("file://{}", workspace.display()), "name": "ws"}],
+    }}));
+    let started = Instant::now();
+    // answer everything but the first registration, on which the stream breaks
+    loop {
+        if started.elapsed() > Duration::from_secs(180) {
+            kill_and_fail(&mut child, "the server did not ask to register capabilities".to_string());
+        }
+        let message = match messages.recv_timeout(Duration::from_millis(200)) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => kill_and_fail(&mut child, "the server closed its output before the registration".to_string()),
+        };
+        match (message.get("method").and_then(Value::as_str), message.get("id")) {
+            (None, Some(id)) if id == 1 => {
+                write_message(&mut stdin, &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+            },
+            (Some("client/registerCapability"), Some(_)) => break,
+            (Some(method), Some(id)) => {
+                let result = if method == "workspace/configuration" { json!([{"selectedProfile": "default"}]) } else { Value::Null };
+                write_message(&mut stdin, &json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            },
+            _ => {},
+        }
+    }
+    drop(stdin);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => break,
+            None if Instant::now() >= deadline => kill_and_fail(
+                &mut child,
+                "the server is still alive 60 s after the client closed stdin while it waited for an answer".to_string(),
+            ),
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }

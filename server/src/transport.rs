@@ -320,114 +320,6 @@ pub fn listen(address: &str) -> io::Result<Connection> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bad_messages_are_skipped() {
-        let mut input = vec![];
-        for content in [
-            r#"{"jsonrpc":"2.0","id":null,"result":1}"#,
-            r#"{"jsonrpc":"2.0","method":"a"}"#,
-            "not json",
-            r#"{"jsonrpc":"2.0","id":99999999999,"method":"b"}"#,
-            r#"{"jsonrpc":"2.0","id":"x","method":"c"}"#,
-            r#"[]"#,
-            r#"{"jsonrpc":"2.0","id":3,"result":null}"#,
-            r#"{"jsonrpc":"2.0","id":4,"error":{"code":"x"}}"#,
-            r#"{"jsonrpc":"2.0","id":"5","result":null}"#,
-            r#"{"jsonrpc":"2.0","id":6.0,"result":"\ud800 \ud83d\ude00 \\ud800"}"#,
-            r#"{"jsonrpc":"2.0","id":"no","result":null}"#,
-            r#"{"jsonrpc":"2.0","id":null,"method":"d"}"#,
-            r#"{"jsonrpc":"2.0","method":"cut","params":{"id":9"#,
-            r#"{"jsonrpc":"2.0","id":8,"result":NaN}"#,
-            r#"{"jsonrpc":"2.0","result":[{"a":1"#,
-            r#"{"jsonrpc":"2.0","id":9,"result":null}"#,
-            "not json",
-            r#"{"jsonrpc":"2.0","method":"exit"}"#,
-            r#"{"jsonrpc":"2.0","method":"after"}"#,
-        ] {
-            input.extend(format!("Content-Length: {}\r\n\r\n{content}", content.len()).into_bytes());
-        }
-        let (sender, receiver) = crossbeam_channel::unbounded();
-        let pending = Pending::default();
-        for id in [7, 8, 9] {
-            pending.sent(&Message::Request(lsp_server::Request { id: id.into(), method: "x".to_string(), params: serde_json::Value::Null }));
-        }
-        read_messages(&mut input.as_slice(), &sender, &pending).unwrap();
-        drop(sender);
-        let found: Vec<String> = receiver.into_iter().map(|message| match message {
-            Message::Request(r) => format!("request {}", r.method),
-            Message::Response(r) => format!("response {}{}", r.id, if r.error.is_some() { " error" } else { "" }),
-            Message::Notification(n) => format!("notification {}", n.method),
-        }).collect();
-        assert_eq!(found, ["notification a", "request c", "response 3", "response 4 error", "response 5", "response 6", "notification d",
-            "response 8 error", "response 7 error", "response 9", "notification exit"]);
-    }
-
-    #[test]
-    fn headers() {
-        let read = |text: &str| read_content(&mut text.as_bytes());
-        assert_eq!(read("content-length:2\r\nContent-Type: x\r\n\r\nabc").unwrap().unwrap(), b"ab");
-        assert_eq!(read("\r\nContent-Length: 1\n\nabc").unwrap().unwrap(), b"a");
-        assert!(read("").unwrap().is_none());
-        assert!(read("Content-Length: x\r\n\r\n").unwrap().is_none());
-        assert!(read("Content-Length: 10\r\n\r\nabc").is_err());
-    }
-
-    #[test]
-    fn the_messages_after_a_wrong_size_are_read() {
-        let read = |text: &str| {
-            let mut input = text.as_bytes();
-            let mut found = vec![];
-            while let Ok(Some(content)) = read_content(&mut input) {
-                found.push(String::from_utf8(content).unwrap());
-            }
-            found
-        };
-        let frame = |text: &str| format!("Content-Length: {}\r\n\r\n{text}", text.len());
-        let rest = format!("{}{}", frame("{\"a\":1}"), frame("{\"b\":2}"));
-        // too short, too long, none, something before
-        assert_eq!(read(&format!("Content-Length: 5\r\n\r\n{{\"x\":12}}{rest}")), ["{\"x\":", "{\"a\":1}", "{\"b\":2}"]);
-        assert_eq!(read(&format!("Content-Length: 10\r\n\r\n{{\"x\":12}}{rest}")), ["{\"x\":12}Co", "{\"a\":1}", "{\"b\":2}"]);
-        assert_eq!(read(&format!("{{\"x\":12}}{rest}")), ["{\"a\":1}", "{\"b\":2}"]);
-        assert_eq!(read(&format!("X: y\r\n\r\n{{\"x\":12}}{rest}")), ["{\"a\":1}", "{\"b\":2}"]);
-        assert_eq!(read(&format!("\u{feff}{rest}")), ["{\"a\":1}", "{\"b\":2}"]);
-    }
-
-    /// A response whose size is too long holds the start of the next messages: it is read, and so are they. One that
-    /// cannot be read is an error.
-    #[test]
-    fn a_response_too_long_is_read() {
-        let frame = |text: &str, more: usize| format!("Content-Length: {}\r\n\r\n{text}", text.len() + more);
-        let next = [r#"{"jsonrpc":"2.0","method":"didOpen","params":{"text":"Content-Length: 1"}}"#, r#"{"jsonrpc":"2.0","id":3,"method":"hover"}"#];
-        // JSON that is no message (a number out of range, deeper than serde reads) is an error as well
-        let deep = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{}1{}}}"#, "[".repeat(140), "]".repeat(140));
-        let cases = [
-            (r#"{"jsonrpc":"2.0","id":7,"result":[{"a":1}]}"#, "response 7"),
-            (r#"{"jsonrpc":"2.0","id":7,"result":NaN}"#, "response 7 error"),
-            (r#"{"jsonrpc":"2.0","id":7,"result":[{"x":1e999}]}"#, "response 7 error"),
-            (deep.as_str(), "response 7 error"),
-        ];
-        for ((response, read), more) in cases.into_iter().flat_map(|case| [5, 30, 60, 120, 400].map(|more| (case, more))) {
-            let more = if more == 400 { response.len() + 400 } else { more };
-            let input = format!("{}{}{}", frame(response, more), frame(next[0], 0), frame(next[1], 0));
-            let (sender, receiver) = crossbeam_channel::unbounded();
-            let pending = Pending::default();
-            pending.sent(&Message::Request(lsp_server::Request { id: 7.into(), method: "x".to_string(), params: serde_json::Value::Null }));
-            let _ = read_messages(&mut input.as_bytes(), &sender, &pending);
-            drop(sender);
-            let found: Vec<String> = receiver.into_iter().map(|message| match message {
-                Message::Request(r) => format!("request {}", r.method),
-                Message::Response(r) => format!("response {}{}", r.id, if r.error.is_some() { " error" } else { "" }),
-                Message::Notification(n) => format!("notification {}", n.method),
-            }).collect();
-            // with 400 more, the input ends before: the rest is waited for
-            let expected: &[&str] = match more > response.len() + 300 {
-                true => &[],
-                false => &[read, "notification didOpen", "request hover"],
-            };
-            assert_eq!(found, expected, "{response} {more} too long");
-        }
-    }
-
     /// A response so short that what it holds is cut before its result is an error for the request it answers.
     #[test]
     fn a_response_cut_before_its_result_is_an_error() {
@@ -470,23 +362,210 @@ mod tests {
         }
     }
 
-    /// A message of the client that is no response, cut or with a size too long, is not taken as the response the
-    /// server waits for: the response that follows is.
+    /// A message with the right size.
+    fn framed(text: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{text}", text.len())
+    }
+
+    /// What the client gets of a message, in a word.
+    fn label(message: Message) -> String {
+        match message {
+            Message::Request(r) => format!("request {}", r.method),
+            Message::Response(r) => format!("response {}{}", r.id, if r.error.is_some() { " error" } else { "" }),
+            Message::Notification(n) => format!("notification {}", n.method),
+        }
+    }
+
+    /// What `read_messages` gives the server, and what it returns, while the requests `waiting` of the server wait.
+    fn read_with(input: &str, waiting: &[i32]) -> (Vec<String>, io::Result<()>) {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let pending = Pending::default();
+        for id in waiting {
+            pending.sent(&Message::Request(lsp_server::Request { id: (*id).into(), method: "x".to_string(), params: serde_json::Value::Null }));
+        }
+        let result = read_messages(&mut input.as_bytes(), &sender, &pending);
+        drop(sender);
+        (receiver.into_iter().map(label).collect(), result)
+    }
+
+    /// The size of a response is longer than it, by exactly the frame after it: that frame is part of the content, which
+    /// is no JSON. The request that waits fails, the content is not read again, and the frame after it is read.
     #[test]
-    fn a_message_that_is_no_response_is_not_taken_for_one() {
-        let response = r#"{"jsonrpc":"2.0","id":7,"result":null}"#;
+    fn an_oversized_length_ending_on_a_frame_boundary_fails_the_response() {
+        let response = r#"{"jsonrpc":"2.0","id":7,"result":[1]}"#;
+        let second = framed(r#"{"jsonrpc":"2.0","method":"two"}"#);
+        let third = framed(r#"{"jsonrpc":"2.0","method":"three"}"#);
+        let input = format!("Content-Length: {}\r\n\r\n{response}{second}{third}", response.len() + second.len());
+        let (found, result) = read_with(&input, &[7]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(found, ["response 7 error", "notification three"]);
+    }
+
+    /// `method` in the `data` of an error is no reason to take the response for a message of the client.
+    #[test]
+    fn an_error_with_method_in_data_is_a_response() {
+        // (i) cut, so that it is no JSON
+        let cut = r#"{"jsonrpc":"2.0","id":7,"error":{"code":1,"message":"m","data":{"method":"x"}}"#;
+        assert_eq!(read_with(&framed(cut), &[7]).0, ["response 7 error"]);
+        // (ii) JSON that is no message (id null): an object with `error` and no `method` fails the oldest pending request
+        let null_id = r#"{"jsonrpc":"2.0","id":null,"error":{"code":1,"message":"m","data":{"method":"x"}}}"#;
+        assert_eq!(read_with(&framed(null_id), &[7]).0, ["response 7 error"]);
+    }
+
+    /// `[]`, `{}` and `1` are JSON that is no response: no request that waits fails, the response that follows is read.
+    #[test]
+    fn what_is_no_response_fails_nothing() {
+        let response = framed(r#"{"jsonrpc":"2.0","id":7,"result":null}"#);
+        for junk in ["[]", "{}", "1"] {
+            let (found, result) = read_with(&format!("{}{response}", framed(junk)), &[7]);
+            assert!(result.is_ok(), "{junk}: {result:?}");
+            assert_eq!(found, ["response 7"], "{junk}");
+        }
+        // the three in a row, then the response
+        let (found, _) = read_with(&format!("{}{}{}{response}", framed("[]"), framed("{}"), framed("1")), &[7]);
+        assert_eq!(found, ["response 7"]);
+    }
+
+    /// An empty line before the first header, and headers other than `Content-Length` with a valid name, are skipped.
+    #[test]
+    fn an_empty_line_and_other_headers_are_skipped() {
+        let first = r#"{"jsonrpc":"2.0","method":"a"}"#;
+        let second = r#"{"jsonrpc":"2.0","method":"b"}"#;
+        let input = format!(
+            "\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nX-Foo-1: y\r\nContent-Length: {}\r\n\r\n{first}\
+             \nx-bar:z\ncontent-length: {}\n\n{second}",
+            first.len(), second.len());
+        let (found, result) = read_with(&input, &[]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(found, ["notification a", "notification b"]);
+        // the same through `read_content`
+        let mut bytes = input.as_bytes();
+        assert_eq!(read_content(&mut bytes).unwrap().unwrap(), first.as_bytes());
+        assert_eq!(read_content(&mut bytes).unwrap().unwrap(), second.as_bytes());
+        assert!(read_content(&mut bytes).unwrap().is_none());
+    }
+
+    /// A header block that is none (a name with another character, a line without `:`, an unreadable size, no
+    /// `Content-Length`) and a size that is shorter than its message (the rest is such a block) end the reader: it
+    /// returns `Err`, and the message after it is not delivered. What it read before is.
+    #[test]
+    fn a_broken_stream_ends_the_reader() {
+        let before = framed(r#"{"jsonrpc":"2.0","method":"before"}"#);
+        let after = framed(r#"{"jsonrpc":"2.0","method":"after"}"#);
+        let body = r#"{"jsonrpc":"2.0","method":"odd/short","params":{}}"#;
+        let short = format!("Content-Length: 20\r\n\r\n{body}\r\n");
+        let broken = [
+            ("a name with a space", format!("Foo Bar: x\r\nContent-Length: {}\r\n\r\n{body}", body.len())),
+            ("a line without a colon", format!("garbage\r\nContent-Length: {}\r\n\r\n{body}", body.len())),
+            ("an unreadable size", format!("Content-Length: x\r\n\r\n{body}")),
+            ("an empty size", format!("Content-Length:\r\n\r\n{body}")),
+            ("a negative size", format!("Content-Length: -1\r\n\r\n{body}")),
+            ("no Content-Length", "Content-Type: x\r\n\r\n".to_string()),
+            ("a message glued to a header", format!("{body}Content-Length: {}\r\n\r\n{body}", body.len())),
+            ("a short size, the rest of the message", short),
+        ];
+        for (name, input) in broken {
+            let (found, result) = read_with(&format!("{before}{input}{after}"), &[]);
+            assert_eq!(result.expect_err(name).kind(), io::ErrorKind::InvalidData, "{name}");
+            assert_eq!(found, ["notification before"], "{name}");
+        }
+    }
+
+    /// A message of the client that cannot be read, in correct framing: it fails the request it names, else the oldest
+    /// one that waits (accepted risk, SPEC condition 2); it names a request that does not wait: nothing fails. The
+    /// reader goes on.
+    #[test]
+    fn an_unreadable_message_of_the_client_fails_the_request_that_waits() {
+        let response = framed(r#"{"jsonrpc":"2.0","id":7,"result":null}"#);
         let request = r#"{"jsonrpc":"2.0","id":50,"method":"workspace/symbol","params":{"query":"x"}}"#;
         let notification = r#"{"jsonrpc":"2.0","params":{"textDocument":{"uri":"file:///a.py"}},"method":"textDocument/didClose"}"#;
-        let frames = [
-            ("request cut after its id", format!("Content-Length: 25\r\n\r\n{request}")),
-            ("notification cut before its method", format!("Content-Length: 40\r\n\r\n{notification}")),
-            ("no message, size too long", "Content-Length: 7\r\n\r\n{}".to_string()),
-            ("response to no request, size too long", format!("Content-Length: {}\r\n\r\n{}", 47, r#"{"jsonrpc":"2.0","id":"abc","result":null}"#)),
+        let cases = [
+            // names 50, which does not wait
+            ("request cut after its id", framed(&request[..25]), vec!["response 7"]),
+            // names no id
+            ("notification cut before its method", framed(&notification[..40]), vec!["response 7 error", "response 7"]),
+            ("a response to no request", framed(r#"{"jsonrpc":"2.0","id":"abc","result":null}"#), vec!["response 7 error", "response 7"]),
+            ("a response to a request that does not wait", framed(r#"{"jsonrpc":"2.0","id":8,"result":null}"#), vec!["response 8", "response 7"]),
+            ("no message", framed("{}"), vec!["response 7"]),
+            ("a message with a method", framed(request), vec!["request workspace/symbol", "response 7"]),
         ];
-        for (name, frame) in frames {
-            let input = format!("{frame}\r\nContent-Length: {}\r\n\r\n{response}", response.len());
-            let read = read_while_7_waits(input.as_bytes());
-            assert!(read.contains(&("7".to_string(), false)) && !read.contains(&("7".to_string(), true)), "{name}: {read:?}");
+        for (name, frame, expected) in cases {
+            let (found, result) = read_with(&format!("{frame}{response}"), &[7]);
+            assert!(result.is_ok(), "{name}: {result:?}");
+            assert_eq!(found, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn bad_messages_are_skipped() {
+        let mut input = vec![];
+        for content in [
+            // no id: fails the oldest pending request (7)
+            r#"{"jsonrpc":"2.0","id":null,"result":1}"#,
+            r#"{"jsonrpc":"2.0","method":"a"}"#,
+            // no JSON: the oldest pending request (8)
+            "not json",
+            r#"{"jsonrpc":"2.0","id":99999999999,"method":"b"}"#,
+            r#"{"jsonrpc":"2.0","id":"x","method":"c"}"#,
+            r#"[]"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":"x"}}"#,
+            r#"{"jsonrpc":"2.0","id":"5","result":null}"#,
+            r#"{"jsonrpc":"2.0","id":6.0,"result":"\ud800 😀 \\ud800"}"#,
+            // an id that is no number names none: the oldest pending request (9)
+            r#"{"jsonrpc":"2.0","id":"no","result":null}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"d"}"#,
+            // cut, and it names 9, which no longer waits: nothing fails (H2)
+            r#"{"jsonrpc":"2.0","method":"cut","params":{"id":9"#,
+            // it names 8, which no longer waits: nothing fails (H2)
+            r#"{"jsonrpc":"2.0","id":8,"result":NaN}"#,
+            // cut, names no id: the oldest pending request (10)
+            r#"{"jsonrpc":"2.0","result":[{"a":1"#,
+            r#"{"jsonrpc":"2.0","id":9,"result":null}"#,
+            // nothing waits any more
+            "not json",
+            r#"{"jsonrpc":"2.0","method":"exit"}"#,
+            r#"{"jsonrpc":"2.0","method":"after"}"#,
+        ] {
+            input.extend(framed(content).into_bytes());
+        }
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let pending = Pending::default();
+        for id in [7, 8, 9, 10] {
+            pending.sent(&Message::Request(lsp_server::Request { id: id.into(), method: "x".to_string(), params: serde_json::Value::Null }));
+        }
+        read_messages(&mut input.as_slice(), &sender, &pending).unwrap();
+        drop(sender);
+        let found: Vec<String> = receiver.into_iter().map(label).collect();
+        assert_eq!(found, ["response 7 error", "notification a", "response 8 error", "request c", "response 3", "response 4 error", "response 5",
+            "response 6", "response 9 error", "notification d", "response 10 error", "response 9", "notification exit"]);
+    }
+
+    #[test]
+    fn headers() {
+        let read = |text: &str| read_content(&mut text.as_bytes());
+        let kind = |text: &str| read(text).unwrap_err().kind();
+        assert_eq!(read("content-length:2\r\nContent-Type: x\r\n\r\nabc").unwrap().unwrap(), b"ab");
+        assert_eq!(read("CONTENT-LENGTH:  3 \r\nX-1: y\r\n\r\nabcd").unwrap().unwrap(), b"abc");
+        assert_eq!(read("\r\nContent-Length: 1\n\nabc").unwrap().unwrap(), b"a");
+        assert_eq!(read("Content-Length: 0\r\n\r\nabc").unwrap().unwrap(), b"");
+        // the end of the input before a message
+        assert!(read("").unwrap().is_none());
+        assert!(read("\r\n").unwrap().is_none());
+        // a broken stream
+        assert_eq!(kind("Content-Length: x\r\n\r\n"), io::ErrorKind::InvalidData);
+        assert_eq!(kind("Content-Length: 1x\r\n\r\na"), io::ErrorKind::InvalidData);
+        assert_eq!(kind("Content-Length:\r\n\r\na"), io::ErrorKind::InvalidData);
+        assert_eq!(kind("Content-Type: x\r\n\r\nabc"), io::ErrorKind::InvalidData);
+        assert_eq!(kind("garbage\r\nContent-Length: 1\r\n\r\na"), io::ErrorKind::InvalidData);
+        assert_eq!(kind("Foo Bar: x\r\nContent-Length: 1\r\n\r\na"), io::ErrorKind::InvalidData);
+        assert_eq!(kind(": x\r\nContent-Length: 1\r\n\r\na"), io::ErrorKind::InvalidData);
+        assert_eq!(kind("{\"a\":1}Content-Length: 1\r\n\r\na"), io::ErrorKind::InvalidData);
+        // the line is in the message, its first 200 characters
+        let message = read(&format!("{}\r\n\r\n", "y".repeat(300))).unwrap_err().to_string();
+        assert!(message.contains(&"y".repeat(200)) && !message.contains(&"y".repeat(201)), "{message}");
+        // a size longer than the input
+        assert_eq!(kind("Content-Length: 10\r\n\r\nabc"), io::ErrorKind::UnexpectedEof);
+        assert_eq!(kind("Content-Length: 99999999999\r\n\r\nabc"), io::ErrorKind::UnexpectedEof);
     }
 }
