@@ -8,6 +8,8 @@ use odoo_ls_server::{threads::SessionInfo, utils::PathSanitizer};
 
 pub mod manual_names;
 pub mod targets;
+pub mod for_unpack_bound;
+pub mod init_py_unknown_models;
 pub mod orm_bases;
 pub mod abstract_fields;
 pub mod guards;
@@ -57,6 +59,7 @@ pub mod ols03029;
 pub mod ols03301;
 pub mod ols03302;
 pub mod ols04000_1_to_20;
+pub mod ols04011_range;
 pub mod ols05000s;
 pub mod ols05073_74;
 pub mod implicit_class_method_no_ols_01007;

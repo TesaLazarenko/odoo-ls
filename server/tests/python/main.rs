@@ -88,6 +88,10 @@ fn test_expressions() {
         &test_function_return_type_hint,
         &test_with_statement_type_from_enter,
         &test_unpack,
+        &test_unpack::test_for_unpack_types_by_position,
+        &test_unpack::test_for_unpack_first_element_mismatch,
+        &test_unpack::test_for_unpack_non_literal_element,
+        &test_unpack::test_for_unpack_longer_element_no_panic,
     ]);
 }
 

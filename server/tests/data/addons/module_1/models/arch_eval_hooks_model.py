@@ -202,3 +202,11 @@ class ArchEvalActionDict(models.Model):
         action_by_variable = self.env["ir.actions.actions"]._for_xml_id(xml_id)
         action_domain = action_by_literal.get("domain")
         return action_by_literal, action_by_variable, action_domain
+
+
+class ArchEvalForUnpack(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    def relational_fields_in_for_unpack(self):
+        for record, label in ((self.child_ids, "children"), (self.partner_ids, "partners")):
+            pass

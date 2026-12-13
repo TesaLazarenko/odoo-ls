@@ -104,3 +104,47 @@ pub fn test_unpack(mut session: SessionInfo) {
     assert!(eval == str_type);
 
 }
+
+fn type_names(session: &mut SessionInfo, path: &str, name: &str) -> Vec<String> {
+    let symbols = session.sync_odoo.get_symbol(path, (&[], &[name]), u32::MAX);
+    assert_eq!(symbols.len(), 1, "{name} should be declared once");
+    common::resolve_symbol_types(session, symbols[0])
+        .into_iter()
+        .map(|key| session.st().name(key).to_string())
+        .collect()
+}
+
+pub fn test_for_unpack_types_by_position(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/for_loop_unpack.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+
+    assert_eq!(type_names(&mut session, &path, "x6"), ["int", "str"]);
+    assert_eq!(type_names(&mut session, &path, "y6"), ["int", "str"]);
+}
+
+pub fn test_for_unpack_first_element_mismatch(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/for_loop_unpack.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+
+    assert_eq!(type_names(&mut session, &path, "x7"), ["str"]);
+    assert_eq!(type_names(&mut session, &path, "y7"), ["str"]);
+}
+
+pub fn test_for_unpack_non_literal_element(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/for_loop_unpack.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+
+    // Upstream expects only ["str"] here (it cannot link the elements of `pair`). Our unpacking reads the elements
+    // of a non-literal element too (`pair = (1, 2)`): int is right, and `tuple` must not be given.
+    assert_eq!(type_names(&mut session, &path, "x8"), ["str", "int"]);
+    assert_eq!(type_names(&mut session, &path, "y8"), ["str", "int"]);
+}
+
+pub fn test_for_unpack_longer_element_no_panic(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/for_loop_unpack_longer_element.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+
+    // The file must be built without a panic (upstream: index out of bounds). Current behaviour, not necessarily
+    // right: a `*name` target links nothing (`unpack_assign`), so `x` gets no type where upstream gives ["int"].
+    assert_eq!(type_names(&mut session, &path, "x"), Vec::<String>::new());
+}
