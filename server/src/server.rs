@@ -26,7 +26,9 @@ pub struct Server {
     /// The requests of the server the client has not answered.
     sent_request_ids: std::collections::HashSet<RequestId>,
     main_thread: JoinHandle<()>,
-    response_sender_to_main: Sender<Message>, // specific channel to threads, to handle responses (main -> s -> client and back)
+    /// Specific channel to threads, to handle responses (main -> s -> client and back).
+    /// The only Sender of it: `shutdown_threads` drops it, so a thread that still waits for an answer gets a disconnect instead of blocking forever.
+    response_sender_to_main: Option<Sender<Message>>,
     generic_sender_to_main: Sender<ThreadMessage>, //channel server to main threads. Will handle new request message (client -> s -> main and back)
     delayed_process_thread: JoinHandle<()>,
     sender_to_delayed_process: Sender<DelayedProcessingMessage>, //unique channel to delayed process thread
@@ -116,7 +118,7 @@ impl Server {
             receivers_w_to_s,
             main_thread,
             generic_sender_to_main,
-            response_sender_to_main,
+            response_sender_to_main: Some(response_sender_to_main),
             sender_to_delayed_process,
             delayed_process_thread,
             sync_odoo,
@@ -362,7 +364,10 @@ impl Server {
         });
         // Threads may already be dead during shutdown, so ignore send errors
         let _ = self.generic_sender_to_main.send(ThreadMessage::LSPMessage(shutdown_notification.clone()));
-        let _ = self.response_sender_to_main.send(shutdown_notification.clone());
+        if let Some(sender) = self.response_sender_to_main.take() {
+            let _ = sender.send(shutdown_notification.clone());
+            // `sender` is the last one: dropping it makes every later recv() in send_request fail
+        }
         info!(message);
     }
 
@@ -542,7 +547,10 @@ impl Server {
                 if DEBUG_THREADS {
                     info!("Sending response to main thread : {}", r.id);
                 }
-                self.response_sender_to_main.send(Message::Response(r)).unwrap();
+                match &self.response_sender_to_main {
+                    Some(sender) => { let _ = sender.send(Message::Response(r)); },
+                    None => warn!("Response after shutdown, ignored: {}", r.id),
+                }
             },
             Message::Notification(n) => {
                 match n.method.as_str() {
