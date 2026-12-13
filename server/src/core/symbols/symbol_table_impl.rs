@@ -527,6 +527,10 @@ impl SymbolTable {
     }
 
     pub fn set_in_workspace(&mut self, target: SymbolKey, in_workspace: bool) {
+        // what the open files import out of the workspace is walked again when a file it read moves in or out
+        if let Some(file) = target.as_source_file_key() {
+            self.drop_import_closure_of(file);
+        }
         match target {
             SymbolKey::Root(_) => panic!(),
             SymbolKey::Namespace(n) => { self[n].in_workspace = in_workspace },
@@ -566,6 +570,12 @@ impl SymbolTable {
 
     pub fn set_build_status(&mut self, target: BuildableSymbolKey, step: BuildSteps, status: BuildStatus) {
         debug_assert!(self.is_key_valid(target)); // expect valid key (self in Symbol method)
+        // the names of a file and what it imports are made by these steps
+        if matches!(step, BuildSteps::ARCH | BuildSteps::ARCH_EVAL)
+            && let Some(file) = target.as_source_file_key()
+        {
+            self.drop_import_closure_of(file);
+        }
         match target {
             BuildableSymbolKey::PythonPackage(k) => self[k].set_build_status(step, status),
             BuildableSymbolKey::Module(k) => self[k].set_build_status(step, status),

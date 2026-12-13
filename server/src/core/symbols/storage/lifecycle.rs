@@ -20,7 +20,7 @@ use crate::{
                     xml_record_symbol::XmlRecordSymbol, xml_template_symbol::XmlTemplateSymbol,
                 },
             }, symbol_keys::{
-                ClassKey, CompiledKey, CsvFileKey, DiskDirKey, FileKey, FileSystemSymbolKey, FunctionKey, JsFileKey, ModuleKey, NamespaceKey, PythonPackageKey, RootKey, SourceFileKey, SymbolKey, VariableKey, XmlAssetKey, XmlDeleteKey, XmlFieldKey, XmlFileKey, XmlMenuItemKey, XmlRecordKey, XmlTemplateKey,
+                ClassKey, CompiledKey, CsvFileKey, DiskDirKey, FileKey, FileSystemSymbolKey, FunctionKey, JsFileKey, KeyValidator, ModuleKey, NamespaceKey, PythonPackageKey, RootKey, SourceFileKey, SymbolKey, VariableKey, XmlAssetKey, XmlDeleteKey, XmlFieldKey, XmlFileKey, XmlMenuItemKey, XmlRecordKey, XmlTemplateKey,
             },
         },
     }, oyarn, threads::SessionInfo, utils::{HashMap, HashSet},
@@ -30,6 +30,21 @@ use std::{ops::Range, path::Path};
 
 #[derive(Debug)]
 pub struct NameTakenError(pub SymbolKey);
+
+/// What the open files out of the workspace import out of the workspace, directly or not, kept from one edit to the
+/// next (`SymbolTable::importers_out_of_workspace`). It is made again when the open files change, when one of the
+/// import variables it read or one of the symbols they give is removed, or when a file it read is built again.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ImportClosure {
+    /// The open files it starts from.
+    roots: HashSet<SourceFileKey>,
+    /// Each file reached, with the files it imports from and whether it imports `*` from them.
+    reached: HashMap<SourceFileKey, Vec<(SourceFileKey, bool)>>,
+    /// The import variables read, and the symbols they give.
+    symbols: Vec<SymbolKey>,
+    /// The files reached and the files they import from.
+    files: HashSet<SourceFileKey>,
+}
 
 impl SymbolTable {
 
@@ -390,59 +405,194 @@ impl SymbolTable {
         session.st_mut().remove(symbol.into());
     }
 
-    /// The files out of the workspace that import from `unloaded`, with the step to build again: their own dependencies
-    /// are not kept. Only those that files of the workspace depend on or use the models of (`of_models`). A file that
-    /// imports `*` gets its names anew, so do those that import from it. `with_content`: what is in the package
-    /// `unloaded` is unloaded with it.
-    pub fn importers_out_of_workspace(&self, unloaded: FileSystemSymbolKey, with_content: bool, of_models: &HashSet<SourceFileKey>) -> Vec<(SourceFileKey, BuildSteps)> {
-        let candidates = self.files.keys().map(SourceFileKey::from)
-            .chain(self.python_packages.keys().map(SourceFileKey::from))
-            .chain(self.modules.keys().map(SourceFileKey::from))
-            .filter(|&file| !self.in_workspace(file.into()))
-            .filter(|&file| of_models.contains(&file) || (0..3).any(|level| self.dependents(file)[level].iter().any(|dependents| !dependents.is_empty(self))));
-        // what each imports, and whether as `*`
-        let mut imports: Vec<(SourceFileKey, SourceFileKey, bool)> = vec![];
-        for file in candidates {
-            for (_, sections) in self.iter_symbols(file.into()) {
-                for &symbol in sections.values().flatten() {
+    /// The files that `file` imports from, each with whether it imports `*` from it. A name imported from a file that
+    /// imports it in turn gives both files. The import variables read and the symbols they give are added to `read`.
+    fn imported_files(&self, file: SourceFileKey, mut read: Option<&mut Vec<SymbolKey>>) -> Vec<(SourceFileKey, bool)> {
+        let mut files = vec![];
+        for (_, sections) in self.iter_symbols(file.into()) {
+            for &symbol in sections.values().flatten() {
+                let SymbolKey::Variable(variable) = symbol else { continue };
+                let variable = &self[variable];
+                if !variable.is_import_variable {
+                    continue;
+                }
+                let is_star = variable.name.len() != variable.range.len().to_usize() && variable.range.len() == TextSize::new(1);
+                // with what it is imported from there
+                let mut imported = vec![symbol];
+                let mut next = 0;
+                while let Some(&symbol) = imported.get(next) {
+                    next += 1;
                     let SymbolKey::Variable(variable) = symbol else { continue };
-                    let variable = &self[variable];
-                    if !variable.is_import_variable {
-                        continue;
+                    if self[variable].is_import_variable {
+                        let found: Vec<_> = self[variable].evaluations.iter().filter_map(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(self))
+                            .filter(|found| !imported.contains(found)).collect();
+                        imported.extend(found);
                     }
-                    let is_star = variable.name.len() != variable.range.len().to_usize() && variable.range.len() == TextSize::new(1);
-                    // with what it is imported from there
-                    let mut imported = vec![symbol];
-                    let mut next = 0;
-                    while let Some(&symbol) = imported.get(next) {
-                        next += 1;
-                        let SymbolKey::Variable(variable) = symbol else { continue };
-                        if self[variable].is_import_variable {
-                            let found: Vec<_> = self[variable].evaluations.iter().filter_map(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(self))
-                                .filter(|found| !imported.contains(found)).collect();
-                            imported.extend(found);
-                        }
-                    }
-                    imports.extend(imported.into_iter().filter_map(|symbol| self.get_file(symbol)).filter(|&from| from != file).map(|from| (file, from, is_star)));
+                }
+                if let Some(read) = read.as_mut() {
+                    read.extend_from_slice(&imported);
+                }
+                files.extend(imported.into_iter().filter_map(|symbol| self.get_file(symbol)).filter(|&from| from != file).map(|from| (from, is_star)));
+            }
+        }
+        files
+    }
+
+    /// The files `roots` and what they import out of the workspace, directly or not, each once, with what each of them
+    /// imports.
+    fn import_closure(&self, roots: HashSet<SourceFileKey>) -> ImportClosure {
+        let mut reached: HashMap<SourceFileKey, Vec<(SourceFileKey, bool)>> = HashMap::default();
+        let mut symbols = vec![];
+        let mut to_visit: Vec<SourceFileKey> = roots.iter().copied().collect();
+        while let Some(file) = to_visit.pop() {
+            if reached.contains_key(&file) {
+                continue;
+            }
+            let imported = self.imported_files(file, Some(&mut symbols));
+            to_visit.extend(imported.iter().map(|&(from, _)| from).filter(|&from| !reached.contains_key(&from) && !self.in_workspace(from.into())));
+            reached.insert(file, imported);
+        }
+        let files = reached.iter().flat_map(|(&file, imported)| std::iter::once(file).chain(imported.iter().map(|&(from, _)| from))).collect();
+        ImportClosure { roots, reached, symbols, files }
+    }
+
+    /// Whether `closure` is still what `import_closure` gives for `roots`: it starts from `roots`, and the files,
+    /// import variables and symbols it read all exist. A build of a file it read drops it (`drop_import_closure_of`).
+    fn is_import_closure_current(&self, closure: &ImportClosure, roots: &HashSet<SourceFileKey>) -> bool {
+        closure.roots == *roots
+            && closure.files.iter().all(|&file| self.is_key_valid(SymbolKey::from(file)))
+            && closure.symbols.iter().all(|&symbol| self.is_key_valid(symbol))
+    }
+
+    /// `file` is to be built: what the open files import is walked again at the next edit when the walk read it.
+    pub(crate) fn drop_import_closure_of(&mut self, file: SourceFileKey) {
+        let closure = self.import_closure.get_mut();
+        if closure.as_ref().is_some_and(|closure| closure.files.contains(&file)) {
+            *closure = None;
+        }
+    }
+
+    /// What the open files import is walked again at the next edit.
+    pub(crate) fn drop_import_closure(&mut self) {
+        *self.import_closure.get_mut() = None;
+    }
+
+    /// The classes of the files `open` and the classes these inherit, directly or not: for the file of each of them,
+    /// the files of the classes it inherits directly. Classes in classes and functions are included.
+    fn base_files_of_ancestors(&self, open: impl Iterator<Item = SourceFileKey>) -> HashMap<SourceFileKey, HashSet<SourceFileKey>> {
+        let mut classes: Vec<ClassKey> = vec![];
+        let mut to_visit: Vec<SymbolKey> = open.map(SymbolKey::from).collect();
+        while let Some(symbol) = to_visit.pop() {
+            if let SymbolKey::Class(class) = symbol {
+                classes.push(class);
+            }
+            to_visit.extend(self.iter_symbols(symbol).flat_map(|(_, sections)| sections.values().flatten().copied())
+                .filter(|child| matches!(child, SymbolKey::Class(_) | SymbolKey::Function(_))));
+        }
+        let mut seen: HashSet<ClassKey> = classes.iter().copied().collect();
+        let mut base_files: HashMap<SourceFileKey, HashSet<SourceFileKey>> = HashMap::default();
+        while let Some(class) = classes.pop() {
+            let Some(file) = self.get_file(class.into()) else { continue };
+            for base in self[class].bases.iter().filter_map(|base| base.upgrade(self)) {
+                if let Some(base_file) = self.get_file(base.into()) {
+                    base_files.entry(file).or_default().insert(base_file);
+                }
+                if seen.insert(base) {
+                    classes.push(base);
                 }
             }
         }
-        let mut found: HashMap<SourceFileKey, BuildSteps> = HashMap::default();
+        base_files
+    }
+
+    /// The files out of the workspace that import from `unloaded`, with the step to build again: their own dependencies
+    /// are not kept. Only those that files of the workspace depend on or use the models of (`of_models`), and those
+    /// that the files out of the workspace open in the editor (`open`) import, directly or not. A file that imports `*`
+    /// gets its names anew, so do those that import from it. Among the files an open file imports, directly or not,
+    /// the evaluation goes on along class inheritance, not along every import: a file is evaluated again, and the
+    /// files that import from it are looked at in turn, when one of its classes inherits a class of a file built or
+    /// evaluated again, and a class of an open file is that class or inherits it, directly or not. Any other file is
+    /// evaluated again only when it imports from `unloaded` and files of the workspace depend on it or use its models.
+    /// `with_content`: what is in the package `unloaded` is unloaded with it.
+    pub fn importers_out_of_workspace(&self, unloaded: FileSystemSymbolKey, with_content: bool, of_models: &HashSet<SourceFileKey>, open: &HashSet<SourceFileKey>) -> Vec<(SourceFileKey, BuildSteps)> {
         let unloaded = SymbolKey::from(unloaded);
         let is_unloaded = |file: SourceFileKey| SymbolKey::from(file) == unloaded || with_content && self.is_symbol_in_parents(file.into(), unloaded);
-        let mut renewed: Vec<SourceFileKey> = imports.iter().map(|(_, imported, _)| *imported).filter(|&imported| is_unloaded(imported)).collect();
-        while let Some(source) = renewed.pop() {
-            for &(file, imported, is_star) in &imports {
-                if imported != source || is_unloaded(file) {
+        // the open files out of the workspace and what they import out of the workspace, directly or not, each once,
+        // with what each of them imports: the walk of the last call when nothing it read changed since
+        let roots: HashSet<SourceFileKey> = open.iter().copied().filter(|&file| !is_unloaded(file) && !self.in_workspace(file.into())).collect();
+        let mut closure = self.import_closure.borrow_mut();
+        if !closure.as_ref().is_some_and(|closure| self.is_import_closure_current(closure, &roots)) {
+            *closure = Some(self.import_closure(roots));
+        }
+        let closure = closure.as_ref().expect("made above");
+        let reached = &closure.reached;
+        // a file reached imports from a file out of the workspace only when that file is reached too: when no file
+        // reached or imported from is unloaded, no file reached imports from the files built again here, and the
+        // files reached are left out
+        let reached_imports_unloaded = closure.files.iter().any(|&file| is_unloaded(file));
+        // whether files of the workspace depend on the file or use its models
+        let is_used = |file: SourceFileKey| of_models.contains(&file) || (0..3).any(|level| self.dependents(file)[level].iter().any(|dependents| !dependents.is_empty(self)));
+        let candidates = self.files.keys().map(SourceFileKey::from)
+            .chain(self.python_packages.keys().map(SourceFileKey::from))
+            .chain(self.modules.keys().map(SourceFileKey::from))
+            .filter(|file| !reached.contains_key(file))
+            .filter(|&file| !self.in_workspace(file.into()))
+            .filter(|&file| is_used(file));
+        // for each imported file, the files that import from it, whether as `*`, and whether the file is used
+        let mut importers: HashMap<SourceFileKey, Vec<(SourceFileKey, bool, bool)>> = HashMap::default();
+        for file in candidates {
+            for (from, is_star) in self.imported_files(file, None) {
+                importers.entry(from).or_default().push((file, is_star, true));
+            }
+        }
+        for (&file, imported) in reached.iter().filter(|_| reached_imports_unloaded) {
+            let used = is_used(file);
+            for &(from, is_star) in imported {
+                importers.entry(from).or_default().push((file, is_star, used));
+            }
+        }
+        // for the file of each class of the open files and of each class these inherit, directly or not, the files
+        // of the classes it inherits directly
+        let base_files = match reached_imports_unloaded {
+            true => self.base_files_of_ancestors(reached.keys().copied().filter(|file| open.contains(file))),
+            false => HashMap::default(),
+        };
+        let mut found: HashMap<SourceFileKey, BuildSteps> = HashMap::default();
+        // the files whose importers are already looked at, the highest step first
+        let mut followed: HashMap<SourceFileKey, BuildSteps> = HashMap::default();
+        // each file to look at the importers of, with whether its names are built anew (`ARCH`) or only evaluated
+        // again (`ARCH_EVAL`), which keeps its classes
+        let mut renewed: Vec<(SourceFileKey, BuildSteps)> = importers.keys().copied().filter(|&imported| is_unloaded(imported))
+            .map(|imported| (imported, BuildSteps::ARCH)).collect();
+        while let Some((source, source_step)) = renewed.pop() {
+            for &(file, is_star, used) in importers.get(&source).into_iter().flatten() {
+                if is_unloaded(file) {
                     continue;
                 }
-                let step = if is_star { BuildSteps::ARCH } else { BuildSteps::ARCH_EVAL };
+                // a class that a class of an open file is or inherits, directly or not, and that inherits a class of
+                // `source` is evaluated again with its file, and what imports from its file is looked at in turn:
+                // inside what the open files import, this follows class inheritance, not every import; when the
+                // names of `source` are built anew, a file
+                // that imports `*` from it gets its names anew and is looked at in turn, and any other used file
+                // is evaluated again alone
+                let (step, follow) = if reached.contains_key(&file) && base_files.get(&file).is_some_and(|files| files.contains(&source)) {
+                    (if is_star && source_step == BuildSteps::ARCH { BuildSteps::ARCH } else { BuildSteps::ARCH_EVAL }, true)
+                } else if source_step != BuildSteps::ARCH {
+                    continue;
+                } else if is_star {
+                    (BuildSteps::ARCH, true)
+                } else if used {
+                    (BuildSteps::ARCH_EVAL, false)
+                } else {
+                    continue;
+                };
                 let before = found.get(&file).copied();
                 if before.is_none_or(|before| step < before) {
                     found.insert(file, step);
-                    if is_star {
-                        renewed.push(file);
-                    }
+                }
+                if follow && followed.get(&file).is_none_or(|&before| step < before) {
+                    followed.insert(file, step);
+                    renewed.push((file, step));
                 }
             }
         }

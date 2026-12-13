@@ -864,6 +864,8 @@ impl PythonArchEvalHooks {
                 if !file_tree_matches {
                     continue;
                 }
+                // a hook may change the values of names of other files
+                session.st_mut().drop_import_closure();
                 if hook_tree.1.is_empty() {
                     (hook.func)(session.sync_odoo, entry_point, symbol, symbol.into());
                 } else {
@@ -899,6 +901,8 @@ impl PythonArchEvalHooks {
                     lazy_tree.get_or_insert_with(|| session.st().get_tree(symbol_key))
                 };
                 if tree == hook_tree {
+                    // a hook may change the values of names of other files
+                    session.st_mut().drop_import_closure();
                     (hook.func)(session.sync_odoo, entry_point, function);
                 }
             }

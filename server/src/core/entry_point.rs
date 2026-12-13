@@ -623,7 +623,7 @@ impl EntryPoint {
             // the names of a file out of the workspace change: also those of the files out of the workspace that import
             // them with `*`, whose dependencies are not kept
             let importers = match step == BuildSteps::ARCH && !session.st().in_workspace(source.into()) {
-                true => session.st().importers_out_of_workspace(source.into(), false, &crate::core::odoo::SyncOdoo::files_of_used_models(session)),
+                true => session.st().importers_out_of_workspace(source.into(), false, &crate::core::odoo::SyncOdoo::files_of_used_models(session), &crate::core::odoo::SyncOdoo::open_files_out_of_workspace(session)),
                 false => vec![],
             };
             SymbolTable::invalidate(session, source, step);

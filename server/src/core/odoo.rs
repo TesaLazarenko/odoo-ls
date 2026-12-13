@@ -2183,6 +2183,7 @@ impl SyncOdoo {
                             file_or_dir,
                             !holds_modules,
                             &Self::files_of_used_models(session),
+                            &Self::open_files_out_of_workspace(session),
                         ),
                     };
                     if holds_modules {
@@ -2220,6 +2221,31 @@ impl SyncOdoo {
                 }
             }
         }
+    }
+
+    /// The files open in the editor that are out of the workspace, in the main entry. Nothing is loaded or created to
+    /// find them.
+    pub(crate) fn open_files_out_of_workspace(session: &SessionInfo) -> HashSet<SourceFileKey> {
+        let mut open = HashSet::default();
+        for path in &session.sync_odoo.opened_files {
+            let path = Path::new(path);
+            // the first main entry that holds the path, as `symbol_of_file` finds it
+            let Some(entry) = session.ep_mgr().iter_main().find(|&entry| {
+                let entry = &session.ep_mgr()[entry];
+                (entry.typ() == EntryPointType::MAIN || entry.addon_to_odoo_path().is_some()) && entry.is_valid_for(path)
+            }) else {
+                continue;
+            };
+            let tree = session.ep_mgr()[entry].get_tree_for_entry(path);
+            let Some(&symbol) = session.st().get_symbol(session.ep_mgr()[entry].root().into(), tree.as_slice(), u32::MAX).first() else { continue };
+            if Self::is_at_path(session, symbol, path)
+                && let Some(file) = symbol.as_source_file_key()
+                && !session.st().in_workspace(symbol)
+            {
+                open.insert(file);
+            }
+        }
+        open
     }
 
     /// The files that declare the models the files of the workspace use, and those these inherit.

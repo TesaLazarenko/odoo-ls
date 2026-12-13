@@ -1004,3 +1004,182 @@ fn test_created_xml_id_of_a_file_no_longer_imported() {
 
     assert!(session.sync_odoo.entry_point_mgr.custom_entry_points().is_empty(), "no entry is made for gen.py");
 }
+
+/// The test classes of `TEST_CLASSES`, a class between `Common` and a test (`Mid`), a test class of the workspace
+/// that inherits `Common`, and a file (`tools.py`) that imports a function and a constant of `common.py` without
+/// inheriting a class of it, imported by a test class (`test_tool.py`).
+const TEST_CHAIN: &[(&str, &str)] = &[
+    ("ext/e/__manifest__.py", "{'name': 'e', 'depends': ['base']}\n"),
+    ("ext/e/__init__.py", ""),
+    ("ext/e/tests/__init__.py", "from . import common, test_sub, mid, test_top, tools, test_tool\n"),
+    ("ext/e/tests/common.py", "from odoo.tests import TransactionCase\n\n\nclass Common(TransactionCase):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.partner_b = cls.env['res.partner'].create({'name': 'b'})\n\n\n\
+        def helper(env):\n    return env['res.partner']\n\n\nLIMIT = 3\n"),
+    ("ext/e/tests/test_sub.py", "from .common import Common\n\n\nclass TestSub(Common):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.other = cls.partner_b\n\n    def test_other(self):\n        self.other.write({})\n"),
+    ("ext/e/tests/mid.py", "from .common import Common\n\n\nclass Mid(Common):\n    pass\n"),
+    ("ext/e/tests/test_top.py", "from .mid import Mid\n\n\nclass Top(Mid):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.third = cls.partner_b\n\n    def test_third(self):\n        self.third.write({})\n"),
+    ("ext/e/tests/test_loose.py", "from .common import Common\n\n\nclass Loose(Common):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.loose = cls.partner_b\n\n    def test_loose(self):\n        self.loose.write({})\n"),
+    ("ext/e/tests/tools.py", "from .common import helper, LIMIT\n\n\ndef make(env):\n    return helper(env), LIMIT\n"),
+    ("ext/e/tests/test_tool.py", "from .common import Common\nfrom .tools import make\n\nclass TestTool(Common):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.other = cls.partner_b\n\n    def test_other(self):\n        self.other.write({})\n        made = make(self.env)\n"),
+    ("ws/g/__manifest__.py", "{'name': 'g', 'depends': ['e']}\n"),
+    ("ws/g/__init__.py", ""),
+    ("ws/g/tests/__init__.py", "from . import test_ws\n"),
+    ("ws/g/tests/test_ws.py", "from odoo.addons.e.tests.common import Common\n\n\nclass TestWs(Common):\n    @classmethod\n    def setUpClass(cls):\n\
+        \x20       super().setUpClass()\n        cls.mine = cls.partner_b\n\n    def test_mine(self):\n        self.mine.write({})\n        self.mine._address_fields(1)\n"),
+];
+
+/// The hover and the definitions of `partner_b` (line 8) and of the attribute set from it (line 11), in a file written
+/// like `test_sub.py`.
+fn hover_and_definition(session: &mut SessionInfo, path: &Path) -> Vec<(String, Vec<String>)> {
+    let path = path.sanitize();
+    let file_info = session.file_mgr().get_file_info(&path).expect("the file is read");
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&path)).expect("the file is loaded");
+    [(7, 27), (10, 14)].into_iter().map(|(line, character)| {
+        let hover = crate::common::get_hover_markdown(session, file_symbol, file_info, line, character).unwrap_or_default();
+        let definitions = crate::common::get_definition_locs(session, file_symbol, file_info, line, character).into_iter()
+            .map(|link| format!("{}:{:?}", link.target_uri.path(), link.target_selection_range)).collect();
+        (hover, definitions)
+    }).collect()
+}
+
+fn open_file(session: &mut SessionInfo, path: &Path) {
+    Odoo::handle_did_open(session, DidOpenTextDocumentParams {
+        text_document: TextDocumentItem { uri: FileMgr::pathname2uri(&path.sanitize()), language_id: S!("python"), version: 1, text: fs::read_to_string(path).unwrap() },
+    });
+    BuildScheduler::process_rebuilds(session, false);
+}
+
+/// `common.py`, out of the workspace, is opened and edited twice in the editor (a comment is added at its end), then
+/// closed: `check` runs after each step.
+fn edit_common(session: &mut SessionInfo, root: &Path, mut check: impl FnMut(&mut SessionInfo, &str)) {
+    let common = root.join("ext/e/tests/common.py");
+    let text = fs::read_to_string(&common).unwrap();
+    let uri = FileMgr::pathname2uri(&common.sanitize());
+    open_file(session, &common);
+    for round in 0..2 {
+        Odoo::handle_did_change(session, DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier { uri: uri.clone(), version: round + 2 },
+            content_changes: vec![TextDocumentContentChangeEvent { range: None, range_length: None, text: text.clone() + &"# edited\n".repeat(round as usize + 1) }],
+        });
+        BuildScheduler::process_rebuilds(session, false);
+        check(session, &format!("edited, round {round}"));
+    }
+    Odoo::handle_did_close(session, DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri } });
+    BuildScheduler::process_rebuilds(session, false);
+    check(session, "closed");
+}
+
+fn write_chain() -> (TempDir, std::path::PathBuf) {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    write_files(&root, TEST_CHAIN);
+    (temp, root)
+}
+
+/// A test class out of the workspace, open in the editor, keeps what its base class (in another file out of the
+/// workspace) assigns in `setUpClass` when the file of the base class is edited: `other` is still a partner.
+#[test]
+fn test_open_subclass_after_an_edit_of_its_base_class() {
+    let (_temp, root) = write_chain();
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.join("ext").sanitize(), root.join("ws").sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.join("ws").sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let sub = root.join("ext/e/tests/test_sub.py");
+    open_file(&mut session, &sub);
+    let start = hover_and_definition(&mut session, &sub);
+    assert!(start[0].0.contains("partner_b: res.partner") && start[1].0.contains("other: res.partner"), "at start: {start:?}");
+    assert!(start.iter().all(|(_, definitions)| !definitions.is_empty()), "at start: {start:?}");
+    edit_common(&mut session, &root, |session, step| assert_eq!(hover_and_definition(session, &sub), start, "{step}"));
+}
+
+/// The same through a class between them: `Top(Mid)`, `Mid(Common)`, only `test_top.py` is open.
+#[test]
+fn test_open_subclass_of_a_subclass_after_an_edit_of_its_base_class() {
+    let (_temp, root) = write_chain();
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.join("ext").sanitize(), root.join("ws").sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.join("ws").sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let top = root.join("ext/e/tests/test_top.py");
+    open_file(&mut session, &top);
+    let start = hover_and_definition(&mut session, &top);
+    assert!(start[0].0.contains("partner_b: res.partner") && start[1].0.contains("third: res.partner"), "at start: {start:?}");
+    edit_common(&mut session, &root, |session, step| assert_eq!(hover_and_definition(session, &top), start, "{step}"));
+}
+
+/// A test class of the workspace that inherits the edited class keeps its hover and its diagnostics.
+#[test]
+fn test_subclass_of_the_workspace_after_an_edit_of_its_base_class() {
+    let (_temp, root) = write_chain();
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.join("ext").sanitize(), root.join("ws").sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.join("ws").sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let ws = root.join("ws/g/tests/test_ws.py");
+    open_file(&mut session, &ws);
+    let start = (hover_and_definition(&mut session, &ws), codes(&session, &ws));
+    assert!(start.0[1].0.contains("mine: res.partner") && !start.1.is_empty(), "at start: {start:?}");
+    edit_common(&mut session, &root, |session, step| assert_eq!((hover_and_definition(session, &ws), codes(session, &ws)), start, "{step}"));
+}
+
+/// A test class out of the workspace that its package does not import (its own entry), open in the editor, keeps what
+/// its base class assigns when the file of the base class is edited.
+#[test]
+fn test_open_subclass_its_package_does_not_import_after_an_edit_of_its_base_class() {
+    let (_temp, root) = write_chain();
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.join("ext").sanitize(), root.join("ws").sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.join("ws").sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let loose = root.join("ext/e/tests/test_loose.py");
+    open_file(&mut session, &loose);
+    let start = hover_and_definition(&mut session, &loose);
+    assert!(start[0].0.contains("partner_b: res.partner"), "at start: {start:?}");
+    // the hover of `loose` is left out: it is `Any` when the file is first opened, a partner after the edit
+    let kept = |found: &[(String, Vec<String>)]| (found[0].clone(), found[1].1.clone());
+    edit_common(&mut session, &root, |session, step| assert_eq!(kept(&hover_and_definition(session, &loose)), kept(&start), "{step}"));
+}
+
+/// The hover and the definitions of a name at each position of `positions` in the file `path`, open in the editor.
+fn hover_and_definition_at(session: &mut SessionInfo, path: &Path, positions: &[(u32, u32)]) -> Vec<(String, Vec<String>)> {
+    let path = path.sanitize();
+    let file_info = session.file_mgr().get_file_info(&path).expect("the file is read");
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&path)).expect("the file is loaded");
+    positions.iter().map(|&(line, character)| {
+        let hover = crate::common::get_hover_markdown(session, file_symbol, file_info, line, character).unwrap_or_default();
+        let definitions = crate::common::get_definition_locs(session, file_symbol, file_info, line, character).into_iter()
+            .map(|link| format!("{}:{:?}", link.target_uri.path(), link.target_selection_range)).collect();
+        (hover, definitions)
+    }).collect()
+}
+
+/// An open test class imports a file (`tools.py`) that imports a function and a constant of the edited file without
+/// inheriting a class of it. The open test class keeps its hover and definitions, and so does `make` in
+/// `test_tool.py`. `tools.py` is not evaluated again: after the edit, `helper` and `LIMIT` in it are `Any` and have no
+/// definition (as at 1.9.0-rc56), so only their state at start is checked.
+#[test]
+fn test_import_of_a_function_of_the_edited_file_without_inheritance() {
+    let (_temp, root) = write_chain();
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.join("ext").sanitize(), root.join("ws").sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.join("ws").sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let tool = root.join("ext/e/tests/test_tool.py");
+    let tools = root.join("ext/e/tests/tools.py");
+    open_file(&mut session, &tool);
+    open_file(&mut session, &tools);
+    let found = |session: &mut SessionInfo| (
+        hover_and_definition_at(session, &tool, &[(7, 27), (10, 14), (11, 16)]),
+        hover_and_definition_at(session, &tools, &[(0, 21), (0, 29), (4, 11), (4, 24)]),
+    );
+    let start = found(&mut session);
+    assert!(start.0[0].0.contains("partner_b: res.partner") && start.0[1].0.contains("other: res.partner"), "at start: {start:?}");
+    assert!(start.0[2].0.contains("make") && start.1.iter().all(|(hover, definitions)| !hover.is_empty() && !definitions.is_empty()), "at start: {start:?}");
+    assert!(start.1[2].0.contains("helper") && start.1[3].0.contains("LIMIT"), "at start: {start:?}");
+    edit_common(&mut session, &root, |session, step| assert_eq!(found(session).0, start.0, "{step}"));
+}

@@ -88,6 +88,8 @@ pub struct SymbolTable {
     /// The order in which the files began their first build, by path: that of the imports a fresh server follows.
     /// A rebuild of the files of a cycle of `*` imports starts where the imports entered it (`BuildScheduler::pop_item`).
     arch_orders: crate::utils::HashMap<String, u32>,
+    /// What the open files out of the workspace import, kept from one edit to the next.
+    pub(crate) import_closure: std::cell::RefCell<Option<lifecycle::ImportClosure>>,
 }
 
 /// What installing a module installs (`ModuleSymbol::installed_with`), with the
@@ -136,6 +138,7 @@ impl SymbolTable {
             dynamic_xml_ids: Default::default(),
             dynamic_model_prefixes: vec![],
             arch_orders: Default::default(),
+            import_closure: Default::default(),
         }
     }
 
