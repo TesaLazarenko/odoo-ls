@@ -87,8 +87,9 @@ impl ModuleSymbol {
                     }
                 },
                 None => {
-                    // @todo: empty range?? (originally 0,0 - 0,1)
-                    res.extend(create_diag(session, DiagnosticCode::OLS04011, &[], TextRange::default()));
+                    // the range is the unpacked expression
+                    let unpacked = dict.items.get(index).map_or_else(TextRange::default, |item| item.range());
+                    res.extend(create_diag(session, DiagnosticCode::OLS04011, &[], unpacked));
                     return res;
                 }
             }

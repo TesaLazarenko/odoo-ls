@@ -2448,8 +2448,8 @@ impl PythonArchEval {
                     let parent_for = ContextValue::SYMBOL(symbol_type.into());
                     let context = Context::from_iter([(ContextKey::ParentFor, parent_for)]);
                     let symbol = eval_iter.symbol.get_symbol_as_weak(session, Some(&context), &mut vec![], None);
-                    let final_eval = Evaluation::eval_from_symbol(session.st(), symbol.weak, symbol.instance);
-                    session.st_mut()[variable].evaluations.push(final_eval);
+                    // as resolved, with its context (`BaseAttr`, `IsAttrOfInstance`)
+                    session.st_mut()[variable].evaluations.push(Evaluation::eval_from_ptr(&EvaluationSymbolPtr::WEAK(symbol)));
                 }
             }
         }

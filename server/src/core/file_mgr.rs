@@ -185,8 +185,17 @@ pub fn parse_js(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
 /// thread that already has at least [`JS_PARSE_STACK_SIZE`] of stack.
 pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     let is_lib = path.contains("/static/lib/");
-    if is_lib && !js_utils::is_headed_odoo_module(contents) {
-        return ParsedJs::not_an_odoo_module();
+    // Mirrors `is_odoo_module` (`odoo/tools/js_transpiler.py`): a header decides (`ignore` skips the file),
+    // without one only a `static/lib` file is skipped
+    let should_skip = match js_utils::parse_module_header(contents) {
+        Some(header) => header.ignore,
+        None => is_lib,
+    };
+    if should_skip {
+        // the skipped file still tells that it is ignored (`js_validator`)
+        let mut skipped = ParsedJs::not_an_odoo_module();
+        skipped.interface.read_header(contents);
+        return skipped;
     }
     let is_vendored = is_lib || js_utils::is_vendored_path(path);
     let os_path = std::path::Path::new(path);
@@ -1909,6 +1918,44 @@ export class Counter extends Component {
         // `static/src` and `static/tests` are modules unconditionally.
         assert_extracted(&parse_js_inner(COMPONENT, "/mod/static/src/x.js", &JsLint::default()), COMPONENT);
         assert_extracted(&parse_js_inner(COMPONENT, "/mod/static/tests/x.js", &JsLint::default()), COMPONENT);
+    }
+
+    #[track_caller]
+    fn assert_skipped(parsed: &ParsedJs) {
+        assert!(parsed.imports.is_empty());
+        assert!(parsed.component_descriptors.is_empty());
+    }
+
+    /// Mirrors `is_odoo_module` (`odoo/tools/js_transpiler.py`): `@odoo-module ignore` skips a file
+    /// in any folder, and the skipped file still tells that it is ignored.
+    #[test]
+    fn only_odoo_modules_are_parsed() {
+        let headered = format!("/** @odoo-module */\n{COMPONENT}");
+        let ignored = format!("// @odoo-module ignore\n{COMPONENT}");
+        let (src, tests, lib) = ("/mod/static/src/x.js", "/mod/static/tests/x.js", "/mod/static/lib/x.js");
+        let lint = JsLint::default();
+
+        assert_extracted(&parse_js_inner(COMPONENT, src, &lint), COMPONENT);
+        assert_extracted(&parse_js_inner(COMPONENT, tests, &lint), COMPONENT);
+        assert_skipped(&parse_js_inner(COMPONENT, lib, &lint));
+
+        assert_extracted(&parse_js_inner(&headered, lib, &lint), &headered);
+
+        for path in [src, tests, lib] {
+            let parsed = parse_js_inner(&ignored, path, &lint);
+            assert_skipped(&parsed);
+            assert!(parsed.decls.is_empty(), "{path}");
+            assert!(!parsed.has_exports, "{path}");
+            assert!(parsed.interface.ignored, "{path}");
+        }
+    }
+
+    #[test]
+    fn an_ignored_file_is_not_linted() {
+        let lint = JsLint::default();
+        let linted = |source: &str| parse_js_inner(source, "/mod/static/src/x.js", &lint).lint_diagnostics;
+        assert!(!linted("a && b;\n").is_empty());
+        assert!(linted("// @odoo-module ignore\na && b;\n").is_empty());
     }
 
     /// A lib file that *is* a module is still not the user's code, so it stays
