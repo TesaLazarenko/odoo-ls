@@ -247,3 +247,4 @@ fn test_xml_lsp() {
         &test_xml_lsp_references::test_references_of_an_alias_outside_of_ascii,
     ]);
 }
+mod test_lambda_param_types;

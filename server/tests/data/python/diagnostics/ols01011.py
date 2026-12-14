@@ -32,3 +32,15 @@ def e(x, /, **kwargs):
 e(1)
 e(1, y=2)
 e(x=1) # OLS01011
+
+# types-r10 D1: two candidates for the callee give one diagnostic, not one per candidate
+import random
+
+def f(x, /, y):
+    pass
+
+def g(x, /, y):
+    pass
+
+fn = f if random.random() else g
+fn(1, x=2, y=3) # OLS01011

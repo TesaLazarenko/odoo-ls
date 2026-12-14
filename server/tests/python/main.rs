@@ -30,6 +30,7 @@ mod test_static_conditions;
 mod test_type_hints;
 mod test_unicode;
 mod test_unpack;
+mod test_types_r10;
 mod test_untitled;
 
 use crate::{
@@ -294,5 +295,18 @@ fn test_completion_class_objects() {
     build_once_run_isolated(odoo, config, &[
         &test_completion_class_objects::test_completion_of_imported_class_shows_the_class_name,
         &test_completion_class_objects::test_completion_of_variable_holding_a_class_follows_hover,
+    ]);
+}
+
+#[test]
+fn test_types_r10() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_types_r10::test_t2_class_objects_in_signatures,
+        &test_types_r10::test_t3_starred_targets,
+        &test_types_r10::test_t4_chained_targets,
+        &test_types_r10::test_t5_nested_targets,
+        &test_types_r10::test_t6_attribute_targets,
+        &test_types_r10::test_t9_narrowing_survives_plain_assignments,
     ]);
 }

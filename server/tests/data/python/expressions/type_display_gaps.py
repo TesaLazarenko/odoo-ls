@@ -67,3 +67,33 @@ class Gaps:
 # C2 guards: a class name in a base list (a local and an imported one) keeps its hover text
 class Derived(Gaps, OrderedDict):
     pass
+
+
+# T2 (types-r10): `type[...]` of a class object inside signatures, unions and containers
+def sig_kinds(kinds: list[type[Item]]) -> type[Item]:
+    return kinds[0]
+
+
+def sig_union(chosen: type[Item] | None) -> type[Item] | None:
+    return chosen
+
+
+def sig_dict(mapping: dict[str, type[Item]]) -> dict[str, type[Item]]:
+    return mapping
+
+
+def sig_tuple(pair: tuple[type[Item], int]) -> tuple[type[Item], int]:
+    return pair
+
+
+def sig_callable(handler: Callable[[int, type[Item]], type[Item]]) -> Callable[[int, type[Item]], type[Item]]:
+    return handler
+
+
+def wrap_list(value: R) -> list[R]:
+    return [value]
+
+
+# a class object passed for a type variable is a class object in the result; an instance stays an instance
+shown_wrapped_class = wrap_list(Item)
+shown_wrapped_instance = wrap_list(Item())

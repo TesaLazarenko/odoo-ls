@@ -145,6 +145,6 @@ pub fn test_for_unpack_longer_element_no_panic(mut session: SessionInfo) {
     common::prepare_custom_entry_point(&mut session, path.as_str());
 
     // The file must be built without a panic (upstream: index out of bounds). Current behaviour, not necessarily
-    // right: a `*name` target links nothing (`unpack_assign`), so `x` gets no type where upstream gives ["int"].
-    assert_eq!(type_names(&mut session, &path, "x"), Vec::<String>::new());
+    // right: a `*name` target links nothing (`unpack_assign`) so `x` had no type (types-r10 T3 links the targets around the star by position: one `int` per element).
+    assert_eq!(type_names(&mut session, &path, "x"), ["int", "int"]);
 }
