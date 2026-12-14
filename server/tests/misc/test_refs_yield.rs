@@ -425,3 +425,32 @@ fn test_refs_yield_did_save_and_watched_files_do_not_stop_inline_serving() {
     assert_eq!(session.places(&again), expected, "references after the buffered notifications");
     session.stop();
 }
+
+/// Shutdown during Find References: the client sends `shutdown` and `exit` while the request still
+/// loads and builds modules; the server process ends within a step, not after the several seconds
+/// of the request (`yield_point` aborts on `terminate_rebuild` / the waiting shutdown).
+#[test]
+fn test_refs_yield_shutdown_stops_a_running_references_request() {
+    let _serial = serial();
+    let mut session = Session::start();
+    let params = session.references_params();
+    let id = session.send_request("textDocument/references", params);
+    std::thread::sleep(Duration::from_millis(300));
+    session.still_running(id, "the shutdown");
+    let shutdown_id = session.send_request("shutdown", Value::Null);
+    session.notify("exit", Value::Null);
+    let sent = Instant::now();
+    let end = sent + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = session.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < end, "the server did not exit within 30 s of the shutdown and exit during the request");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let took = sent.elapsed();
+    let _ = (shutdown_id, status);
+    println!("the server exited {took:?} after the shutdown");
+    // measured: ~0.2 s with the abort at the safe point, ~2.2 s without it (the request runs on)
+    assert!(took < Duration::from_millis(1000), "the server exited {took:?} after the shutdown: the request was not stopped");
+}
