@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -183,6 +183,8 @@ struct WorkerCtx {
     test_mode: bool,
     javascript_disabled: bool,
     js_lint: Arc<JsLint>,
+    /// Set by `PreParser::drop`: the workers stop between two files, so that dropping does not wait for a whole module.
+    stop: Arc<AtomicBool>,
 }
 
 /// Owns the worker pool and the job queue. Dropping it joins the workers.
@@ -191,11 +193,13 @@ pub struct PreParser {
     last_built_module_idx: Arc<AtomicUsize>,
     job_queue: Arc<Mutex<VecDeque<Job>>>,
     workers: Vec<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl PreParser {
     pub fn new(session: &SessionInfo, sorted_modules: &[ModuleKey]) -> Self {
         let cache = Arc::new(PreParseCache::default());
+        let stop = Arc::new(AtomicBool::new(false));
         let last_built_module_idx = Arc::new(AtomicUsize::default());
         let ctx = WorkerCtx {
             cache: cache.clone(),
@@ -203,6 +207,7 @@ impl PreParser {
             test_mode: session.sync_odoo.test_mode,
             javascript_disabled: session.sync_odoo.config.is_javascript_disabled(),
             js_lint: session.sync_odoo.js_lint.clone(),
+            stop: stop.clone(),
         };
         let job_queue = Arc::new(Mutex::new(Self::create_job_queue(session, sorted_modules)));
         let n_workers = n_workers();
@@ -218,7 +223,7 @@ impl PreParser {
                 .stack_size(JS_PARSE_STACK_SIZE)
                 .spawn(move || {
                     loop {
-                        if terminate.load(Ordering::Relaxed) { return; }
+                        if terminate.load(Ordering::Relaxed) || ctx.stop.load(Ordering::Relaxed) { return; }
                         // Bounded read-ahead: wait for the build thread to consume.
                         if ctx.cache.is_full() {
                             if job_queue.lock().unwrap().is_empty() {
@@ -243,7 +248,7 @@ impl PreParser {
             .expect("failed to spawn pre-parse worker");
             workers.push(worker);
         }
-        PreParser { cache, last_built_module_idx, job_queue, workers }
+        PreParser { cache, last_built_module_idx, job_queue, workers, stop }
     }
 
     /// Keep track of the build thread's progress so that workers can skip
@@ -271,7 +276,8 @@ impl PreParser {
 
 impl Drop for PreParser {
     fn drop(&mut self) {
-        // Empty the job queue so that workers end their loop.
+        // Workers stop between two files, then end their loop on the empty queue.
+        self.stop.store(true, Ordering::Relaxed);
         self.job_queue.lock().unwrap().clear();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -287,6 +293,7 @@ fn pre_parse_module(ctx: &WorkerCtx, job: Job) {
 
     // Pass 1: declared data files
     for path in &data_files {
+        if ctx.stop.load(Ordering::Relaxed) { return; }
         match path.extension().and_then(|e| e.to_str()) {
             Some("xml") => pre_load_xml(ctx, module_idx, path),
             Some("csv") => pre_load_csv(ctx, module_idx, path),
@@ -297,8 +304,10 @@ fn pre_parse_module(ctx: &WorkerCtx, job: Job) {
     // Pass 2: Python sources
     let mut stack = vec![module_path.clone()];
     while let Some(dir) = stack.pop() {
+        if ctx.stop.load(Ordering::Relaxed) { return; }
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
+            if ctx.stop.load(Ordering::Relaxed) { return; }
             let Ok(file_type) = entry.file_type() else { continue };
             if file_type.is_dir() {
                 let name = entry.file_name();
@@ -317,17 +326,19 @@ fn pre_parse_module(ctx: &WorkerCtx, job: Job) {
     // Pass 3: walk the module's asset folders. Walking here keeps it off the build thread,
     // which finds the result memoized when it reaches this module. A module only ever owns
     // the files under its own `static/`, so no two jobs prepare the same file.
-    if ctx.javascript_disabled {
+    if ctx.javascript_disabled || ctx.stop.load(Ordering::Relaxed) {
         return;
     }
     let assets = ctx.cache.resolve_assets(&module_path.sanitize_cow());
     // Pass 4: read xml assets
     for path in assets.iter().filter(|path| path.extension().is_some_and(|ext| ext == "xml")) {
+        if ctx.stop.load(Ordering::Relaxed) { return; }
         pre_load_xml(ctx, module_idx, path);
     }
 
     // Pass 5: read and parse js assets
     for path in assets.iter().filter(|path| path.extension().is_some_and(|ext| ext == "js")) {
+        if ctx.stop.load(Ordering::Relaxed) { return; }
         pre_parse_js(ctx, module_idx, path);
     }
 }

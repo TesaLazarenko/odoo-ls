@@ -45,6 +45,7 @@ use ruff_text_size::TextRange;
 use tracing::{error, warn, info};
 
 use crate::utils::HashSet;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::env;
@@ -61,9 +62,41 @@ use crate::utils::{PathSanitizer, ToFilePath as _, expand_language_code};
 use crate::S;
 //use super::python_arch_builder::PythonArchBuilder;
 
+/// `load_index_modules` pre-parses the files ahead of the build from this number of modules.
+const PRE_PARSE_MIN_MODULES: usize = 4;
+
 static VERSION_REGEX: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(r#"version_info = \((['\"]?(\D+~)?\d+['\"]?, \d+, \d+, \w+, \d+, \D+)\)"#).unwrap()
 });
+
+/// What a long request does at one of its safe points ([`SyncOdoo::yield_point`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Yield {
+    Continue,
+    /// The request stops: it returns as when it is cancelled, what it built stays.
+    Abort,
+}
+
+/// The request that runs with safe points: in the loading of modules, in its rebuild without
+/// validation and in the visit of the files (Find References).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestYield {
+    /// `textDocument/references`: stops when cancelled, or when a notification that changes the
+    /// text of the documents (open, change, close) waits behind it (`ContentModified`); answers
+    /// the read-only requests that wait in front of the others.
+    References,
+    /// Rename, call hierarchy: stop when cancelled.
+    CancelOnly,
+}
+
+/// Why the request stopped at a safe point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestAbort {
+    /// `$/cancelRequest`: answered with `RequestCancelled`.
+    Cancelled,
+    /// A notification changes what the request reads: answered with `ContentModified`.
+    ContentModified,
+}
 
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, PartialEq)]
@@ -301,6 +334,22 @@ pub struct SyncOdoo {
     pub module_waiters: HashMap<OYarn, WeakMap<SourceFileKey, BuildSteps>>,
     /// Modules of the index that could not be created (no longer on disk, name taken).
     pub unloadable_modules: HashSet<OYarn>,
+    /// The request that runs with safe points ([`SyncOdoo::yield_point`]), if any.
+    pub request_yield: Option<RequestYield>,
+    /// Why the running request stopped: each later safe point of it stops too.
+    pub request_abort: Option<RequestAbort>,
+    /// Modules created by `load_index_modules` and not (fully) built because a request stopped,
+    /// in load order, with whether their ARCH is loaded: built before anything else is loaded,
+    /// and by the next rebuild.
+    pub pending_modules: VecDeque<(ModuleKey, bool)>,
+    /// A Find References stopped while it loaded modules: the next one finishes the loading
+    /// (the `auto_install` modules), as if it had loaded them itself.
+    pub references_loading_unfinished: bool,
+    /// The messages that wait for the message processor, read at the safe points of a request.
+    pub message_inbox: Option<crate::threads::MessageInbox>,
+    /// A request is answered at a safe point of a Find References (`threads::serve_inline_requests`):
+    /// the safe points, the rebuilds and the loading of modules do nothing meanwhile.
+    pub serving_inline: bool,
 }
 
 unsafe impl Send for SyncOdoo {}
@@ -377,6 +426,12 @@ impl Clone for SyncOdoo {
             closure_may_shrink: self.closure_may_shrink,
             module_waiters: self.module_waiters.clone(),
             unloadable_modules: self.unloadable_modules.clone(),
+            request_yield: self.request_yield,
+            request_abort: self.request_abort,
+            pending_modules: self.pending_modules.clone(),
+            references_loading_unfinished: self.references_loading_unfinished,
+            message_inbox: None,
+            serving_inline: self.serving_inline,
         }
     }
 }
@@ -589,6 +644,12 @@ impl SyncOdoo {
             closure_may_shrink: false,
             module_waiters: HashMap::default(),
             unloadable_modules: HashSet::default(),
+            request_yield: None,
+            request_abort: None,
+            pending_modules: VecDeque::new(),
+            references_loading_unfinished: false,
+            message_inbox: None,
+            serving_inline: false,
         }
     }
 
@@ -1551,6 +1612,10 @@ impl SyncOdoo {
             }
             return true;
         }
+        // a stop keeps what is waiting: nothing is taken before the modules of an earlier stop are built
+        if !SyncOdoo::finish_pending_modules(session) {
+            return false;
+        }
         let requested: Vec<String> = std::mem::take(&mut session.sync_odoo.requested_modules)
             .into_iter()
             .map(|m| m.to_string())
@@ -1599,10 +1664,33 @@ impl SyncOdoo {
         SyncOdoo::load_index_modules(session, found, "Find References") > 0
     }
 
+    /// Build the modules that a stopped request left in `pending_modules`, before a caller of
+    /// [`SyncOdoo::load_index_modules`] takes its input (a stop there would lose it). False if the
+    /// request stopped (the rest is built by the next round; a delayed rebuild is requested).
+    fn finish_pending_modules(session: &mut SessionInfo) -> bool {
+        if session.sync_odoo.serving_inline {
+            // load_index_modules loads nothing there: the caller takes no input
+            return false;
+        }
+        if SyncOdoo::build_pending_modules(session, false) {
+            return true;
+        }
+        session.request_delayed_rebuild();
+        false
+    }
+
     /// `modules_scope = "dependencies"`: create the modules `names` of the index that are not
     /// loaded yet and queue them for building (their own dependencies are loaded by the build).
     /// Returns the number of modules created; the caller processes the rebuilds.
     fn load_index_modules(session: &mut SessionInfo, names: impl IntoIterator<Item = String>, reason: &str) -> usize {
+        // a request answered inside a Find References does not load modules
+        if session.sync_odoo.serving_inline {
+            return 0;
+        }
+        // the modules that a stopped request created and did not build come first, in their order
+        if !SyncOdoo::build_pending_modules(session, false) {
+            return 0;
+        }
         let Some(addons) = session.sync_odoo.addons_namespace() else {
             return 0;
         };
@@ -1643,22 +1731,25 @@ impl SyncOdoo {
         }
         // built one after the other in the load order, as with "all" (`build_modules`): a module
         // reading a constant of another one (`from odoo.addons.cst.models.consts import NAME`)
-        // finds it evaluated. Validation is left to the scheduler.
-        let main_entry = session.sync_odoo.get_main_entry();
+        // finds it evaluated. Validation is left to the scheduler. A request that stops meanwhile
+        // leaves the others in `pending_modules`.
         let sorted = SyncOdoo::sort_modules(session.st(), created_keys, |name| {
             SyncOdoo::is_module_loaded(session, addons, name)
         });
-        for module in sorted {
-            match PythonArchBuilder::new(session.st(), main_entry, module.into()) {
-                Some(mut builder) => BuildScheduler::defer_invalidations(session, |session| builder.load_arch(session)),
-                None => BuildScheduler::queue(session, BuildableSymbolKey::Module(module)),
-            }
-            while BuildScheduler::build_one(session, main_entry, false) {
-                if session.sync_odoo.terminate_rebuild.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
+        // Many modules at once: worker threads read and parse their files ahead of the build, as
+        // `build_modules` does (4 workers at most, a cache of 96 MB at most). Not nested in that one.
+        let pre_parser = (sorted.len() >= PRE_PARSE_MIN_MODULES && session.sync_odoo.pre_parse_cache.is_none())
+            .then(|| PreParser::new(session, &sorted));
+        if let Some(pre_parser) = &pre_parser {
+            session.sync_odoo.pre_parse_cache = Some(pre_parser.cache.clone());
         }
+        session.sync_odoo.pending_modules.extend(sorted.into_iter().map(|module| (module, false)));
+        SyncOdoo::build_pending_modules_ahead(session, false, pre_parser.as_ref());
+        if pre_parser.is_some() {
+            // also after a stop of the request: the payloads of the modules not built are dropped
+            session.sync_odoo.pre_parse_cache = None;
+        }
+        drop(pre_parser);
         if !created.is_empty() {
             info!(
                 "modules_scope = dependencies: loading {} more module(s) ({reason}): {}",
@@ -1677,14 +1768,112 @@ impl SyncOdoo {
         created.len()
     }
 
+    /// Build the modules of `pending_modules`, one after the other in their order: the ARCH of the
+    /// module, then everything it queues (ARCH and ARCH_EVAL). False if the running request
+    /// stopped at a safe point: what is not built stays in `pending_modules`. `interruptible`: the
+    /// background rebuild, that stops too (false) when a request waits (`interrupt_rebuild`).
+    pub fn build_pending_modules(session: &mut SessionInfo, interruptible: bool) -> bool {
+        SyncOdoo::build_pending_modules_ahead(session, interruptible, None)
+    }
+
+    /// [`Self::build_pending_modules`], telling `pre_parser` (built for the modules of
+    /// `pending_modules` in this order) which module is built.
+    fn build_pending_modules_ahead(session: &mut SessionInfo, interruptible: bool, pre_parser: Option<&PreParser>) -> bool {
+        let mut built = 0;
+        if session.sync_odoo.pending_modules.is_empty() {
+            return true;
+        }
+        let main_entry = session.sync_odoo.get_main_entry();
+        let interrupted = |session: &SessionInfo| {
+            interruptible && session.sync_odoo.request_yield.is_none()
+                && session.sync_odoo.state_init == InitState::ODOO_READY
+                && session.sync_odoo.interrupt_rebuild.load(Ordering::SeqCst)
+        };
+        while let Some(&(module, arch_loaded)) = session.sync_odoo.pending_modules.front() {
+            if SyncOdoo::yield_point(session) == Yield::Abort || interrupted(session) {
+                return false;
+            }
+            if !session.st().is_key_valid(module) {
+                // unloaded meanwhile
+                session.sync_odoo.pending_modules.pop_front();
+                built += 1;
+                continue;
+            }
+            if !arch_loaded {
+                session.sync_odoo.pending_modules[0].1 = true;
+                match PythonArchBuilder::new(session.st(), main_entry, module.into()) {
+                    Some(mut builder) => BuildScheduler::defer_invalidations(session, |session| builder.load_arch(session)),
+                    None => BuildScheduler::queue(session, BuildableSymbolKey::Module(module)),
+                }
+            }
+            while BuildScheduler::build_one(session, main_entry, false) {
+                if session.sync_odoo.terminate_rebuild.load(Ordering::Relaxed) {
+                    break;
+                }
+                if SyncOdoo::yield_point(session) == Yield::Abort || interrupted(session) {
+                    return false;
+                }
+            }
+            session.sync_odoo.pending_modules.pop_front();
+            if let Some(pre_parser) = pre_parser {
+                pre_parser.on_module_built(built);
+            }
+            built += 1;
+        }
+        true
+    }
+
+    /// A safe point of a long request (Find References; rename and call hierarchy for the
+    /// cancellation only): `Abort` if the request is cancelled or, for Find References, if a
+    /// notification that changes the text of the documents waits behind it.
+    /// Once stopped, every later safe point of the request stops too. Otherwise, for Find
+    /// References, the requests of the inline list that wait in front of the others are answered
+    /// here (`threads::serve_inline_requests`). `Continue` when no such request runs, and inside a
+    /// request answered so. Called between two build items, two modules or two visited files:
+    /// nothing is being built or searched there.
+    pub fn yield_point(session: &mut SessionInfo) -> Yield {
+        if session.sync_odoo.serving_inline {
+            return Yield::Continue;
+        }
+        let Some(mode) = session.sync_odoo.request_yield else {
+            return Yield::Continue;
+        };
+        if session.sync_odoo.request_abort.is_some() {
+            return Yield::Abort;
+        }
+        if session.sync_odoo.is_request_cancelled() {
+            session.sync_odoo.request_abort = Some(RequestAbort::Cancelled);
+            return Yield::Abort;
+        }
+        // the server exits: the request does not wait for the end of its visit (its answer is RequestCancelled)
+        if session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst)
+            || session.sync_odoo.message_inbox.as_ref().is_some_and(|inbox| inbox.has_shutdown())
+        {
+            session.sync_odoo.request_abort = Some(RequestAbort::Cancelled);
+            return Yield::Abort;
+        }
+        if mode == RequestYield::References
+            && session.sync_odoo.message_inbox.as_ref().is_some_and(|inbox| inbox.has_document_change())
+        {
+            session.sync_odoo.request_abort = Some(RequestAbort::ContentModified);
+            return Yield::Abort;
+        }
+        if mode == RequestYield::References {
+            crate::threads::serve_inline_requests(session);
+        }
+        Yield::Continue
+    }
+
     /// `modules_scope = "dependencies"`, after modules were added at runtime: load the
     /// `auto_install` modules that the loaded set now triggers, as Odoo would install them
     /// (e.g. `sale_crm` once a module of the workspace depends on both `sale` and `crm`).
     /// Returns true if modules were queued.
     pub fn load_triggered_auto_install(session: &mut SessionInfo) -> bool {
         if session.sync_odoo.auto_install_deferred
-            || !std::mem::take(&mut session.sync_odoo.modules_added_at_runtime)
+            || !session.sync_odoo.modules_added_at_runtime
+            || !SyncOdoo::finish_pending_modules(session)
             || session.sync_odoo.state_init != InitState::ODOO_READY
+            || !std::mem::take(&mut session.sync_odoo.modules_added_at_runtime)
         {
             return false;
         }
@@ -3675,7 +3864,29 @@ impl Odoo {
         Ok(None)
     }
 
+    /// Find References, with the safe points of its loading, rebuild and visit enabled: a request
+    /// that stops at one is answered with `RequestCancelled` or `ContentModified`.
     pub fn handle_references(session: &mut SessionInfo, params: ReferenceParams) -> Result<Option<Vec<Location>>, ResponseError> {
+        session.sync_odoo.request_yield = Some(RequestYield::References);
+        let locations = Odoo::handle_references_impl(session, params);
+        session.sync_odoo.request_yield = None;
+        let abort = session.sync_odoo.request_abort.take();
+        match abort {
+            Some(RequestAbort::ContentModified) => Err(ResponseError {
+                code: ErrorCode::ContentModified as i32,
+                message: S!("the documents changed during the request"),
+                data: None,
+            }),
+            _ if abort.is_some() || session.sync_odoo.is_request_cancelled() => Err(ResponseError {
+                code: ErrorCode::RequestCanceled as i32,
+                message: S!("request cancelled"),
+                data: None,
+            }),
+            _ => locations,
+        }
+    }
+
+    fn handle_references_impl(session: &mut SessionInfo, params: ReferenceParams) -> Result<Option<Vec<Location>>, ResponseError> {
         if session.sync_odoo.state_init == InitState::NOT_READY {
             return Ok(None);
         }
@@ -3699,7 +3910,11 @@ impl Odoo {
                 if !file_mgr[file_info].file_info_ast.ast.is_built() {
                     FileInfo::prepare_ast(session, file_info);
                 }
-                return Ok(ReferenceFeature::get_references(session, file_symbol, file_info, params.text_document_position.position.line, params.text_document_position.position.character));
+                // the references request evicts against a larger AST budget (B3); restored after the call
+                let normal_factor = FileMgr::set_ast_budget_factor(session, FileMgr::REFERENCES_AST_BUDGET_FACTOR);
+                let located = ReferenceFeature::get_references(session, file_symbol, file_info, params.text_document_position.position.line, params.text_document_position.position.character);
+                FileMgr::set_ast_budget_factor(session, normal_factor);
+                return Ok(located);
             }
         }
         Ok(None)

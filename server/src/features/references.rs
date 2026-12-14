@@ -1,6 +1,6 @@
 use crate::constants::{BuildSteps, OYarn, PackageType};
 use crate::core::build_scheduler::BuildScheduler;
-use crate::core::odoo::SyncOdoo;
+use crate::core::odoo::{RequestYield, SyncOdoo, Yield};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, ExprOrIdent};
 use crate::core::file_mgr::{Ast, AstKind, FileInfo, FileInfoKey};
 use crate::core::symbols::symbol_table_impl::MemberCache;
@@ -193,9 +193,32 @@ impl ReferenceFeature {
     pub fn get_references(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<Vec<Location>> {
         // symbols do not change during the search (except through builds, that suspend the cache)
         let member_cache = MemberCache::start(session);
-        let result = ReferenceFeature::get_references_impl(session, file_symbol, file_info, line, character, None);
+        let result = ReferenceFeature::with_safe_points(session, |session| {
+            ReferenceFeature::get_references_impl(session, file_symbol, file_info, line, character, None)
+        });
         MemberCache::end(session, member_cache);
         result
+    }
+
+    /// Run `search` with the safe points of the loading, the rebuild and the visit enabled
+    /// (`SyncOdoo::yield_point`). Find References enables them itself (`RequestYield::References`);
+    /// for rename and call hierarchy they stop the search when the request is cancelled.
+    fn with_safe_points<R>(session: &mut SessionInfo, search: impl FnOnce(&mut SessionInfo) -> R) -> R {
+        let outermost = session.sync_odoo.request_yield.is_none();
+        if outermost {
+            session.sync_odoo.request_yield = Some(RequestYield::CancelOnly);
+        }
+        let result = search(session);
+        if outermost {
+            session.sync_odoo.request_yield = None;
+            session.sync_odoo.request_abort = None;
+        }
+        result
+    }
+
+    /// The request stopped at a safe point (cancelled, or the documents changed).
+    fn stopped(session: &mut SessionInfo) -> bool {
+        SyncOdoo::yield_point(session) == Yield::Abort
     }
 
     /// The references of what is at the position, and of the other declarations of the same members (the overrides),
@@ -210,14 +233,9 @@ impl ReferenceFeature {
     ) -> Option<(Vec<Location>, Vec<SymbolKey>)> {
         let member_cache = MemberCache::start(session);
         let mut declarations = Members { accepts, found: vec![] };
-        let result = ReferenceFeature::get_references_impl(
-            session,
-            file_symbol,
-            file_info,
-            line,
-            character,
-            Some(&mut declarations),
-        );
+        let result = ReferenceFeature::with_safe_points(session, |session| {
+            ReferenceFeature::get_references_impl(session, file_symbol, file_info, line, character, Some(&mut declarations))
+        });
         MemberCache::end(session, member_cache);
         result.map(|locations| (locations, declarations.found))
     }
@@ -585,6 +603,9 @@ impl ReferenceFeature {
                 && SyncOdoo::load_modules_mentioning(session, &[word], true, true, None)
             {
                 BuildScheduler::process_rebuilds(session, true);
+                if ReferenceFeature::stopped(session) {
+                    return None;
+                }
                 crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
             }
             return ReferenceFeature::get_reference_js(session, file_info, line, character, true);
@@ -593,7 +614,7 @@ impl ReferenceFeature {
         // Built without the validation first: it is not awaited for a field or a method of a
         // model (`unvalidated_search`), as after a search that loaded modules
         BuildScheduler::process_rebuilds(session, true);
-        if session.sync_odoo.is_request_cancelled() {
+        if ReferenceFeature::stopped(session) {
             return None;
         }
         // the rebuilds may have evicted the AST of this file again
@@ -603,7 +624,7 @@ impl ReferenceFeature {
         let unvalidated = members.is_none() && ReferenceFeature::unvalidated_search(session, &def_sources);
         if !unvalidated {
             BuildScheduler::complete_rebuilds(session);
-            if session.sync_odoo.is_request_cancelled() {
+            if ReferenceFeature::stopped(session) {
                 return None;
             }
             crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
@@ -626,14 +647,18 @@ impl ReferenceFeature {
                 GotoSourceType::SymbolKey(symbol) if matches!(symbol.typ(), SymType::FUNCTION | SymType::VARIABLE)
             )
         });
+        // A search that stopped while it loaded modules left the loading unfinished (the
+        // `auto_install` modules): this one finishes it, as if it had loaded the modules itself.
+        let unfinished = session.sync_odoo.module_index.is_some()
+            && std::mem::take(&mut session.sync_odoo.references_loading_unfinished);
         if session.sync_odoo.module_index.is_some()
-            && SyncOdoo::load_modules_mentioning(
+            && (SyncOdoo::load_modules_mentioning(
                 session,
                 &ReferenceFeature::spelled_names(session, &def_sources),
                 false,
                 named,
                 scope.as_ref(),
-            )
+            ) | unfinished)
         {
             // The `auto_install` modules that these modules trigger do not spell the name: for a
             // function or a variable they are loaded after the answer
@@ -643,7 +668,7 @@ impl ReferenceFeature {
                 true => {
                     while BuildScheduler::process_rebuilds(session, true)
                         && !named
-                        && !session.sync_odoo.is_request_cancelled()
+                        && !ReferenceFeature::stopped(session)
                         && SyncOdoo::load_triggered_auto_install(session)
                     {}
                 }
@@ -652,11 +677,17 @@ impl ReferenceFeature {
             }
             session.sync_odoo.auto_install_deferred = false;
             session.request_delayed_rebuild();
-            if session.sync_odoo.is_request_cancelled() {
+            if ReferenceFeature::stopped(session) {
+                session.sync_odoo.references_loading_unfinished = true;
                 return None;
             }
             crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
             def_sources = ReferenceFeature::definition_sources(session, file_symbol, file_info, line, character)?;
+        }
+        // stopped in the loading of modules that were already created (`pending_modules`)
+        if ReferenceFeature::stopped(session) {
+            session.sync_odoo.references_loading_unfinished |= !session.sync_odoo.pending_modules.is_empty();
+            return None;
         }
 
 
@@ -855,7 +886,7 @@ impl ReferenceFeature {
                     }
                     let target_name = session.st().name(definition_source).clone();
                     for &file in files_to_check.iter() {
-                        if session.sync_odoo.is_request_cancelled() {
+                        if ReferenceFeature::stopped(session) {
                             return None;
                         }
                         let Some(dep_file_info) = session.file_mgr().get_file_info(session.st().file_path(file)) else {
@@ -992,6 +1023,9 @@ impl ReferenceFeature {
         if let Some(t_name) = under_cursor {
             if load {
                 Self::load_modules_mentioning_template(session, &t_name);
+                if Self::stopped(session) {
+                    return None;
+                }
             }
             let refs = Self::collect_template_name_references(session, &t_name);
             return if refs.is_empty() { None } else { Some(refs) };
@@ -1015,6 +1049,9 @@ impl ReferenceFeature {
             DefinitionFeature::find_template_name_attr(document.root_element(), offset)?;
 
         Self::load_modules_mentioning_template(session, &template_name);
+        if Self::stopped(session) {
+            return None;
+        }
         let locations = Self::collect_template_name_references(session, &template_name);
         if locations.is_empty() { None } else { Some(locations) }
     }

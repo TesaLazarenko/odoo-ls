@@ -4,13 +4,13 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use lsp_server::{ErrorCode, Message, RequestId, Response, ResponseError};
 use lsp_types::{CompletionItem, CompletionResponse, DocumentSymbolResponse, GotoDefinitionResponse, Hover, Location, LogMessageParams, MessageType, SemanticTokensResult, ShowMessageParams, WorkspaceSymbol, WorkspaceSymbolResponse, notification::{DidChangeConfiguration, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders,
     DidCloseTextDocument, DidCreateFiles, DidDeleteFiles, DidOpenTextDocument, DidRenameFiles, DidSaveTextDocument, LogMessage,
-    Notification, ShowMessage}, request::{Completion, DocumentSymbolRequest, GotoDeclaration, GotoDeclarationResponse, GotoDefinition, HoverRequest, References, Request, ResolveCompletionItem, SemanticTokensFullRequest, Shutdown, WorkspaceSymbolRequest, WorkspaceSymbolResolve}};
+    Notification, ShowMessage}, request::{Completion, DocumentSymbolRequest, GotoDeclaration, GotoDeclarationResponse, GotoDefinition, HoverRequest, References, Request, ResolveCompletionItem, SemanticTokensFullRequest, Shutdown, SignatureHelpRequest, WorkspaceSymbolRequest, WorkspaceSymbolResolve}};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use tracing::{error, info, warn};
-use crate::{constants::{DiagnosticSource, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{build_scheduler::BuildScheduler, entry_point::EntryPointMgr, file_mgr::FileMgr, model::ModelMgr, symbols::storage::SymbolTable, tsserver_bridge::TsDiagnostic}, create_session, lsp_types_custom::{ConfigDiagnosticAction, ConfigDiagnosticMessage}};
+use crate::{constants::{DiagnosticSource, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{build_scheduler::BuildScheduler, entry_point::EntryPointMgr, file_mgr::FileMgr, model::ModelMgr, symbols::{storage::SymbolTable, symbol_table_impl::MemberCache}, tsserver_bridge::TsDiagnostic}, create_session, lsp_types_custom::{ConfigDiagnosticAction, ConfigDiagnosticMessage}};
 
-use crate::{core::{file_mgr::NoqaInfo, odoo::{Odoo, OdooNotification, SyncOdoo}}, server::ServerError, utils::PathSanitizer, S};
+use crate::{core::{file_mgr::NoqaInfo, odoo::{Odoo, OdooNotification, RequestYield, SyncOdoo}}, server::ServerError, utils::PathSanitizer, S};
 
 
 pub struct SessionInfo<'a> {
@@ -444,6 +444,134 @@ pub fn delayed_changes_process_thread(sender_session: Sender<Message>, receiver_
     }
 }
 
+/// The notifications of the editor that change the text of the documents (typing): one that
+/// waits stops a running Find References (`ContentModified`). The other notifications that change
+/// the files or the configuration (save, watched files, which an IDE sends on its own) wait for
+/// its answer.
+const DOCUMENT_CHANGES: [&str; 3] = [DidOpenTextDocument::METHOD, DidChangeTextDocument::METHOD, DidCloseTextDocument::METHOD];
+
+/// The notifications that an inline request may overtake: they stay in the buffer and are
+/// processed after the answer of the Find References, in their order.
+const OVERTAKEN_NOTIFICATIONS: [&str; 2] = [DidSaveTextDocument::METHOD, DidChangeWatchedFiles::METHOD];
+
+/// The requests answered at the safe points of a running Find References
+/// (`serve_inline_requests`): they read the symbols and build nothing but functions on demand.
+const INLINE_REQUESTS: [&str; 8] = [
+    HoverRequest::METHOD, Completion::METHOD, ResolveCompletionItem::METHOD, GotoDefinition::METHOD,
+    GotoDeclaration::METHOD, SignatureHelpRequest::METHOD, DocumentSymbolRequest::METHOD, SemanticTokensFullRequest::METHOD,
+];
+
+/// The messages that wait for the message processor: those of its channel and those it already
+/// took (`message_processor_thread_main`), in their order. A long request reads them at its safe
+/// points (`SyncOdoo::yield_point`), on the thread of the processor.
+pub struct MessageInbox {
+    receiver: Receiver<ThreadMessage>,
+    buffer: Arc<Mutex<VecDeque<ThreadMessage>>>,
+}
+
+impl std::fmt::Debug for MessageInbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageInbox").field("waiting", &self.buffer.try_lock().map(|b| b.len()).ok()).finish()
+    }
+}
+
+impl MessageInbox {
+    /// Move the messages of the channel into the buffer, where the processor takes them.
+    fn drain(&self) {
+        let mut buffer = self.buffer.lock().unwrap();
+        while let Ok(msg) = self.receiver.try_recv() {
+            // the exit does not wait behind the messages that are already buffered
+            if matches!(&msg, ThreadMessage::LSPMessage(Message::Notification(n)) if n.method.as_str() == Shutdown::METHOD) {
+                buffer.push_front(msg);
+            } else {
+                buffer.push_back(msg);
+            }
+        }
+    }
+
+    /// The `Shutdown` notification waits (`drain` puts it first).
+    pub fn has_shutdown(&self) -> bool {
+        self.drain();
+        self.buffer.lock().unwrap().iter().any(|msg| {
+            matches!(msg, ThreadMessage::LSPMessage(Message::Notification(n)) if n.method.as_str() == Shutdown::METHOD)
+        })
+    }
+
+    /// A notification that changes the text of the documents waits.
+    pub fn has_document_change(&self) -> bool {
+        self.drain();
+        self.buffer.lock().unwrap().iter().any(|msg| {
+            matches!(msg, ThreadMessage::LSPMessage(Message::Notification(n)) if DOCUMENT_CHANGES.contains(&n.method.as_str()))
+        })
+    }
+}
+
+/// At a safe point of a running Find References (`SyncOdoo::yield_point`): answer the requests of
+/// `INLINE_REQUESTS` that wait in the processor's buffer, in their order (only `OVERTAKEN_NOTIFICATIONS`
+/// may stand before them), and stop at the first other message (another notification, another request), which waits for the answer of the
+/// Find References with all that follows it. Each is answered from the current state, as the
+/// processor would answer it, with its own id, but without the rebuild before it: the rebuilds,
+/// the loading of modules and the safe points do nothing meanwhile (`serving_inline`), so the
+/// queues and the `import_cache` of the interrupted rebuild stay as they are.
+pub fn serve_inline_requests(session: &mut SessionInfo) {
+    let Some(inbox) = session.sync_odoo.message_inbox.as_ref() else {
+        return;
+    };
+    let buffer = inbox.buffer.clone();
+    loop {
+        if let Some(inbox) = session.sync_odoo.message_inbox.as_ref() {
+            inbox.drain();
+        }
+        let request = {
+            let mut buffer = buffer.lock().unwrap();
+            // the notifications of `OVERTAKEN_NOTIFICATIONS` in front of a request stay in the buffer
+            let mut found = None;
+            for (index, msg) in buffer.iter().enumerate() {
+                match msg {
+                    ThreadMessage::LSPMessage(Message::Request(r)) if INLINE_REQUESTS.contains(&r.method.as_str()) => {
+                        found = Some(index);
+                        break;
+                    },
+                    ThreadMessage::LSPMessage(Message::Notification(n)) if OVERTAKEN_NOTIFICATIONS.contains(&n.method.as_str()) => {},
+                    _ => break,
+                }
+            }
+            let Some(index) = found else { return };
+            let Some(ThreadMessage::LSPMessage(Message::Request(r))) = buffer.remove(index) else { unreachable!() };
+            r
+        };
+        // between two files of the visit, two build items or two modules: no search is recording
+        debug_assert!(session.sync_odoo.evaluation_search.is_none(), "a request answered while a search records");
+        let outer_request = session.sync_odoo.current_request_id.replace(request.id.clone());
+        // the symbols may change (functions built on demand): the cache of the search starts empty again after it
+        let member_cache = MemberCache::suspend(session);
+        session.sync_odoo.serving_inline = true;
+        let (value, error) = answer_inline_request(session, &request.method, request.params);
+        session.sync_odoo.serving_inline = false;
+        MemberCache::resume(session, member_cache);
+        session.sync_odoo.current_request_id = outer_request;
+        session.sync_odoo.running_request_ids.lock().unwrap().retain(|id| id != &request.id);
+        if let Err(e) = session.sender.send(Message::Response(Response { id: request.id, result: value, error }))
+            && !session.sync_odoo.terminate_rebuild.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("Failed to send the answer of an inline request ({:?}), but server is not shutting down", e);
+        }
+    }
+}
+
+/// The answer to a request of `INLINE_REQUESTS`, as `message_processor_thread_main` gives it, without the rebuild.
+fn answer_inline_request(session: &mut SessionInfo, method: &str, params: Value) -> (Option<Value>, Option<ResponseError>) {
+    match method {
+        HoverRequest::METHOD => to_value::<Hover>(read_params(params).and_then(|params| Odoo::handle_hover(session, params))),
+        GotoDefinition::METHOD => to_value::<GotoDefinitionResponse>(read_params(params).and_then(|params| Odoo::handle_goto_definition(session, params))),
+        GotoDeclaration::METHOD => to_value::<GotoDeclarationResponse>(read_params(params).and_then(|params| Odoo::handle_goto_declaration(session, params))),
+        DocumentSymbolRequest::METHOD => to_value::<DocumentSymbolResponse>(read_params(params).and_then(|params| Odoo::handle_document_symbols(session, params))),
+        Completion::METHOD => to_value::<CompletionResponse>(read_params(params).and_then(|params| Odoo::handle_autocomplete(session, params))),
+        ResolveCompletionItem::METHOD => to_value_not_null::<CompletionItem>(read_params(params).and_then(|params| Odoo::handle_completion_resolve(session, params))),
+        SemanticTokensFullRequest::METHOD => to_value::<SemanticTokensResult>(read_params(params).and_then(|params| Odoo::handle_semantic_tokens(session, params))),
+        _ => crate::features::lsp_requests::dispatch(session, method, params).unwrap_or((None, None)),
+    }
+}
+
 pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
     generic_receiver_to_main: Receiver<ThreadMessage>,
     generic_sender_to_main: Sender<ThreadMessage>,
@@ -452,7 +580,9 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
     delayed_process_sender: Sender<DelayedProcessingMessage>,
     running_request_ids: Arc<Mutex<Vec<RequestId>>>)
 {
-    let mut buffer = VecDeque::new();
+    // shared with the safe points of a long request (`MessageInbox`), on this thread only
+    let buffer = Arc::new(Mutex::new(VecDeque::new()));
+    sync_odoo.lock().unwrap().message_inbox = Some(MessageInbox { receiver: generic_receiver_to_main.clone(), buffer: buffer.clone() });
     loop {
         // Drain all available messages into buffer
         loop {
@@ -464,7 +594,7 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                         warn!("Main thread - got shutdown.");
                         return;
                     }
-                    buffer.push_back(msg);
+                    buffer.lock().unwrap().push_back(msg);
                 },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -474,7 +604,7 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
             }
         }
         // If buffer is empty, block for next message so we do not busy wait
-        if buffer.is_empty() {
+        if buffer.lock().unwrap().is_empty() {
             match generic_receiver_to_main.recv() {
                 Ok(msg) => {
                     // Check for shutdown
@@ -482,7 +612,7 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                         warn!("Main thread - got shutdown.");
                         return;
                     }
-                    buffer.push_back(msg);
+                    buffer.lock().unwrap().push_back(msg);
                 },
                 Err(_) => {
                     error!("Got an RecvError, exiting thread");
@@ -490,8 +620,9 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                 }
             }
         }
-        // Process buffered messages
-        if let Some(msg) = buffer.pop_front() {
+        // Process buffered messages (the buffer is not locked while a message is processed)
+        let next = buffer.lock().unwrap().pop_front();
+        if let Some(msg) = next {
             // Between two messages nothing is borrowed: keep cached ASTs within budget.
             {
                 let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
@@ -518,8 +649,13 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                         },
                         References::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
+                            // its rebuild stops at the safe points too (cancelled, documents changed): `handle_references` answers why
+                            session.sync_odoo.request_yield = Some(RequestYield::References);
                             BuildScheduler::process_rebuilds(&mut session, true);
-                            to_value::<Vec<Location>>(read_params(r.params).and_then(|params| Odoo::handle_references(&mut session, params)))
+                            let answer = to_value::<Vec<Location>>(read_params(r.params).and_then(|params| Odoo::handle_references(&mut session, params)));
+                            session.sync_odoo.request_yield = None;
+                            session.sync_odoo.request_abort = None;
+                            answer
                         },
                         DocumentSymbolRequest::METHOD => {
                             let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);

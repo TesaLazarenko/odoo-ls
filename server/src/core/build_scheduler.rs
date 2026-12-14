@@ -4,7 +4,7 @@ use std::{path::Path, sync::atomic::Ordering};
 use lsp_types::MessageType;
 use tracing::{error, info, trace};
 
-use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet}};
+use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification, Yield}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet}};
 
 #[derive(Debug, Clone)]
 pub struct BuildScheduler {
@@ -204,6 +204,11 @@ impl BuildScheduler {
         || Self::functions_queue_len(session) > 0 || !bs!(session).rebuild_validation.is_empty()
     }
 
+    /// Queued work, or modules created and not built yet (`pending_modules`).
+    fn has_work_or_pending(session: &SessionInfo) -> bool {
+        Self::has_work(session) || !session.sync_odoo.pending_modules.is_empty()
+    }
+
     /// Remaining validation work, including the functions to build before the validation
     pub fn validation_queue_len(session: &mut SessionInfo) -> usize {
         Self::functions_queue_len(session) + bs!(session).rebuild_validation.len()
@@ -308,9 +313,14 @@ impl BuildScheduler {
     /// Build the queued symbols. The invalidations requested by a build are applied before the next one, and
     /// queue again the symbols to rebuild (see `SymbolTable::invalidate`).
     pub fn process_rebuilds(session: &mut SessionInfo, no_validation: bool) -> bool {
+        // a request answered inside a Find References (`SyncOdoo::yield_point`) is answered from
+        // the current state: the queues and the `import_cache` are those of the rebuild it interrupted
+        if session.sync_odoo.serving_inline {
+            return true;
+        }
         let done = Self::defer_invalidations(session, |session| Self::process_rebuilds_impl(session, no_validation));
         // work is left: a rebuild was requested (interrupted, or built for a request), it goes on in the same progress
-        let resumed = done && Self::has_work(session) && session.has_delayed_rebuilds()
+        let resumed = done && Self::has_work_or_pending(session) && session.has_delayed_rebuilds()
             && !session.sync_odoo.need_rebuild && !session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst);
         crate::progress_reporter::rebuild_stopped(session, resumed);
         // pull diagnostics: the diagnostics of an open file changed, the client pulls them again
@@ -324,10 +334,15 @@ impl BuildScheduler {
     /// Build everything queued, validation included, though other requests are waiting (they interrupt
     /// `process_rebuilds`): for a request that needs the dependencies the validation records.
     pub fn complete_rebuilds(session: &mut SessionInfo) {
-        while Self::process_rebuilds(session, false) && Self::has_work(session)
+        if session.sync_odoo.serving_inline {
+            return;
+        }
+        // between two rebuilds (interrupted by a waiting request) is a safe point of the request
+        while Self::process_rebuilds(session, false) && Self::has_work_or_pending(session)
             && !session.sync_odoo.need_rebuild && !session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst)
-            && !session.sync_odoo.is_request_cancelled() {}
-        if Self::has_work(session) {
+            && !session.sync_odoo.is_request_cancelled()
+            && crate::core::odoo::SyncOdoo::yield_point(session) == Yield::Continue {}
+        if Self::has_work_or_pending(session) {
             session.request_delayed_rebuild();
         }
     }
@@ -346,6 +361,25 @@ impl BuildScheduler {
         // again, a few times (not forever, if two invalidate each other)
         let mut already_arch_rebuilt: HashMap<Tree, u8> = HashMap::default();
         let mut already_arch_eval_rebuilt: HashMap<Tree, u8> = HashMap::default();
+        // the modules that a stopped request created and did not build are built first, in their
+        // order: by the rebuild of a request that loads modules (Find References) and by the
+        // background rebuild (which stops for a waiting request). Not before another request:
+        // it is answered from the current state, as it is during a Find References.
+        let pending_now = !no_validation || session.sync_odoo.request_yield.is_some();
+        if !session.sync_odoo.need_rebuild && pending_now
+            && !crate::core::odoo::SyncOdoo::build_pending_modules(session, !no_validation) {
+            // stopped by the request (cancelled, documents changed, exit): silently; otherwise a
+            // background rebuild interrupted by a waiting request
+            if session.sync_odoo.request_abort.is_some() || session.sync_odoo.is_request_cancelled()
+                || session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst) {
+                return Self::stop_for_request(session);
+            }
+            session.sync_odoo.interrupt_rebuild.store(false, Ordering::SeqCst);
+            session.log_message(MessageType::INFO, S!("Rebuild interrupted"));
+            session.request_delayed_rebuild();
+            session.sync_odoo.import_cache = None;
+            return true;
+        }
 
         //workdone progress
         let mut reporter = ProgressReporterRemaining::new();
@@ -369,6 +403,10 @@ impl BuildScheduler {
             if session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst){
                 info!("Terminating rebuilds due to server shutdown");
                 return false;
+            }
+            // the rebuild of a request (Find References...) stops at a safe point (cancelled, documents changed)
+            if no_validation && crate::core::odoo::SyncOdoo::yield_point(session) == Yield::Abort {
+                return Self::stop_for_request(session);
             }
             FileMgr::enforce_ast_budget(session);
             let sym = BuildScheduler::pop_item(session, BuildSteps::ARCH);
@@ -446,6 +484,16 @@ impl BuildScheduler {
         session.sync_odoo.import_cache = None;
         session.sync_odoo.watched_file_updates = 0;
         trace!("Leaving rebuild with remaining tasks: {:?} - {:?} - {:?} - {:?}", bs!(session).rebuild_arch.len(), bs!(session).rebuild_arch_eval.len(), Self::functions_queue_len(session), bs!(session).rebuild_validation.len());
+        true
+    }
+
+    /// The request that runs the rebuild stopped at a safe point: as an interrupted rebuild, what is
+    /// queued stays queued and is built later.
+    fn stop_for_request(session: &mut SessionInfo) -> bool {
+        if Self::has_work(session) || !session.sync_odoo.pending_modules.is_empty() {
+            session.request_delayed_rebuild();
+        }
+        session.sync_odoo.import_cache = None;
         true
     }
 

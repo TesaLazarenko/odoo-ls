@@ -593,8 +593,15 @@ impl FileInfo {
             // prepared payload straight in — no disk read. See
             // `crate::core::pre_parser`.
             let sanitized_path = Path::new(path).sanitize_cow();
-            if let Some(preloaded) = SyncOdoo::take_preloaded(session, &sanitized_path) {
-                // no need to gate on hash change: pre-parser only runs on first build
+            let preloaded = SyncOdoo::take_preloaded(session, &sanitized_path);
+            // The payload is the disk text of a first build: a file that is opened in the editor
+            // keeps the editor text, and a file that was indexed before (an evicted AST) goes
+            // through the hash comparison below. In both cases the payload is dropped.
+            let usable = {
+                let file = &session.file_mgr()[key];
+                !file.opened && file.file_info_ast.indexed_hash == 0
+            };
+            if let Some(preloaded) = preloaded.filter(|_| usable) {
                 Self::apply_preloaded(session, key, preloaded);
                 if version == Some(-100) && !session.file_mgr()[key].opened {
                     session.file_mgr_mut()[key].version = Some(-100);
@@ -1226,6 +1233,8 @@ pub struct FileMgr {
     /// The files the client holds pushed diagnostics for. Kept apart from the `FileInfo`s: those
     /// are dropped and created again (a reset of the server, a file deleted and back).
     shown_diagnostics: HashSet<String>,
+    /// Multiplier of `ast_cache_size` used by `enforce_ast_budget`; 1 except during a references request.
+    ast_budget_factor: usize,
 }
 
 impl Default for FileMgr {
@@ -1274,6 +1283,7 @@ impl FileMgr {
             workspace_folders: HashSet::default(),
             file_arena: SlotMap::with_key(),
             shown_diagnostics: HashSet::default(),
+            ast_budget_factor: 1,
         }
     }
 
@@ -1327,12 +1337,27 @@ impl FileMgr {
         session.file_mgr()[file_info].touch();
     }
 
+    /// Budget multiplier while a references request runs (cap 4x `ast_cache_size`).
+    pub const REFERENCES_AST_BUDGET_FACTOR: usize = 4;
+
+    /// Set the multiplier of the AST budget; returns the previous one, to be restored by the caller.
+    pub fn set_ast_budget_factor(session: &mut SessionInfo, factor: usize) -> usize {
+        let factor = factor.max(1);
+        let previous = std::mem::replace(&mut session.file_mgr_mut().ast_budget_factor, factor);
+        if factor < previous {
+            // the next `enforce_ast_budget` must scan against the lowered budget, whatever was loaded since the last scan
+            AST_BYTES_SINCE_SCAN.store(usize::MAX / 2, Ordering::Relaxed);
+        }
+        previous
+    }
+
     /// Keep the estimated RAM of evictable ASTs/texts (files not opened in the editor)
     /// within `ast_cache_size`: drop the least recently used ones down to 3/4 of the
     /// budget. Called between two build items and between two LSP messages, where no
     /// AST is being walked (a walker holding the `Arc` of an AST keeps it alive anyway).
     pub fn enforce_ast_budget(session: &mut SessionInfo) {
         let Some(budget) = session.sync_odoo.config.ast_cache_size_bytes() else { return };
+        let budget = budget.saturating_mul(session.file_mgr().ast_budget_factor);
         if AST_BYTES_SINCE_SCAN.load(Ordering::Relaxed) < budget / 4 {
             return;
         }
