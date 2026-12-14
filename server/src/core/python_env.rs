@@ -2520,6 +2520,7 @@ case "$1" in
     if [ "$3" = find ]; then echo x >> "$D/find_calls"; [ ! -f "$D/listing" ] || cat "$D/listing"; exit 0; fi
     if [ "$3" = tar ]; then
       echo x >> "$D/tar_calls"; [ -f "$D/no_tar" ] && { echo "tar: not found" >&2; exit 127; }
+      [ -f "$D/silent_fail" ] && exit 3
       [ -f "$D/stall" ] && exec sleep 5
       [ -f "$D/garbage" ] && { head -c 1024 /dev/zero | tr '\000' x; exit 2; }
       p="$5"; shift 5; cd "$D/ctr$p" || exit 1
@@ -2534,6 +2535,7 @@ case "$1" in
     ENTRIES='{"/usr/lib/py/site-packages": ['"$E"']}'
     echo '{"version_info": [3, 12, 1], "ext_suffixes": ['"$X"'], "sys_path": ['"$S"'], "entries": '"$ENTRIES"'}';;
   cp) echo x >> "$D/cp_calls"; [ -f "$D/no_cp" ] && { echo "cp failed" >&2; exit 1; }
+    [ -f "$D/silent_fail" ] && exit 3;
     src="${3#*:}"; tar -C "$D/ctr$(dirname "$src")" -cf - "$(basename "$src")";;
 esac
 "#;
@@ -3688,6 +3690,45 @@ esac
         assert_eq!(f.calls("cp_calls"), 1, "{notes:?}");
         assert!(odoo.join("odoo/release.py").is_file() && odoo.join("addons/web/__manifest__.py").is_file());
         assert!(!odoo.join("requests").exists(), "only what the server reads of Odoo");
+    }
+
+    /// E3: a copy that fails without a word on stderr names the exit status.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_failure_names_the_exit_status() {
+        let f = Fixture::new("silent");
+        addons_in_container(&f);
+        f.flag("silent_fail");
+        let err = tree(&f, "/mnt/addons", ContainerTree::Addons).unwrap_err();
+        assert!(f.calls("tar_calls") >= 1 && f.calls("cp_calls") >= 1, "{err}");
+        assert!(err.contains("exit status: 3"), "tar and cp both exit 3 without stderr: {err}");
+    }
+
+    /// A-21: `-a <odoo>/odoo/addons` of a container is in the copy of the Odoo tree: no second copy.
+    #[cfg(unix)]
+    #[test]
+    fn addons_inside_the_odoo_tree_reuse_its_copy() {
+        let f = Fixture::new("addons-in-odoo");
+        addons_in_container(&f);
+        let (odoo, _) = tree(&f, "/opt/dist", ContainerTree::Odoo).unwrap();
+        assert_eq!(f.calls("tar_calls"), 1);
+        let (addons, notes) = tree(&f, "/opt/dist/odoo/addons", ContainerTree::Addons).unwrap();
+        assert_eq!(f.calls("tar_calls"), 1, "no second copy: {notes:?}");
+        assert_eq!(f.calls("cp_calls"), 0, "{notes:?}");
+        assert_eq!(addons, odoo.join("odoo/addons"));
+        assert!(addons.join("base/__manifest__.py").is_file());
+    }
+
+    /// A-22 (pinned, green before and after the helper): the roots of the environments and of the index
+    /// are subdirectories of the same `odoo-ls` directory of the user's cache.
+    #[test]
+    fn cache_roots_share_the_odoo_ls_directory() {
+        let env = default_cache_root().expect("a cache directory");
+        let index = crate::core::module_index::default_cache_dir().expect("a cache directory");
+        assert_eq!(env.parent(), index.parent());
+        assert_eq!(env.parent().and_then(Path::file_name), Some(std::ffi::OsStr::new("odoo-ls")));
+        assert_eq!(env.file_name(), Some(std::ffi::OsStr::new("python-env")));
+        assert_eq!(index.file_name(), Some(std::ffi::OsStr::new("module-index")));
     }
 
     /// Symbolic links are not copied: the notes name them, the modules first.

@@ -102,3 +102,53 @@ fn test_converted_xml_ids() {
     BuildScheduler::process_rebuilds(&mut session, false);
     assert_eq!(unknown(&session), [0; 0], "the edit was not saved");
 }
+
+/// E5: a file that no longer imports the code which loads an XML file does not keep that file's ids known.
+#[test]
+fn test_converted_xml_ids_after_the_import_goes() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let module = root.join("ws_mod");
+    fs::create_dir_all(&module).unwrap();
+    let file = |name: &str| module.join(name).sanitize();
+    let uses = "from odoo import models\n\n\nclass M(models.Model):\n    _name = 'ws.model'\n    _description = 'x'\n\n    def f(self):\n        self.env.ref('ws_mod.first')\n        self.env.ref('ws_mod.zzz')\n";
+    for (name, text) in [
+        ("__manifest__.py", S!("{'name': 'ws_mod', 'depends': ['base'], 'data': []}\n")),
+        ("__init__.py", S!("from . import conv\nfrom . import uses\n")),
+        ("conv.py", CONVERTS.to_string()),
+        ("uses.py", S!(uses)),
+        ("scenario.xml", scenario(&["first"])),
+    ] {
+        fs::write(file(name), text).unwrap();
+    }
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [root.sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let unknown = |session: &SessionInfo| -> Vec<u32> {
+        let info = session.file_mgr().get_file_info(&file("uses.py")).expect("uses.py is known");
+        let (_, diagnostics, _) = FileInfo::lsp_diagnostics(session, info).unwrap();
+        let mut lines: Vec<u32> = diagnostics.iter().filter(|d| d.code == Some(lsp_types::NumberOrString::String(S!("OLS05001")))).map(|d| d.range.start.line + 1).collect();
+        lines.sort();
+        lines
+    };
+    let open = |session: &mut SessionInfo, name: &str| {
+        Odoo::handle_did_open(session, DidOpenTextDocumentParams { text_document: TextDocumentItem {
+            uri: FileMgr::pathname2uri(&file(name)), language_id: S!("python"), version: 1, text: fs::read_to_string(file(name)).unwrap() } });
+        BuildScheduler::process_rebuilds(session, false);
+    };
+    let edit = |session: &mut SessionInfo, name: &str, version: i32, text: &str| {
+        Odoo::handle_did_change(session, DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier { uri: FileMgr::pathname2uri(&file(name)), version },
+            content_changes: vec![TextDocumentContentChangeEvent { range: None, range_length: None, text: S!(text) }],
+        });
+        BuildScheduler::process_rebuilds(session, false);
+    };
+    assert_eq!(unknown(&session), [10], "conv.py loads scenario.xml: `first` is known");
+    // conv.py is not imported any more (it stays on the disk and still calls convert_file)
+    open(&mut session, "__init__.py");
+    edit(&mut session, "__init__.py", 2, "from . import uses\n");
+    open(&mut session, "uses.py");
+    edit(&mut session, "uses.py", 2, &format!("{uses}# x\n"));
+    assert_eq!(unknown(&session), [9, 10], "the ids of a file that is not imported are forgotten");
+}

@@ -6,7 +6,9 @@ use std::fs;
 use std::path::Path;
 
 use assert_fs::TempDir;
-use lsp_types::NumberOrString;
+use lsp_types::{DidChangeWatchedFilesParams, FileChangeType, FileEvent, NumberOrString};
+use odoo_ls_server::core::build_scheduler::BuildScheduler;
+use odoo_ls_server::core::odoo::Odoo;
 use odoo_ls_server::S;
 use odoo_ls_server::core::config::ConfigKey;
 use odoo_ls_server::core::file_mgr::FileMgr;
@@ -124,5 +126,56 @@ fn test_symlinked_odoo_addons_listed() {
             .get_file_info(manifest)
             .and_then(|info| odoo_ls_server::core::file_mgr::FileInfo::lsp_diagnostics(&session, info));
         assert!(reported.is_none_or(|(_, diagnostics, _)| diagnostics.is_empty()), "{manifest}");
+    }
+}
+
+/// D2: the first of two modules of a name is deleted: the second one is loaded and is not reported as shadowed any more.
+#[test]
+fn test_shadowing_module_is_deleted() {
+    // `needed`: a module of the workspace depends on `dup` (it asks for the module again by itself)
+    for (scope, needed) in [("dependencies", true), ("all", true), ("all", false)] {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (first, second, ws) = (root.join("first"), root.join("second"), root.join("ws"));
+    write_module(&first, "dup", "dup.first");
+    write_module(&second, "dup", "dup.second");
+    fs::create_dir_all(ws.join("ws_mod")).unwrap();
+    fs::write(ws.join("ws_mod").join("__manifest__.py"), "{'name': 'ws_mod', 'depends': ['dup']}\n".replace("'dup'", if needed { "'dup'" } else { "'base'" })).unwrap();
+    fs::write(ws.join("ws_mod").join("__init__.py"), "").unwrap();
+
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [first.sanitize(), second.sanitize(), ws.sanitize()]);
+    config.set_str(ConfigKey::ModulesScope, S!(scope));
+    odoo.load_odoo_addons = scope == "dependencies";
+    {
+        let file_mgr = &mut odoo.file_mgr;
+        let test_addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+        file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
+        file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
+        file_mgr.add_workspace_folder(S!("first"), FileMgr::pathname2uri(&first.sanitize()));
+        file_mgr.add_workspace_folder(S!("second"), FileMgr::pathname2uri(&second.sanitize()));
+    }
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let shadowed = second.join("dup").join("__manifest__.py").sanitize();
+    let codes = |session: &mut odoo_ls_server::threads::SessionInfo| -> Vec<String> {
+        let published = crate::common::get_diagnostics_for_paths(session, std::slice::from_ref(&shadowed));
+        published.get(&shadowed).map(Vec::as_slice).unwrap_or_default().iter().filter_map(|d| match &d.code {
+            Some(NumberOrString::String(code)) => Some(code.clone()),
+            _ => None,
+        }).collect()
+    };
+    assert_eq!(codes(&mut session), ["OLS04021"], "shadowed at the start ({scope}, needed {needed})");
+    assert!(session.sync_odoo.model_mgr.get_model("dup.second").is_none_or(|m| !m.has_symbols(session.st())));
+
+    let manifest = first.join("dup");
+    let uri = FileMgr::pathname2uri(&manifest.sanitize());
+    fs::remove_dir_all(first.join("dup")).unwrap();
+    Odoo::handle_did_change_watched_files(&mut session, DidChangeWatchedFilesParams { changes: vec![FileEvent { uri, typ: FileChangeType::DELETED }] });
+    BuildScheduler::process_rebuilds(&mut session, false);
+
+    let module = session.sync_odoo.modules.get("dup").and_then(|m| m.upgrade(session.st())).unwrap_or_else(|| panic!("the second `dup` is loaded ({scope}, needed {needed})"));
+    assert_eq!(session.st()[module].path, second.join("dup").sanitize(), "the module of the second addons path takes the name ({scope}, needed {needed})");
+    assert!(session.sync_odoo.model_mgr.get_model("dup.second").is_some_and(|m| m.has_symbols(session.st())), "its models are loaded ({scope}, needed {needed})");
+    assert_eq!(codes(&mut session), Vec::<String>::new(), "no OLS04021 is left on its manifest ({scope}, needed {needed})");
     }
 }

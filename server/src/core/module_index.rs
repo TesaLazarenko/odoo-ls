@@ -1740,6 +1740,37 @@ mod tests {
         );
     }
 
+    /// D3: a module whose constant comes from a module that appears later is scanned again.
+    #[test]
+    fn constant_of_a_module_that_appears_later_is_resolved() {
+        let temp = TempDir::new().unwrap();
+        let addons = fs::canonicalize(temp.path()).unwrap();
+        let cache = addons.join(".cache");
+        let write = |path: &str, content: &str| {
+            let path = addons.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write("late_b/__manifest__.py", "{'depends': ['base']}\n");
+        write(
+            "late_b/models.py",
+            "from odoo import models\nfrom odoo.addons.late_a.consts import NAME\n\
+             class X(models.Model):\n    _name = NAME\n",
+        );
+        let load = || ModuleIndex::load_or_build(std::slice::from_ref(&addons), Some(&cache));
+        let first = load();
+        assert!(first.modules_declaring_model("late.model").is_empty(), "late_a is not there yet");
+        // the module the constant comes from appears: the cache is not enough
+        write("late_a/__manifest__.py", "{'depends': ['base']}\n");
+        write("late_a/consts.py", "NAME = 'late.model'\n");
+        let second = load();
+        assert_eq!(
+            second.modules_declaring_model("late.model"),
+            ["late_b"],
+            "the module that imports the constant is scanned again"
+        );
+    }
+
     #[test]
     fn constant_names_are_resolved() {
         let temp = TempDir::new().unwrap();
