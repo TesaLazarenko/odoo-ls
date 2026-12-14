@@ -414,9 +414,18 @@ impl PythonValidator {
         self.validate_expr(session, &assign.value, &assign.range.start());
     }
 
+    /// A value in a class body (`x = fields.X(default=lambda self: ...)`): the lambda parameters left untyped at
+    /// ARCH_EVAL, when the models of later files were not registered, are typed now.
+    fn retype_class_lambdas(&mut self, session: &mut SessionInfo, value: &Expr) {
+        if let Some(SymbolKey::Class(class)) = self.sym_stack.last().copied() {
+            PythonArchEval::retype_lambda_parameters(session, self.entry_point, self.file, class, value);
+        }
+    }
+
     fn visit_ann_assign(&mut self, session: &mut SessionInfo, assign: &StmtAnnAssign) {
         self.validate_target(session, &assign.target);
         if let Some(value) = assign.value.as_ref() {
+            self.retype_class_lambdas(session, value);
             self.validate_expr(session, value, &assign.range.start());
             self.check_stored_value(session, &assign.target, value, assign.range.start());
             self.check_values_call(session, value, assign.range.start());
@@ -458,6 +467,7 @@ impl PythonValidator {
 
     fn visit_assign(&mut self, session: &mut SessionInfo, assign: &StmtAssign) {
         assign.targets.iter().for_each(|target| self.validate_target(session, target));
+        self.retype_class_lambdas(session, &assign.value);
         self.validate_expr(session, &assign.value, &assign.range.start());
         for target in assign.targets.iter() {
             self.check_stored_value(session, target, &assign.value, assign.range.start());

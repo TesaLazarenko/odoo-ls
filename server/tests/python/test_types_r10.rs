@@ -92,6 +92,20 @@ pub fn test_t3_starred_targets(mut session: SessionInfo) {
     ]);
 }
 
+/// S1: a star at the top level of a non-literal known tuple types the targets around it.
+pub fn test_s1_star_of_non_literal_tuple(mut session: SessionInfo) {
+    check(&mut session, "unpack_r10.py", &[
+        ("s1_a, *s1_b, s1_c", "s1_a", "(variable) s1_a: int"),
+        ("s1_a, *s1_b, s1_c", "s1_b", "(variable) s1_b: list[str | bytes]"),
+        ("s1_a, *s1_b, s1_c", "s1_c", "(variable) s1_c: float"),
+        ("*s1_d, s1_e", "s1_d", "(variable) s1_d: list[int | str | bytes]"),
+        ("*s1_d, s1_e", "s1_e", "(variable) s1_e: float"),
+        ("for s1_f", "s1_f", "(variable) s1_f: int"),
+        ("for s1_f", "s1_g", "(variable) s1_g: list[str | bytes]"),
+        ("for s1_f", "s1_h", "(variable) s1_h: float"),
+    ]);
+}
+
 /// T4: `a, b = x = 1, "s"` types every target of the chain.
 pub fn test_t4_chained_targets(mut session: SessionInfo) {
     check(&mut session, "unpack_r10.py", &[
@@ -137,6 +151,67 @@ pub fn test_t6_attribute_targets(mut session: SessionInfo) {
         ("self.t6_t, t6_u", "t6_u", "(variable) t6_u: str"),
         ("t6_v, self.t6_w", "t6_v", "(variable) t6_v: int"),
     ]);
+}
+
+/// N1 (review Nit 1): Python evaluates the whole value tuple before assigning any target, so in
+/// `self.n1_x, self.n1_y = self.n1_y, self.n1_x` the right-hand `self.n1_x` is the OLD x (`int`, from `__init__`):
+/// `self.n1_y` is `int` and must not be derived from the new x (which holds the old y). `self.n1_x` keeps `int`
+/// (its first declaration). A pure swap of local names, `a, b = b, a` after `a = 1; b = "s"`, flows by position:
+/// the later read of `n1_a` is `str`, of `n1_b` is `int`.
+pub fn test_n1_swap_reads_old_values(mut session: SessionInfo) {
+    check(&mut session, "unpack_r10.py", &[
+        ("n1_shown_x", "n1_shown_x", "(variable) n1_shown_x: int"),
+        ("n1_shown_y", "n1_shown_y", "(variable) n1_shown_y: int"),
+        ("n1_shown_a", "n1_shown_a", "(variable) n1_shown_a: str"),
+        ("n1_shown_b", "n1_shown_b", "(variable) n1_shown_b: int"),
+    ]);
+}
+
+/// N2 (review Nit 2): a star or an attribute inside a nested target is declared and typed.
+pub fn test_n2_starred_and_attribute_in_nested_targets(mut session: SessionInfo) {
+    check(&mut session, "unpack_r10.py", &[
+        ("n2_a, (*n2_b", "n2_a", "(variable) n2_a: int"),
+        ("n2_a, (*n2_b", "n2_b", "(variable) n2_b: list[str]"),
+        ("n2_a, (*n2_b", "n2_c", "(variable) n2_c: float"),
+        ("n2_shown_c", "n2_shown_c", "(variable) n2_shown_c: int"),
+        ("n2_shown_d", "n2_shown_d", "(variable) n2_shown_d: str"),
+        ("n2_shown_e", "n2_shown_e", "(variable) n2_shown_e: float"),
+    ]);
+}
+
+/// R2-I1: targets after a star are typed when the value is a list or a variadic tuple (each element has the item type).
+pub fn test_r2_i1_star_of_list_and_variadic_tuple(mut session: SessionInfo) {
+    check(&mut session, "unpack_r10.py", &[
+        ("r1_head, *r1_mid, r1_tail", "r1_head", "(variable) r1_head: str"),
+        ("r1_head, *r1_mid, r1_tail", "r1_tail", "(variable) r1_tail: str"),
+        ("*r1_skip, r1_a, r1_b", "r1_a", "(variable) r1_a: int"),
+        ("*r1_skip, r1_a, r1_b", "r1_b", "(variable) r1_b: int"),
+        ("r1_p, r1_q, *r1_m, r1_c", "r1_c", "(variable) r1_c: int"),
+        ("r1_x, *r1_y, r1_z", "r1_z", "(variable) r1_z: str"),
+    ]);
+}
+
+/// R2-N1: in `x, *r, (a, b), y = t` the nested target is the element before `y`, not the one at the index counted
+/// from the front.
+pub fn test_r2_n1_nested_target_after_star(mut session: SessionInfo) {
+    check(&mut session, "unpack_r10.py", &[
+        ("n1b_x, *n1b_r", "n1b_a", "(variable) n1b_a: int"),
+        ("n1b_x, *n1b_r", "n1b_b", "(variable) n1b_b: float"),
+        ("n1b_x, *n1b_r", "n1b_y", "(variable) n1b_y: str"),
+    ]);
+}
+
+/// R2-I2(c) (guard, green before and after the fix): `self.x, self.y = self.y, self.x`, neither declared before.
+/// No type is derivable in Python semantics (each value is the other, undeclared one), so none is asserted. Only that
+/// the cycle `x -> y -> x` neither hangs nor crashes the server and the hover of a later read answers, showing
+/// no type or `Any`, never a concrete one.
+pub fn test_r2_i2c_swap_of_undeclared_attributes(mut session: SessionInfo) {
+    let fixture = load(&mut session, "unpack_r10.py");
+    for word in ["c_shown_x", "c_shown_y"] {
+        let shown = hover(&mut session, &fixture, word, word);
+        let untyped = [format!("(variable) {word}:"), format!("(variable) {word}: Any")];
+        assert!(untyped.contains(&shown), "{word} hover answers without a type, got `{shown}`");
+    }
 }
 
 /// T9 (behaviour guard, green before and after the fix: the skip of `replace_narrowings` is invisible, no timing

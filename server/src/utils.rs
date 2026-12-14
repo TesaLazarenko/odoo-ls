@@ -408,6 +408,11 @@ macro_rules! warn_or_panic {
 pub type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
 pub type HashSet<T> = std::collections::HashSet<T, rustc_hash::FxBuildHasher>;
 
+/// `<user cache directory>/odoo-ls/<sub>`; `None` without a cache directory.
+pub fn odoo_ls_cache_dir(sub: &str) -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("odoo-ls").join(sub))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -434,7 +434,11 @@ fn run_cli(
 
 /// `what` failed, with what the command wrote to stderr.
 fn cli_error(what: &str, output: &Output) -> String {
-    format!("{what}: {}", String::from_utf8_lossy(&output.stderr).trim())
+    format!(
+        "{what}: {} ({})",
+        String::from_utf8_lossy(&output.stderr).trim(),
+        output.status
+    )
 }
 
 fn cli_command(cli: &[String]) -> Command {
@@ -1763,7 +1767,7 @@ fn stream_archive(
             Ok(_) => String::new(),
         };
         return Err(format!(
-            "'{cli_name} {}' failed: {}{extraction}",
+            "'{cli_name} {}' failed: {} ({status}){extraction}",
             args.first().map(String::as_str).unwrap_or(""),
             stderr.trim()
         ));
@@ -1985,6 +1989,19 @@ pub fn container_dir_on_host(
         return Err(format!("'{container_path}' is not a directory of the container"));
     }
     let container_path = format!("/{}", parts.join("/"));
+    // `<odoo>/odoo/addons` is in the copy of the Odoo tree `<odoo>`: no second copy. Not when the directory is
+    // itself mounted (a bind mount of the user's addons that happens to be named so): it is read in place.
+    if tree == ContainerTree::Addons
+        && let Some(base) = container_path.strip_suffix("/odoo/addons")
+        && !base.is_empty()
+        && !container
+            .resolve()
+            .and_then(|docker| docker.inspect())
+            .is_ok_and(|info| info.mount_of(&container_path).is_some_and(|m| m.destination.trim_end_matches('/').len() >= container_path.len()))
+    {
+        let (host, notes) = container_dir_on_host(command, base, ContainerTree::Odoo, cache_root)?;
+        return Ok((Path::new(&host).join("odoo").join("addons").to_string_lossy().into_owned(), notes));
+    }
     let call: TreeCall = (
         command.to_vec(),
         container_path.clone(),
@@ -2236,6 +2253,11 @@ fn tree_on_host(
     Ok((host, notes, false))
 }
 
+/// Whether `python_command` enters a container.
+pub fn enters_container(python_command: &str) -> bool {
+    ContainerCommand::parse(&split_command(python_command)).is_some()
+}
+
 /// For the configuration: the directory of this machine for `value`, a directory of the
 /// container `python_command` enters (`container_dir_on_host`, its notes logged). `None` when the
 /// command enters no container or `value` is not an absolute path.
@@ -2261,7 +2283,7 @@ pub fn config_dir_from_container(
 
 /// Where the cached environments and container copies live.
 pub fn default_cache_root() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("odoo-ls").join("python-env"))
+    crate::utils::odoo_ls_cache_dir("python-env")
 }
 
 #[cfg(test)]
@@ -3155,6 +3177,30 @@ esac
             again.env.sys_path[1].ends_with("site-packages/nested")
                 && again.env.sys_path[1] != host_nested.to_string_lossy()
         );
+    }
+
+    /// types-r10 M1: an addons path `/mnt/odoo/addons` that is a bind mount, outside any Odoo tree of the
+    /// configuration (`/mnt` is no Odoo tree), is read from the host mount live, as before: no copy of `/mnt`.
+    #[cfg(unix)]
+    #[test]
+    fn addons_bind_mount_named_odoo_addons_is_read_in_place() {
+        let f = Fixture::new("addons_bind_odoo_addons");
+        let host_addons = f.root.join("host/my_addons");
+        fs::create_dir_all(host_addons.join("mine")).unwrap();
+        fs::write(host_addons.join("mine/__manifest__.py"), "{'name': 'Mine'}\n").unwrap();
+        // what the image holds there, to be copied if the code asks for a copy
+        let ctr_addons = f.root.join("ctr/mnt/odoo/addons/mine");
+        fs::create_dir_all(&ctr_addons).unwrap();
+        fs::write(ctr_addons.join("__manifest__.py"), "{'name': 'Mine'}\n").unwrap();
+        f.write(
+            "mounts",
+            &format!("[{}]\n", mount("bind", &host_addons.to_string_lossy(), "/mnt/odoo/addons")),
+        );
+        let (host, notes) =
+            container_dir_on_host(&f.command, "/mnt/odoo/addons", ContainerTree::Addons, Some(&f.cache)).unwrap();
+        assert_eq!(host, host_addons.to_string_lossy(), "read from the mount of the host: {notes:?}");
+        assert_eq!(f.calls("tar_calls") + f.calls("cp_calls"), 0, "nothing is copied: {notes:?}");
+        assert!(!f.cache.join("trees").exists(), "no copy in the cache");
     }
 
     /// `odoo_path` and `addons_paths` of the container: Odoo's `odoo` and `addons` copied once per

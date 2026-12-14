@@ -202,7 +202,19 @@ pub(super) fn canon_odoo_path(
     };
     let vars = var_map(profile);
     match canonicalize_value(&sourced, ctx, is_odoo_path, key.symlink_policy(), vars) {
-        Ok(c) => profile.set_scalar_str(key, c.value, c.sources),
+        Ok(c) => {
+            if profile
+                .scalar_str(ConfigKey::PythonCommand)
+                .is_some_and(|cmd| crate::core::python_env::enters_container(cmd.value()))
+            {
+                tracing::info!(
+                    "'{}' is also a directory of this machine: the host directory '{}' is used, not the one of the container the Python command enters",
+                    sourced.value(),
+                    c.value
+                );
+            }
+            profile.set_scalar_str(key, c.value, c.sources)
+        }
         Err(err) => match from_container(profile, sourced.value(), crate::core::python_env::ContainerTree::Odoo) {
             Some(Ok(host)) if is_odoo_path(&host) => profile.set_scalar_str(key, host, sourced.sources),
             found => {

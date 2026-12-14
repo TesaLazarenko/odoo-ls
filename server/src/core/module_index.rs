@@ -33,7 +33,8 @@ use crate::core::python_env::write_atomic;
 /// 5: `_name`/`_inherit` constants, `_inherits` parents, template names.
 /// 6: an element with `t-inherit-mode="extension"` declares no template name.
 /// 7: the modules that the Python files import (`odoo.addons.<module>`).
-pub const INDEX_FORMAT_VERSION: u32 = 7;
+/// 8: the directories that `odoo.addons.<module>` of a constant resolved to (`import_targets`).
+pub const INDEX_FORMAT_VERSION: u32 = 8;
 /// Index files not used for this long are removed from the cache directory.
 const CACHE_MAX_AGE: Duration = Duration::from_secs(60 * 24 * 3600);
 /// At most this many index files are kept (the most recently used), one per set of addons paths.
@@ -107,6 +108,20 @@ struct IndexFile {
     version: u32,
     /// Keyed by module path.
     modules: BTreeMap<String, ModuleIndexEntry>,
+    /// Keyed by module path: the modules `odoo.addons.<module>` of the imports followed for a
+    /// constant, and the directory each resolved to (`None`: not found). A module that appears,
+    /// disappears or is shadowed rescans the entry.
+    #[serde(default)]
+    import_targets: BTreeMap<String, ImportTargets>,
+}
+
+type ImportTargets = BTreeMap<String, Option<String>>;
+
+/// Whether `targets` still resolve to the same directories in `dirs`.
+fn targets_hold(targets: &ImportTargets, dirs: &HashMap<String, PathBuf>) -> bool {
+    targets
+        .iter()
+        .all(|(module, dir)| dirs.get(module).map(|d| path_key(d)) == *dir)
 }
 
 /// Just the version of a cache file, to tell an older format from a corrupt file.
@@ -158,6 +173,8 @@ pub struct ModuleIndex {
     by_template: HashMap<String, Vec<String>>,
     /// Model parts, keyed by model name.
     parts: HashMap<String, Vec<PartRef>>,
+    /// Keyed by module name: the `odoo.addons.<module>` targets its constants followed (see `IndexFile`).
+    import_targets: HashMap<String, ImportTargets>,
     /// Where it is persisted, if anywhere.
     cache_path: Option<PathBuf>,
     report: LoadReport,
@@ -192,6 +209,7 @@ impl ModuleIndex {
             dirs.sort();
             module_dirs.extend(dirs);
         }
+        let dirs = module_dirs_by_name(&module_dirs);
         // Fingerprint every module, rescan the ones that changed (in parallel).
         let signatures: Vec<(PathBuf, u64)> = par_filter_map(&module_dirs, |d| Some((d.clone(), module_signature(d))));
         let to_scan: Vec<(PathBuf, u64)> = signatures
@@ -201,19 +219,28 @@ impl ModuleIndex {
                     .modules
                     .get(&path_key(dir))
                     .is_none_or(|e| e.signature != *sig || files_signature(&e.extra_files) != e.extra_signature)
+                    || cached
+                        .import_targets
+                        .get(&path_key(dir))
+                        .is_some_and(|targets| !targets_hold(targets, &dirs))
             })
             .cloned()
             .collect();
         report.scanned = to_scan.len();
-        let dirs = module_dirs_by_name(&module_dirs);
         let rescanned = scan_modules_parallel(&to_scan, &dirs);
         let changed =
             !rescanned.is_empty() || cached.modules.len() != module_dirs.len() || report.cache != CacheState::Valid;
-        for entry in rescanned {
+        for (entry, targets) in rescanned {
+            if targets.is_empty() {
+                cached.import_targets.remove(&entry.path);
+            } else {
+                cached.import_targets.insert(entry.path.clone(), targets);
+            }
             cached.modules.insert(entry.path.clone(), entry);
         }
         let present: HashSet<String> = module_dirs.iter().map(|d| path_key(d)).collect();
         cached.modules.retain(|path, _| present.contains(path));
+        cached.import_targets.retain(|path, _| present.contains(path));
         if changed && let Some(cache_path) = &cache_path {
             cached.version = INDEX_FORMAT_VERSION;
             report.written = write_index_file(cache_path, &cached);
@@ -246,6 +273,9 @@ impl ModuleIndex {
             if let Some(entry) = cached.modules.remove(&path_key(dir))
                 && !index.by_name.contains_key(&entry.name)
             {
+                if let Some(targets) = cached.import_targets.remove(&entry.path) {
+                    index.import_targets.insert(entry.name.clone(), targets);
+                }
                 index.insert_entry(entry);
             }
         }
@@ -277,6 +307,7 @@ impl ModuleIndex {
 
     fn remove_entry(&mut self, name: &str) -> Option<ModuleIndexEntry> {
         let entry = self.by_name.remove(name)?;
+        self.import_targets.remove(name);
         for template in &entry.templates {
             if let Some(modules) = self.by_template.get_mut(template) {
                 modules.retain(|m| m != name);
@@ -300,6 +331,12 @@ impl ModuleIndex {
         Some(entry)
     }
 
+    /// Drop the entry of the module `name`, so that a module of another addons path can take the name.
+    pub fn forget_module(&mut self, name: &str) {
+        self.remove_entry(name);
+        self.rescan_dependents(name);
+    }
+
     /// Scan the module directory `dir` again (it was created or changed while the server runs),
     /// or forget it if it is no longer a module. Returns its new entry. A module whose files did
     /// not change is not scanned: a checkout sends one event per file. The cache file is not
@@ -316,6 +353,7 @@ impl ModuleIndex {
         if !dir.join("__manifest__.py").is_file() {
             if self.by_name.get(&name).is_some_and(|e| e.path == key) {
                 self.remove_entry(&name);
+                self.rescan_dependents(&name);
             }
             return None;
         }
@@ -331,10 +369,49 @@ impl ModuleIndex {
             .map(|e| (e.name.clone(), PathBuf::from(&e.path)))
             .collect();
         dirs.insert(name.clone(), dir.to_path_buf());
-        let entry = scan_module(dir, signature, &dirs)?;
+        let (entry, targets) = scan_module(dir, signature, &dirs)?;
         self.remove_entry(&name);
         self.insert_entry(entry);
+        if !targets.is_empty() {
+            self.import_targets.insert(name.clone(), targets);
+        }
+        self.rescan_dependents(&name);
         self.by_name.get(&name)
+    }
+
+    /// Scan again the modules whose constants followed `odoo.addons.<name>` and whose recorded
+    /// target no longer matches where `name` resolves now (it appeared, disappeared or was shadowed).
+    fn rescan_dependents(&mut self, name: &str) {
+        let stale: Vec<String> = self
+            .import_targets
+            .iter()
+            .filter(|(owner, targets)| owner.as_str() != name && targets.contains_key(name))
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let dirs: HashMap<String, PathBuf> = self
+            .by_name
+            .values()
+            .map(|e| (e.name.clone(), PathBuf::from(&e.path)))
+            .collect();
+        for owner in stale {
+            if self.import_targets.get(&owner).is_some_and(|t| targets_hold(t, &dirs)) {
+                continue;
+            }
+            let Some(dir) = self.by_name.get(&owner).map(|e| PathBuf::from(&e.path)) else {
+                continue;
+            };
+            let Some((entry, targets)) = scan_module(&dir, module_signature(&dir), &dirs) else {
+                continue;
+            };
+            self.remove_entry(&owner);
+            self.insert_entry(entry);
+            if !targets.is_empty() {
+                self.import_targets.insert(owner, targets);
+            }
+        }
     }
 
     /// The file the index is persisted to, if any.
@@ -579,7 +656,7 @@ impl ModuleIndex {
 
 /// The default cache directory of the index files.
 pub fn default_cache_dir() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("odoo-ls").join("module-index"))
+    crate::utils::odoo_ls_cache_dir("module-index")
 }
 
 /// Whether `path` is in the temporary directory (tests, throwaway checkouts).
@@ -814,7 +891,10 @@ fn files_signature(files: &[String]) -> u64 {
     hasher.finish()
 }
 
-fn scan_modules_parallel(to_scan: &[(PathBuf, u64)], dirs: &HashMap<String, PathBuf>) -> Vec<ModuleIndexEntry> {
+fn scan_modules_parallel(
+    to_scan: &[(PathBuf, u64)],
+    dirs: &HashMap<String, PathBuf>,
+) -> Vec<(ModuleIndexEntry, ImportTargets)> {
     par_filter_map(to_scan, |(dir, signature)| scan_module(dir, *signature, dirs))
 }
 
@@ -835,7 +915,11 @@ fn par_filter_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + S
     })
 }
 
-fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> Option<ModuleIndexEntry> {
+fn scan_module(
+    dir: &Path,
+    signature: u64,
+    dirs: &HashMap<String, PathBuf>,
+) -> Option<(ModuleIndexEntry, ImportTargets)> {
     let name = dir.file_name()?.to_string_lossy().to_string();
     let manifest = fs::read_to_string(dir.join("__manifest__.py")).ok()?;
     let (depends, auto_install, countries) = parse_manifest(&manifest);
@@ -847,6 +931,7 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
         dirs,
         files: HashMap::new(),
         read: Default::default(),
+        targets: Default::default(),
     };
     for file in own_files.iter() {
         if file.file_name().is_some_and(|n| n == "__manifest__.py") {
@@ -892,6 +977,7 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
     }
     models.sort_by(|a, b| (&a.name, &a.file, a.line).cmp(&(&b.name, &b.file, b.line)));
     models.dedup();
+    let targets = constants.targets;
     let extra_files: Vec<String> = constants
         .read
         .into_iter()
@@ -910,7 +996,7 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
     imports.sort();
     imports.dedup();
     imports.retain(|module| *module != name);
-    Some(ModuleIndexEntry {
+    Some((ModuleIndexEntry {
         name,
         path: path_key(dir),
         depends,
@@ -923,7 +1009,7 @@ fn scan_module(dir: &Path, signature: u64, dirs: &HashMap<String, PathBuf>) -> O
         extra_signature,
         templates,
         imports,
-    })
+    }, targets))
 }
 
 /// The modules that `source` (Python) names through the addons namespace: `odoo.addons.<module>`
@@ -1107,6 +1193,8 @@ struct Constants<'a> {
     files: HashMap<PathBuf, FileConstants>,
     /// Every file read for a constant.
     read: std::collections::BTreeSet<PathBuf>,
+    /// Every `odoo.addons.<module>` followed, with the directory it resolved to.
+    targets: ImportTargets,
 }
 
 impl Constants<'_> {
@@ -1141,7 +1229,7 @@ impl Constants<'_> {
                 .and_then(|source| {
                     ruff_python_parser::parse_module(&source)
                         .ok()
-                        .map(|p| file_constants(p.suite(), file, self.dirs))
+                        .map(|p| file_constants(p.suite(), file, self.dirs, &mut self.targets))
                 })
                 .unwrap_or_default();
             self.files.insert(file.to_path_buf(), constants);
@@ -1171,6 +1259,7 @@ fn import_base<'p>(
     level: u32,
     module: Option<&'p str>,
     dirs: &HashMap<String, PathBuf>,
+    targets: &mut ImportTargets,
 ) -> Option<(PathBuf, Vec<&'p str>)> {
     let parts: Vec<&str> = module.map(|m| m.split('.').collect()).unwrap_or_default();
     if level > 0 {
@@ -1181,14 +1270,23 @@ fn import_base<'p>(
         return Some((base, parts));
     }
     match parts.as_slice() {
-        ["odoo", "addons", module, rest @ ..] => Some((dirs.get(*module)?.clone(), rest.to_vec())),
+        ["odoo", "addons", module, rest @ ..] => {
+            let dir = dirs.get(*module);
+            targets.insert((*module).to_string(), dir.map(|d| path_key(d)));
+            Some((dir?.clone(), rest.to_vec()))
+        }
         _ => None,
     }
 }
 
-fn file_constants(stmts: &[Stmt], file: &Path, dirs: &HashMap<String, PathBuf>) -> FileConstants {
+fn file_constants(
+    stmts: &[Stmt],
+    file: &Path,
+    dirs: &HashMap<String, PathBuf>,
+    targets: &mut ImportTargets,
+) -> FileConstants {
     let mut out = FileConstants::default();
-    let visit = |stmts: &[Stmt], out: &mut FileConstants| {
+    let mut visit = |stmts: &[Stmt], out: &mut FileConstants| {
         for stmt in stmts {
             match stmt {
                 Stmt::Assign(a) => {
@@ -1206,7 +1304,7 @@ fn file_constants(stmts: &[Stmt], file: &Path, dirs: &HashMap<String, PathBuf>) 
                     }
                 }
                 Stmt::ImportFrom(i) => {
-                    let Some((base, parts)) = import_base(file, i.level, i.module.as_deref(), dirs) else {
+                    let Some((base, parts)) = import_base(file, i.level, i.module.as_deref(), dirs, targets) else {
                         continue;
                     };
                     for alias in i.names.iter() {
@@ -1225,7 +1323,7 @@ fn file_constants(stmts: &[Stmt], file: &Path, dirs: &HashMap<String, PathBuf>) 
                 Stmt::Import(i) => {
                     for alias in i.names.iter() {
                         let Some(asname) = alias.asname.as_ref() else { continue };
-                        if let Some((base, parts)) = import_base(file, 0, Some(alias.name.as_str()), dirs)
+                        if let Some((base, parts)) = import_base(file, 0, Some(alias.name.as_str()), dirs, targets)
                             && let Some(module) = python_module_file(&base, &parts)
                         {
                             out.imports.insert(asname.to_string(), Imported::Module(module));
@@ -1768,6 +1866,35 @@ mod tests {
             second.modules_declaring_model("late.model"),
             ["late_b"],
             "the module that imports the constant is scanned again"
+        );
+    }
+
+    /// P1: a module that appears while the server runs (`refresh_module`, the runtime path) resolves the
+    /// constants other modules import from it, without a new `load_or_build`.
+    #[test]
+    fn constant_of_a_module_that_appears_at_runtime_is_resolved() {
+        let temp = TempDir::new().unwrap();
+        let addons = fs::canonicalize(temp.path()).unwrap();
+        let write = |path: &str, content: &str| {
+            let path = addons.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write("late_b/__manifest__.py", "{'depends': ['base']}\n");
+        write(
+            "late_b/models.py",
+            "from odoo import models\nfrom odoo.addons.late_a.consts import NAME\n\
+             class X(models.Model):\n    _name = NAME\n",
+        );
+        let mut index = ModuleIndex::load_or_build(std::slice::from_ref(&addons), None);
+        assert!(index.modules_declaring_model("late.model").is_empty(), "late_a is not there yet");
+        write("late_a/__manifest__.py", "{'depends': ['base']}\n");
+        write("late_a/consts.py", "NAME = 'late.model'\n");
+        assert!(index.refresh_module(&addons.join("late_a")).is_some());
+        assert_eq!(
+            index.modules_declaring_model("late.model"),
+            ["late_b"],
+            "the module that imports the constant is scanned again by refresh_module"
         );
     }
 

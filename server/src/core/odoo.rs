@@ -1158,7 +1158,7 @@ impl SyncOdoo {
 
     /// A module whose name an earlier addons path also has is not loaded by Odoo
     /// (`get_module_path` takes the first): said on its manifest. When the first one is removed while the server runs,
-    /// the later one is not looked for at once: it is loaded when a module depends on it, else at the next start.
+    /// the later one is loaded by `load_next_module_of_name`.
     fn report_shadowed_modules(session: &mut SessionInfo) {
         let Some(addons_symbol) = session.sync_odoo.addons_namespace() else {
             return;
@@ -1335,6 +1335,24 @@ impl SyncOdoo {
             *session.st_mut().not_found_paths_mut(file) = others;
             SymbolTable::invalidate(session, file, step);
         }
+    }
+
+    /// True if the addons path of the module directory `dir` comes before that of `other` (Odoo takes the first).
+    /// A directory whose parent is not among the addons paths gives false, with a warning.
+    fn comes_before(session: &SessionInfo, dir: &Path, other: &Path) -> bool {
+        let Some(addons) = session.sync_odoo.addons_namespace() else {
+            return false;
+        };
+        let paths = session.st()[addons].paths();
+        let rank = |d: &Path| {
+            let parent = d.parent()?;
+            let found = paths.iter().position(|p| Path::new(p) == parent);
+            if found.is_none() {
+                warn!("the parent of {} is not one of the addons paths, cannot tell which module comes first", d.display());
+            }
+            found
+        };
+        matches!((rank(dir), rank(other)), (Some(a), Some(b)) if a < b)
     }
 
     /// OLS04021 on `manifest`: the module `name` of the addons path `first` is the one Odoo loads, not this one.
@@ -2048,6 +2066,14 @@ impl SyncOdoo {
     /// [`SyncOdoo::defer_to_unloaded`] if they really reference it. Returns true if the module
     /// may be created (always with `"all"`).
     fn accept_new_module(session: &mut SessionInfo, dir: &Path) -> bool {
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str())
+            && let Some(held) = session.sync_odoo.module_index.as_ref().and_then(|i| i.get(name)).map(|e| PathBuf::from(&e.path))
+            && held != dir
+            && SyncOdoo::comes_before(session, dir, &held)
+        {
+            // the module of an earlier addons path is back: it holds the name again
+            session.sync_odoo.module_index.as_mut().unwrap().forget_module(name);
+        }
         let Some(index) = session.sync_odoo.module_index.as_mut() else {
             return true;
         };
@@ -2309,8 +2335,69 @@ impl SyncOdoo {
     pub fn unload_path(session: &mut SessionInfo, path: &Path) {
         // Unloading a file can invalidate the same dependents many times (once per model it defines, and once
         // for the file itself): defer the invalidations to reset each dependent only once.
-        BuildScheduler::defer_invalidations(session, |session| Self::unload_path_impl(session, path));
+        // the loaded modules that `path` is, or the manifest of
+        let gone_modules: Vec<(String, PathBuf)> = session
+            .sync_odoo
+            .modules
+            .iter()
+            .filter_map(|(name, module)| Some((name.to_string(), module.upgrade(session.st())?)))
+            .filter(|(_, module)| {
+                let dir = Path::new(&session.st()[*module].path);
+                dir.starts_with(path) || dir.join("__manifest__.py") == path
+            })
+            .map(|(name, module)| (name, PathBuf::from(&session.st()[module].path)))
+            .collect();
+        BuildScheduler::defer_invalidations(session, |session| {
+            Self::unload_path_impl(session, path);
+            // a directory above the modules (an addons path, or its parent) only invalidates the namespace: the
+            // modules under it are unloaded one by one
+            for (_, dir) in gone_modules.iter().filter(|(_, dir)| dir != path && dir.starts_with(path)) {
+                Self::unload_path_impl(session, dir);
+            }
+        });
         SymbolTable::apply_pending_invalidations(session);
+        for (name, dir) in gone_modules {
+            if !session.sync_odoo.modules.contains_key(name.as_str()) && !dir.join("__manifest__.py").is_file() {
+                SyncOdoo::load_next_module_of_name(session, &name);
+            }
+        }
+    }
+
+    /// The module `name` is gone: the next module of that name in the addons paths is the one Odoo loads now. It is
+    /// loaded (unless `modules_scope` leaves it out), its manifest loses OLS04021, and the modules after it are told
+    /// which one comes first.
+    fn load_next_module_of_name(session: &mut SessionInfo, name: &str) {
+        let Some(addons) = session.sync_odoo.addons_namespace() else {
+            return;
+        };
+        let mut seen_paths = HashSet::default();
+        let mut found: Vec<(String, PathBuf)> = vec![];
+        for addons_path in session.st()[addons].paths() {
+            if !seen_paths.insert(addons_path.clone()) {
+                continue;
+            }
+            let dir = Path::new(&addons_path).join(name);
+            if dir.join("__manifest__.py").is_file() {
+                found.push((addons_path, dir));
+            }
+        }
+        let mut found = found.into_iter();
+        let Some((first_path, first_dir)) = found.next() else {
+            return;
+        };
+        let manifest = first_dir.join("__manifest__.py").sanitize();
+        let (_, file_info) = FileMgr::update_file_info(session, &manifest, None, None, false);
+        session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::PY_ARCH, vec![]);
+        FileInfo::publish_diagnostics(session, file_info);
+        for (_, dir) in found {
+            SyncOdoo::publish_shadowed(session, &dir.join("__manifest__.py").sanitize(), name, &first_path);
+        }
+        let tree_dir = first_dir.to_tree_path();
+        if SyncOdoo::accept_new_module(session, &tree_dir)
+            && let Some(module) = Odoo::create_or_replace_module(session, &tree_dir, addons)
+        {
+            BuildScheduler::queue(session, BuildableSymbolKey::Module(module));
+        }
     }
 
     fn unload_path_impl(session: &mut SessionInfo, path: &Path) {
@@ -2595,6 +2682,9 @@ impl SyncOdoo {
                 info!("Unloading symbol {:?} at {:?}", session.st().name(source_file), session.st().path(source_file));
             }
             let buildable_symbol = BuildableSymbolKey::from(source_file);
+            // the XML ids its code creates go with it, though the file may still be on disk
+            let path = session.st().path(source_file).to_string();
+            session.st_mut().dynamic_xml_ids.forget(&path);
             SymbolTable::invalidate_dependents(session, source_file, session.st().first_step(buildable_symbol));
         }
         match symbol {
@@ -4496,6 +4586,31 @@ impl Odoo {
             // its `__init__.py` is back: what imports it imports it again
             SymbolTable::unload(session, FileSystemSymbolKey::Module(loaded));
             return SymbolTable::create_module_from_path(session, path, addons).ok();
+        }
+        if let SymbolKey::Module(loaded) = existing
+            && SyncOdoo::comes_before(session, path, Path::new(&session.st()[loaded].path))
+        {
+            // the module of an earlier addons path is back (the one that was loaded took over while it was gone)
+            let name = session.st()[loaded].dir_name.to_string();
+            let first = path.parent().map(|p| p.sanitize()).unwrap_or_default();
+            SymbolTable::unload(session, FileSystemSymbolKey::Module(loaded));
+            let module = SymbolTable::create_module_from_path(session, path, addons).ok();
+            let (_, file_info) = FileMgr::update_file_info(session, &path.join("__manifest__.py").sanitize(), None, None, false);
+            session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::PY_ARCH, vec![]);
+            FileInfo::publish_diagnostics(session, file_info);
+            // every other copy of the name, not only the one just unloaded, now has this one in front of it
+            let others: Vec<PathBuf> = session.st()[addons]
+                .paths()
+                .iter()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(|p| Path::new(p).join(&name))
+                .filter(|d| d != path && d.join("__manifest__.py").is_file())
+                .collect();
+            for dir in others {
+                SyncOdoo::publish_shadowed(session, &dir.join("__manifest__.py").sanitize(), &name, &first);
+            }
+            return module;
         }
         if let SymbolKey::Module(loaded) = existing {
             // Two addons paths declare the same module name: keep first one

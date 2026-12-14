@@ -66,6 +66,8 @@ pub struct PythonArchBuilder {
     leave_sections: Vec<LeaveSections>,
     /// How many `:=` were visited.
     named_exprs: usize,
+    /// How many narrowing variables (a check, a reset, an augmented assignment) were created.
+    narrowings: std::cell::Cell<usize>,
     /// The target of an assignment is visited.
     in_target: bool,
 }
@@ -98,6 +100,7 @@ impl PythonArchBuilder {
             continue_sections: vec![],
             leave_sections: vec![],
             named_exprs: 0,
+            narrowings: std::cell::Cell::new(0),
             in_target: false,
         })
     }
@@ -661,7 +664,7 @@ impl PythonArchBuilder {
                 .map(|ending| ending.at)
                 .collect();
             for at in positions {
-                Self::end_narrowing(session, scope, path, at);
+                self.end_narrowing(session, scope, path, at);
             }
         }
     }
@@ -708,11 +711,12 @@ impl PythonArchBuilder {
             {
                 continue;
             }
-            Self::end_narrowing(session, scope, path, anchor);
+            self.end_narrowing(session, scope, path, anchor);
         }
     }
 
-    fn end_narrowing(session: &mut SessionInfo, scope: SymbolKey, path: &str, at: TextSize) {
+    fn end_narrowing(&self, session: &mut SessionInfo, scope: SymbolKey, path: &str, at: TextSize) {
+        self.narrowings.set(self.narrowings.get() + 1);
         let reset = session.st_mut().add_new_variable(scope, path, narrowing_range(at));
         session.st_mut()[reset].narrowing_reset = true;
     }
@@ -1014,6 +1018,7 @@ impl PythonArchBuilder {
         // in the order of the text, as sections are
         self.visit_expr(session, &ann_assign_stmt.target);
         let visited = self.named_exprs;
+        let narrowed = self.narrowings.get();
         if let Some(value) = ann_assign_stmt.value.as_ref() {
             self.visit_expr(session, value);
         }
@@ -1029,7 +1034,10 @@ impl PythonArchBuilder {
                                 ann_assign_stmt.range.end(),
                             );
                         }
-                        self.replace_narrowings(session, &name_expr.id, value.range(), ann_assign_stmt.range.end());
+                        // only the narrowings created inside the value lie in its range
+                        if narrowed < self.narrowings.get() {
+                            self.replace_narrowings(session, &name_expr.id, value.range(), ann_assign_stmt.range.end());
+                        }
                     }
                     let variable_key = session.sync_odoo.symbol_table.add_new_variable(
                         *self.sym_stack.last().unwrap(),
@@ -1060,8 +1068,11 @@ impl PythonArchBuilder {
             }
         }
         let visited = self.named_exprs;
+        let narrowed = self.narrowings.get();
         self.visit_expr(session, &assign_stmt.value);
         let binds = visited < self.named_exprs;
+        // only the narrowings created inside the value lie in its range
+        let narrows = narrowed < self.narrowings.get();
         for assign in assigns.iter() {
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
@@ -1073,7 +1084,9 @@ impl PythonArchBuilder {
                             assign_stmt.range.end(),
                         );
                     }
-                    self.replace_narrowings(session, &name_expr.id, assign_stmt.value.range(), assign_stmt.range.end());
+                    if narrows {
+                        self.replace_narrowings(session, &name_expr.id, assign_stmt.value.range(), assign_stmt.range.end());
+                    }
                     let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
                     // the value is evaluated before the name is bound (`d = Bar() if d is None else d`)
                     session.st_mut()[variable_key].bound_at = Some(assign_stmt.range.end());
@@ -1480,6 +1493,7 @@ impl PythonArchBuilder {
         let variable_key = session
             .st_mut()
             .add_new_variable(scope, &check.target_name, narrowing_range(anchor));
+        self.narrowings.set(self.narrowings.get() + 1);
         session.st_mut()[variable_key].narrowed_from = shadowed.to_vec();
         session.st_mut()[variable_key].narrowing_check_range = Some(check.target_range);
         if check.is_attribute() {
@@ -1703,6 +1717,7 @@ impl PythonArchBuilder {
         let variable = session
             .st_mut()
             .add_new_variable(scope, &name.id, narrowing_range(anchor));
+        self.narrowings.set(self.narrowings.get() + 1);
         session.st_mut()[variable].narrowed_from = declared.into_iter().map(Wk::from).collect();
         session.st_mut()[variable].augmented_from =
             Some(Box::new(shadowed.symbols.into_iter().map(Wk::from).collect()));

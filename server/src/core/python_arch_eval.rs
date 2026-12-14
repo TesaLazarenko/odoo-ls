@@ -38,6 +38,14 @@ use super::python_odoo_builder::PythonOdooBuilder;
 use super::python_utils::{Assign, AssignTargetType};
 use super::symbols::function_symbol::FunctionSymbol;
 
+/// An attribute assignment `base.x = value` evaluated, its ext symbols not yet created.
+struct PendingExtSymbol {
+    targets: Vec<SymbolKey>,
+    owner: SymbolKey,
+    evaluations: Vec<Evaluation>,
+    is_instance_attribute: bool,
+}
+
 /// What a type expression of an `isinstance` check gives.
 #[derive(Default)]
 struct CheckedType {
@@ -68,6 +76,8 @@ pub struct PythonArchEval {
     sym_stack: Vec<SymbolKey>,
     diagnostics: Vec<Diag>,
     safe_import: Vec<bool>,
+    /// Re-typing of lambda parameters at validation: only those still without evaluations are typed.
+    retype_only: bool,
 }
 
 impl PythonArchEval {
@@ -82,7 +92,52 @@ impl PythonArchEval {
             sym_stack: vec![symbol.into()],
             diagnostics: Vec::new(),
             safe_import: vec![false],
+            retype_only: false,
         })
+    }
+
+    /// The lambda parameters of the calls in a value of a class body (`default=lambda self:
+    /// self.z_ids.filtered(lambda z: ...)`) that are still without evaluations are typed again: the first time
+    /// (ARCH_EVAL of the class body) the models of later files were not registered, so the receiver was unknown.
+    /// Called at validation, when every model is registered.
+    pub(crate) fn retype_lambda_parameters(session: &mut SessionInfo, entry_point: EntryPointKey, file: SourceFileKey, class: ClassKey, expr: &Expr) {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct Retyper<'s, 'a, 'b> {
+            session: &'s mut SessionInfo<'a>,
+            eval: &'b mut PythonArchEval,
+        }
+        impl<'ast> Visitor<'ast> for Retyper<'_, '_, '_> {
+            fn visit_expr(&mut self, expr: &'ast Expr) {
+                match expr {
+                    Expr::Lambda(lambda) => {
+                        let scope = *self.eval.sym_stack.last().unwrap();
+                        for default in lambda.parameters.iter().flat_map(|parameters| parameters.iter()).filter_map(|parameter| parameter.default()) {
+                            self.visit_expr(default);
+                        }
+                        let Some(lambda_sym) = self.session.st().get_positioned_symbol(scope, LAMBDA_NAME, &lambda.range) else { return };
+                        self.eval.sym_stack.push(lambda_sym);
+                        self.visit_expr(&lambda.body);
+                        self.eval.sym_stack.pop();
+                    },
+                    Expr::Call(call) => {
+                        self.eval.type_lambda_parameters(self.session, call);
+                        visitor::walk_expr(self, expr);
+                    },
+                    _ => visitor::walk_expr(self, expr),
+                }
+            }
+        }
+        let mut eval = PythonArchEval {
+            entry_point,
+            file,
+            file_mode: false,
+            current_step: BuildSteps::VALIDATION,
+            sym_stack: vec![SymbolKey::Class(class)],
+            diagnostics: Vec::new(),
+            safe_import: vec![false],
+            retype_only: true,
+        };
+        Retyper { session, eval: &mut eval }.visit_expr(expr);
     }
 
     pub fn eval_arch(&mut self, session: &mut SessionInfo) {
@@ -704,7 +759,20 @@ impl PythonArchEval {
     }
 
     fn handle_assigns(&mut self, session: &mut SessionInfo, assigns: Vec<Assign>, range: &TextRange){
-        for assign in assigns.iter() {
+        // the values of the attribute targets are all evaluated before any symbol is created
+        let mut pending_ext: Vec<Option<PendingExtSymbol>> = assigns
+            .iter()
+            .map(|assign| match assign.target {
+                AssignTargetType::Attribute(ref attr_expr) => self.eval_attribute_ext_symbol(session, assign, attr_expr, range),
+                _ => None,
+            })
+            .collect();
+        // the symbols created by this statement with a value that resolved to nothing when it was evaluated
+        let mut retry_ext: Vec<usize> = vec![];
+        // the symbols created by every attribute target of the statement (retried only with two or more of them)
+        let several_pending = pending_ext.iter().flatten().count() >= 2;
+        let mut created_by_statement: Vec<(usize, VariableKey)> = vec![];
+        for (assign_index, assign) in assigns.iter().enumerate() {
             match assign.target {
                 AssignTargetType::Name(ref name_expr) => {
                     // a `:=` in a comprehension binds in the enclosing scope (PEP 572)
@@ -780,12 +848,13 @@ impl PythonArchEval {
                             ann_evaluations.unwrap()
                         };
                         // `a, b = <value>`: the element of the value at the index of the target
+                        let eval = assign.outer.iter().fold(eval, |eval, &(i, l, a)| Self::unpacked_items_at(session, &eval, i, l, a));
                         let eval = match (assign.index, assign.unpacked_len) {
                             (None, _) => eval,
                             (Some(index), Some(len)) if assign.starred => {
                                 Self::starred_items(session, &eval, index, len, parent.into(), *range)
                             }
-                            (Some(index), Some(len)) => Self::unpacked_items(session, &eval, index, len),
+                            (Some(index), Some(len)) => Self::unpacked_items_at(session, &eval, index, len, assign.after_star),
                             (Some(_), None) => vec![],
                         };
                         // `RED = 1` in the body of an `Enum`: a member, an instance of the class (not the value)
@@ -879,7 +948,16 @@ impl PythonArchEval {
                     }
                 },
                 AssignTargetType::Attribute(ref attr_expr) => {
-                    self.eval_attribute_ext_symbol(session, assign, attr_expr, range);
+                    if let Some(pending) = pending_ext[assign_index].take() {
+                        let unresolved = pending.evaluations.is_empty();
+                        let created = Self::inject_attribute_ext_symbol(session, pending, attr_expr);
+                        if several_pending {
+                            if unresolved {
+                                retry_ext.push(assign_index);
+                            }
+                            created_by_statement.extend(created.into_iter().map(|variable| (assign_index, variable)));
+                        }
+                    }
                     // Validation for compute methods, only in function mode
                     if self.file_mode {
                         continue;
@@ -900,10 +978,8 @@ impl PythonArchEval {
                     };
                     let fn_name = session.st().name(self.sym_stack[0]).clone();
                     let module = session.st().find_module(parent_class);
-                    let allowed_fields = session.model_mgr()[model].get_method_computed_field_names(session, module, &fn_name);
-                    if allowed_fields.is_empty() {
-                        continue;
-                    }
+                    // walks the model and its parents: only once a target is known to be a field
+                    let mut allowed_fields: Option<HashSet<OYarn>> = None;
 
                     let mut expr = Expr::Attribute(attr_expr.clone());
                     let mut invalid_field = false;
@@ -944,7 +1020,13 @@ impl PythonArchEval {
                                 continue;
                             }
                             let field_name = session.st().name(sym_key).clone();
-                            if allowed_fields.contains(&field_name){
+                            let allowed = allowed_fields.get_or_insert_with(|| {
+                                session.model_mgr()[model].get_method_computed_field_names(session, module, &fn_name)
+                            });
+                            if allowed.is_empty() {
+                                break 'while_block;
+                            }
+                            if allowed.contains(&field_name){
                                 valid_field = true;
                                 break 'while_block;
                             }
@@ -960,12 +1042,40 @@ impl PythonArchEval {
                 }
             }
         }
+        // A target takes no symbol created by itself or by an earlier target of the statement: only a later one, so that
+        // `self.x, self.y = self.y, self.x` has no cycle.
+        // `self.x, self.y = self.y, 1`: `self.y` is declared by this very statement, so it resolves once the symbols exist
+        for assign_index in retry_ext {
+            let AssignTargetType::Attribute(ref attr_expr) = assigns[assign_index].target else { continue };
+            // the diagnostics of the value were published by the first evaluation
+            let diagnostics_len = self.diagnostics.len();
+            let late = self.eval_attribute_ext_symbol(session, &assigns[assign_index], attr_expr, range);
+            self.diagnostics.truncate(diagnostics_len);
+            let Some(late) = late else { continue };
+            // only the symbols of this target get the late value
+            let created: Vec<VariableKey> =
+                created_by_statement.iter().filter(|(i, _)| *i == assign_index).map(|(_, v)| *v).collect();
+            let evaluations: Vec<Evaluation> = late
+                .evaluations
+                .into_iter()
+                .filter(|evaluation| {
+                    let symbol = evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st());
+                    !symbol.is_some_and(|symbol| created_by_statement.iter().any(|(i, variable)| *i <= assign_index && SymbolKey::Variable(*variable) == symbol))
+                })
+                .collect();
+            for variable in created {
+                session.st_mut()[variable].evaluations = evaluations.clone();
+            }
+        }
     }
 
     /// `base.x = ...`: inject `x` into each symbol `base` evaluates to (`self` in a method, an instance
     /// or a class anywhere, but also a namespace, a package, a file or a function, like `odoo._ = _`),
     /// as an ext symbol owned by the function whose body holds the assignment, else by the file.
-    fn eval_attribute_ext_symbol(&mut self, session: &mut SessionInfo, assign: &Assign, attr_expr: &ExprAttribute, range: &TextRange) {
+    ///
+    /// Split in two: this evaluates the targets and the value, `inject_attribute_ext_symbol` creates the symbols. All
+    /// the values of a statement are evaluated first (`self.x, self.y = self.y, self.x` reads the old `x`).
+    fn eval_attribute_ext_symbol(&mut self, session: &mut SessionInfo, assign: &Assign, attr_expr: &ExprAttribute, range: &TextRange) -> Option<PendingExtSymbol> {
         // The body of a function of the file is evaluated with the file the first time, and alone once the function
         // is reset (`SymbolTable::invalidate_sub_functions`): the function owns the symbol in both cases, so that its
         // reset retires the symbol. Owned by the file, the symbol stayed and the function injected a second one.
@@ -980,10 +1090,15 @@ impl PythonArchEval {
         let (base_evaluations, _) = Evaluation::eval_from_ast(session, &attr_expr.value, scope, &attr_expr.range.start(), false, &mut deps);
         let targets = SymbolTable::evaluated_ext_targets(session, &base_evaluations);
         if targets.is_empty() {
-            return;
+            return None;
         }
         // evaluate the value before creating the symbols, so that `self.x = self.x + 1` can't evaluate to itself
-        let evaluations = if assign.index.is_some() { //the value is the indexed element of an iterable, so its evaluation would be wrong
+        let evaluations = if let (Some(index), Some(len), Some(value)) = (assign.index, assign.unpacked_len, assign.value.as_ref()) {
+            let (value_evaluations, diags) = Evaluation::eval_from_ast(session, value, scope, &range.start(), false, &mut deps);
+            self.diagnostics.extend(diags);
+            let value_evaluations = assign.outer.iter().fold(value_evaluations, |eval, &(i, l, a)| Self::unpacked_items_at(session, &eval, i, l, a));
+            Self::unpacked_items_at(session, &value_evaluations, index, len, assign.after_star)
+        } else if assign.index.is_some() { //the value is the indexed element of an iterable, so its evaluation would be wrong
             vec![]
         } else if let Some(annotation) = assign.annotation.as_ref() {
             let (evaluations, diags) = Evaluation::eval_from_ast(session, annotation, scope, &range.start(), true, &mut deps);
@@ -1026,15 +1141,28 @@ impl PythonArchEval {
                     Some(ContextValue::BOOLEAN(true))
                 )
             });
-        for target in targets {
-            let variable = session.st_mut().add_new_ext_symbol(target, &attr_expr.attr.id, attr_expr.attr.range, owner);
-            session.st_mut()[variable].evaluations = evaluations.clone();
-            session.st_mut()[variable].is_instance_attribute =
-                through_instance && plain_functions && matches!(target, SymbolKey::Class(_));
-        }
+        Some(PendingExtSymbol {
+            targets,
+            owner,
+            evaluations,
+            is_instance_attribute: through_instance && plain_functions,
+        })
     }
 
-    fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &StmtAnnAssign) {
+    /// The symbols of an attribute assignment evaluated by `eval_attribute_ext_symbol`.
+    fn inject_attribute_ext_symbol(session: &mut SessionInfo, pending: PendingExtSymbol, attr_expr: &ExprAttribute) -> Vec<VariableKey> {
+        let mut created = vec![];
+        for target in pending.targets {
+            let variable = session.st_mut().add_new_ext_symbol(target, &attr_expr.attr.id, attr_expr.attr.range, pending.owner);
+            session.st_mut()[variable].evaluations = pending.evaluations.clone();
+            session.st_mut()[variable].is_instance_attribute =
+                pending.is_instance_attribute && matches!(target, SymbolKey::Class(_));
+            created.push(variable);
+        }
+        created
+    }
+
+fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &StmtAnnAssign) {
         self.visit_expr(session, &ann_assign_stmt.target);
         if let Some(value) = ann_assign_stmt.value.as_ref() {
             self.visit_expr(session, value);
@@ -1253,12 +1381,13 @@ impl PythonArchEval {
 
     /// The element `index` of `len` targets unpacked from a value of these evaluations (`a, b = pair()`): of a tuple
     /// with typed elements (`tuple[int, Item]`, `tuple[Item, ...]`), else an item of iterating over it (records,
-    /// `list[X]`).
-    fn unpacked_items(
+    /// `list[X]`). A target after a `*name` (`after_star`) counts from the end of a tuple of fixed length.
+    fn unpacked_items_at(
         session: &mut SessionInfo,
         evaluations: &[Evaluation],
         index: usize,
         len: usize,
+        after_star: bool,
     ) -> Vec<Evaluation> {
         let mut result = vec![];
         for evaluation in evaluations {
@@ -1267,6 +1396,25 @@ impl PythonArchEval {
                 if !followed.has_weak() || followed.get_weak().instance != Some(true) {
                     continue;
                 }
+                let (index, len) = match generics::type_args(&followed) {
+                    // only a tuple of fixed length counts from the end (a list, `tuple[X, ...]` and other iterables
+                    // keep the position)
+                    Some(args)
+                        if after_star
+                            && args.len() + 1 >= len
+                            && followed.upgrade_weak(session.st()) == session.sync_odoo.get_ts_tuple().upgrade(session.st())
+                            && !(args.len() == 2
+                                && args[1].iter().all(|a| {
+                                    a.upgrade_weak(session.st())
+                                        == session.sync_odoo.get_ts_ellipsis().upgrade(session.st())
+                                })) =>
+                    {
+                        (args.len() + index - len, args.len())
+                    }
+                    // a target before a `*name`: the length of the tuple is not the number of targets
+                    Some(args) if args.len() > len && index + 1 < len => (index, args.len()),
+                    _ => (index, len),
+                };
                 let elements = Self::tuple_element(session, &Evaluation::eval_from_ptr(&followed), index, len);
                 if !elements.is_empty() {
                     result.extend(elements);
@@ -2429,10 +2577,11 @@ impl PythonArchEval {
                 self.diagnostics.extend(diags);
                 // `for a, b in [pair, other]`: the elements of a value that is no literal
                 if let (Some(index), Some(len)) = (assign.index, assign.unpacked_len) {
+                    let eval_iter_node = assign.outer.iter().fold(eval_iter_node, |eval, &(i, l, a)| Self::unpacked_items_at(session, &eval, i, l, a));
                     let items = if assign.starred {
                         Self::starred_items(session, &eval_iter_node, index, len, scope, for_stmt.target.range())
                     } else {
-                        Self::unpacked_items(session, &eval_iter_node, index, len)
+                        Self::unpacked_items_at(session, &eval_iter_node, index, len, assign.after_star)
                     };
                     session.st_mut()[variable].evaluations.extend(items);
                     continue;
@@ -2755,6 +2904,14 @@ impl PythonArchEval {
             return;
         }
         let scope = *self.sym_stack.last().unwrap();
+        if self.retype_only
+            && lambda_args.iter().all(|lambda| {
+                Self::lambda_first_parameter(session, scope, lambda)
+                    .is_none_or(|first| Self::holds_a_type(session, first))
+            })
+        {
+            return;
+        }
         let position = call.range().start();
         let mut deps = self.new_deps();
         let mut followed_values = |session: &mut SessionInfo, expr: &Expr| -> Vec<EvaluationSymbolPtr> {
@@ -2829,19 +2986,37 @@ impl PythonArchEval {
         let (Some(lambda), false) = (lambda, types.is_empty()) else {
             return;
         };
+        let Some(first) = Self::lambda_first_parameter(session, scope, lambda) else { return };
+        if self.retype_only && Self::holds_a_type(session, first) {
+            return;
+        }
+        session.st_mut()[first].evaluations = types;
+    }
+
+    /// The parameter has a type that still resolves (a class that was rebuilt or removed leaves a dead reference).
+    fn holds_a_type(session: &SessionInfo, param: VariableKey) -> bool {
+        session.st()[param].evaluations.iter().any(|eval| {
+            eval.symbol.get_symbol_hook.is_some()
+                || match eval.symbol.get_symbol_ptr() {
+                    ptr @ (EvaluationSymbolPtr::WEAK(_) | EvaluationSymbolPtr::SELF(_)) => ptr.upgrade_weak(session.st()).is_some(),
+                    EvaluationSymbolPtr::ANY => false,
+                    _ => true,
+                }
+        })
+    }
+
+    /// The symbol of the first parameter of a lambda (not `lambda *items: ...`).
+    fn lambda_first_parameter(session: &SessionInfo, scope: SymbolKey, lambda: &ruff_python_ast::ExprLambda) -> Option<VariableKey> {
         let Some(SymbolKey::Function(lambda_function)) =
             session.st().get_positioned_symbol(scope, LAMBDA_NAME, &lambda.range)
         else {
-            return;
+            return None;
         };
-        // not `lambda *items: ...`
-        let first = session.st()[lambda_function]
+        session.st()[lambda_function]
             .args
             .first()
             .filter(|arg| matches!(arg.arg_type, ArgumentType::ARG | ArgumentType::POS_ONLY))
-            .and_then(|arg| arg.symbol.upgrade(session.st()));
-        let Some(first) = first else { return };
-        session.st_mut()[first].evaluations = types;
+            .and_then(|arg| arg.symbol.upgrade(session.st()))
     }
 
     /// Whether `name` is that of a builtin there, not of a parameter or a function of the code.

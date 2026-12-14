@@ -304,9 +304,15 @@ fn test_types_r10() {
     build_once_run_isolated(odoo, config, &[
         &test_types_r10::test_t2_class_objects_in_signatures,
         &test_types_r10::test_t3_starred_targets,
+        &test_types_r10::test_s1_star_of_non_literal_tuple,
         &test_types_r10::test_t4_chained_targets,
         &test_types_r10::test_t5_nested_targets,
         &test_types_r10::test_t6_attribute_targets,
+        &test_types_r10::test_n1_swap_reads_old_values,
+        &test_types_r10::test_n2_starred_and_attribute_in_nested_targets,
+        &test_types_r10::test_r2_i1_star_of_list_and_variadic_tuple,
+        &test_types_r10::test_r2_n1_nested_target_after_star,
+        &test_types_r10::test_r2_i2c_swap_of_undeclared_attributes,
         &test_types_r10::test_t9_narrowing_survives_plain_assignments,
     ]);
 }

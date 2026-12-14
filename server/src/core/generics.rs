@@ -1145,10 +1145,11 @@ fn display_ptr(session: &SessionInfo, ptr: &EvaluationSymbolPtr, depth: u32) -> 
             // `...` is held as the `Ellipsis` of builtins
             let name = if name == "ellipsis" || is_ellipsis(session, std::slice::from_ref(ptr)) { "...".to_string() } else { name };
             let star = if is_unpacked(ptr) { "*" } else { "" };
-            match type_args(ptr) {
+            let shown = match type_args(ptr) {
                 Some(args) if depth < 4 => format!("{star}{name}[{}]", display_list(session, args, depth + 1)),
                 _ => format!("{star}{name}"),
-            }
+            };
+            if matches!(sym, SymbolKey::Class(_)) && w.instance == Some(false) { format!("type[{shown}]") } else { shown }
         }
         _ => "Any".to_string(),
     }

@@ -16,6 +16,10 @@ pub struct Assign {
     pub unpacked_len: Option<usize>,
     /// With `index` and `unpacked_len`: a `*name`, which takes a list of the items not taken by the other targets.
     pub starred: bool,
+    /// With `index` and `unpacked_len`: a target after a `*name` (`*head, last = items`): `index` counts from the start of the targets, the item from the end of the value.
+    pub after_star: bool,
+    /// The positions `(index, len)` of the enclosing targets, outermost first (`a, (b, c) = pair()`: `[(1, 2)]` for `b`).
+    pub outer: Vec<(usize, usize, bool)>,
 }
 
 /// The `*name` at `index` of `len` targets unpacking `value` (`head, *rest = items`), linked to the list it takes;
@@ -29,6 +33,8 @@ fn starred_assigns(target: &Expr, value: &Expr, index: usize, len: usize) -> Vec
             index: Some(index),
             unpacked_len: Some(len),
             starred: true,
+            after_star: false,
+            outer: vec![],
         }],
         _ => unknown_assigns(target, value),
     }
@@ -59,15 +65,74 @@ fn unknown_assigns(target: &Expr, value: &Expr) -> Vec<Assign> {
             index: Some(0),
             unpacked_len: None,
             starred: false,
+            after_star: false,
+            outer: vec![],
         })
         .collect()
+}
+
+/// The names of the nested targets `elts` unpacked from a value that is no literal, with the positions of the enclosing ones.
+fn nested_assigns(elts: &[Expr], value: &Expr, outer: &[(usize, usize, bool)]) -> Vec<Assign> {
+    let mut res = vec![];
+    let star = elts.iter().position(Expr::is_starred_expr);
+    for (index, target) in elts.iter().enumerate() {
+        let after_star = star.is_some_and(|star| index > star);
+        match target {
+            Expr::Name(name) => res.push(Assign {
+                target: AssignTargetType::Name(name.clone()),
+                annotation: None,
+                value: Some(value.clone()),
+                index: Some(index),
+                unpacked_len: Some(elts.len()),
+                starred: false,
+                after_star,
+                outer: outer.to_vec(),
+            }),
+            Expr::Attribute(attr) => res.push(Assign {
+                target: AssignTargetType::Attribute(attr.clone()),
+                annotation: None,
+                value: Some(value.clone()),
+                index: Some(index),
+                unpacked_len: Some(elts.len()),
+                starred: false,
+                after_star,
+                outer: outer.to_vec(),
+            }),
+            Expr::Starred(_) => {
+                // a starred name, with the positions of the enclosing targets
+                for mut assign in starred_assigns(target, value, index, elts.len()) {
+                    assign.outer = outer.to_vec();
+                    res.push(assign);
+                }
+            }
+            Expr::Tuple(inner) => {
+                let mut path = outer.to_vec();
+                path.push((index, elts.len(), after_star));
+                res.extend(nested_assigns(&inner.elts, value, &path));
+            }
+            Expr::List(inner) => {
+                let mut path = outer.to_vec();
+                path.push((index, elts.len(), after_star));
+                res.extend(nested_assigns(&inner.elts, value, &path));
+            }
+            _ => {}
+        }
+    }
+    res
 }
 
 /// `targets` against the elements `values` of the literal `value`.
 fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> {
     // with a `*name` nothing is linked by position
-    if targets.iter().any(Expr::is_starred_expr) {
-        return targets.iter().flat_map(|target| unknown_assigns(target, value)).collect();
+    if let Some(star) = targets.iter().position(Expr::is_starred_expr) {
+        let after = targets.len() - star - 1;
+        if targets.iter().filter(|t| t.is_starred_expr()).count() > 1 || values.iter().any(Expr::is_starred_expr) || values.len() < star + after {
+            return targets.iter().flat_map(|target| unknown_assigns(target, value)).collect();
+        }
+        let mut res = _link_tuples(&targets[..star], value, &values[..star]);
+        res.extend(starred_assigns(&targets[star], value, star, targets.len()));
+        res.extend(_link_tuples(&targets[star + 1..], value, &values[values.len() - after..]));
+        return res;
     }
     let mut res: Vec<Assign> = Vec::new();
     if targets.len() != values.len() {
@@ -75,7 +140,18 @@ fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> 
     }
     for (index, target) in targets.iter().enumerate() {
         match target {
-            Expr::Attribute(_) => {},
+            Expr::Attribute(expr) => {
+                res.push(Assign {
+                    target: AssignTargetType::Attribute(expr.clone()),
+                    annotation: None,
+                    value: Some(values.get(index).unwrap().clone()),
+                    index: None,
+                    unpacked_len: None,
+                    starred: false,
+                    after_star: false,
+                    outer: vec![],
+                });
+            },
             Expr::Subscript(_) => {},
             Expr::Name(expr) => {
                 res.push(Assign {
@@ -85,6 +161,8 @@ fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> 
                     index: None,
                     unpacked_len: None,
                     starred: false,
+                    after_star: false,
+                    outer: vec![],
                 });
             }
             Expr::Tuple(expr) => {
@@ -109,6 +187,8 @@ fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> 
                                         index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
                                 starred: false,
+                                after_star: false,
+                                outer: vec![],
                                     });
                                 }
                                 Expr::Starred(_) => res.extend(starred_assigns(target, value, index, expr.elts.len())),
@@ -140,6 +220,8 @@ fn _link_tuples(targets: &[Expr], value: &Expr, values: &[Expr]) -> Vec<Assign> 
                                         index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
                                 starred: false,
+                                after_star: false,
+                                outer: vec![],
                                     });
                                 }
                                 Expr::Starred(_) => res.extend(starred_assigns(target, value, index, expr.elts.len())),
@@ -227,6 +309,8 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             index: None,
                     unpacked_len: None,
                     starred: false,
+                    after_star: false,
+                    outer: vec![],
                         });
                     },
                     None => {
@@ -237,6 +321,8 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             index: None,
                     unpacked_len: None,
                     starred: false,
+                    after_star: false,
+                    outer: vec![],
                         });
                     }
                 }
@@ -252,6 +338,8 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             index: None,
                     unpacked_len: None,
                     starred: false,
+                    after_star: false,
+                    outer: vec![],
                         });
                     },
                     None => {
@@ -262,6 +350,8 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                             index: None,
                     unpacked_len: None,
                     starred: false,
+                    after_star: false,
+                    outer: vec![],
                         });
                     }
                 }
@@ -273,20 +363,22 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                     match value {
                         Expr::Tuple(t) => {
                             res.append(&mut _link_tuples(&expr.elts, value, &t.elts));
-                            return res;
+                            continue;
                         },
                         Expr::List(l) => {
                             res.append(&mut _link_tuples(&expr.elts, value, &l.elts));
-                            return res;
+                            continue;
                         },
                         Expr::Set(s) => {
                             res.append(&mut _link_tuples(&expr.elts, value, &s.elts));
-                            return res;
+                            continue;
                         },
                         _ => {}
                     }
                 }
+                let star = expr.elts.iter().position(Expr::is_starred_expr);
                 for (index, target) in expr.elts.iter().enumerate() {
+                    let after_star = star.is_some_and(|star| index > star);
                     match target {
                         // Annotation and value can be None when evaluation for loop var in arch build and in document symbol
                         Expr::Name(tar) if annotation.is_none() || value.is_some() => {
@@ -297,6 +389,26 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
                                 starred: false,
+                                after_star,
+                                outer: vec![],
+                            });
+                        }
+                        Expr::Tuple(inner) if let Some(value) = value => {
+                            res.extend(nested_assigns(&inner.elts, value, &[(index, expr.elts.len(), after_star)]));
+                        }
+                        Expr::List(inner) if let Some(value) = value => {
+                            res.extend(nested_assigns(&inner.elts, value, &[(index, expr.elts.len(), after_star)]));
+                        }
+                        Expr::Attribute(attr) if annotation.is_none() || value.is_some() => {
+                            res.push(Assign {
+                                target: AssignTargetType::Attribute(attr.clone()),
+                                annotation: None,
+                                value: value.cloned(),
+                                index: Some(index),
+                                unpacked_len: Some(expr.elts.len()),
+                                starred: false,
+                                after_star,
+                                outer: vec![],
                             });
                         }
                         Expr::Starred(_) if let Some(value) = value => {
@@ -312,20 +424,22 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                     match value {
                         Expr::Tuple(t) => {
                             res.append(&mut _link_tuples(&expr.elts, value, &t.elts));
-                            return res;
+                            continue;
                         },
                         Expr::List(l) => {
                             res.append(&mut _link_tuples(&expr.elts, value, &l.elts));
-                            return res;
+                            continue;
                         },
                         Expr::Set(s) => {
                             res.append(&mut _link_tuples(&expr.elts, value, &s.elts));
-                            return res;
+                            continue;
                         },
                         _ => {}
                     }
                 }
+                let star = expr.elts.iter().position(Expr::is_starred_expr);
                 for (index, target) in expr.elts.iter().enumerate() {
+                    let after_star = star.is_some_and(|star| index > star);
                     match target {
                         Expr::Name(tar) if annotation.is_none() || value.is_some() => {
                             res.push(Assign {
@@ -335,6 +449,26 @@ pub fn unpack_assign(targets: &[Expr], annotation: Option<&Expr>, value: Option<
                                 index: Some(index),
                                 unpacked_len: Some(expr.elts.len()),
                                 starred: false,
+                                after_star,
+                                outer: vec![],
+                            });
+                        }
+                        Expr::Tuple(inner) if let Some(value) = value => {
+                            res.extend(nested_assigns(&inner.elts, value, &[(index, expr.elts.len(), after_star)]));
+                        }
+                        Expr::List(inner) if let Some(value) = value => {
+                            res.extend(nested_assigns(&inner.elts, value, &[(index, expr.elts.len(), after_star)]));
+                        }
+                        Expr::Attribute(attr) if annotation.is_none() || value.is_some() => {
+                            res.push(Assign {
+                                target: AssignTargetType::Attribute(attr.clone()),
+                                annotation: None,
+                                value: value.cloned(),
+                                index: Some(index),
+                                unpacked_len: Some(expr.elts.len()),
+                                starred: false,
+                                after_star,
+                                outer: vec![],
                             });
                         }
                         Expr::Starred(_) if let Some(value) = value => {

@@ -65,7 +65,9 @@ fn add_owl2_types(web: &Path, paths: &mut HashMap<String, Vec<String>>) {
 /// [`OWL2_TYPES`] as a file of the user's cache directory (written if missing or different, through a
 /// rename, as servers may start at the same time).
 fn write_owl2_types() -> Option<PathBuf> {
-    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("odoo-ls").join("typings").join("owl-2.8.3");
+    let dir = crate::utils::odoo_ls_cache_dir("typings")
+        .unwrap_or_else(|| std::env::temp_dir().join("odoo-ls").join("typings"))
+        .join("owl-2.8.3");
     let file = dir.join("owl.d.ts");
     if std::fs::read_to_string(&file).is_ok_and(|text| text == OWL2_TYPES) {
         return Some(file);

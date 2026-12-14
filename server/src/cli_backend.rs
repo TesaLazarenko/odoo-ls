@@ -97,7 +97,15 @@ impl CliBackend {
     /// A path that is not one of this machine, of the container `--python-command` enters
     /// (`python_env::config_dir_from_container`).
     fn path_of_container(&self, path: &str, tree: crate::core::python_env::ContainerTree, is_valid: fn(&str) -> bool) -> Option<String> {
-        if fs::canonicalize(path).is_ok_and(|p| is_valid(&p.sanitize())) {
+        if let Ok(host) = fs::canonicalize(path)
+            && is_valid(&host.sanitize())
+        {
+            if self.cli.python_command.as_deref().is_some_and(crate::core::python_env::enters_container) {
+                info!(
+                    "'{path}' is also a directory of this machine: the host directory '{}' is used, not the one of the container the Python command enters",
+                    host.sanitize()
+                );
+            }
             return None;
         }
         match crate::core::python_env::config_dir_from_container(self.cli.python_command.as_deref()?, path, tree)? {

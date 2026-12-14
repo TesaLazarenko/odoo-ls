@@ -1904,6 +1904,7 @@ impl Evaluation {
     fn call_argument_types(
         session: &mut SessionInfo,
         arguments: &ruff_python_ast::Arguments,
+        evaluated: &[Vec<Evaluation>],
         parent: SymbolKey,
         max_infer: &TextSize,
         context: &mut Context,
@@ -1912,6 +1913,7 @@ impl Evaluation {
         let positional = Evaluation::positional_argument_types(
             session,
             arguments,
+            evaluated,
             parent,
             max_infer,
             context,
@@ -1920,11 +1922,19 @@ impl Evaluation {
         let keywords = arguments
             .keywords
             .iter()
-            .filter_map(|keyword| {
+            .enumerate()
+            .filter_map(|(index, keyword)| {
                 let name = keyword.arg.as_ref()?.id.to_string();
                 let value = &keyword.value;
-                let types =
-                    Evaluation::argument_types(session, value, parent, max_infer, context, required_dependencies);
+                let types = Evaluation::argument_types(
+                    session,
+                    value,
+                    evaluated.get(arguments.args.len() + index),
+                    parent,
+                    max_infer,
+                    context,
+                    required_dependencies,
+                );
                 Some((name, types))
             })
             .collect();
@@ -1935,6 +1945,7 @@ impl Evaluation {
     fn positional_argument_types(
         session: &mut SessionInfo,
         arguments: &ruff_python_ast::Arguments,
+        evaluated: &[Vec<Evaluation>],
         parent: SymbolKey,
         max_infer: &TextSize,
         context: &mut Context,
@@ -1943,19 +1954,31 @@ impl Evaluation {
         arguments
             .args
             .iter()
-            .map(|arg| Evaluation::argument_types(session, arg, parent, max_infer, context, required_dependencies))
+            .enumerate()
+            .map(|(index, arg)| {
+                Evaluation::argument_types(session, arg, evaluated.get(index), parent, max_infer, context, required_dependencies)
+            })
             .collect()
     }
 
+    /// `evaluated`: the evaluations of the argument when the caller already made them.
     fn argument_types(
         session: &mut SessionInfo,
         argument: &Expr,
+        evaluated: Option<&Vec<Evaluation>>,
         parent: SymbolKey,
         max_infer: &TextSize,
         context: &mut Context,
         required_dependencies: &mut Vec<Vec<SourceFileKey>>,
     ) -> Vec<EvaluationSymbolPtr> {
-        let (evals, _) = Evaluation::eval_from_ast(session, argument, parent, max_infer, false, required_dependencies);
+        let own;
+        let evals = match evaluated {
+            Some(evals) => evals,
+            None => {
+                own = Evaluation::eval_from_ast(session, argument, parent, max_infer, false, required_dependencies).0;
+                &own
+            }
+        };
         let mut types = vec![];
         for eval in evals.iter() {
             let ptr = eval
@@ -1973,6 +1996,7 @@ impl Evaluation {
         session: &mut SessionInfo,
         class: SymbolKey,
         call: &ruff_python_ast::ExprCall,
+        evaluated: &[Vec<Evaluation>],
         parent: SymbolKey,
         max_infer: &TextSize,
         context: &mut Context,
@@ -1990,6 +2014,7 @@ impl Evaluation {
         let (positional, keywords) = Evaluation::call_argument_types(
             session,
             &call.arguments,
+            evaluated,
             parent,
             max_infer,
             context,
@@ -2378,10 +2403,14 @@ impl Evaluation {
             },
             ExprOrIdent::Expr(Expr::Call(expr)) => {
                 // Check argument expressions for references and diagnostics
+                // The evaluations are kept for `argument_types`: evaluating an argument again would double the
+                // work per level of nested calls.
+                let mut argument_evals: Vec<Vec<Evaluation>> = vec![];
                 if is_in_validation || odoo.evaluation_search.is_some() {
                     for param in expr.arguments.args.iter().chain(expr.arguments.keywords.iter().map(|k| &k.value)) {
-                        let (_, diags) = Evaluation::eval_from_ast(session, param, parent, max_infer, false, required_dependencies);
+                        let (param_evals, diags) = Evaluation::eval_from_ast(session, param, parent, max_infer, false, required_dependencies);
                         diagnostics.extend(diags);
+                        argument_evals.push(param_evals);
                     }
                 }
                 let (base_evals, diags) = Evaluation::eval_from_ast(session, &expr.func, parent, max_infer, false, required_dependencies);
@@ -2460,6 +2489,7 @@ impl Evaluation {
                             let positional = Evaluation::positional_argument_types(
                                 session,
                                 &expr.arguments,
+                                &argument_evals,
                                 parent,
                                 max_infer,
                                 context,
@@ -2480,6 +2510,7 @@ impl Evaluation {
                             let (positional, _) = Evaluation::call_argument_types(
                                 session,
                                 &expr.arguments,
+                                &argument_evals,
                                 parent,
                                 max_infer,
                                 context,
@@ -2643,6 +2674,7 @@ impl Evaluation {
                                         session,
                                         base_sym,
                                         expr,
+                                        &argument_evals,
                                         parent,
                                         max_infer,
                                         context,
@@ -2775,6 +2807,7 @@ impl Evaluation {
                                     Evaluation::positional_argument_types(
                                         session,
                                         &expr.arguments,
+                                        &argument_evals,
                                         parent,
                                         max_infer,
                                         context,
@@ -2902,6 +2935,7 @@ impl Evaluation {
                                     let (positional, keywords) = Evaluation::call_argument_types(
                                         session,
                                         &expr.arguments,
+                                        &argument_evals,
                                         parent,
                                         max_infer,
                                         context,
@@ -4701,12 +4735,7 @@ impl Evaluation {
         let mut filtered_diagnostics = vec![];
         //iter through diagnostics and check that each evaluation has the same amount of diagnostics with code OLS01007 or OLS01008 or OLS01010
         let all_same_issues = diagnostics.iter().fold_while(None, |acc, diags| {
-            let new_count = diags.iter().filter(|d|
-                d.code() == DiagnosticCode::OLS01007.to_string() ||
-                d.code() == DiagnosticCode::OLS01008.to_string() ||
-                d.code() == DiagnosticCode::OLS01010.to_string() ||
-                d.code() == DiagnosticCode::OLS01011.to_string()
-            ).count() as i32;
+            let new_count = diags.iter().filter(|d| Self::is_arity_diag(d)).count() as i32;
             match acc {
                 None => Continue(Some(new_count)),
                 Some(count) => {
@@ -4723,21 +4752,13 @@ impl Evaluation {
                 filtered_diagnostics.extend(create_diag(session, DiagnosticCode::OLS01009, &[], expr_call.range()));
             },
             Some(_count) => {
-                filtered_diagnostics.extend(diagnostics[0].iter().filter(|d|
-                    d.code() == DiagnosticCode::OLS01007.to_string() ||
-                    d.code() == DiagnosticCode::OLS01008.to_string() ||
-                    d.code() == DiagnosticCode::OLS01010.to_string()
-                ).cloned().collect::<Vec<Diag>>());
+                filtered_diagnostics.extend(diagnostics[0].iter().filter(|d| Self::is_arity_diag(d)).cloned().collect::<Vec<Diag>>());
             },
             None => {}
         }
         // // we add the rest of the diagnostics as is
         for eval_diag in diagnostics {
-            filtered_diagnostics.extend(eval_diag.into_iter().filter(|d| {
-                d.code() != DiagnosticCode::OLS01007.to_string() &&
-                d.code() != DiagnosticCode::OLS01008.to_string() &&
-                d.code() != DiagnosticCode::OLS01010.to_string()
-            }));
+            filtered_diagnostics.extend(eval_diag.into_iter().filter(|d| !Self::is_arity_diag(d)));
         }
         filtered_diagnostics
     }

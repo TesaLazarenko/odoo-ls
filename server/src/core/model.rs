@@ -440,27 +440,31 @@ impl Model {
         })
     }
 
-    /// Returns the names of the fields that are computed by a given method, for all classes of the model
+    /// Returns the names of the fields that are computed by a given method, for all classes of the model and of the models it inherits
     pub fn get_method_computed_field_names(
         &self,
         session: &SessionInfo,
         from_module: Option<ModuleKey>,
         method_name: &str,
     ) -> HashSet<OYarn> {
-        Self::filter_by_module(
-            self.get_python_symbols(&session.sync_odoo.symbol_table),
-            &session.sync_odoo.symbol_table,
-            from_module,
-        )
-        .filter_map(|class| {
-            let model_data = session.sync_odoo.symbol_table[class]
-                ._model
-                .as_ref()
-                .unwrap();
-            model_data.computes.get(method_name).cloned()
-        })
-        .flatten()
-        .collect()
+        let st = &session.sync_odoo.symbol_table;
+        let Some(model_key) = session.model_mgr().get_model_key(&self.name) else {
+            return HashSet::default();
+        };
+        // the model and the models it inherits with `_inherit`, not the ones delegated with `_inherits`
+        let mut walker = ModelClassesWalker::new(model_key);
+        let mut result = HashSet::default();
+        while let Some((classes, through_inherits)) = walker.next_model(session, from_module) {
+            if through_inherits {
+                break;
+            }
+            for (class, _) in classes {
+                if let Some(computed) = st[class]._model.as_ref().and_then(|model_data| model_data.computes.get(method_name)) {
+                    result.extend(computed.iter().cloned());
+                }
+            }
+        }
+        result
     }
 
     pub fn add_dependent(&mut self, symbol: SourceFileKey) {

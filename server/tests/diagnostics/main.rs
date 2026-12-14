@@ -14,6 +14,8 @@ pub mod orm_bases;
 pub mod abstract_fields;
 pub mod guards;
 pub mod minor_forms;
+pub mod inherited_computes;
+pub mod retried_attributes;
 pub mod safe_imports;
 pub mod loop_models;
 pub mod instance_functions;
