@@ -9,6 +9,7 @@ mod test_js_module_scope;
 mod test_js_owl_features;
 mod test_owl_templates;
 mod test_tsserver_paths;
+mod test_typescript_bridge;
 
 use crate::{
     common::{build_once_run_isolated, setup_server},

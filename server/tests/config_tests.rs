@@ -1873,6 +1873,34 @@ totally_unknown_key = "whatever"
     );
 }
 
+/// `typescript_command` (TypeScript 7's `tsc`; the server adds `--lsp --stdio`) is a config key of its own.
+#[test]
+fn typescript_command_is_a_config_key() {
+    let mut cfg = Cfg::new();
+    let ws = cfg.ws("ws");
+    write_odools(&ws, "[[config]]\nname = \"default\"\ntypescript_command = \"/opt/ts7/bin/tsc\"\n");
+    let messages = cfg.messages();
+    assert!(
+        messages.iter().all(|m| !m.contains("typescript_command")),
+        "typescript_command must be a known key, got: {messages:?}"
+    );
+    let schema = serde_json::to_string(&config_json_schema()).unwrap();
+    assert!(schema.contains("\"typescript_command\""), "typescript_command must be in the schema");
+}
+
+/// The old key `tsserver_command` is still read (its value is the TypeScript command), never as an unknown key.
+#[test]
+fn tsserver_command_is_still_a_config_key() {
+    let mut cfg = Cfg::new();
+    let ws = cfg.ws("ws");
+    write_odools(&ws, "[[config]]\nname = \"default\"\ntsserver_command = \"/opt/ts7/bin/tsc\"\n");
+    let messages = cfg.messages();
+    assert!(
+        messages.iter().all(|m| !m.contains("unknown config key 'tsserver_command'")),
+        "tsserver_command must stay accepted, got: {messages:?}"
+    );
+}
+
 /// The standalone extra config file (config_path) is merged with the workspace config:
 /// its scalars apply and its addons_paths merge with the workspace's.
 #[test]

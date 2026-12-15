@@ -59,11 +59,51 @@ pub fn create_init_session<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry) -> S
     session
 }
 
-/// Same as [`create_init_session`], but with the channel to the main thread the tsserver bridge
-/// needs: `SyncOdoo::init` only starts tsserver when the session can send to it. The returned
-/// receiver carries the diagnostics tsserver pushes; keep it alive for as long as the session,
+/// The command that starts TypeScript 7 for the JS suites: the `tsc` of TypeScript 7 (the server adds
+/// `--lsp --stdio` itself), from `TYPESCRIPT_COMMAND`. `None` when unset or blank: the suites skip.
+pub fn typescript_command() -> Option<String> {
+    match env::var("TYPESCRIPT_COMMAND") {
+        Ok(command) if !command.trim().is_empty() => Some(command),
+        _ => None,
+    }
+}
+
+/// [`setup_server`], with the configuration resolved from an `odools.toml` that sets `typescript_command`.
+/// The key is written in a file, not set with a `ConfigKey`, so that this crate of tests compiles before
+/// the key exists: a missing key then shows as a failing test, not as a build error of the whole suite.
+/// Everything [`setup_server`] puts in the configuration is put here; callers may still override with `set_*`.
+pub fn setup_server_with_typescript(with_odoo: bool, typescript_command: &str) -> (SyncOdoo, ConfigEntry) {
+    let (server, _) = setup_server(with_odoo);
+    let dir = assert_fs::TempDir::new().expect("temp dir for odools.toml");
+    let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let python_cmd = get_python_command().expect("Python not found");
+    let mut toml = String::from("[[config]]\nname = \"default\"\n");
+    toml.push_str(&format!("addons_paths = [{:?}]\n", test_addons_path.sanitize()));
+    if with_odoo {
+        let odoo = env::var("COMMUNITY_PATH").expect("COMMUNITY_PATH");
+        toml.push_str(&format!("odoo_path = {:?}\n", Path::new(&odoo).sanitize()));
+    }
+    toml.push_str(&format!("python_path = {python_cmd:?}\n"));
+    toml.push_str("diag_missing_imports = \"all\"\n");
+    if let Ok(size) = env::var("OLS_TEST_AST_CACHE_SIZE") {
+        toml.push_str(&format!("ast_cache_size = {size}\n"));
+    }
+    toml.push_str(&format!("typescript_command = {typescript_command:?}\n"));
+    fs::write(dir.path().join("odools.toml"), toml).expect("write odools.toml");
+    let mut resolver = SyncOdoo::new();
+    resolver.file_mgr.add_workspace_folder(S!("ts_config"), FileMgr::pathname2uri(&dir.path().sanitize()));
+    let mut session = SessionInfo::new(&mut resolver);
+    let (mut entries, view) = odoo_ls_server::core::config::get_configuration(&mut session).expect("odools.toml should resolve");
+    let unknown: Vec<String> = view.diagnostic_messages().iter().filter_map(|m| m["message"].as_str().map(str::to_string)).collect();
+    assert!(unknown.iter().all(|m| !m.contains("typescript_command")), "typescript_command is not a config key yet: {unknown:?}");
+    (server, entries.remove("default").expect("default profile"))
+}
+
+/// Same as [`create_init_session`], but with the channel to the main thread the TypeScript bridge
+/// needs: `SyncOdoo::init` only starts TypeScript when the session can send to it. The returned
+/// receiver carries the diagnostics TypeScript pushes; keep it alive for as long as the session,
 /// since dropping it makes the bridge's reader thread fail on every send.
-pub fn create_init_session_with_tsserver<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry) -> (SessionInfo<'a>, crossbeam_channel::Receiver<ThreadMessage>) {
+pub fn create_init_session_with_typescript<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry) -> (SessionInfo<'a>, crossbeam_channel::Receiver<ThreadMessage>) {
     let (s, r) = crossbeam_channel::unbounded();
     let (sender_to_main, receiver_from_threads) = crossbeam_channel::unbounded();
     let mut session = SessionInfo::new_from_custom_channel(s.clone(), r.clone(), Some(sender_to_main), odoo);

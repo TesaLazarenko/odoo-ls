@@ -1,15 +1,14 @@
 //! Intergration tests of LSP features for JavaScript files and the OWL templates that back them.
 //!
-//! Most features require tsserver, so the suite is gated on a `TSSERVER` environment
-//! variable holding the command that starts one:
-//! 
-//! `TSSERVER=tsserver cargo test --test js test_js_owl_features`
-//! 
+//! Most features require TypeScript 7, so the suite is gated on a `TYPESCRIPT_COMMAND` environment
+//! variable holding the path of the `tsc` of TypeScript 7 (the server runs it as `tsc --lsp --stdio`):
+//!
+//! `TYPESCRIPT_COMMAND=/path/to/node_modules/.bin/tsc cargo test --test js test_js_owl_features`
+//!
 //! Without it the test skips instead of failing, so `cargo test`
 //! stays green on a machine with no TypeScript installed. `COMMUNITY_PATH` is required too.
 
 use lsp_types::CompletionItemKind;
-use odoo_ls_server::core::config::ConfigKey;
 use odoo_ls_server::threads::SessionInfo;
 
 use crate::common;
@@ -18,31 +17,24 @@ use crate::js_owl_helpers::fixture::*;
 use crate::js_owl_helpers::requests::*;
 use crate::js_owl_helpers::asserts::*;
 
-/// The command to start tsserver with, or `None` when the suite should be skipped.
-fn tsserver_command() -> Option<String> {
-    match std::env::var("TSSERVER") {
-        Ok(command) if !command.trim().is_empty() => Some(command),
-        _ => None,
-    }
-}
-
 #[test]
 /// Test suite with a single server setup.
-/// Requires env var `TSSERVER`, otherwise skipped.
+/// Requires env var `TYPESCRIPT_COMMAND`, otherwise skipped.
 fn test_js_owl_features() {
-    let Some(tsserver_command) = tsserver_command() else {
-        eprintln!("skipping test_js_owl_features: set TSSERVER to the tsserver command to run it");
+    let Some(typescript_command) = common::typescript_command() else {
+        eprintln!("skipping test_js_owl_features: set TYPESCRIPT_COMMAND to the tsc of TypeScript 7 to run it");
         return;
     };
 
-    let (mut odoo, mut config) = common::setup_server(true);
-    config.set_str(ConfigKey::TsServerCommand, tsserver_command.clone());
-    let (mut session, _tsserver_events) = common::create_init_session_with_tsserver(&mut odoo, config);
+    // one TypeScript process of the suites at a time (the tests of test_typescript_bridge look for theirs)
+    let _one_typescript = crate::test_typescript_bridge::one_at_a_time();
+    let (mut odoo, config) = common::setup_server_with_typescript(true, &typescript_command);
+    let (mut session, _typescript_events) = common::create_init_session_with_typescript(&mut odoo, config);
 
-    // Check that tsserver started successfully
+    // Check that TypeScript started successfully
     assert!(
         session.sync_odoo.tsserver_bridge.is_some(),
-        "tsserver did not start with TSSERVER={tsserver_command:?}"
+        "TypeScript did not start with TYPESCRIPT_COMMAND={typescript_command:?}"
     );
     eprintln!("COMMUNITY_PATH={:?}", std::env::var("COMMUNITY_PATH").expect("setup_server checked it already"));
     eprintln!("Odoo version={}", session.sync_odoo.version);
