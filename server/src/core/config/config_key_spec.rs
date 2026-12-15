@@ -36,6 +36,7 @@ pub enum ConfigKey {
     DiagnosticFilters,
     NoTypeshedStubs,
     TsServerCommand,
+    TypescriptCommand,
     DisableJavascript,
     TsCheck,
     JsLintConfig,
@@ -124,10 +125,14 @@ pub(super) fn specs() -> Vec<FieldSpec> {
         FieldSpec::new(NoTypeshedStubs, "no_typeshed_stubs", Bool)
             .default(ConfigValue::bool(false))
             .triggers_restart(),
-        FieldSpec::new(TsServerCommand, "tsserver_command", Str) //it could maybe be nice to resolve config variables like {workspaceFolder}
-            .triggers_restart()
-            .default(ConfigValue::str("tsserver")),
-        // Turns off all frontend-asset processing: no tsserver process, no JS/TS
+        // The command of `tsc` of TypeScript 7.1 or later; the server appends `--lsp --stdio`. No default here: unset, the
+        // command is `tsc` (see `ConfigEntry::typescript_command`), and an empty value disables TypeScript.
+        FieldSpec::new(TypescriptCommand, "typescript_command", Str)
+            .triggers_restart(),
+        // Old name of `typescript_command`: still read, with a warning at init.
+        FieldSpec::new(TsServerCommand, "tsserver_command", Str)
+            .triggers_restart(),
+        // Turns off all frontend-asset processing: no TypeScript process, no JS/TS
         // files or Owl XML templates from manifest asset bundles are parsed or
         // added to the symbol table, no JS diagnostics/features.
         FieldSpec::new(DisableJavascript, "disable_javascript", Bool)

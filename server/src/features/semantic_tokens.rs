@@ -144,8 +144,8 @@ impl SemanticTokensFeature {
     }
 
     /// JavaScript/TypeScript semantic tokens: template-name tokens (in-house, works without
-    /// tsserver) merged with tsserver's native classifier output — the legend mirrors
-    /// tsserver's numbering, so the only work is converting its flat UTF-16 offsets into
+    /// TypeScript) merged with the semantic tokens of TypeScript, which answers in our legend; the work is
+    /// converting its flat UTF-16 offsets into
     /// LSP positions. Mirrors `owl_virtual::semantic_tokens_xml` for the XML side.
     pub fn tokens_javascript(session: &mut SessionInfo, file_path: &str, file_info: FileInfoKey) -> SemanticTokens {
         // 1. Template-name tokens. Independent of tsserver: the ranges come from our own AST pass.
@@ -154,11 +154,11 @@ impl SemanticTokensFeature {
         // Borrow only the `file_mgr` field, so the bridge call below can borrow `tsserver_bridge` mutably
         let content = session.sync_odoo.file_mgr[file_info].text_document().map(|td| td.contents());
 
-        // 2. tsserver's classifier. Without a bridge (CLI / most tests) we keep only the
+        // 2. The classifier of TypeScript. Without a bridge (CLI / most tests) we keep only the
         //    template-name tokens above and let the client's grammar handle the rest.
         if let Some(content) = content {
             let spans = match session.sync_odoo.tsserver_bridge.as_mut() {
-                Some(bridge) => bridge.get_semantic_tokens(file_path),
+                Some(bridge) => bridge.get_semantic_tokens(file_path, content),
                 None => vec![],
             };
 

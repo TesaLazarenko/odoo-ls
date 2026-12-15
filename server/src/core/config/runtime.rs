@@ -257,8 +257,17 @@ impl ConfigEntry {
             .map(|v| v.iter().map(|f| f.value().clone()).collect())
             .unwrap_or_default()
     }
-    pub fn tsserver_command(&self) -> String {
-        self.as_str(ConfigKey::TsServerCommand).to_string()
+    /// The command that starts TypeScript 7: `typescript_command`, else the old `tsserver_command`, else `tsc`.
+    /// Empty: TypeScript is disabled.
+    pub fn typescript_command(&self) -> String {
+        self.opt_str(ConfigKey::TypescriptCommand)
+            .or_else(|| self.opt_str(ConfigKey::TsServerCommand))
+            .unwrap_or("tsc")
+            .to_string()
+    }
+    /// Whether the command comes from the old key `tsserver_command`.
+    pub fn typescript_command_is_old_key(&self) -> bool {
+        self.opt_str(ConfigKey::TypescriptCommand).is_none() && self.opt_str(ConfigKey::TsServerCommand).is_some()
     }
     pub fn is_javascript_disabled(&self) -> bool {
         self.as_bool(ConfigKey::DisableJavascript)

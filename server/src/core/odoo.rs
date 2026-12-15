@@ -848,7 +848,7 @@ impl SyncOdoo {
         } else {
             let client_sender = session.clone_sender();
             session.clone_sender_to_main().map(|sender| {
-                let tsserver_cmd = session.sync_odoo.config.tsserver_command();
+                let tsserver_cmd = session.sync_odoo.config.typescript_command();
                 let odoo_path = session.sync_odoo.config.odoo_path().clone();
                 let addons_paths = session.sync_odoo.config.addons_paths().to_vec();
                 let ts_check = session.sync_odoo.config.ts_check();
@@ -865,34 +865,43 @@ impl SyncOdoo {
             SyncOdoo::build_database(session);
         }
         if let Some(handle) = tsserver_handle {
+            if session.sync_odoo.config.typescript_command_is_old_key() && !session.sync_odoo.config.typescript_command().is_empty() {
+                session.send_config_diagnostic(ConfigDiagnosticAction::EXTEND, &[
+                    ConfigDiagnosticMessage {
+                        level: ConfigDiagnosticMessageLevel::WARNING,
+                        message: "The configuration key tsserver_command is renamed to typescript_command, and now holds the command of TypeScript 7 (tsc), not of tsserver. Please rename it.".to_string(),
+                    }
+                ]);
+            }
             match handle.join() {
                 Ok(Some(bridge)) => {
-                    if bridge.major_version().is_some_and(|major| major < 6) {
+                    // below 7 never gets here: TypeScript 6 does not speak LSP, the start fails
+                    if bridge.major_version() == Some(7) && bridge.minor_version() == Some(0) {
                         session.send_config_diagnostic(ConfigDiagnosticAction::EXTEND, &[
                             ConfigDiagnosticMessage {
                                 level: ConfigDiagnosticMessageLevel::WARNING,
-                                message: format!("tsserver version {} detected. OdooLS supports TypeScript 6; some javascript features may not work with this version. You can install it with 'npm install -g typescript@6'.", bridge.version().unwrap_or_default()),
+                                message: format!("TypeScript version {} detected. Completion in import statements needs TypeScript 7.1 or later; the other javascript features work. You can install it with 'npm install -g typescript@latest' (TypeScript 7.1 or later).", bridge.version().unwrap_or_default()),
                             }
                         ]);
                     }
                     session.sync_odoo.tsserver_bridge = Some(bridge);
                 },
                 Ok(None) => {
-                    let tsserver_command = session.sync_odoo.config.tsserver_command();
-                    if !tsserver_command.is_empty() { //if command is empty, do not show diagnostic, as the user probably wanted to disable tsserver
-                        if tsserver_command == "tsserver" { //if default value
+                    let typescript_command = session.sync_odoo.config.typescript_command();
+                    if !typescript_command.is_empty() { //if command is empty, do not show diagnostic, as the user probably wanted to disable TypeScript
+                        if typescript_command == "tsc" { //if default value
                             session.send_config_diagnostic(ConfigDiagnosticAction::EXTEND, &[
                                 ConfigDiagnosticMessage {
                                     level: ConfigDiagnosticMessageLevel::WARNING,
                                     message:
-                                    "tsserver unable to start. Make sure that tsserver is installed and available in your PATH. You can install it with 'npm install -g typescript@6'. If you want to disable tsserver, set the tsserver_command configuration to an empty string.".to_string(),
+                                    "TypeScript unable to start. OdooLS needs TypeScript 7.1 or later: make sure that tsc of TypeScript 7.1 or later is installed and available in your PATH. You can install it with 'npm install -g typescript@latest' (TypeScript 7.1 or later). If you want to disable TypeScript, set the typescript_command configuration to an empty string.".to_string(),
                                 }
                             ]);
                         } else {
                             session.send_config_diagnostic(ConfigDiagnosticAction::EXTEND, &[
                                 ConfigDiagnosticMessage {
                                     level: ConfigDiagnosticMessageLevel::ERROR,
-                                    message: format!("Unable to start tsserver with the command: {}. ", session.sync_odoo.config.tsserver_command()),
+                                    message: format!("Unable to start TypeScript with the command: {}. OdooLS needs TypeScript 7.1 or later (tsc, run with --lsp --stdio); a TypeScript 6 tsc or tsserver does not work. You can install it with 'npm install -g typescript@latest' (TypeScript 7.1 or later).", typescript_command),
                                 }
                             ]);
                         }
@@ -902,7 +911,7 @@ impl SyncOdoo {
                     session.send_config_diagnostic(ConfigDiagnosticAction::EXTEND, &[
                     ConfigDiagnosticMessage {
                         level: ConfigDiagnosticMessageLevel::ERROR,
-                        message: format!("tsserver ended unexpectedly: {:?}. Most javascript features will not work. See logs for more information", error),
+                        message: format!("TypeScript ended unexpectedly: {:?}. Most javascript features will not work. See logs for more information", error),
                     }
                 ]);},
             }
@@ -912,7 +921,7 @@ impl SyncOdoo {
         session.log_message(MessageType::INFO, format!("End of initialization. Time taken: {} ms", start_time.elapsed().as_millis()));
     }
 
-    /// Start tsserver and configure the external project's `paths` for Odoo's `@addons/*` layout.
+    /// Start TypeScript and configure the project's `paths` for Odoo's `@addons/*` layout.
     /// Runs on a worker thread (see the call site) so it overlaps the Python build; takes owned
     /// config values because it cannot touch `session`.
     fn setup_and_start_tsserver(
@@ -922,11 +931,14 @@ impl SyncOdoo {
         addons_paths: Vec<String>,
         ts_check: bool,
     ) -> Option<TsServerBridge> {
-        info!("Starting tsserver with command \"{}\"", tsserver_cmd);
+        if tsserver_cmd.is_empty() {
+            return None;
+        }
+        info!("Starting TypeScript with command \"{}\"", tsserver_cmd);
         let mut bridge = match TsServerBridge::new(&tsserver_cmd, sender_to_main, ts_check) {
             Ok(bridge) => bridge,
             Err(err) => {
-                warn!("Unable to start tsserver for JS completions: {}", err);
+                warn!("Unable to start TypeScript for JS features: {}", err);
                 return None;
             }
         };
@@ -4131,7 +4143,7 @@ impl Odoo {
         };
 
         item.detail = details.detail;
-        item.documentation = details.documentation.map(Documentation::String);
+        item.documentation = details.documentation;
         // A virtual-doc item's edits are in coordinates the client never saw — never apply them.
         if !details.additional_text_edits.is_empty()
             && !owl_virtual::is_owl_artifact_path(&resolve.file) {
@@ -4217,7 +4229,9 @@ impl Odoo {
                 files: to_delete
             });
         }
+        // created and deleted files are told to TypeScript by their handlers
         if !to_change.is_empty() {
+            Self::tell_typescript(session, to_change.iter().map(|uri| (FileMgr::uri2pathname(uri.as_str()), FileChangeType::CHANGED)));
             Odoo::handle_file_update(session, &to_change);
         }
     }
@@ -4637,7 +4651,18 @@ impl Odoo {
         }
     }
 
+    /// Files changed on disk, for TypeScript, which does not watch them (see `TsServerBridge::files_changed`).
+    fn tell_typescript(session: &mut SessionInfo, changes: impl Iterator<Item = (String, FileChangeType)>) {
+        if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
+            bridge.files_changed(&changes.collect::<Vec<_>>());
+        }
+    }
+
     pub fn handle_did_rename(session: &mut SessionInfo, params: RenameFilesParams) {
+        Self::tell_typescript(session, params.files.iter().flat_map(|f| [
+            (FileMgr::uri2pathname(&f.old_uri), FileChangeType::DELETED),
+            (FileMgr::uri2pathname(&f.new_uri), FileChangeType::CREATED),
+        ]));
         if session.sync_odoo.state_init == InitState::NOT_READY {
             return
         }
@@ -4661,6 +4686,7 @@ impl Odoo {
     }
 
     pub fn handle_did_create(session: &mut SessionInfo, params: CreateFilesParams) {
+        Self::tell_typescript(session, params.files.iter().map(|f| (FileMgr::uri2pathname(&f.uri), FileChangeType::CREATED)));
         if session.sync_odoo.state_init == InitState::NOT_READY {
             return
         }
@@ -4676,6 +4702,7 @@ impl Odoo {
     }
 
     pub fn handle_did_delete(session: &mut SessionInfo, params: DeleteFilesParams) {
+        Self::tell_typescript(session, params.files.iter().map(|f| (FileMgr::uri2pathname(&f.uri), FileChangeType::DELETED)));
         if session.sync_odoo.state_init == InitState::NOT_READY {
             return
         }

@@ -334,7 +334,7 @@ pub fn semantic_tokens_xml(session: &mut SessionInfo, file_info: FileInfoKey) ->
         commit_staged_roots(session);
         for doc in &docs {
             let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() else { break };
-            let spans = bridge.get_semantic_tokens(&doc.virtual_path);
+            let spans = bridge.get_semantic_tokens(&doc.virtual_path, &doc.content);
             remap_spans_to_xml(session, doc, spans, file_info, encoding, &mut raw_tokens);
         }
     }

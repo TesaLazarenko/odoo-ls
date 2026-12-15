@@ -14,7 +14,7 @@ impl DocumentSymbolFeature {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let mut results = vec![];
 
-        // JS/TS: delegate to tsserver navtree.
+        // JS/TS: delegate to TypeScript (textDocument/documentSymbol).
         let is_js = matches!(
             session.file_mgr()[file_info].file_info_ast.ast,
             Ast::JsAst(_)

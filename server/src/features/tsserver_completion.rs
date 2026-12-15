@@ -1,17 +1,15 @@
-use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionTextEdit, Position, Range, TextEdit};
+use lsp_types::{CompletionItem, CompletionItemKind, TextEdit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::debug;
 
-use crate::core::tsserver_bridge::ts_kind_to_lsp_kind;
-use crate::features::owl_virtual::is_owl_artifact_path;
-use crate::utils::HashMap;
+use crate::utils::{HashMap, HashSet};
 
-/// Round-trip payload stashed in `CompletionItem.data` of every entry, whose signature, docs
-/// and (for auto-imports) import statement only come back from a `completionEntryDetails`
-/// call. tsserver re-locates the entry from the original position + `name`/`source`/`data`,
-/// so all of it must survive the trip through the client (`data` is opaque — hand it back
-/// untouched).
+/// Round-trip payload stashed in `CompletionItem.data` of every item, whose signature, docs
+/// and (for auto-imports) import statement only come back from a `completionItem/resolve`
+/// of TypeScript. TypeScript re-locates the entry from its own opaque `data` (file, offset,
+/// name, auto-import), so all of it must survive the trip through the client (`data` is
+/// opaque to the client — handed back untouched).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TsCompletionResolveData {
     pub file: String,
@@ -21,107 +19,150 @@ pub struct TsCompletionResolveData {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// The `data` member of the item TypeScript produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
-/// The parts of a `completionEntryDetails` response an LSP `completionItem/resolve` can use.
+/// The parts of a `completionItem/resolve` answer of TypeScript an LSP `completionItem/resolve` can use.
 #[derive(Debug, Default)]
 pub struct TsCompletionDetails {
     pub detail: Option<String>,
-    pub documentation: Option<String>,
+    /// As TypeScript sent it: markdown stays markdown.
+    pub documentation: Option<lsp_types::Documentation>,
     /// Edits in the *requested* file only (an auto-import's `import … from "…";` line).
     pub additional_text_edits: Vec<TextEdit>,
 }
 
-
-pub fn entry_to_completion_item(entry: &Value, file_path: &str, line: u32, character: u32) -> CompletionItem {
-    let name = entry.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let insert_text = entry.get("insertText").and_then(Value::as_str);
-    let source = entry.get("source").and_then(Value::as_str);
-
-    // tsserver only ever produces single-line replacement spans here; a multi-line one
-    // means we misread the response — fall back to `insert_text` rather than corrupt the doc.
-    let text_edit = entry
-        .get("replacementSpan")
-        .and_then(ts_span_to_range)
-        .filter(|range| {
-            let single_line = range.start.line == range.end.line;
-            if !single_line {
-                debug!("tsserver: ignoring multi-line replacementSpan for completion {}", name);
-            }
-            single_line
-        })
-        .map(|range| CompletionTextEdit::Edit(TextEdit {
-            range,
-            new_text: insert_text.unwrap_or(&name).to_string(),
-        }));
-
-    // Every item carries resolve data: the signature/docs (and any auto-import edit) come
-    // back only from a lazy `completionEntryDetails` on the highlighted item.
-    let data = serde_json::to_value(TsCompletionResolveData {
+/// Our item for an item of the completion list of TypeScript (already an LSP `CompletionItem`): the
+/// kind is mapped (see [`ts_item_kind`]), and the resolve data of ours wraps the `data` of TypeScript.
+/// `None` for an item that is not readable.
+pub fn ts_item_to_completion_item(raw: &Value, file_path: &str, line: u32, character: u32) -> Option<CompletionItem> {
+    let mut item: CompletionItem = match serde_json::from_value(raw.clone()) {
+        Ok(item) => item,
+        Err(err) => {
+            debug!("TypeScript: unreadable completion item {}: {}", raw, err);
+            return None;
+        }
+    };
+    item.kind = Some(ts_item_kind(item.kind));
+    // An optional member is labelled `total?` (and inserted as `total`); the label is its name, as it was with tsserver.
+    if let Some(name) = raw.pointer("/data/name").and_then(Value::as_str)
+        && item.label.strip_suffix('?') == Some(name)
+    {
+        item.label = name.to_string();
+    }
+    item.data = serde_json::to_value(TsCompletionResolveData {
         file: file_path.to_string(),
         line,
         character,
-        name: name.clone(),
-        source: source.map(str::to_string),
-        data: entry.get("data").cloned(),
+        name: item.label.clone(),
+        source: raw.pointer("/data/source").and_then(Value::as_str).map(str::to_string),
+        data: raw.get("data").cloned(),
     }).ok();
+    Some(item)
+}
 
-    // Where an auto-import would pull the symbol from, shown next to the label.
-    let label_details = join_ts_parts(entry.get("sourceDisplay"))
-        .map(|description| CompletionItemLabelDetails {
-            detail: None,
-            description: Some(description),
-        });
-
-    CompletionItem {
-        label: name,
-        kind: Some(entry
-            .get("kind")
-            .and_then(Value::as_str)
-            .map(ts_kind_to_lsp_kind)
-            .unwrap_or(CompletionItemKind::VARIABLE)),
-        // tsserver ranks entries itself (locals before auto-import suggestions); without
-        // `sort_text` the client falls back to alphabetical and that ordering is lost.
-        sort_text: entry.get("sortText").and_then(Value::as_str).map(str::to_string),
-        filter_text: ts_filter_text(insert_text),
-        insert_text: text_edit.is_none().then(|| insert_text.map(str::to_string)).flatten(),
-        text_edit,
-        label_details,
-        data,
-        ..CompletionItem::default()
+/// TypeScript 7 answers with LSP kinds that carry no more than the old `ScriptElementKind`: a property is a
+/// `Field`, and an alias (an import) is `Text`, which clients render as a word suggestion.
+fn ts_item_kind(kind: Option<CompletionItemKind>) -> CompletionItemKind {
+    match kind {
+        Some(CompletionItemKind::FIELD) => CompletionItemKind::PROPERTY,
+        Some(CompletionItemKind::TEXT) | None => CompletionItemKind::VARIABLE,
+        Some(kind) => kind,
     }
 }
 
-/// Entries with import must be both importable by Odoo and within `module_scope` (None disables filter)
-pub fn is_valid_completion_entry(entry: &Value, project_paths: &HashMap<String, Vec<String>>, module_scope: Option<&[String]>) -> bool {
-    let Some(file_name) = entry.pointer("/data/fileName").and_then(Value::as_str) else {
-        // Entries backed by no file — locals, members, ambient modules — are always valid.
+/// The module specifier an item would import from, `None` for an item that imports nothing
+/// (locals, members, ambient globals).
+fn import_specifier(item: &Value) -> Option<&str> {
+    item.pointer("/data/autoImport/moduleSpecifier").and_then(Value::as_str)
+}
+
+/// Whether an item imports something (an auto-import).
+pub fn is_auto_import(item: &Value) -> bool {
+    import_specifier(item).is_some()
+}
+
+/// Entries with import must be both importable by Odoo and within `module_scope` (None disables filter).
+/// TypeScript names no target file of an auto-import, only the specifier it would write; the target is derived
+/// from it (see [`specifier_target`]).
+///
+/// A bare specifier no alias covers is kept only when it names an ambient module (`declare module "name"`) of the
+/// project: TypeScript offers the exports of a package of `node_modules` the same way, and Odoo's loader cannot
+/// resolve those.
+pub fn is_valid_completion_entry(entry: &Value, file_path: &str, project_paths: &HashMap<String, Vec<String>>, ambient_modules: &HashSet<String>, module_scope: Option<&[String]>) -> bool {
+    let Some(specifier) = import_specifier(entry) else {
+        // Entries importing nothing — locals, members — are always valid.
         return true;
     };
-    // Is path a real file? (not a owl shim like cat.__ols_shim__.js)
-    if is_owl_artifact_path(file_name) {
+    let Some(target) = specifier_target(specifier, file_path, project_paths) else {
+        // Not covered by any alias nor relative: only an ambient module is a name the loader knows.
+        return ambient_modules.contains(specifier);
+    };
+    // Is it a real file? (not a owl shim like cat.__ols_shim__.js)
+    if crate::features::owl_virtual::is_owl_artifact_path(&format!("{target}.js")) {
         return false;
     }
     // Is valid path for odoo module loader?
-    if !is_aliasable_import(file_name, project_paths) {
+    if !is_aliasable_import(&target, project_paths) {
         return false;
     }
     // Can the target be imported from this module?
     if let Some(prefixes) = module_scope {
-        return is_in_dependency_scope(file_name, prefixes)
+        return is_in_dependency_scope(&target, prefixes)
     };
     true
 }
 
-/// Whether the import an entry would write is one Odoo can resolve. tsserver has no way to
-/// say "this symbol is unreachable": for a target no alias covers it falls back to a
-/// `baseUrl`-relative path (`home/odoo/src/…`), which Odoo's loader rejects.
+/// `path` without `.` and `..` components.
+fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = vec![];
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// The file (without its extension) an import `specifier` written in `file_path` stands for:
+/// relative to the file, or the target of the longest alias of `paths` matching it. `None` when nothing covers it.
+fn specifier_target(specifier: &str, file_path: &str, paths: &HashMap<String, Vec<String>>) -> Option<String> {
+    if specifier.starts_with('.') {
+        let dir = file_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        return Some(normalize_path(&format!("{dir}/{specifier}")));
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (key, targets) in paths {
+        let target = match key.split_once('*') {
+            Some((prefix, suffix)) => {
+                let Some(captured) = specifier.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)) else { continue };
+                let Some(pattern) = targets.first() else { continue };
+                (prefix.len(), pattern.replace('*', captured))
+            }
+            None if key == specifier => {
+                let Some(target) = targets.first() else { continue };
+                (key.len(), target.clone())
+            }
+            None => continue,
+        };
+        if best.as_ref().is_none_or(|(len, _)| target.0 > *len) {
+            best = Some(target);
+        }
+    }
+    best.map(|(_, target)| normalize_path(&target))
+}
+
+/// Whether the import of `target` (a path without extension) is one Odoo can resolve: one an alias of the project
+/// covers. TypeScript has no way to say "this symbol is unreachable": for a target no alias covers it falls back
+/// to a relative path, which Odoo's loader rejects.
 fn is_aliasable_import(target: &str, paths: &HashMap<String, Vec<String>>) -> bool {
     paths.values().flatten().any(|pattern| match pattern.split_once('*') {
-        Some((prefix, suffix)) => target.starts_with(prefix) && target.ends_with(suffix),
-        None => target == pattern,
+        Some((prefix, suffix)) => target.starts_with(prefix) && (suffix.is_empty() || target.ends_with(suffix)),
+        None => target == pattern || pattern.rsplit_once('.').is_some_and(|(stem, _)| stem == target),
     })
 }
 
@@ -131,216 +172,99 @@ fn is_in_dependency_scope(file_name: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|prefix| file_name.starts_with(prefix))
 }
 
-/// Parse a `completionEntryDetails` response into the fields an LSP
-/// `completionItem/resolve` can return: the entry's signature (`detail`), its
-/// docs, and any auto-import edit. Each code action's description ("Add import
-/// from …") is prepended to `detail` as the human-readable hint.
-pub fn response_to_completion_details(response: Value, file_path: &str) -> Option<TsCompletionDetails> {
-    if !response.get("success").and_then(Value::as_bool).unwrap_or(false) {
-        return None;
-    }
-    let details = response.get("body")?.as_array()?.first()?;
-
-    let mut result = TsCompletionDetails {
-        detail: join_ts_parts(details.get("displayParts")),
-        documentation: join_ts_parts(details.get("documentation")),
-        additional_text_edits: vec![],
-    };
-
-    let Some(code_actions) = details.get("codeActions").and_then(Value::as_array) else {
-        return Some(result);
-    };
-    for action in code_actions {
-        for change in action.get("changes").and_then(Value::as_array).into_iter().flatten() {
-            let target = change.get("fileName").and_then(Value::as_str).unwrap_or_default();
-            if target != file_path {
-                debug!("tsserver: dropping completion edit for another file: {}", target);
-                continue;
-            }
-            for text_change in change.get("textChanges").and_then(Value::as_array).into_iter().flatten() {
-                let Some(edit) = ts_text_change_to_edit(text_change) else { continue };
-                result.additional_text_edits.push(edit);
-            }
-        }
-    }
-    // The action description ("Add import from …") is the only hint of what the extra edit
-    // will do, and it reads better than the bare signature.
-    let descriptions: Vec<&str> = code_actions
-        .iter()
-        .filter_map(|a| a.get("description").and_then(Value::as_str))
-        .collect();
-    if !descriptions.is_empty() {
-        result.detail = Some(match result.detail {
-            Some(detail) => format!("{}\n{}", descriptions.join("\n"), detail),
-            None => descriptions.join("\n"),
-        });
-    }
-    Some(result)
-}
-
-/// tsserver returns display strings and docs as `[{ text, kind }]` part lists.
-pub fn join_ts_parts(parts: Option<&Value>) -> Option<String> {
-    let joined: String = parts?
-        .as_array()?
-        .iter()
-        .filter_map(|p| p.get("text").and_then(Value::as_str))
-        .collect();
-    (!joined.is_empty()).then_some(joined)
-}
-
-/// A tsserver `{ line, offset }` (both 1-based) as an LSP `Position` (both 0-based).
-fn ts_pos_to_position(pos: &Value) -> Option<Position> {
-    Some(Position::new(
-        (pos.get("line").and_then(Value::as_u64)? as u32).saturating_sub(1),
-        (pos.get("offset").and_then(Value::as_u64)? as u32).saturating_sub(1),
-    ))
-}
-
-fn ts_span_to_range(span: &Value) -> Option<Range> {
-    Some(Range::new(
-        ts_pos_to_position(span.get("start")?)?,
-        ts_pos_to_position(span.get("end")?)?,
-    ))
-}
-
-fn ts_text_change_to_edit(change: &Value) -> Option<TextEdit> {
-    Some(TextEdit {
-        range: ts_span_to_range(change)?,
-        new_text: change.get("newText").and_then(Value::as_str)?.to_string(),
+/// The parts of the answer to a `completionItem/resolve` of TypeScript our resolve can use: its signature
+/// (`detail`), its docs, and the auto-import edit (`additionalTextEdits`, only those in `file_path`: LSP
+/// edits cannot touch other files).
+pub fn response_to_completion_details(result: &Value) -> Option<TsCompletionDetails> {
+    let item: CompletionItem = serde_json::from_value(result.clone()).ok()?;
+    let documentation = item.documentation.filter(|doc| match doc {
+        lsp_types::Documentation::String(text) => !text.is_empty(),
+        lsp_types::Documentation::MarkupContent(markup) => !markup.value.is_empty(),
+    });
+    Some(TsCompletionDetails {
+        detail: item.detail.filter(|detail| !detail.is_empty()),
+        documentation,
+        additional_text_edits: item.additional_text_edits.unwrap_or_default(),
     })
 }
 
-
-/// What a client should match the user's typing against, mirroring VS Code's TS extension:
-/// import-statement completions filter on their full insert text (their edit range starts
-/// at column 0), `this.` inserts keep the label, bracket accessors filter as `.foo-bar`.
-fn ts_filter_text(insert_text: Option<&str>) -> Option<String> {
-    let insert_text = insert_text?;
-    if insert_text.starts_with("this.") {
-        return None;
-    }
-    if let Some(inner) = insert_text.strip_prefix('[') {
-        let inner = inner.strip_suffix(']')?;
-        let inner = inner.strip_prefix(['\'', '"'])?.strip_suffix(['\'', '"'])?;
-        return Some(format!(".{inner}"));
-    }
-    Some(insert_text.to_string())
-}
-
-
 #[cfg(test)]
 mod tests {
+    use lsp_types::{CompletionTextEdit, Position, Range};
     use serde_json::json;
 
     use crate::S;
 
     use super::*;
 
-    /// Verbatim tsserver payload for `import { Domai|` (probed against `@web/core/domain`).
+    /// Shape of the answer of TypeScript 7 for `import { Domai|` (probed against `@web/core/domain`).
     fn import_statement_entry() -> Value {
         json!({
-            "name": "Domain",
-            "kind": "class",
-            "kindModifiers": "export",
+            "label": "Domain",
+            "kind": 7,
             "sortText": "11",
-            "source": "@web/core/domain",
-            "insertText": "import { Domain } from \"@web/core/domain\";",
-            "replacementSpan": { "start": { "line": 1, "offset": 1 }, "end": { "line": 1, "offset": 15 } },
-            "sourceDisplay": [{ "text": "@web/core/domain", "kind": "text" }],
-            "isImportStatementCompletion": true,
-            "data": { "exportName": "Domain", "fileName": "/odoo/addons/web/static/src/core/domain.js" }
+            "filterText": "import { Domain } from \"@web/core/domain\";",
+            "labelDetails": { "description": "@web/core/domain" },
+            "textEdit": {
+                "newText": "import { Domain } from \"@web/core/domain\";",
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 14 } }
+            },
+            "data": { "fileName": "/a/b.js", "position": 14, "name": "Domain", "source": "@web/core/domain",
+                "autoImport": { "moduleSpecifier": "@web/core/domain", "name": "Domain" } }
         })
     }
 
-    /// Verbatim tsserver payload for a bare `Domai|` in a code body: no `insertText`, but an
-    /// action carrying the import edit.
+    /// Shape of the answer for a bare `Domai|` in a code body: the import edit comes with the resolve.
     fn auto_import_entry() -> Value {
         json!({
-            "name": "Domain",
-            "kind": "class",
-            "kindModifiers": "export",
+            "label": "Domain",
+            "kind": 7,
             "sortText": "16",
-            "source": "@web/core/domain",
-            "sourceDisplay": [{ "text": "@web/core/domain", "kind": "text" }],
-            "hasAction": true,
-            "data": {
-                "exportName": "Domain",
-                "fileName": "/odoo/addons/web/static/src/core/domain.js",
-                "moduleSpecifier": "@web/core/domain"
-            }
+            "labelDetails": { "description": "@web/core/domain" },
+            "data": { "fileName": "/a/b.js", "position": 23, "name": "Domain", "source": "@web/core/domain",
+                "autoImport": { "moduleSpecifier": "@web/core/domain", "name": "Domain" } }
         })
     }
 
     #[test]
-    fn filter_text_mirrors_vscode_rules() {
-        // An import statement must filter on itself: its edit range starts at column 0, so the
-        // client matches the label against everything the user typed on the line.
-        assert_eq!(
-            ts_filter_text(Some("import { Domain } from \"@web/core/domain\";")).as_deref(),
-            Some("import { Domain } from \"@web/core/domain\";")
-        );
-        // `this.` inserts filter on the member name the user is actually typing.
-        assert_eq!(ts_filter_text(Some("this.rowCount")), None);
-        // Bracket accessors replace the typed `.`.
-        assert_eq!(ts_filter_text(Some("[\"foo-bar\"]")).as_deref(), Some(".foo-bar"));
-        assert_eq!(ts_filter_text(Some("['foo-bar']")).as_deref(), Some(".foo-bar"));
-        assert_eq!(ts_filter_text(None), None);
-    }
-
-    #[test]
-    fn import_statement_entry_becomes_a_text_edit() {
-        let item = entry_to_completion_item(&import_statement_entry(), "/a/b.js", 0, 14);
+    fn import_statement_entry_keeps_its_text_edit() {
+        let item = ts_item_to_completion_item(&import_statement_entry(), "/a/b.js", 0, 14).unwrap();
 
         assert_eq!(item.label, "Domain");
         assert_eq!(item.kind, Some(CompletionItemKind::CLASS));
         assert_eq!(item.sort_text.as_deref(), Some("11"));
-
-        // 1-based tsserver span -> 0-based LSP range covering `import { Domai`.
         let Some(CompletionTextEdit::Edit(edit)) = item.text_edit else {
-            panic!("expected a text edit built from replacementSpan");
+            panic!("expected a text edit");
         };
         assert_eq!(edit.range, Range::new(Position::new(0, 0), Position::new(0, 14)));
         assert_eq!(edit.new_text, "import { Domain } from \"@web/core/domain\";");
-
-        // `insert_text` would be applied at the cursor *in addition* to nothing, duplicating
-        // the statement fragment; a text edit supersedes it.
-        assert_eq!(item.insert_text, None);
-        assert_eq!(item.filter_text.as_deref(), Some("import { Domain } from \"@web/core/domain\";"));
-        // Data rides along like every item; resolving just re-fetches the signature (the
-        // statement is already in the edit).
-        assert!(item.data.is_some());
-        assert_eq!(
-            item.label_details.and_then(|d| d.description).as_deref(),
-            Some("@web/core/domain")
-        );
+        assert_eq!(item.label_details.and_then(|d| d.description).as_deref(), Some("@web/core/domain"));
     }
 
     #[test]
     fn auto_import_entry_carries_resolve_data() {
-        let item = entry_to_completion_item(&auto_import_entry(), "/a/b.js", 23, 5);
+        let item = ts_item_to_completion_item(&auto_import_entry(), "/a/b.js", 23, 5).unwrap();
 
-        assert!(item.text_edit.is_none(), "no replacementSpan, so no edit");
-        assert!(item.insert_text.is_none());
-        assert_eq!(item.sort_text.as_deref(), Some("16"));
-
+        assert!(item.text_edit.is_none());
         let resolve: TsCompletionResolveData =
-            serde_json::from_value(item.data.expect("hasAction entries must be resolvable")).unwrap();
+            serde_json::from_value(item.data.expect("auto-imports must be resolvable")).unwrap();
         assert_eq!(resolve.file, "/a/b.js");
         assert_eq!((resolve.line, resolve.character), (23, 5));
         assert_eq!(resolve.name, "Domain");
         assert_eq!(resolve.source.as_deref(), Some("@web/core/domain"));
-        // tsserver's opaque export-map handle must survive the trip through the client.
-        assert_eq!(resolve.data.unwrap()["exportName"], "Domain");
-
-        // The module the accepted item would import from, beside the label — the whole point of
-        // `allowIncompleteCompletions`, and it matches the specifier the edit will write.
-        assert_eq!(
-            item.label_details.and_then(|d| d.description).as_deref(),
-            Some("@web/core/domain")
-        );
+        // the handle of TypeScript must survive the trip through the client
+        assert_eq!(resolve.data.unwrap()["autoImport"]["moduleSpecifier"], "@web/core/domain");
     }
 
-    /// The tsserver `paths` map, for a workspace holding `web` and `mail`.
+    #[test]
+    fn kinds_follow_the_old_mapping() {
+        assert_eq!(ts_item_kind(Some(CompletionItemKind::FIELD)), CompletionItemKind::PROPERTY);
+        assert_eq!(ts_item_kind(Some(CompletionItemKind::TEXT)), CompletionItemKind::VARIABLE);
+        assert_eq!(ts_item_kind(None), CompletionItemKind::VARIABLE);
+        assert_eq!(ts_item_kind(Some(CompletionItemKind::METHOD)), CompletionItemKind::METHOD);
+    }
+
+    /// The `paths` map of the project, for a workspace holding `web` and `mail`.
     fn odoo_paths() -> HashMap<String, Vec<String>> {
         [
             (S!("@web/*"), vec![S!("/odoo/addons/web/static/src/*")]),
@@ -351,30 +275,38 @@ mod tests {
     }
 
     #[test]
+    fn specifier_stands_for_a_file() {
+        let paths = odoo_paths();
+        let from = "/odoo/addons/web/static/src/core/a.js";
+        assert_eq!(specifier_target("@web/core/domain", from, &paths).as_deref(), Some("/odoo/addons/web/static/src/core/domain"));
+        assert_eq!(specifier_target("@web/../lib/ace/ace", from, &paths).as_deref(), Some("/odoo/addons/web/static/lib/ace/ace"));
+        assert_eq!(specifier_target("@odoo/hoot", from, &paths).as_deref(), Some("/odoo/addons/web/static/lib/hoot/hoot.js"));
+        assert_eq!(specifier_target("./domain", from, &paths).as_deref(), Some("/odoo/addons/web/static/src/core/domain"));
+        assert_eq!(specifier_target("../utils/x", from, &paths).as_deref(), Some("/odoo/addons/web/static/src/utils/x"));
+        assert_eq!(specifier_target("some_ambient", from, &paths), None);
+    }
+
+    #[test]
     fn only_entries_odoo_can_import_are_offered() {
         let paths = odoo_paths();
 
-        assert!(is_aliasable_import("/odoo/addons/web/static/src/core/domain.js", &paths));
-        // Reached by climbing out of `static/src` with the alias: `@web/../tests/helpers`.
-        assert!(is_aliasable_import("/odoo/addons/web/static/tests/helpers.js", &paths));
+        assert!(is_aliasable_import("/odoo/addons/web/static/src/core/domain", &paths));
+        assert!(is_aliasable_import("/odoo/addons/web/static/tests/helpers", &paths));
         // `static/lib` gets no glob, so only the exact key `add_lib_paths` built covers it.
-        assert!(is_aliasable_import("/odoo/addons/web/static/lib/hoot/hoot.js", &paths));
-        // A vendored lib with no `@odoo-module` header gets no key at all, so tsserver would
-        // write a `baseUrl`-relative path.
-        assert!(!is_aliasable_import("/odoo/addons/web/static/lib/ace/ace.js", &paths));
+        assert!(is_aliasable_import("/odoo/addons/web/static/lib/hoot/hoot", &paths));
+        // A vendored lib with no `@odoo-module` header gets no key at all
+        assert!(!is_aliasable_import("/odoo/addons/web/static/lib/ace/ace", &paths));
     }
 
     #[test]
     fn only_entries_from_the_dependency_closure_are_offered() {
-        // The closure of a file in `sale`, which depends on `web` but not on `mail`.
         let prefixes = [S!("/odoo/addons/web/"), S!("/odoo/addons/sale/")];
         let scope = &prefixes[..];
 
-        assert!(is_in_dependency_scope("/odoo/addons/web/static/src/core/domain.js", scope));
-        // In the program because some other open file imported it; not importable from here.
-        assert!(!is_in_dependency_scope("/odoo/addons/mail/static/src/core/store.js", scope));
+        assert!(is_in_dependency_scope("/odoo/addons/web/static/src/core/domain", scope));
+        assert!(!is_in_dependency_scope("/odoo/addons/mail/static/src/core/store", scope));
         // A prefix is a directory, so `sale` must not claim `sale_stock`.
-        assert!(!is_in_dependency_scope("/odoo/addons/sale_stock/static/src/thing.js", scope));
+        assert!(!is_in_dependency_scope("/odoo/addons/sale_stock/static/src/thing", scope));
     }
 
     #[test]
@@ -382,76 +314,36 @@ mod tests {
         let paths = odoo_paths();
         let prefixes = [S!("/odoo/addons/web/")];
         let scope = Some(&prefixes[..]);
-        let from = |file: &str| json!({ "name": "x", "data": { "fileName": file } });
+        let from = "/odoo/addons/web/static/src/core/a.js";
+        let importing = |specifier: &str| json!({ "label": "x", "data": { "autoImport": { "moduleSpecifier": specifier } } });
+        let ambient: HashSet<String> = [S!("some_ambient")].into_iter().collect();
 
-        assert!(is_valid_completion_entry(&from("/odoo/addons/web/static/src/core/domain.js"), &paths, scope));
+        assert!(is_valid_completion_entry(&importing("@web/core/domain"), from, &paths, &ambient, scope));
         // Aliasable, but outside the closure of the editing file.
-        assert!(!is_valid_completion_entry(&from("/odoo/addons/mail/static/src/core/store.js"), &paths, scope));
-        // In the closure, but tsserver would write a `baseUrl`-relative path for it.
-        assert!(!is_valid_completion_entry(&from("/odoo/addons/web/static/lib/ace/ace.js"), &paths, scope));
-        // A file belonging to no module has no closure to be filtered against.
-        assert!(is_valid_completion_entry(&from("/odoo/addons/mail/static/src/core/store.js"), &paths, None));
-        // A local or a member names no file and is always offerable.
-        assert!(is_valid_completion_entry(&json!({ "name": "rowCount" }), &paths, scope));
-        // An export reached through a `declare module` is always offerable:
-        // tsserver names it `ambientModuleName`, not a file.
-        assert!(is_valid_completion_entry(
-            &json!({ "name": "Component", "data": { "ambientModuleName": "@odoo/owl" } }),
-            &paths,
-            scope,
-        ));
-        // Covered by the `@web/*` glob and in scope: only the shim check refuses it.
-        assert!(!is_valid_completion_entry(&from("/odoo/addons/web/static/src/core/domain.__ols_shim__.js"), &paths, scope));
+        assert!(!is_valid_completion_entry(&importing("@mail/core/store"), from, &paths, &ambient, scope));
+        // In the closure, but no alias covers it.
+        assert!(!is_valid_completion_entry(&importing("@web/../lib/ace/ace"), from, &paths, &ambient, scope));
+        assert!(is_valid_completion_entry(&importing("@mail/core/store"), from, &paths, &ambient, None));
+        // A local or a member imports nothing and is always offerable.
+        assert!(is_valid_completion_entry(&json!({ "label": "rowCount" }), from, &paths, &ambient, scope));
+        // A module of the project declared ambient, and a package no alias nor declaration covers
+        assert!(is_valid_completion_entry(&importing("some_ambient"), from, &paths, &ambient, scope));
+        assert!(!is_valid_completion_entry(&importing("some_package"), from, &paths, &ambient, scope));
+        assert!(!is_valid_completion_entry(&importing("@web/core/domain.__ols_shim__"), from, &paths, &ambient, scope));
     }
 
     #[test]
-    fn plain_member_entry_carries_resolve_data_without_an_edit() {
-        let entry = json!({ "name": "rowCount", "kind": "getter", "sortText": "11" });
-        let item = entry_to_completion_item(&entry, "/a/b.js", 3, 9);
-
-        assert_eq!(item.kind, Some(CompletionItemKind::PROPERTY));
-        assert!(item.text_edit.is_none());
-        assert!(item.filter_text.is_none());
-        assert!(item.label_details.is_none());
-
-        // Every item resolves — that is the only way to fetch its signature/docs.
-        let resolve: TsCompletionResolveData =
-            serde_json::from_value(item.data.expect("plain members must resolve")).unwrap();
-        assert_eq!(resolve.file, "/a/b.js");
-        assert_eq!((resolve.line, resolve.character), (3, 9));
-        assert_eq!(resolve.name, "rowCount");
-        assert!(resolve.source.is_none());
-        assert!(resolve.data.is_none());
-    }
-
-    #[test]
-    fn multi_line_replacement_span_is_refused() {
-        // Clients reject completion ranges spanning lines; tsserver never emits one here, so
-        // treat it as a misread response rather than corrupt the document.
-        let mut entry = import_statement_entry();
-        entry["replacementSpan"]["end"] = json!({ "line": 2, "offset": 3 });
-
-        let item = entry_to_completion_item(&entry, "/a/b.js", 0, 14);
-        assert!(item.text_edit.is_none());
-    }
-
-    #[test]
-    fn text_change_converts_to_a_zero_based_edit() {
-        let change = json!({
-            "start": { "line": 4, "offset": 1 },
-            "end": { "line": 4, "offset": 1 },
-            "newText": "import { Domain } from \"@web/core/domain\";\n"
+    fn resolve_answer_gives_detail_docs_and_edits() {
+        let answer = json!({
+            "label": "Domain",
+            "detail": "Add import from \"@web/core/domain\"\nclass Domain",
+            "documentation": { "kind": "markdown", "value": "docs" },
+            "additionalTextEdits": [{ "range": { "start": { "line": 3, "character": 0 }, "end": { "line": 3, "character": 0 } }, "newText": "import { Domain } from \"@web/core/domain\";\n" }]
         });
-        let edit = ts_text_change_to_edit(&change).unwrap();
-        assert_eq!(edit.range, Range::new(Position::new(3, 0), Position::new(3, 0)));
-        assert_eq!(edit.new_text, "import { Domain } from \"@web/core/domain\";\n");
-    }
-
-    #[test]
-    fn ts_parts_join_into_one_string() {
-        let parts = json!([{ "text": "class ", "kind": "keyword" }, { "text": "Domain", "kind": "className" }]);
-        assert_eq!(join_ts_parts(Some(&parts)).as_deref(), Some("class Domain"));
-        assert_eq!(join_ts_parts(Some(&json!([]))), None);
-        assert_eq!(join_ts_parts(None), None);
+        let details = response_to_completion_details(&answer).unwrap();
+        assert_eq!(details.documentation, Some(lsp_types::Documentation::MarkupContent(lsp_types::MarkupContent { kind: lsp_types::MarkupKind::Markdown, value: "docs".to_string() })));
+        assert!(details.detail.unwrap().contains("class Domain"));
+        assert_eq!(details.additional_text_edits.len(), 1);
+        assert_eq!(details.additional_text_edits[0].range, Range::new(Position::new(3, 0), Position::new(3, 0)));
     }
 }
