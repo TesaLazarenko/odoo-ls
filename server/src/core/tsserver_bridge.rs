@@ -54,8 +54,7 @@ pub struct TsServerBridge {
     response_notify: Arc<Condvar>,
     next_id: u64,
     /// Whether the child is the leader of its own process group (a Node shim that starts the native `tsc`):
-    /// the whole group is killed with it.
-    #[cfg(unix)]
+    /// the whole group is killed with it. Cleared once the group has been killed (see [`Self::child_exited`]).
     own_group: bool,
     /// Last version given to a document: versions are unique over the whole bridge, so that the answer to a
     /// pull of a document opened before can never match the version of the document opened again.
@@ -112,6 +111,9 @@ struct DiagnosticRouting {
     pending: Mutex<HashMap<u64, (String, i32)>>,
     /// The last version sent to TypeScript of each open document; absent once closed.
     versions: Mutex<HashMap<String, i32>>,
+    /// The id of the latest pull of each open document, recorded before the request is written: TypeScript does
+    /// not answer in order, only the latest pull may publish.
+    latest_pulls: Mutex<HashMap<String, u64>>,
 }
 
 
@@ -228,12 +230,16 @@ impl TsServerBridge {
         let package = if bin_dir.file_name()? == "bin" && bin_dir.parent()?.file_name()? == "typescript" {
             bin_dir.parent()?.to_path_buf()
         } else if bin_dir.file_name()? == ".bin" {
-            bin_dir.parent()?.join("typescript")
+            bin_dir.parent()?.join("typescript").canonicalize().ok()?
         } else {
             return None;
         };
         let manifest: Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
         if manifest.get("name").and_then(Value::as_str) != Some("typescript") {
+            return None;
+        }
+        // only TypeScript 7 resolves a platform package (`lib/getExePath.js`); another one runs as the command says
+        if !package.join("lib").join("getExePath.js").is_file() {
             return None;
         }
         let platform = match std::env::consts::OS {
@@ -247,8 +253,10 @@ impl TsServerBridge {
             "x86" => "ia32",
             arch => arch,
         };
-        let exe = package.parent()?.join("@typescript").join(format!("typescript-{platform}-{arch}")).join("lib")
-            .join(if cfg!(windows) { "tsc.exe" } else { "tsc" });
+        // as `lib/getExePath.js`: the first platform package found in the package itself or in a directory above
+        let name = format!("typescript-{platform}-{arch}");
+        let platform_package = package.ancestors().map(|dir| dir.join("node_modules").join("@typescript").join(&name)).find(|dir| dir.is_dir())?;
+        let exe = platform_package.join("lib").join(if cfg!(windows) { "tsc.exe" } else { "tsc" });
         exe.is_file().then_some(exe)
     }
 
@@ -348,6 +356,7 @@ impl TsServerBridge {
             sender_to_main,
             pending: Mutex::new(HashMap::default()),
             versions: Mutex::new(HashMap::default()),
+            latest_pulls: Mutex::new(HashMap::default()),
         });
         let writer = match TsServerBridge::start_reader_thread(&mut child, Arc::clone(&responses), Arc::clone(&response_notify), Arc::clone(&diagnostics)) {
             Ok(writer) => writer,
@@ -363,7 +372,6 @@ impl TsServerBridge {
             responses,
             response_notify,
             next_id: INITIALIZE_ID + 1,
-            #[cfg(unix)]
             own_group,
             last_version: 0,
             opened_files: HashSet::default(),
@@ -398,6 +406,18 @@ impl TsServerBridge {
         let _ = own_group;
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// `try_wait` of the child. When the child has exited on its own and led its own group, the group (the
+    /// native `tsc` behind the shim) is killed at once and no longer signalled: the pid may be reused later.
+    fn child_exited(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() && self.own_group {
+            #[cfg(unix)]
+            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.child.id() as i32), nix::sys::signal::Signal::SIGKILL);
+            self.own_group = false;
+        }
+        Ok(status)
     }
 
     pub fn version(&self) -> Option<&str> {
@@ -475,7 +495,7 @@ impl TsServerBridge {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
 
         loop {
-            if let Some(status) = self.child.try_wait()? {
+            if let Some(status) = self.child_exited()? {
                 let message = stderr_history.lock().unwrap().join("\n");
                 return Err(std::io::Error::other(format!(
                     "process exited immediately ({status}) while trying to run \"{tsserver_path}\"{}",
@@ -675,6 +695,7 @@ impl TsServerBridge {
         let id = self.next_id;
         self.next_id += 1;
         self.diagnostics.pending.lock().unwrap().insert(id, (file_path.to_string(), version));
+        self.diagnostics.latest_pulls.lock().unwrap().insert(file_path.to_string(), id);
         let sent = self.write_message(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -939,6 +960,7 @@ impl TsServerBridge {
     fn close_doc(&mut self, file_path: &str) {
         if self.doc_versions.remove(file_path).is_some() {
             self.diagnostics.versions.lock().unwrap().remove(file_path);
+            self.diagnostics.latest_pulls.lock().unwrap().remove(file_path);
             let _ = self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri_of(file_path) } }));
         }
     }
@@ -1111,13 +1133,14 @@ impl TsServerBridge {
                 warn!("TypeScript: timeout waiting for response to request {}", id);
                 return None;
             }
+            let exited = matches!(self.child_exited(), Ok(Some(_)));
             let guard = self.responses.lock().unwrap();
             // Check before waiting to avoid missing a notification that already fired.
             if guard.contains_key(&id) {
                 let mut guard = guard;
                 return guard.remove(&id);
             }
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if exited {
                 warn!("TypeScript: the process is gone, request {} will not be answered", id);
                 return None;
             }
@@ -1134,9 +1157,11 @@ impl TsServerBridge {
 impl DiagnosticRouting {
     /// Forward the answer to a pull of `file` at `version` to the main thread: three messages, one per source,
     /// each sent even when empty so that a fixed error disappears. An answer for a version that is not the
-    /// last of the document, or an error answer, is dropped.
-    fn deliver(&self, file: String, version: i32, response: &Value) {
-        if self.versions.lock().unwrap().get(&file) != Some(&version) {
+    /// last of the document or that of a pull superseded by a later one, or an error answer, is dropped.
+    fn deliver(&self, file: String, version: i32, id: u64, response: &Value) {
+        if self.versions.lock().unwrap().get(&file) != Some(&version)
+            || self.latest_pulls.lock().unwrap().get(&file) != Some(&id)
+        {
             debug!("TypeScript: stale diagnostics of {} (version {}) dropped", file, version);
             return;
         }
@@ -1365,7 +1390,7 @@ fn handle_message(
             if let Some(id) = id.as_u64() {
                 let pull = diagnostics.pending.lock().unwrap().remove(&id);
                 if let Some((file, version)) = pull {
-                    diagnostics.deliver(file, version, &msg);
+                    diagnostics.deliver(file, version, id, &msg);
                     return;
                 }
                 responses.lock().unwrap().insert(id, msg);
@@ -1450,7 +1475,7 @@ fn read_message_from(stdout: &mut BufReader<ChildStdout>) -> std::io::Result<Val
 
 impl Drop for TsServerBridge {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
+        if self.child_exited().ok().flatten().is_none() {
             let id = self.next_id;
             self.next_id += 1;
             if self.write_message(&json!({ "jsonrpc": "2.0", "id": id, "method": "shutdown" })).is_ok() {
@@ -1460,15 +1485,12 @@ impl Drop for TsServerBridge {
                 }
                 let _ = self.notify("exit", Value::Null);
                 let deadline = Instant::now() + SHUTDOWN_GRACE;
-                while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+                while Instant::now() < deadline && matches!(self.child_exited(), Ok(None)) {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
         }
-        #[cfg(unix)]
         let own_group = self.own_group;
-        #[cfg(not(unix))]
-        let own_group = false;
         Self::kill_child(&mut self.child, own_group);
     }
 }

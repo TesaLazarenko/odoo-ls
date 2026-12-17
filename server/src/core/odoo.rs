@@ -4206,6 +4206,7 @@ impl Odoo {
         let mut to_create = vec![];
         let mut to_delete = vec![];
         let mut to_change = vec![];
+        let mut for_typescript = vec![];
         for event in params.changes {
             if event.uri.to_string().contains(".git") {
                 continue;
@@ -4214,24 +4215,28 @@ impl Odoo {
                 FileChangeType::CREATED  => { to_create.push(FileCreate{uri: event.uri.to_string()}); }
                 FileChangeType::DELETED => { to_delete.push(FileDelete{uri: event.uri.to_string()}); }
                 FileChangeType::CHANGED => {
-                    to_change.push(event.uri);
+                    to_change.push(event.uri.clone());
                 }
-                _ => warn!("Invalid file change event, ignored: {event:?}"),
+                _ => {
+                    warn!("Invalid file change event, ignored: {event:?}");
+                    continue;
+                }
             }
+            for_typescript.push((FileMgr::uri2pathname(event.uri.as_str()), event.typ));
         }
+        // one event is one round of diagnostics: TypeScript hears every change at once, in the order of the client
+        Self::tell_typescript(session, for_typescript.into_iter());
         if !to_create.is_empty() {
-            Odoo::handle_did_create(session, CreateFilesParams {
+            Odoo::on_files_created(session, CreateFilesParams {
                 files: to_create
             });
         }
         if !to_delete.is_empty() {
-            Odoo::handle_did_delete(session, DeleteFilesParams {
+            Odoo::on_files_deleted(session, DeleteFilesParams {
                 files: to_delete
             });
         }
-        // created and deleted files are told to TypeScript by their handlers
         if !to_change.is_empty() {
-            Self::tell_typescript(session, to_change.iter().map(|uri| (FileMgr::uri2pathname(uri.as_str()), FileChangeType::CHANGED)));
             Odoo::handle_file_update(session, &to_change);
         }
     }
@@ -4687,6 +4692,10 @@ impl Odoo {
 
     pub fn handle_did_create(session: &mut SessionInfo, params: CreateFilesParams) {
         Self::tell_typescript(session, params.files.iter().map(|f| (FileMgr::uri2pathname(&f.uri), FileChangeType::CREATED)));
+        Self::on_files_created(session, params);
+    }
+
+    fn on_files_created(session: &mut SessionInfo, params: CreateFilesParams) {
         if session.sync_odoo.state_init == InitState::NOT_READY {
             return
         }
@@ -4703,6 +4712,10 @@ impl Odoo {
 
     pub fn handle_did_delete(session: &mut SessionInfo, params: DeleteFilesParams) {
         Self::tell_typescript(session, params.files.iter().map(|f| (FileMgr::uri2pathname(&f.uri), FileChangeType::DELETED)));
+        Self::on_files_deleted(session, params);
+    }
+
+    fn on_files_deleted(session: &mut SessionInfo, params: DeleteFilesParams) {
         if session.sync_odoo.state_init == InitState::NOT_READY {
             return
         }
