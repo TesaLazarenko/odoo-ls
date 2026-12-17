@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use lsp_server::{ErrorCode, ResponseError};
 use tracing::debug;
 use lsp_types::{Location, Position, Range, SymbolKind, WorkspaceLocation, WorkspaceSymbol, WorkspaceSymbolResponse};
@@ -5,7 +7,7 @@ use lsp_types::{Location, Position, Range, SymbolKind, WorkspaceLocation, Worksp
 use crate::core::odoo::SyncOdoo;
 use ruff_text_size::{TextRange, TextSize};
 
-use crate::{S, constants::{COMPREHENSION_NAME, LAMBDA_NAME, SymType}, core::{entry_point::EntryPointType, file_mgr::{Ast, FileMgr}, symbols::{storage::{SymbolTable, XmlDataParent}, symbol_keys::{SourceFileKey, SymbolKey, XmlTemplateKey}}}, threads::SessionInfo, utils::{HashSet, string_fuzzy_contains}};
+use crate::{S, constants::{COMPREHENSION_NAME, LAMBDA_NAME, SymType}, core::{entry_point::EntryPointType, file_mgr::{Ast, FileMgr}, symbols::{storage::{SymbolTable, XmlDataParent}, symbol_keys::{SourceFileKey, SymbolKey, XmlTemplateKey}}}, threads::SessionInfo, utils::{HashSet, PathSanitizer, string_fuzzy_contains}};
 
 /// The prefix OWL template names are offered under, mirroring the `xmlid.` one already used for
 /// XML ids. It keeps a template distinguishable from the component class of the same name, and
@@ -20,20 +22,63 @@ fn prepare_query(query: &str) -> String {
     query.to_ascii_lowercase().trim_matches('"').to_string()
 }
 
-/// How well `name` matches a prepared query, lower is better: the same name, a prefix, a substring, scattered letters
-/// (the only kind `string_fuzzy_contains` needs). The case and the `"` around a model name, in the name or in the
-/// query, do not count.
+/// Whether `c`, after `prev` and before `next`, begins a word of a name: the first letter or digit of it, one after a
+/// character that is no letter or digit (`.`, `_`, `"`), a capital after a lower case letter or a digit
+/// (`ResPartner`), a capital before a lower case letter after a capital (`HTMLParser`: `HTML`, `Parser`).
+fn begins_word(prev: Option<char>, c: char, next: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(p) => !p.is_alphanumeric()
+            || (c.is_uppercase() && (p.is_lowercase() || p.is_numeric() || (p.is_uppercase() && next.is_some_and(char::is_lowercase)))),
+    }
+}
+
+/// Whether the first letters of the words of `name` start with `query` (lower case, at least 2 letters): `rp` for
+/// `ResPartner`, `res.partner` and `res_partner`. No copy of the name is made.
+fn initials_start_with(name: &str, query: &str) -> bool {
+    let mut wanted = query.chars();
+    let mut want = wanted.next();
+    let mut prev = None;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_alphanumeric() && begins_word(prev, c, chars.peek().copied()) {
+            if Some(c.to_ascii_lowercase()) != want {
+                return false;
+            }
+            want = wanted.next();
+            if want.is_none() {
+                return true;
+            }
+        }
+        prev = Some(c);
+    }
+    false
+}
+
+/// `haystack` contains `needle` (lower case, not empty), the ASCII case of the haystack not counting.
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let (first, rest) = (needle[0], &needle[1..]);
+    haystack.len() >= needle.len()
+        && (0..=haystack.len() - needle.len()).any(|i| haystack[i].to_ascii_lowercase() == first && haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest))
+}
+
+/// How well `name` matches a prepared query, lower is better: the same name, a prefix, the initials of its words, a
+/// substring, scattered letters (the only kind `string_fuzzy_contains` needs). The case and the `"` around a model
+/// name, in the name or in the query, do not count. The name is compared as it is, without a lower case copy: its
+/// word boundaries are in its capitals.
 fn match_rank(name: &str, query: &str) -> u8 {
-    let name = name.to_ascii_lowercase();
     let name = name.trim_matches('"');
-    if name == query {
+    let (n, q) = (name.as_bytes(), query.as_bytes());
+    if name.eq_ignore_ascii_case(query) {
         0
-    } else if name.starts_with(query) {
+    } else if n.len() >= q.len() && n[..q.len()].eq_ignore_ascii_case(q) {
         1
-    } else if name.contains(query) {
+    } else if q.len() >= 2 && initials_start_with(name, query) {
         2
-    } else {
+    } else if contains_ignore_case(n, q) {
         3
+    } else {
+        4
     }
 }
 
@@ -59,7 +104,11 @@ enum Found {
 struct Matches {
     query: String,
     limit: usize,
-    by_rank: [Vec<Found>; 4],
+    /// One list per rank and per owner: `by_rank[2 * rank]` for the symbols of a workspace folder, `by_rank[2 * rank + 1]`
+    /// for the others.
+    by_rank: [Vec<Found>; 10],
+    /// The workspace folders, as paths ending without a `/`, prepared once per request.
+    own_folders: Vec<String>,
     total: usize,
     /// The client resolves the ranges itself (`workspaceSymbol.resolveSupport`): no file has to be known here.
     ranges_resolved_by_client: bool,
@@ -67,20 +116,32 @@ struct Matches {
 
 impl Matches {
     fn new(query: &str, limit: usize, ranges_resolved_by_client: bool) -> Self {
-        Self { query: prepare_query(query), limit, by_rank: Default::default(), total: 0, ranges_resolved_by_client }
+        Self { query: prepare_query(query), limit, by_rank: Default::default(), own_folders: vec![], total: 0, ranges_resolved_by_client }
     }
 
-    /// Whether a match of this rank can still be among the best `limit`: the ones found so far of the same or a better
-    /// rank already fill them or not.
-    fn has_room(&self, rank: u8) -> bool {
-        self.by_rank[..=rank as usize].iter().map(Vec::len).sum::<usize>() < self.limit
+    /// Whether a match of this list can still be among the best `limit`: the ones found so far in the same or a better
+    /// list (a better rank, or the same one and owned when this one is not) already fill them or not.
+    fn has_room(&self, list: usize) -> bool {
+        self.by_rank[..=list].iter().map(Vec::len).sum::<usize>() < self.limit
     }
 
-    fn push(&mut self, name: &str, found: impl FnOnce() -> Found) {
+    /// Whether the file is in a workspace folder: compared as strings, with a `/` boundary (`/a/b` does not own
+    /// `/a/bc`). Paths are sanitized to `/` everywhere in the server.
+    fn is_own(&self, path: &str) -> bool {
+        self.own_folders.iter().any(|folder| path.starts_with(folder.as_str()) && (path.len() == folder.len() || path.as_bytes()[folder.len()] == b'/'))
+    }
+
+    fn push(&mut self, name: &str, path: &str, found: impl FnOnce() -> Found) {
         self.total += 1;
-        let rank = match_rank(name, &self.query);
-        if self.has_room(rank) {
-            self.by_rank[rank as usize].push(found());
+        let list = 2 * match_rank(name, &self.query) as usize;
+        // the owned list is never behind the other: no room there is no room anywhere, and the path need not be read
+        if !self.has_room(list) {
+            return;
+        }
+        if self.is_own(path) {
+            self.by_rank[list].push(found());
+        } else if self.has_room(list + 1) {
+            self.by_rank[list + 1].push(found());
         }
     }
 
@@ -90,12 +151,12 @@ impl Matches {
         if !self.ranges_resolved_by_client && (range.is_none() || session.file_mgr().get_file_info(path).is_none()) {
             return;
         }
-        self.push(name, || Found::At { kind, name: name.to_string(), path: path.to_string(), container, range });
+        self.push(name, path, || Found::At { kind, name: name.to_string(), path: path.to_string(), container, range });
     }
 
-    fn push_ready(&mut self, symbol: WorkspaceSymbol) {
+    fn push_ready(&mut self, symbol: WorkspaceSymbol, path: &str) {
         let name = symbol.name.clone();
-        self.push(&name, || Found::Ready(symbol));
+        self.push(&name, path, || Found::Ready(symbol));
     }
 
     /// The kept matches, best first.
@@ -141,6 +202,14 @@ impl WorkspaceSymbolFeature {
                     }
                 }
         let mut matches = Matches::new(&query, MAX_RESULTS, can_resolve_location_range);
+        matches.own_folders = session.file_mgr().get_processed_workspace_folders().into_iter()
+            .map(|(_, folder)| folder.trim_end_matches('/').to_string()).collect();
+        // a folder opened through a symlink also owns the files under its real path
+        let real_folders = matches.own_folders.iter()
+            .filter_map(|folder| std::fs::canonicalize(folder).ok())
+            .map(|real| real.sanitize().trim_end_matches('/').to_string())
+            .filter(|real| !matches.own_folders.contains(real)).collect::<Vec<_>>();
+        matches.own_folders.extend(real_folders);
         let mut visited_roots = HashSet::default();
         let entries = session.sync_odoo.entry_point_mgr.iter_all().collect::<Vec<_>>();
         for entry in entries {
@@ -180,6 +249,7 @@ impl WorkspaceSymbolFeature {
                     continue;
                 }
                 let position = Position::new(model.line, 0);
+                let file = Path::new(&model.file).sanitize_cow();
                 results.push_ready(WorkspaceSymbol {
                     name: model_name,
                     kind: SymbolKind::CLASS,
@@ -187,7 +257,7 @@ impl WorkspaceSymbolFeature {
                     container_name: Some(format!("{} (module not loaded)", entry.name)),
                     location: lsp_types::OneOf::Left(Location::new(FileMgr::pathname2uri(&model.file), Range::new(position, position))),
                     data: None,
-                });
+                }, &file);
             }
         }
     }
@@ -440,8 +510,8 @@ mod tests {
         assert_eq!(rank("\"res.partner\"", "res.partner"), 0);
         assert_eq!(rank("PartnerWizard", "partner"), 1);
         assert_eq!(rank("\"res.partner.bank\"", "res.partner"), 1);
-        assert_eq!(rank("ResPartner", "partner"), 2);
-        assert_eq!(rank("pa_rt_ner", "partner"), 3);
+        assert_eq!(rank("ResPartner", "partner"), 3);
+        assert_eq!(rank("pa_rt_ner", "partner"), 4);
         assert_eq!(rank("anything", ""), 1);
     }
 
@@ -452,10 +522,39 @@ mod tests {
         assert_eq!(rank("\"res.partner.bank\"", "\"res.partner\""), 1);
     }
 
+    #[test]
+    fn rank_of_initials_follows_the_word_starts_of_the_original_name() {
+        // the same words in a class, a model, a technical name, with digits and with an acronym
+        for name in ["ResPartner", "\"res.partner\"", "res_partner", "Res2Partner", "RESPartner", "ResPartnerBank"] {
+            assert_eq!(rank(name, "rp"), 2, "{name}");
+        }
+        assert_eq!(rank("HTMLParser", "hp"), 2);
+        assert_eq!(rank("HTMLParser", "html"), 1);
+        assert_eq!(rank("HTMLParser", "hmlp"), 4);
+        // the quotes of a model name are no word, a technical prefix is
+        assert_eq!(rank("\"res.partner\"", "\"rp"), 2);
+        assert_eq!(rank("xmlid.base.res_partner", "xbrp"), 2);
+        assert_eq!(rank("template.web.ListRenderer", "twlr"), 2);
+        // no word starts inside a word of one case, nor on a capital that follows a capital
+        assert_eq!(rank("respartner", "rp"), 4);
+        assert_eq!(rank("RESPARTNER", "sp"), 3);
+        assert_eq!(rank("ResPartner", "sp"), 3);
+        assert_eq!(rank("ResPartner", "rpx"), 4);
+        // initials start the name: `rb` skips the first word
+        assert_eq!(rank("ResPartnerBank", "rb"), 3);
+        assert_eq!(rank("ResPartnerBank", "rpb"), 2);
+        // one letter is a prefix, not initials
+        assert_eq!(rank("ResPartner", "r"), 1);
+        assert_eq!(rank("AResPartner", "r"), 3);
+        // a name that is not ASCII keeps its case outside ASCII
+        assert_eq!(rank("ÉcoPartner", "ép"), 4);
+        assert_eq!(rank("ÉcoPartner", "Éc"), 1);
+    }
+
     fn best(names: &[&str], query: &str, limit: usize) -> Vec<String> {
         let mut matches = Matches::new(query, limit, true);
         for name in names {
-            matches.push_ready(symbol(name));
+            matches.push_ready(symbol(name), "/x.py");
         }
         matches
             .ordered()
@@ -472,24 +571,50 @@ mod tests {
         let names = ["xPartnerB", "p_a_r_t_n_e_r", "PartnerA", "partner", "xPartnerA", "PartnerB"];
         assert_eq!(
             best(&names, "partner", 100),
-            ["partner", "PartnerA", "PartnerB", "xPartnerB", "xPartnerA", "p_a_r_t_n_e_r"]
+            ["partner", "PartnerA", "PartnerB", "p_a_r_t_n_e_r", "xPartnerB", "xPartnerA"]
         );
     }
 
     #[test]
     fn matches_cut_the_worst_ones() {
         let names = ["p_a_r_t_n_e_r", "xPartner", "Partner2", "partner"];
-        assert_eq!(best(&names, "partner", 3), ["partner", "Partner2", "xPartner"]);
+        assert_eq!(best(&names, "partner", 3), ["partner", "Partner2", "p_a_r_t_n_e_r"]);
     }
 
     #[test]
     fn matches_found_after_a_full_rank_are_not_kept() {
         let mut matches = Matches::new("p", 2, true);
         for name in ["pa", "pb", "pc", "xp", "p"] {
-            matches.push_ready(symbol(name));
+            matches.push_ready(symbol(name), "/x.py");
         }
         // `pc` and `xp` could not make the best two once `pa` and `pb` (same or better rank) were kept
         let kept: Vec<usize> = matches.by_rank.iter().map(Vec::len).collect();
-        assert_eq!(kept, [1, 2, 0, 0]);
+        assert_eq!(kept, [0, 1, 0, 2, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn an_own_match_found_late_pushes_out_a_foreign_one_of_the_same_rank_only() {
+        let mut matches = Matches::new("p", 2, true);
+        matches.own_folders = vec![S!("/ws")];
+        // foreign prefixes fill the limit, then an own prefix, an own substring and a foreign exact name come
+        matches.push_ready(symbol("pa"), "/lib/a.py");
+        matches.push_ready(symbol("pb"), "/lib/b.py");
+        matches.push_ready(symbol("pc"), "/ws/c.py");
+        matches.push_ready(symbol("xp"), "/ws/d.py");
+        matches.push_ready(symbol("p"), "/lib/e.py");
+        let kept: Vec<usize> = matches.by_rank.iter().map(Vec::len).collect();
+        assert_eq!(kept, [0, 1, 1, 2, 0, 0, 0, 0, 0, 0]);
+        let names: Vec<String> = matches.ordered().map(|found| match found { Found::Ready(symbol) => symbol.name, Found::At { name, .. } => name }).collect();
+        assert_eq!(names, ["p", "pc", "pa", "pb"]);
+    }
+
+    #[test]
+    fn a_folder_owns_its_files_up_to_a_slash() {
+        let mut matches = Matches::new("", 10, true);
+        matches.own_folders = vec![S!("/a/b")];
+        assert!(matches.is_own("/a/b/c.py"));
+        assert!(matches.is_own("/a/b"));
+        assert!(!matches.is_own("/a/bc/c.py"));
+        assert!(!matches.is_own("/a"));
     }
 }
