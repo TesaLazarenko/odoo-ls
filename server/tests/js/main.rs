@@ -3,6 +3,7 @@ mod common;
 mod js_owl_helpers;
 
 mod test_js_arch_builder;
+mod test_js_bridge_survival;
 mod test_js_lifecycle;
 mod test_js_lint_config;
 mod test_js_module_scope;

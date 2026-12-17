@@ -799,9 +799,10 @@ fn lsp_descendants() -> Vec<u32> {
 
 #[cfg(target_os = "linux")]
 #[test]
-/// A TypeScript killed in mid-session: the requests that follow answer nothing at once, they do not wait.
-fn test_typescript_killed_mid_session_answers_empty_quickly() {
-    let Some(command) = typescript_or_skip("test_typescript_killed_mid_session_answers_empty_quickly") else { return };
+/// A TypeScript killed in mid-session is started again and answers with the text of the editor. The third death in five
+/// minutes is the last: the requests that follow answer nothing at once, they do not wait.
+fn test_typescript_killed_mid_session_is_started_again_twice() {
+    let Some(command) = typescript_or_skip("test_typescript_killed_mid_session_is_started_again_twice") else { return };
     // the other test of this file that runs TypeScript holds this lock too, so the only `--lsp` process is ours
     let _guard = one_at_a_time();
     start_standalone!(command, odoo, session, events);
@@ -811,29 +812,40 @@ fn test_typescript_killed_mid_session_answers_empty_quickly() {
     let _ = &events;
     let file_info = session.file_mgr().get_file_info(&file.path).expect("file info");
     assert!(matches!(DocumentSymbolFeature::get_symbols(&mut session, file_info), Some(DocumentSymbolResponse::Nested(_))), "TypeScript works before the kill");
+    let kill = || {
+        let victims = lsp_descendants();
+        assert!(!victims.is_empty(), "no --lsp process of this test found");
+        for pid in &victims {
+            let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
 
-    let victims = lsp_descendants();
-    assert!(!victims.is_empty(), "no --lsp process of this test found");
-    for pid in &victims {
-        let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+    for death in 1..=2 {
+        kill();
+        let symbols = DocumentSymbolFeature::get_symbols(&mut session, file_info);
+        assert!(matches!(symbols, Some(DocumentSymbolResponse::Nested(_))), "death {death}: TypeScript was not started again, got {symbols:?}");
+        let hover = session.sync_odoo.tsserver_bridge.as_mut().and_then(|bridge| bridge.get_hover(&file.path, 0, 14));
+        assert!(hover.is_some(), "death {death}: no hover after the restart");
     }
-    std::thread::sleep(Duration::from_millis(300));
 
+    kill();
     let started = Instant::now();
     let symbols = DocumentSymbolFeature::get_symbols(&mut session, file_info);
     let hover = session.sync_odoo.tsserver_bridge.as_mut().and_then(|bridge| bridge.get_hover(&file.path, 0, 14));
     let tokens = file.semantic_tokens_or_empty(&mut session);
     let definitions = file.definitions(&mut session, "this.|bar");
     let elapsed = started.elapsed();
-    assert!(symbols.is_none(), "no symbols from a dead TypeScript, got {symbols:?}");
-    assert!(hover.is_none(), "no hover from a dead TypeScript, got {hover:?}");
-    assert!(tokens.is_empty(), "no TypeScript tokens from a dead TypeScript, got {tokens:?}");
-    assert!(definitions.is_empty(), "no definition of `this.bar` from a dead TypeScript, got {definitions:?}");
-    assert!(elapsed < Duration::from_secs(2), "four requests to a dead TypeScript took {elapsed:?}");
+    assert!(symbols.is_none(), "no symbols from a TypeScript that was given up, got {symbols:?}");
+    assert!(hover.is_none(), "no hover from a TypeScript that was given up, got {hover:?}");
+    assert!(tokens.is_empty(), "no TypeScript tokens from a TypeScript that was given up, got {tokens:?}");
+    assert!(definitions.is_empty(), "no definition of `this.bar` from a TypeScript that was given up, got {definitions:?}");
+    assert!(elapsed < Duration::from_secs(2), "four requests to a TypeScript that was given up took {elapsed:?}");
+    assert!(lsp_descendants().is_empty(), "a TypeScript process runs after it was given up");
     // edits keep working (and keep not blocking)
     let started = Instant::now();
     file.insert_at(&mut session, 2, 0, 0, "// x\n");
-    assert!(started.elapsed() < Duration::from_secs(2), "a change sent to a dead TypeScript took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(2), "a change sent to a TypeScript that was given up took {:?}", started.elapsed());
 }
 
 // — with Odoo —
@@ -1086,16 +1098,38 @@ fn test_existing_jsconfig_does_not_take_files_away() {
 
 // — processes —
 
-/// Pids of every process (ours, orphans, anyone's) whose command line has `--lsp` and the install `root` of the
-/// TypeScript under test: the Node shim `.bin/tsc` and the native `tsc --lsp` it starts.
+/// Whether `pid` belongs to another living server or test run: one of its ancestors, but not this process, is one.
+/// (An orphan of ours has no such ancestor, so it counts as left behind.)
 #[cfg(target_os = "linux")]
-fn lsp_processes_of(root: &str) -> Vec<u32> {
+fn is_of_another_server(mut pid: u32) -> bool {
+    let me = std::process::id();
+    while pid > 1 {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+        let Some(ppid) = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse::<u32>().ok()) else { return false };
+        if ppid == me {
+            return false;
+        }
+        let exe = fs::read_link(format!("/proc/{ppid}/exe")).unwrap_or_default();
+        let name = exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if name.starts_with("odoo_ls_server") || name.starts_with("js-") {
+            return true;
+        }
+        pid = ppid;
+    }
+    false
+}
+
+/// Pids of every process (ours and orphans, not those of another server that runs beside this test) whose command line
+/// has `--lsp` and the install `root` of the TypeScript under test: the Node shim `.bin/tsc` and the native
+/// `tsc --lsp` it starts.
+#[cfg(target_os = "linux")]
+pub(crate) fn lsp_processes_of(root: &str) -> Vec<u32> {
     let mut found = vec![];
     for entry in fs::read_dir("/proc").unwrap().flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
         if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
             let cmdline = String::from_utf8_lossy(&cmdline);
-            if cmdline.contains("--lsp") && cmdline.contains(root) {
+            if cmdline.contains("--lsp") && cmdline.contains(root) && !is_of_another_server(pid) {
                 found.push(pid);
             }
         }
@@ -1582,7 +1616,8 @@ fn test_no_typescript_process_remains_after_the_wrapper_was_killed() {
 #[cfg(target_os = "linux")]
 #[test]
 /// T2.4: the wrapper dies during the session. The first request that finds out also stops the native `tsc` that was
-/// in its group, at once and not at the drop: minutes later the pid may belong to somebody else.
+/// in its group, at once and not at the drop: minutes later the pid may belong to somebody else. (The same request
+/// starts a new TypeScript, which is not looked at here.)
 fn test_native_tsc_is_stopped_when_the_first_request_finds_the_wrapper_dead() {
     let Some(command) = typescript_or_skip("test_native_tsc_is_stopped_when_the_first_request_finds_the_wrapper_dead") else { return };
     let Some(real) = real_platform_package(&command) else { return eprintln!("skipping: no platform package next to {command}") };
@@ -1601,10 +1636,16 @@ fn test_native_tsc_is_stopped_when_the_first_request_finds_the_wrapper_dead() {
 
     let hover = session.sync_odoo.tsserver_bridge.as_mut().and_then(|bridge| bridge.get_hover(&file.path, 0, 14));
     let _ = hover; // an answer or not: what matters is what is left
-    let left = wait_for_no_lsp_process(&root, &[], Duration::from_secs(1));
     // (the bridge is still alive here: the drop would kill it too)
-    left.iter().for_each(|pid| { let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status(); });
-    assert!(left.is_empty(), "the native tsc {left:?} still runs after a request found its wrapper dead, with the bridge not yet dropped");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while lsp_processes_of(&root).contains(&native) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let still_there = lsp_processes_of(&root).contains(&native);
+    if still_there {
+        let _ = std::process::Command::new("kill").args(["-9", &native.to_string()]).status();
+    }
+    assert!(!still_there, "the native tsc {native} still runs after a request found its wrapper dead, with the bridge not yet dropped");
 }
 
 // — a template under the jsconfig.json of the user —

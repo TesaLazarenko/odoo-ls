@@ -100,6 +100,20 @@ pub struct TsServerBridge {
     semantic_map: Option<SemanticMap>,
     /// Shared with the reader thread: where the answers to pull diagnostics are routed.
     diagnostics: Arc<DiagnosticRouting>,
+    /// The documents opened for the client's open files ([`Self::open_file`], which asks for their diagnostics at once),
+    /// the only ones that are closed with `didClose`. TypeScript 7.1.1-rc panics ("tried to delete a non-existent entry",
+    /// `configFileRegistryBuilder.didCloseFile`) at the `didClose` of a document that was opened in the same batch as another
+    /// one and was not the target of a request in it: ours (props, virtual and the like) are emptied instead, see [`Self::close_doc`].
+    closable: HashSet<String>,
+    /// The text of each open document, to send them again to a TypeScript that was started again
+    texts: HashMap<String, String>,
+    /// What a restart needs: the command, and where to tell the user that TypeScript was given up
+    command: String,
+    sender: crossbeam_channel::Sender<ThreadMessage>,
+    /// When the process died, the last five minutes
+    deaths: Vec<Instant>,
+    /// TypeScript died too often: no more restarts
+    given_up: bool,
 }
 
 /// How the answers to `textDocument/diagnostic` reach the main thread without anybody waiting for them:
@@ -156,6 +170,33 @@ impl std::fmt::Debug for TsServerBridge {
         f.debug_struct("TsServerBridge")
             .field("next_id", &self.next_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// The byte offset of a position (UTF-16 columns) in `text`, at the end of the text or of the line when it is past it
+fn offset_of(text: &str, line: u32, character: u32) -> usize {
+    let mut start = 0;
+    for _ in 0..line {
+        match text[start..].find('\n') {
+            Some(at) => start += at + 1,
+            None => return text.len(),
+        }
+    }
+    let mut units = 0;
+    for (at, ch) in text[start..].char_indices() {
+        if ch == '\n' || units >= character {
+            return start + at;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    text.len()
+}
+
+/// The edit of `didChange` made on the copy of the text that a restart sends again
+fn apply_edit(text: &mut String, start: (u32, u32), end: (u32, u32), new_text: &str) {
+    let (from, to) = (offset_of(text, start.0, start.1), offset_of(text, end.0, end.1));
+    if from <= to {
+        text.replace_range(from..to, new_text);
     }
 }
 
@@ -352,6 +393,7 @@ impl TsServerBridge {
 
         let responses = Arc::new(Mutex::new(HashMap::default()));
         let response_notify = Arc::new(Condvar::new());
+        let restart_sender = sender_to_main.clone();
         let diagnostics = Arc::new(DiagnosticRouting {
             sender_to_main,
             pending: Mutex::new(HashMap::default()),
@@ -389,6 +431,12 @@ impl TsServerBridge {
             version: None,
             semantic_map: None,
             diagnostics,
+            closable: HashSet::default(),
+            texts: HashMap::default(),
+            command: tsserver_path.to_string(),
+            sender: restart_sender,
+            deaths: vec![],
+            given_up: false,
         };
 
         // On error, `bridge` is dropped: the process is killed.
@@ -661,6 +709,7 @@ impl TsServerBridge {
     fn sync_doc(&mut self, file_path: &str, content: &str, language_id: &str) {
         let uri = uri_of(file_path);
         let version = self.next_version();
+        self.texts.insert(file_path.to_string(), content.to_string());
         self.diagnostics.versions.lock().unwrap().insert(file_path.to_string(), version);
         let _ = if self.doc_versions.insert(file_path.to_string(), version).is_some() {
             self.notify("textDocument/didChange", json!({
@@ -683,6 +732,10 @@ impl TsServerBridge {
                 // The file joins the project before it is opened, so it is opened in it.
                 self.update_project();
             }
+        }
+        // a document that no earlier one of ours opened: its diagnostics are asked for next, so it can be closed
+        if !self.doc_versions.contains_key(file_path) {
+            self.closable.insert(file_path.to_string());
         }
         self.sync_doc(file_path, file_content, language_id(file_path));
         self.pull_diagnostics(file_path);
@@ -927,6 +980,9 @@ impl TsServerBridge {
         }
         let version = self.next_version();
         self.doc_versions.insert(file_path.to_string(), version);
+        if let Some(text) = self.texts.get_mut(file_path) {
+            apply_edit(text, (start_line, start_char), (end_line, end_char), new_text);
+        }
         self.diagnostics.versions.lock().unwrap().insert(file_path.to_string(), version);
         let _ = self.notify("textDocument/didChange", json!({
             "textDocument": { "uri": uri_of(file_path), "version": version },
@@ -957,12 +1013,23 @@ impl TsServerBridge {
         }
     }
 
+    /// Close a document. Only the documents of the client's open files are closed with `didClose` (see [`Self::closable`]);
+    /// any other is emptied and stays open (the file that is closed by the client is read from the disk again, a document of
+    /// ours holds nothing): TypeScript crashes at the close of one that was never the target of a request.
     fn close_doc(&mut self, file_path: &str) {
-        if self.doc_versions.remove(file_path).is_some() {
-            self.diagnostics.versions.lock().unwrap().remove(file_path);
-            self.diagnostics.latest_pulls.lock().unwrap().remove(file_path);
-            let _ = self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri_of(file_path) } }));
+        if !self.doc_versions.contains_key(file_path) {
+            return;
         }
+        if !self.closable.remove(file_path) {
+            let text = if self.opened_files.contains(file_path) { std::fs::read_to_string(file_path).unwrap_or_default() } else { String::from("export {};\n") };
+            self.sync_doc(file_path, &text, language_id(file_path));
+            return;
+        }
+        self.doc_versions.remove(file_path);
+        self.texts.remove(file_path);
+        self.diagnostics.versions.lock().unwrap().remove(file_path);
+        self.diagnostics.latest_pulls.lock().unwrap().remove(file_path);
+        let _ = self.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri_of(file_path) } }));
     }
 
     /// Tell TypeScript that files changed on disk, as the `workspace/didChangeWatchedFiles` of a client does:
@@ -1104,6 +1171,93 @@ impl TsServerBridge {
     /// Send a request and wait for its result: `None` on an error answer, on the timeout, or when
     /// the process is gone.
     fn request(&mut self, method: &str, params: Value) -> Option<Value> {
+        if !self.ensure_alive() {
+            return None;
+        }
+        let answer = self.request_once(method, params.clone());
+        if answer.is_none() && !matches!(self.child_exited(), Ok(None)) && self.restart() {
+            return self.request_once(method, params);
+        }
+        answer
+    }
+
+    /// Whether the process runs; if it is gone, it is started again (see [`Self::restart`])
+    fn ensure_alive(&mut self) -> bool {
+        !self.given_up && (matches!(self.child_exited(), Ok(None)) || self.restart())
+    }
+
+    /// TypeScript died: start it again with the project and the open documents, once for each death. After three deaths
+    /// in five minutes it is given up, and the user is told once.
+    fn restart(&mut self) -> bool {
+        let now = Instant::now();
+        self.deaths.retain(|at| now.duration_since(*at) < Duration::from_secs(300));
+        self.deaths.push(now);
+        let own_group = self.own_group;
+        Self::kill_child(&mut self.child, own_group);
+        if self.deaths.len() >= 3 {
+            return self.give_up("TypeScript stopped three times in five minutes");
+        }
+        warn!("TypeScript: the process is gone, starting it again");
+        let (mut child, own_group) = match Self::cmd_spawn_tsserver(&self.command) {
+            Ok(started) => started,
+            Err(err) => return self.give_up(&format!("TypeScript cannot be started again: {err}")),
+        };
+        let stderr_history = Self::spawn_stderr_drain(&mut child);
+        let responses = Arc::new(Mutex::new(HashMap::default()));
+        let response_notify = Arc::new(Condvar::new());
+        let writer = match Self::start_reader_thread(&mut child, Arc::clone(&responses), Arc::clone(&response_notify), Arc::clone(&self.diagnostics)) {
+            Ok(writer) => writer,
+            Err(err) => {
+                Self::kill_child(&mut child, own_group);
+                return self.give_up(&format!("TypeScript cannot be started again: {err}"));
+            }
+        };
+        self.child = child;
+        self.own_group = own_group;
+        self.writer = writer;
+        self.responses = responses;
+        self.response_notify = response_notify;
+        self.next_id = INITIALIZE_ID + 1;
+        self.diagnostics.pending.lock().unwrap().clear();
+        self.diagnostics.versions.lock().unwrap().clear();
+        self.diagnostics.latest_pulls.lock().unwrap().clear();
+        let command = self.command.clone();
+        if let Err(err) = self.handshake(&command, &stderr_history) {
+            let own_group = self.own_group;
+            Self::kill_child(&mut self.child, own_group);
+            return self.give_up(&format!("TypeScript cannot be started again: {err}"));
+        }
+        // the project first, then the documents that were open, as they were
+        let texts = std::mem::take(&mut self.texts);
+        self.doc_versions.clear();
+        if self.project_open {
+            self.update_project();
+        }
+        let config = self.config_doc_paths();
+        let mut documents: Vec<(String, String)> = texts.into_iter().filter(|(path, _)| !config.contains(path)).collect();
+        documents.sort();
+        // ours first, then each file of the client with a request of its own, as `open_file` does: one that is opened in a
+        // batch with others and not asked for in it cannot be closed (see `closable`)
+        let (open, ours): (Vec<_>, Vec<_>) = documents.into_iter().partition(|(path, _)| self.opened_files.contains(path));
+        for (path, text) in ours {
+            self.sync_doc(&path, &text, language_id(&path));
+        }
+        for (path, text) in open {
+            self.sync_doc(&path, &text, language_id(&path));
+            self.pull_diagnostics(&path);
+        }
+        true
+    }
+
+    fn give_up(&mut self, reason: &str) -> bool {
+        warn!("{reason}: the JavaScript features that need it are off until the server is restarted");
+        self.given_up = true;
+        let _ = self.sender.send(ThreadMessage::TsServerStopped(format!("{reason}: the JavaScript features that need TypeScript are off until the server is restarted")));
+        false
+    }
+
+    /// One try of [`Self::request`]
+    fn request_once(&mut self, method: &str, params: Value) -> Option<Value> {
         let id = self.next_id;
         self.next_id += 1;
         debug!("Sent to TypeScript: request {} (id {})", method, id);

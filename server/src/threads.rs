@@ -319,6 +319,8 @@ pub struct TsServerDiagnostics {
 pub enum ThreadMessage {
     LSPMessage(Message),
     TsServerDiagnostics(TsServerDiagnostics),
+    /// TypeScript died too often and is given up: what to tell the user
+    TsServerStopped(String),
 }
 
 #[allow(non_camel_case_types)]
@@ -789,6 +791,10 @@ pub fn message_processor_thread_main(sync_odoo: Arc<Mutex<SyncOdoo>>,
                 ThreadMessage::TsServerDiagnostics(msg) => {
                     let mut session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
                     Odoo::handle_tsserver_new_diagnostics(&mut session, msg);
+                },
+                ThreadMessage::TsServerStopped(msg) => {
+                    let session = create_session!(sender_to_s, receiver_to_s, Some(generic_sender_to_main.clone()), sync_odoo, delayed_process_sender);
+                    session.notify_user(MessageType::WARNING, msg);
                 },
             }
         }
