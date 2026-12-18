@@ -1015,3 +1015,45 @@ fn known_web_reports() -> Vec<(&'static str, &'static str)> {
         other => panic!("no list of the known reports of web for Odoo {other}"),
     }
 }
+
+// ———————————————————————————————————————————— H8 review, finding L1 ————————————————————————————————————————————————
+
+#[test]
+/// A static XML file with one template that has no owner component (`t-name="x"`) and owned templates whose `t-name` is written
+/// in a valid but unusual way (`t-name = "x"`, or a line break after `=`), and no readable template that has an owner, still gets the reports of the owned ones (OLS05084
+/// here), as it did before the scan of template names ran ahead of the parse (docs/work/js-impl/REVIEW-H8.md, L1).
+fn test_g4_owned_template_with_spaces_around_t_name_beside_an_ownerless_one() {
+    let rig = rig(false);
+    write_module(&rig.root, "module_tcl1", &["web"], &[]);
+    write(&rig.root, "module_tcl1/static/src/spaced.js", "/** @odoo-module **/
+import { Component } from \"@odoo/owl\";
+
+export class Spaced extends Component {
+    static template = \"module_tcl1.Spaced\";
+}
+
+export class Broken extends Component {
+    static template = \"module_tcl1.Broken\";
+}
+");
+    write(&rig.root, "module_tcl1/static/src/spaced.xml", &format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<templates xml:space=\"preserve\">
+    <t t-name=\"module_tcl1.Orphan\"><span/></t>
+    <t t-name = \"module_tcl1.Spaced\"><span t-esc=\"{}\"/></t>
+    <t t-name=
+        \"module_tcl1.Broken\"><span t-esc=\"{}\"/></t>
+</templates>
+", m("nope_spaced"), m("nope_broken")));
+    fg_start!(rig, odoo, session, events);
+    let doc = Doc::open(&mut session, &rig.path("module_tcl1/static/src/spaced.xml"));
+    let mut r = Report::default();
+    r.check("each owned template has its OLS05084, whatever the form of its `t-name`", || {
+        let prefix = if owl3() { "this." } else { "" };
+        let at = |name: &str| format!("t-esc=\"{prefix}|{name}|\"");
+        expect_reports(&mut session, &doc.path, UNKNOWN_MEMBER, &[
+            want(span(&doc, &at("nope_spaced")), INFO, m_member("nope_spaced", "Spaced")),
+            want(span(&doc, &at("nope_broken")), INFO, m_member("nope_broken", "Broken")),
+        ]);
+    });
+    r.finish("owned templates beside an ownerless one");
+}
