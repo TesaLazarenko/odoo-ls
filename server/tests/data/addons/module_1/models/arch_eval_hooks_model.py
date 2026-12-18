@@ -210,3 +210,12 @@ class ArchEvalForUnpack(models.Model):
     def relational_fields_in_for_unpack(self):
         for record, label in ((self.child_ids, "children"), (self.partner_ids, "partners")):
             pass
+
+
+class ArchEvalRegistryProps(models.Model):
+    _inherit = "pygls.tests.arch_eval_hooks_model"
+
+    def registry_props(self):
+        pool_res = self.pool
+        models_res = self.env.registry.models
+        return pool_res, models_res

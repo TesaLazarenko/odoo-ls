@@ -212,3 +212,48 @@ def uneven_elements(pair: tuple[Item, Item]):
         d.bit_length()
     for e, *third in [pair, pair]:
         third()
+
+
+# an enum over `IntEnum`, `StrEnum` or `Flag`, an enum over another enum class (at any depth), and a member read by name
+class Level(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+
+    def describe(self, x): ...
+
+
+class Text(enum.StrEnum):
+    ONE = "one"
+
+    def describe(self, x): ...
+
+
+class Perm(enum.Flag):
+    READ = enum.auto()
+
+    def describe(self, x): ...
+
+
+class Shape(enum.Enum):
+    def describe(self, x): ...
+
+
+class Round(Shape):
+    CIRCLE = 1
+
+
+class Rounder(Round):
+    pass
+
+
+Level.LOW.describe(1)
+Level.LOW.describe() # OLS01007
+Level["HIGH"].describe(1)
+Level["HIGH"].describe() # OLS01007
+Text.ONE.describe() # OLS01007
+Text["ONE"].describe() # OLS01007
+Perm.READ.describe() # OLS01007
+Perm["READ"].describe() # OLS01007
+Round.CIRCLE.describe(1)
+Round.CIRCLE.describe() # OLS01007
+Round["CIRCLE"].describe() # OLS01007

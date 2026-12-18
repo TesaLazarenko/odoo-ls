@@ -120,6 +120,26 @@ pub fn test_registry_hooks(mut session: SessionInfo) {
         "`self.env.registry` should evaluate to a `Registry` instance. Got: {:?}",
         names(&session, &resolved_prop)
     );
+
+    // `pool_res = self.pool` (line 219, 0-indexed 218) is the same `Registry` where Odoo annotates it (`pool: Registry` on
+    // `BaseModel` from 18.1; Odoo 17 has no such attribute), `models_res = self.env.registry.models` (line 220) is a `dict`: the
+    // type of `env.registry` must carry on to its attributes, whichever way the version gets it
+    if session.sync_odoo.version >= (18, 1) {
+        let resolved_pool = common::get_resolved_symbols_at_position(&mut session, file_symbol, file_info, 218, 8);
+        assert!(
+            resolved_pool.contains(&registry_class),
+            "`self.pool` should evaluate to a `Registry` instance. Got: {:?}",
+            names(&session, &resolved_pool)
+        );
+    }
+    let dict_class = session.sync_odoo.get_symbol("", (&["builtins"], &["dict"]), u32::MAX);
+    assert_eq!(dict_class.len(), 1, "Expected to find the `dict` builtin");
+    let resolved_models = common::get_resolved_symbols_at_position(&mut session, file_symbol, file_info, 219, 8);
+    assert!(
+        resolved_models.contains(&dict_class[0]),
+        "`self.env.registry.models` should evaluate to a `dict`. Got: {:?}",
+        names(&session, &resolved_models)
+    );
 }
 
 /// Test hook on BaseModel.id and ids
