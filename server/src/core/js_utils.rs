@@ -295,7 +295,23 @@ pub fn owl_major_version(owl_js: &str) -> Option<u32> {
 
 /// The major version of the Owl of the `web` module at `web` (`static/lib/owl/owl.js`).
 pub fn owl_major_version_of_web(web: &Path) -> Option<u32> {
-    owl_major_version(&std::fs::read_to_string(web.join("static/lib/owl/owl.js")).ok()?)
+    // asked for by every check of a template: the file is read again only when it changed
+    type Known = (std::path::PathBuf, std::time::SystemTime, u64, Option<u32>);
+    static KNOWN: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
+    let owl = web.join("static/lib/owl/owl.js");
+    let meta = std::fs::metadata(&owl).ok()?;
+    let stamp = (meta.modified().ok(), meta.len());
+    if let (Some(modified), Ok(known)) = (stamp.0, KNOWN.lock())
+        && let Some((_, _, _, major)) = known.iter().find(|(path, at, len, _)| *path == owl && *at == modified && *len == stamp.1)
+    {
+        return *major;
+    }
+    let major = owl_major_version(&std::fs::read_to_string(&owl).ok()?);
+    if let (Some(modified), Ok(mut known)) = (stamp.0, KNOWN.lock()) {
+        known.retain(|(path, ..)| *path != owl);
+        known.push((owl, modified, stamp.1, major));
+    }
+    major
 }
 
 /// Whether `path` is in a `lib/` directory under `static/`: `static/lib/`, or a vendored library

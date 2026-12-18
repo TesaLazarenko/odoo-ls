@@ -791,7 +791,7 @@ impl<'s> Walk<'s> {
             XmlSite { range, value, kind, view_type, js_class, card, field, attribute_text: false }
         };
         // the repair blanks an attribute that was not finished: it is not among the attributes of the node, but in `open`
-        let mut attributes: Vec<(String, StdRange<usize>, Option<String>)> = node.attributes().map(|attribute| {
+        let mut attributes: Vec<(String, StdRange<usize>, Option<String>)> = node.attributes().filter(|attribute| matches!(attribute.name(), "widget" | "name" | "js_class" | "examples")).map(|attribute| {
             let open = self.open.iter().find(|open| open.element == node.range().start && open.name == attribute.name());
             match open {
                 Some(open) => (attribute.name().to_string(), open.value.clone(), Some(self.original.get(open.value.clone()).unwrap_or_default().to_string())),
@@ -890,11 +890,18 @@ fn xml_sites_in(session: &mut SessionInfo, text: &str, offset: Option<usize>, fr
     walk.out.into_iter().filter(|site| tree.open_values.iter().any(|open| open.value == site.range) || text.get(site.range.clone()) == tree.text.get(site.range.clone())).collect()
 }
 
+/// Whether the text has a word that a site starts with: `widget` before an `=`, `"widget"`, `<widget`, `js_class`
+fn may_hold_a_site(text: &str) -> bool {
+    ["\"widget\"", "'widget'", "<widget", "js_class"].iter().any(|word| text.contains(word))
+        || text.match_indices("widget").any(|(at, word)| text[at + word.len()..].trim_start().starts_with('='))
+}
+
 /// OLS05079 and OLS05080 of an XML file (DESIGN-FG.md, F-2): the value of `widget`, of `<widget name>` and of `js_class`
 /// that no module registers. Nothing for a text that does not parse, for a file that is neither in the workspace nor
 /// open, for the libraries and the test code, for an empty value, and for a category whose keys are not all known.
 pub fn validate_xml(session: &mut SessionInfo, path: &str, text: &str, module: crate::core::symbols::symbol_keys::ModuleKey, file: SymbolKey) -> Vec<Diag> {
-    if (!text.contains("widget") && !text.contains("js_class")) || is_test_path(path) || path.contains("/static/lib/") {
+    // a site is a `widget` or `js_class` attribute, a `<widget>`, or the attribute `<attribute name="widget">`: the word alone (in a text) is not
+    if !may_hold_a_site(text) || is_test_path(path) || path.contains("/static/lib/") {
         return vec![];
     }
     if !SyncOdoo::is_in_workspace_or_entry(session, path) && !session.sync_odoo.opened_files.iter().any(|opened| opened == path) {

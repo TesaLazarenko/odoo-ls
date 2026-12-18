@@ -569,6 +569,15 @@ pub struct JsComponentMgr {
     touched: Arc<Mutex<Vec<Dep>>>,
     /// The stamps of the modifiers by class, for the generation they were made at
     modifier_cache: Arc<Mutex<Option<ModifierStamps>>>,
+    /// What `components_of` and `props_of` found for a class, with what they read, for one state of the facts
+    info_cache: Arc<Mutex<InfoCache>>,
+}
+
+#[derive(Debug, Default)]
+struct InfoCache {
+    stamp: (u64, u64, u64),
+    components: HashMap<ClassRef, (ComponentsInfo, Vec<Dep>)>,
+    props: HashMap<ClassRef, (PropsInfo, Vec<Dep>)>,
 }
 
 /// What the props of a class are
@@ -851,7 +860,24 @@ impl JsComponentMgr {
     }
 
     pub fn props_of(&self, session: &SessionInfo, class: &ClassRef) -> PropsInfo {
-        self.props_in(session, class, 0)
+        let stamp = self.info_stamp(session);
+        if let Ok(mut cache) = self.info_cache.lock() {
+            if cache.stamp != stamp {
+                *cache = InfoCache { stamp, ..InfoCache::default() };
+            } else if let Some((info, deps)) = cache.props.get(class) {
+                let (info, deps) = (info.clone(), deps.clone());
+                drop(cache);
+                self.retouch(deps);
+                return info;
+            }
+        }
+        let before = self.touched.lock().map_or(0, |touched| touched.len());
+        let info = self.props_in(session, class, 0);
+        let deps = self.touched.lock().map(|touched| touched.get(before..).unwrap_or_default().to_vec()).unwrap_or_default();
+        if let Ok(mut cache) = self.info_cache.lock() && cache.stamp == stamp {
+            cache.props.insert(class.clone(), (info.clone(), deps));
+        }
+        info
     }
 
     fn props_in(&self, session: &SessionInfo, class: &ClassRef, depth: usize) -> PropsInfo {
@@ -945,7 +971,36 @@ impl JsComponentMgr {
     }
 
     pub fn components_of(&self, session: &SessionInfo, class: &ClassRef) -> ComponentsInfo {
-        self.components_in(session, class, 0)
+        let stamp = self.info_stamp(session);
+        if let Ok(mut cache) = self.info_cache.lock() {
+            if cache.stamp != stamp {
+                *cache = InfoCache { stamp, ..InfoCache::default() };
+            } else if let Some((info, deps)) = cache.components.get(class) {
+                let (info, deps) = (info.clone(), deps.clone());
+                drop(cache);
+                self.retouch(deps);
+                return info;
+            }
+        }
+        let before = self.touched.lock().map_or(0, |touched| touched.len());
+        let info = self.components_in(session, class, 0);
+        let deps = self.touched.lock().map(|touched| touched.get(before..).unwrap_or_default().to_vec()).unwrap_or_default();
+        if let Ok(mut cache) = self.info_cache.lock() && cache.stamp == stamp {
+            cache.components.insert(class.clone(), (info.clone(), deps));
+        }
+        info
+    }
+
+    /// What decides whether what was found for a class is still true
+    fn info_stamp(&self, session: &SessionInfo) -> (u64, u64, u64) {
+        (self.generation, self.facts_generation, session.sync_odoo.js_patches.generation())
+    }
+
+    /// Note again what a cached answer read
+    fn retouch(&self, deps: Vec<Dep>) {
+        if let Ok(mut touched) = self.touched.lock() {
+            touched.extend(deps);
+        }
     }
 
     fn components_in(&self, session: &SessionInfo, class: &ClassRef, depth: usize) -> ComponentsInfo {

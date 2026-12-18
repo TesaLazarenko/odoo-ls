@@ -1430,6 +1430,26 @@ pub fn key_names(session: &SessionInfo, category: &str) -> Vec<String> {
 
 /// [`is_known`] without reading anything
 pub fn known_now(session: &SessionInfo, category: &str, key: &str, suffix: bool) -> Known {
+    // the answer is the same while the registrations, the keys of the unloaded modules and the loaded modules are the same
+    let stamp = (session.sync_odoo.js_registry.generation(), session.sync_odoo.unloaded_keys.generation, session.sync_odoo.unloaded_keys.scanned, session.sync_odoo.modules.len());
+    let memo = session.sync_odoo.key_users.memo.clone();
+    let id = (y(category), y(key), suffix);
+    if let Ok(mut memo) = memo.lock() {
+        if memo.0 != stamp {
+            memo.0 = stamp;
+            memo.1.clear();
+        } else if let Some(state) = memo.1.get(&id) {
+            return *state;
+        }
+    }
+    let state = known_uncached(session, category, key, suffix);
+    if let Ok(mut memo) = memo.lock() && memo.0 == stamp {
+        memo.1.insert(id, state);
+    }
+    state
+}
+
+fn known_uncached(session: &SessionInfo, category: &str, key: &str, suffix: bool) -> Known {
     let mgr = &session.sync_odoo.js_registry;
     let registered = if suffix {
         let ending = format!(".{key}");
@@ -1454,7 +1474,12 @@ pub struct KeyUsers {
     stamp: (u64, u64),
     /// `(category, key, suffix)`
     uses: HashMap<(OYarn, OYarn, bool), KeyUse>,
+    /// The answers of [`known_now`] for one state of the registry
+    memo: std::sync::Arc<std::sync::Mutex<(MemoStamp, KnownMemo)>>,
 }
+
+type MemoStamp = (u64, u64, bool, usize);
+type KnownMemo = HashMap<(OYarn, OYarn, bool), Known>;
 
 #[derive(Debug, Clone)]
 struct KeyUse {

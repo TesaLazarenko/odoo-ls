@@ -65,6 +65,30 @@ fn is_assigned(text: &str, end: usize) -> bool {
     rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>")
 }
 
+/// The values of the `t-name` and `t-inherit` attributes of the text (a template that inherits is that of its base), read without a
+/// parse. `None` when one of them is not read as a plain quoted value (an entity in it, an odd spelling): the file is parsed then.
+fn template_names(text: &str) -> Option<Vec<&str>> {
+    let mut names = vec![];
+    for attribute in ["t-name", "t-inherit"] {
+        for (at, _) in text.match_indices(attribute) {
+            let rest = &text[at + attribute.len()..];
+            // `t-inherit-mode` and the like are other attributes
+            if rest.chars().next().is_some_and(|c| c == '-' || c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let end = rest[1..].find(quote)?;
+            let value = &rest[1..1 + end];
+            if value.contains('&') {
+                return None;
+            }
+            names.push(value);
+        }
+    }
+    Some(names)
+}
+
 /// The name of the attribute whose value starts at `start`
 fn attribute_before(text: &str, start: usize) -> &str {
     let before = text.get(..start).unwrap_or_default();
@@ -79,6 +103,8 @@ struct Checks<'s, 't> {
     owl2: bool,
     set_names: HashSet<String>,
     out: Vec<Diag>,
+    /// The subclasses of an owner that render its template, found once for the file
+    subclass_cache: std::cell::RefCell<crate::utils::HashMap<ClassRef, Vec<ClassRef>>>,
 }
 
 pub fn validate_xml(session: &mut SessionInfo, path: &str, text: &str, file: SymbolKey) -> Vec<Diag> {
@@ -86,6 +112,19 @@ pub fn validate_xml(session: &mut SessionInfo, path: &str, text: &str, file: Sym
         return vec![];
     }
     if !is_checked(session, path) {
+        return vec![];
+    }
+    // no template of the file has an owner: nothing to check, and no tree or expressions to build; the names are noted all the same
+    let names = template_names(text).unwrap_or_default();
+    if !names.is_empty() && !names.iter().any(|name| session.sync_odoo.component_mgr.components_by_template(name).next().is_some()) {
+        session.sync_odoo.js_components.start_noting();
+        for name in names {
+            session.sync_odoo.js_components.note_read(Dep::Template(name.to_string()));
+        }
+        let deps = session.sync_odoo.js_components.take_noted();
+        let mut users = std::mem::take(&mut session.sync_odoo.component_users);
+        users.note(session, deps, file);
+        session.sync_odoo.component_users = users;
         return vec![];
     }
     let mut buffer = String::new();
@@ -107,10 +146,18 @@ pub fn validate_xml(session: &mut SessionInfo, path: &str, text: &str, file: Sym
         }
     }
     session.sync_odoo.js_components.start_noting();
+    // a template without an owner is not checked: only its name is noted, as the check of one does
+    templates.retain(|(name, _)| {
+        let owned = session.sync_odoo.component_mgr.components_by_template(name).next().is_some();
+        if !owned {
+            session.sync_odoo.js_components.note_read(Dep::Template(name.to_string()));
+        }
+        owned
+    });
     let owl2 = uses_owl2(session);
     // Owl 2: a name that the file sets (`t-set`, `t-as`, `t-slot-scope`) may be read where it is set later or by a call: not a member
     let mut set_names: HashSet<String> = HashSet::default();
-    if owl2 {
+    if owl2 && !templates.is_empty() {
         for node in tree.document.descendants().filter(|node| node.is_element()) {
             for attribute in ["t-set", "t-as", "t-slot-scope"] {
                 if let Some(name) = node.attribute(attribute) {
@@ -124,7 +171,7 @@ pub fn validate_xml(session: &mut SessionInfo, path: &str, text: &str, file: Sym
             }
         }
     }
-    let mut checks = Checks { session: &*session, owl2, set_names, out: vec![] };
+    let mut checks = Checks { session: &*session, owl2, set_names, out: vec![], subclass_cache: Default::default() };
     for (name, exprs) in templates {
         checks.template(text, name, &exprs, &inherited);
     }
@@ -185,6 +232,15 @@ impl Checks<'_, '_> {
 
     /// The classes that extend `owner` and render its template: those of its file, and the subclasses of the index
     fn subclasses(&self, owner: &ClassRef) -> Vec<ClassRef> {
+        if let Some(found) = self.subclass_cache.borrow().get(owner) {
+            return found.clone();
+        }
+        let found = self.subclasses_uncached(owner);
+        self.subclass_cache.borrow_mut().insert(owner.clone(), found.clone());
+        found
+    }
+
+    fn subclasses_uncached(&self, owner: &ClassRef) -> Vec<ClassRef> {
         let session = self.session;
         self.mgr().note_read(Dep::Subclasses);
         let mut found: Vec<ClassRef> = self.mgr().classes_in(&owner.path);

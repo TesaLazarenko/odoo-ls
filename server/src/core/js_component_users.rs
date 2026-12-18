@@ -24,8 +24,12 @@ impl ComponentUsers {
     /// `user` was checked with what `deps` stood for
     pub fn note(&mut self, session: &SessionInfo, deps: Vec<Dep>, user: SymbolKey) {
         for dep in deps {
-            let stamp = session.sync_odoo.js_components.stamp(session, &dep);
+            if let Some(entry) = self.uses.get_mut(&dep) {
+                entry.users.insert(user);
+                continue;
+            }
             // a stamp that changed since the last check stays: the change is found at the next one
+            let stamp = session.sync_odoo.js_components.stamp(session, &dep);
             self.uses.entry(dep).or_insert_with(|| Use { stamp, users: Default::default() }).users.insert(user);
         }
     }
