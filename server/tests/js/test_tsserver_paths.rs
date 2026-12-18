@@ -130,6 +130,6 @@ fn owl2_types_are_mapped_for_the_odoo_versions_on_owl2() {
     let types = paths.get(key).unwrap_or_else(|| panic!("no {key} in {paths:?}"));
     assert_eq!(types.len(), 1, "{types:?}");
     let text = std::fs::read_to_string(&types[0]).unwrap();
-    assert!(text.contains("declare class Component<Props = any, Env = any>"), "{}", types[0]);
+    assert!(text.contains("declare class Component<Props = any, Env = OdooLsEnv>"), "{}", types[0]);
     assert!(text.contains("declare function useState<T extends object>(state: T): T;"), "{}", types[0]);
 }

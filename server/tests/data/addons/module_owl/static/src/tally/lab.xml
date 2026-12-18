@@ -1,0 +1,51 @@
+<templates>
+    <t t-name="module_owl.TickBox">
+        <div class="o_tick_box" t-on-keydown="ev => this.onKey(ev)">
+            <span t-out="this.ticks"/>
+            <span class="empty_out" t-out=""/>
+            <button class="empty_click" t-on-click=""/>
+        </div>
+    </t>
+    <t t-name="module_owl.Dial">
+        <span t-out="this.props.level"/>
+        <span t-out="this.props.label"/>
+        <span t-out="this.dialLabel"/>
+    </t>
+    <t t-name="module_owl.Dyn">
+        <span t-out="this.dynMember"/>
+    </t>
+    <t t-name="module_owl.Held">
+        <span t-out="this.heldMember"/>
+    </t>
+    <t t-name="module_owl.Counter2">
+        <span t-out="this.doubled"/>
+    </t>
+    <t t-name="module_owl.Gauge">
+        <div class="o_gauge" t-on-keydown="ev => this.onKey(ev.key)" t-on-click="ev => this.onKey(ev.clientX)">
+            <t t-foreach="this.totals" t-as="slot" t-key="slot">
+                <span t-out="slot"/>
+                <span t-out="slot_value"/>
+            </t>
+            <t t-foreach="this.names" t-as="id" t-key="id">
+                <span t-out="id"/>
+                <span t-out="id_value"/>
+            </t>
+        </div>
+    </t>
+    <t t-name="module_owl.Sieve">
+        <t t-set="shade" t-value="'red'"/>
+        <t t-foreach="this.rows" t-as="row" t-key="row_index">
+            <b class="in_loop" t-out=""/>
+        </t>
+        <span class="after_set" t-out=""/>
+        <span t-out="Math.max(1, 2)"/>
+        <t t-foreach="this.grown" t-as="gk" t-key="gk"><i t-out="gk"/><i t-out="gk_value"/></t>
+        <t t-foreach="this.late" t-as="lk" t-key="lk"><i t-out="lk"/><i t-out="lk_value"/></t>
+        <t t-foreach="this.dated" t-as="dk" t-key="dk"><i t-out="dk"/><i t-out="dk_value"/></t>
+        <t t-foreach="this.mystery" t-as="mk" t-key="mk"><i t-out="mk"/><i t-out="mk_value"/></t>
+        <t t-foreach="this.word" t-as="ch" t-key="ch_index"><i t-out="ch"/></t>
+        <span class="after_any" t-out="this.anything.shown"/>
+        <span class="after_typed" t-out="this.beats.toFixed(1)"/>
+        <span t-out="this.zebraMarker"/>
+    </t>
+</templates>

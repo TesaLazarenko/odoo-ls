@@ -76,6 +76,23 @@ fn test_js_owl_features() {
             test_references_from_usage,
             test_references_to_template,
 
+            // Package A of the JS work: C2, C1a, T1, C7
+            test_c2_template_in_backticks,
+            test_c2_template_assigned_after_the_class,
+            test_c2_props_assigned_after_the_class,
+            test_c2_not_a_template_of_a_class_of_the_file,
+            test_c1a_completion_in_an_empty_expression,
+            test_t1_this_in_a_patch,
+            test_t1_patch_keeps_overridable_names_and_parameter_types,
+            test_c7_event_of_an_inline_handler,
+            test_c7_t_foreach_over_an_object_and_a_map,
+            test_h1_empty_value_in_a_loop_and_after_t_set,
+            test_m1_loop_over_an_empty_object_or_number_keys,
+            test_m2_empty_value_owl2_offers_no_undefined_global,
+            test_l1_words_after_any_but_not_after_a_typed_value,
+            test_l2_no_hover_on_an_empty_value,
+            test_l6_loop_over_a_string,
+
             // Import resolution
             test_glob_module_paths,
             test_lib_module_paths,
@@ -487,7 +504,7 @@ fn test_odoo_scoped_module_paths(session: &mut SessionInfo, fixtures: &Fixtures)
     let owl_types = if community.join("addons/web/static/src/@types/owl.d.ts").is_file() {
         "web/static/src/@types/owl.d.ts"
     } else {
-        "odoo-ls/typings/owl-2.8.3/owl.d.ts"
+        "odoo-ls/typings/owl-2.8.3-env/owl.d.ts"
     };
     assert_import_resolves_in(session, js, "@odoo/owl", owl_types);
     // Hoot comes with Odoo 18
@@ -539,4 +556,248 @@ fn test_auto_import_unregistered_module(session: &mut SessionInfo, fixtures: &Fi
     assert_import_resolves(session, import_completions, "@module_owl/../lib/bundle/bundle", bundle_js);
     // But we don't offer completion for an import odoo would not resolve at runtime
     assert_no_completions(session, import_completions, "const thing = bundle_th|", &["bundle_thing"]);
+}
+
+// ---- Package A of the JS work (docs/work/js-impl/PLAN.md) ----
+
+/// The hover at the caret, `None` when the server answers nothing.
+fn try_hover(session: &mut SessionInfo, file: &FixtureFile, snippet: &str) -> Option<String> {
+    let params = lsp_types::HoverParams {
+        text_document_position_params: file.position_params(snippet),
+        work_done_progress_params: Default::default(),
+    };
+    match odoo_ls_server::core::odoo::Odoo::handle_hover(session, params).expect("hover request failed")?.contents {
+        lsp_types::HoverContents::Markup(markup) => Some(markup.value),
+        contents => panic!("unexpected hover contents at {snippet:?}: {contents:?}"),
+    }
+}
+
+/// C2: `static template = \`module_owl.TickBox\`` (backticks, no substitution) links the template to its class
+/// like the quoted form: hover in the template, definition from `t-name`.
+fn test_c2_template_in_backticks(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_js, lab_xml, .. } = fixtures;
+    assert_hover(session, lab_xml, "t-out=\"this.|ticks\"", "ticks: number");
+    assert_definition(session, lab_xml, "t-out=\"this.|ticks\"", lab_js, "|ticks = 3");
+    assert_definition(session, lab_xml, "<t t-name=\"|module_owl.TickBox\">", lab_js, "export class |TickBox");
+    assert_definition(session, lab_js, "static template = `|module_owl.TickBox`", lab_xml, "|<t t-name=\"module_owl.TickBox\">");
+}
+
+/// C2: a top-level `Dial.template = "..."` after the class (the style of Odoo 17) links the template to `Dial`.
+fn test_c2_template_assigned_after_the_class(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_js, lab_xml, .. } = fixtures;
+    assert_hover(session, lab_xml, "t-out=\"this.|dialLabel\"", "dialLabel: string");
+    assert_definition(session, lab_xml, "t-out=\"this.|dialLabel\"", lab_js, "get |dialLabel()");
+    assert_definition(session, lab_xml, "<t t-name=\"|module_owl.Dial\">", lab_js, "export class |Dial");
+    assert_definition(session, lab_js, "Dial.template = \"|module_owl.Dial\"", lab_xml, "|<t t-name=\"module_owl.Dial\">");
+}
+
+/// C2: `Dial.props = {...}` types `this.props.<name>` (Owl 2, Odoo 17-19) in the class and in its template,
+/// as `static props` does. Owl 3 (Odoo 20) types props by `useProps` and leaves `static props` alone.
+fn test_c2_props_assigned_after_the_class(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_js, lab_xml, .. } = fixtures;
+    if owl3(session) {
+        let hover = hover(session, lab_js, "this.props.|level +");
+        assert!(!hover.contains("level: number"), "Owl 3: `Dial.props` types nothing, got {hover:?}");
+        return;
+    }
+    assert_hover(session, lab_js, "this.props.|level +", "level: number");
+    assert_hover(session, lab_js, "this.props.|label.length", "label?: string");
+    assert_definition(session, lab_js, "this.props.|level +", lab_js, "|level: Number,");
+    assert_completions(session, lab_js, "this.props.|level +", &[
+        ("level", CompletionItemKind::PROPERTY),
+        ("label", CompletionItemKind::PROPERTY),
+    ]);
+    assert_hover(session, lab_xml, "t-out=\"this.props.|level\"", "level: number");
+    assert_hover(session, lab_xml, "t-out=\"this.props.|label\"", "label?: string");
+}
+
+/// C2, negative: nothing links a template that is named by a template literal with a substitution, by an
+/// assignment to an object that is no class, or by an assignment to a class this file only imports.
+fn test_c2_not_a_template_of_a_class_of_the_file(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    let cases = [
+        ("t-out=\"this.|dynMember\"", "dynMember", "<t t-name=\"|module_owl.Dyn\">"),
+        ("t-out=\"this.|heldMember\"", "heldMember", "<t t-name=\"|module_owl.Held\">"),
+        ("t-out=\"this.|doubled\"", "doubled", "<t t-name=\"|module_owl.Counter2\">"),
+    ];
+    for (member, name, t_name) in cases {
+        if let Some(hover) = try_hover(session, lab_xml, member) {
+            assert!(!hover.contains(&format!("{name}:")), "the template of {name} is no component's: hover at {member:?} is {hover:?}");
+        }
+        let found = definitions(session, lab_xml, member);
+        assert!(found.is_empty(), "definition at {member:?} is {found:?}, expected nothing");
+        let found = definitions(session, lab_xml, t_name);
+        assert!(found.iter().all(|(path, _)| !path.ends_with(".js")), "definition of {t_name:?} is {found:?}, expected no `.js`");
+    }
+}
+
+/// C1a: an empty value of `t-out=""` and `t-on-click=""` is an expression: completion offers what the component has.
+fn test_c1a_completion_in_an_empty_expression(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    for snippet in ["class=\"empty_out\" t-out=\"|\"", "class=\"empty_click\" t-on-click=\"|\""] {
+        let items = completions(session, lab_xml, snippet);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        // Owl 2 names the members bare, Owl 3 starts from `this`
+        let member = if owl3(session) { "this" } else { "ticks" };
+        assert!(labels.contains(&member), "no {member:?} at {snippet:?}, got {} items", labels.len());
+        assert!(labels.contains(&"Math"), "no global `Math` at {snippet:?}");
+        for artifact in ["__ols_m0", "TickBox", "arguments"] {
+            assert!(!labels.contains(&artifact), "virtual doc artifact {artifact:?} offered at {snippet:?}");
+        }
+    }
+}
+
+/// T1: in a `patch()` that overrides a method, `this` is the patched class and its members have a definition.
+/// Odoo 17 and 20 already have it, 18 and 19 lose it to the JSDoc of `patch`.
+fn test_t1_this_in_a_patch(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { pad_patch_js, pad_js, .. } = fixtures;
+    assert_hover(session, pad_patch_js, "this.|label.length", "label: string");
+    assert_definition(session, pad_patch_js, "this.|label.length", pad_js, "|label = \"pad\"");
+    assert_completions(session, pad_patch_js, "this.|label.length", &[
+        ("label", CompletionItemKind::PROPERTY),
+        ("state", CompletionItemKind::PROPERTY),
+        ("load", CompletionItemKind::METHOD),
+        ("onKey", CompletionItemKind::METHOD),
+    ]);
+}
+
+/// T1, kept as it is today in 17-20 (the guard against a `patch` declaration that drops it): the names a patch can
+/// override are offered in the literal, and an overridden method's parameter has the type of the base method.
+fn test_t1_patch_keeps_overridable_names_and_parameter_types(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { pad_patch_js, .. } = fixtures;
+    let items = completions(session, pad_patch_js, "patch(Pad.prototype, {|});");
+    // `Partial` makes the labels `load?`
+    let offered = |name: &str| items.iter().any(|item| item.label == name || item.label == format!("{name}?"));
+    for name in ["load", "onKey", "label", "state"] {
+        assert!(offered(name), "overridable {name:?} is not offered in the literal of `patch`, got {} items", items.len());
+    }
+    assert!(items.len() < 200, "the literal of `patch` offers {} items, as if it had no context type", items.len());
+    assert_hover(session, pad_patch_js, "return ev.|key;", "key: string");
+}
+
+/// C7: `ev` of an inline handler is the event of its `t-on-<name>`.
+fn test_c7_event_of_an_inline_handler(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    assert_hover(session, lab_xml, "this.onKey(ev.|key)", "key: string");
+    assert_hover(session, lab_xml, "this.onKey(ev.|clientX)", "clientX: number");
+    assert_completions(session, lab_xml, "this.onKey(ev.|key)", &[("key", CompletionItemKind::PROPERTY)]);
+    assert_no_completions(session, lab_xml, "this.onKey(ev.|clientX)", &["key"]);
+}
+
+/// C7: `t-foreach` over an object gives the key and its value, over a Map the key and the value of the pair.
+fn test_c7_t_foreach_over_an_object_and_a_map(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    assert_hover(session, lab_xml, "t-out=\"|slot\"", "slot: string");
+    assert_hover(session, lab_xml, "t-out=\"|slot_value\"", "slot_value: number");
+    assert_hover(session, lab_xml, "t-out=\"|id\"", "id: number");
+    assert_hover(session, lab_xml, "t-out=\"|id_value\"", "id_value: string");
+}
+
+// ---- Review of package A (docs/work/js-impl/REVIEW-A.md) ----
+
+use crate::js_owl_helpers::edit::Report;
+
+fn offered_labels(session: &mut SessionInfo, file: &FixtureFile, snippet: &str) -> Vec<String> {
+    completions(session, file, snippet).into_iter().map(|item| item.label).collect()
+}
+
+/// H1: an empty value inside a `t-foreach` and after a `t-set` offers the loop variables and the set variable,
+/// and `Math`, which another expression of the template already uses.
+fn test_h1_empty_value_in_a_loop_and_after_t_set(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    let mut report = Report::default();
+    for (snippet, names) in [
+        ("class=\"in_loop\" t-out=\"|\"", &["row", "row_value", "row_index", "shade", "Math"][..]),
+        ("class=\"after_set\" t-out=\"|\"", &["shade", "Math"][..]),
+    ] {
+        report.check(snippet, || {
+            let labels = offered_labels(session, lab_xml, snippet);
+            let missing: Vec<&&str> = names.iter().filter(|n| !labels.iter().any(|l| l == **n)).collect();
+            assert!(missing.is_empty(), "missing {missing:?} ({} items)", labels.len());
+        });
+    }
+    report.finish("H1");
+}
+
+/// M1: a loop over a member initialised with `{}`, or over unknown, does not give `never`; number keys give a usable key.
+fn test_m1_loop_over_an_empty_object_or_number_keys(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    let mut report = Report::default();
+    for snippet in [
+        "t-out=\"|gk\"", "t-out=\"|gk_value\"", "t-out=\"|lk\"", "t-out=\"|lk_value\"",
+        "t-out=\"|dk\"", "t-out=\"|dk_value\"", "t-out=\"|mk\"", "t-out=\"|mk_value\"",
+    ] {
+        report.check(snippet, || {
+            let hover = hover(session, lab_xml, snippet);
+            assert!(!hover.contains("never"), "hover is {hover:?}");
+        });
+    }
+    report.check("number keys: key", || {
+        let hover = hover(session, lab_xml, "t-out=\"|dk\"");
+        assert!(hover.contains("string") || hover.contains("number"), "key of Record<number, Date> is {hover:?}");
+    });
+    report.check("number keys: value", || assert_hover(session, lab_xml, "t-out=\"|dk_value\"", "dk_value: Date"));
+    report.finish("M1");
+}
+
+/// M2: Owl 2 (17-19) reads a name outside its reserved words as a member of the component, so an empty value offers
+/// no global that is `undefined` in a template, and keeps the ones Owl leaves alone.
+fn test_m2_empty_value_owl2_offers_no_undefined_global(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    if owl3(session) {
+        return;
+    }
+    let labels = offered_labels(session, lab_xml, "class=\"empty_out\" t-out=\"|\"");
+    let mut report = Report::default();
+    report.check("undefined in a template", || {
+        let offered: Vec<&str> = ["JSON", "document", "parseInt", "setTimeout", "if", "return"]
+            .into_iter().filter(|n| labels.iter().any(|l| l == n)).collect();
+        assert!(offered.is_empty(), "offers {offered:?} ({} items)", labels.len());
+    });
+    report.check("left alone by Owl", || {
+        let missing: Vec<&str> = ["Math", "Object", "Array", "Date", "console"]
+            .into_iter().filter(|n| !labels.iter().any(|l| l == n)).collect();
+        assert!(missing.is_empty(), "missing {missing:?}");
+    });
+    report.finish("M2");
+}
+
+/// L1: after a value of type `any` the words of the template are still offered, with no `__ols_` name; after a typed
+/// value they are not.
+fn test_l1_words_after_any_but_not_after_a_typed_value(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    let mut report = Report::default();
+    report.check("after any", || {
+        let labels = offered_labels(session, lab_xml, "this.anything.|shown");
+        assert!(labels.iter().any(|l| l == "zebraMarker"), "the word `zebraMarker` is not offered ({} items)", labels.len());
+        let artifacts: Vec<&String> = labels.iter().filter(|l| l.contains("__ols_")).collect();
+        assert!(artifacts.is_empty(), "artifacts offered: {artifacts:?}");
+    });
+    report.check("after a typed value", || {
+        let labels = offered_labels(session, lab_xml, "this.beats.|toFixed(1)");
+        assert!(labels.iter().any(|l| l == "toFixed"), "`toFixed` is not offered");
+        assert!(!labels.iter().any(|l| l == "zebraMarker"), "a word is offered after a number");
+        let artifacts: Vec<&String> = labels.iter().filter(|l| l.contains("__ols_")).collect();
+        assert!(artifacts.is_empty(), "artifacts offered: {artifacts:?}");
+    });
+    report.finish("L1");
+}
+
+/// L2: an empty value has no hover (the placeholder type `any` is no answer).
+fn test_l2_no_hover_on_an_empty_value(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    let mut report = Report::default();
+    for snippet in ["class=\"empty_out\" t-out=\"|\"", "class=\"empty_click\" t-on-click=\"|\""] {
+        report.check(snippet, || {
+            let hover = try_hover(session, lab_xml, snippet);
+            assert!(!hover.as_deref().is_some_and(|h| h.contains("typescript")), "hover is {hover:?}");
+        });
+    }
+    report.finish("L2");
+}
+
+/// L6: a loop over a string gives `string`.
+fn test_l6_loop_over_a_string(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let Fixtures { lab_xml, .. } = fixtures;
+    assert_hover(session, lab_xml, "t-out=\"|ch\"", "ch: string");
 }

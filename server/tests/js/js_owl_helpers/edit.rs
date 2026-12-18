@@ -1,16 +1,24 @@
 //! Helpers of the tests of editing: a document that the test changes the way a client does (`didChange` with the
-//! full text and the next version), and requests at positions of its current text.
+//! full text and the next version), requests at positions of its *current* text, and a report that collects
+//! the failures of many checks instead of stopping at the first.
 #![allow(dead_code)]
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use lsp_types::{
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, GotoDefinitionParams,
-    GotoDefinitionResponse, HoverContents, HoverParams, Position, ReferenceContext, ReferenceParams,
+    SemanticTokensParams, SemanticTokensResult,
+    CompletionItem, CompletionParams, CompletionResponse, Diagnostic, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DocumentSymbol, DocumentSymbolResponse, FoldingRangeParams, GotoDefinitionParams, GotoDefinitionResponse,
+    HoverContents, HoverParams, NumberOrString, Position, ReferenceContext, ReferenceParams, RenameParams,
     TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri,
     VersionedTextDocumentIdentifier,
 };
 use odoo_ls_server::core::build_scheduler::BuildScheduler;
-use odoo_ls_server::core::file_mgr::FileMgr;
+use odoo_ls_server::core::file_mgr::{FileInfo, FileMgr};
 use odoo_ls_server::core::odoo::Odoo;
+use odoo_ls_server::features::document_symbols::DocumentSymbolFeature;
+use odoo_ls_server::features::folding_range::FoldingRangeFeature;
+use odoo_ls_server::features::rename::RenameFeature;
 use odoo_ls_server::threads::SessionInfo;
 
 /// The position of byte `offset` of `text`, in UTF-16 units like the client counts.
@@ -216,6 +224,27 @@ pub fn definitions_at(session: &mut SessionInfo, doc: &Doc, position: Position) 
     found
 }
 
+pub fn completions_at(session: &mut SessionInfo, doc: &Doc, position: Position) -> Vec<CompletionItem> {
+    let response = Odoo::handle_autocomplete(session, CompletionParams {
+        text_document_position: doc.position_params(position),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+        context: None,
+    }).ok().flatten();
+    match response {
+        None => vec![],
+        Some(CompletionResponse::Array(items)) => items,
+        Some(CompletionResponse::List(list)) => list.items,
+    }
+}
+
+/// The labels of the completion, sorted.
+pub fn labels_at(session: &mut SessionInfo, doc: &Doc, position: Position) -> Vec<String> {
+    let mut labels: Vec<String> = completions_at(session, doc, position).into_iter().map(|item| item.label).collect();
+    labels.sort();
+    labels
+}
+
 /// `(path, line, character)` of each reference, sorted.
 pub fn references_at(session: &mut SessionInfo, doc: &Doc, position: Position) -> Vec<(String, u32, u32)> {
     let locations = Odoo::handle_references(session, ReferenceParams {
@@ -229,4 +258,154 @@ pub fn references_at(session: &mut SessionInfo, doc: &Doc, position: Position) -
         .collect();
     found.sort();
     found
+}
+
+/// Names of the outline, nested ones flat, in order.
+pub fn outline(session: &mut SessionInfo, doc: &Doc) -> Vec<String> {
+    fn flat(symbols: &[DocumentSymbol], out: &mut Vec<String>) {
+        for symbol in symbols {
+            out.push(symbol.name.clone());
+            flat(symbol.children.as_deref().unwrap_or_default(), out);
+        }
+    }
+    let Some(key) = session.file_mgr().get_file_info(&doc.path) else { return vec![] };
+    let mut names = vec![];
+    match DocumentSymbolFeature::get_symbols(session, key) {
+        Some(DocumentSymbolResponse::Nested(symbols)) => flat(&symbols, &mut names),
+        Some(DocumentSymbolResponse::Flat(symbols)) => names.extend(symbols.into_iter().map(|s| s.name)),
+        None => {}
+    }
+    names
+}
+
+/// `(start line, end line)` of each fold.
+pub fn folds(session: &mut SessionInfo, doc: &Doc) -> Vec<(u32, u32)> {
+    let ranges = FoldingRangeFeature::get(session, FoldingRangeParams {
+        text_document: TextDocumentIdentifier { uri: doc.uri.clone() },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }).unwrap_or_default();
+    ranges.into_iter().map(|r| (r.start_line, r.end_line)).collect()
+}
+
+/// Whether the server offers to rename at `position`, and what it would edit (`(path, line)` of each edit).
+pub fn rename_at(session: &mut SessionInfo, doc: &Doc, position: Position, new_name: &str) -> (bool, Option<Vec<(String, u32)>>) {
+    let prepared = RenameFeature::prepare(session, doc.position_params(position)).is_some();
+    let edit = RenameFeature::rename(session, RenameParams {
+        text_document_position: doc.position_params(position),
+        new_name: new_name.to_string(),
+        work_done_progress_params: Default::default(),
+    });
+    let edits = edit.map(|edit| {
+        let mut edits: Vec<(String, u32)> = edit.changes.unwrap_or_default().into_iter()
+            .flat_map(|(uri, edits)| edits.into_iter().map(move |e| (FileMgr::uri2pathname(uri.as_str()), e.range.start.line)))
+            .collect();
+        edits.sort();
+        edits
+    });
+    (prepared, edits)
+}
+
+/// Number of semantic tokens of the file (the answer is what matters little: the request must not crash).
+pub fn token_count(session: &mut SessionInfo, doc: &Doc) -> usize {
+    let answer = Odoo::handle_semantic_tokens(session, SemanticTokensParams {
+        text_document: TextDocumentIdentifier { uri: doc.uri.clone() },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    match answer {
+        Ok(Some(SemanticTokensResult::Tokens(tokens))) => tokens.data.len(),
+        _ => 0,
+    }
+}
+
+/// The diagnostics of the file as the client gets them.
+pub fn diagnostics_of(session: &mut SessionInfo, path: &str) -> Vec<Diagnostic> {
+    let Some(key) = session.file_mgr().get_file_info(path) else { return vec![] };
+    FileInfo::lsp_diagnostics(session, key).map(|(_, diagnostics, _)| diagnostics).unwrap_or_default()
+}
+
+pub fn code_of(diagnostic: &Diagnostic) -> String {
+    match &diagnostic.code {
+        Some(NumberOrString::String(code)) => code.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+// — assertions that name what they check —
+
+#[track_caller]
+pub fn expect_hover(session: &mut SessionInfo, doc: &Doc, position: Position, expected: &str) {
+    let hover = hover_at(session, doc, position);
+    assert!(
+        hover.as_deref().is_some_and(|h| h.contains(expected)),
+        "hover is {hover:?}, expected it to contain {expected:?}"
+    );
+}
+
+/// The definition at `position` lands in `target`, on the line holding `target_snippet` of its current text.
+#[track_caller]
+pub fn expect_definition(session: &mut SessionInfo, doc: &Doc, position: Position, target: &Doc, target_snippet: &str) {
+    let expected = (target.path.clone(), target.at(target_snippet).line);
+    let found = definitions_at(session, doc, position);
+    assert!(found.contains(&expected), "definition is {found:?}, expected {expected:?} ({target_snippet:?})");
+}
+
+#[track_caller]
+pub fn expect_labels(session: &mut SessionInfo, doc: &Doc, position: Position, expected: &[&str]) {
+    let labels = labels_at(session, doc, position);
+    let missing: Vec<&&str> = expected.iter().filter(|e| !labels.iter().any(|l| l == **e)).collect();
+    assert!(missing.is_empty(), "completion lacks {missing:?}, offers {} items: {:?}", labels.len(), &labels[..labels.len().min(40)]);
+}
+
+#[track_caller]
+pub fn expect_no_labels(session: &mut SessionInfo, doc: &Doc, position: Position, unexpected: &[&str]) {
+    let labels = labels_at(session, doc, position);
+    let offered: Vec<&&str> = unexpected.iter().filter(|u| labels.iter().any(|l| l == **u)).collect();
+    assert!(offered.is_empty(), "completion offers {offered:?} ({} items)", labels.len());
+}
+
+// — the report —
+
+/// Runs checks one after the other and keeps what failed, so that a red check does not hide the ones after it.
+#[derive(Default)]
+pub struct Report {
+    ran: usize,
+    failures: Vec<String>,
+}
+
+impl Report {
+    pub fn check(&mut self, label: impl AsRef<str>, check: impl FnOnce()) {
+        self.ran += 1;
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(check)) {
+            let message = payload.downcast_ref::<String>().cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "panic".to_string());
+            self.failures.push(format!("[{}] {}", label.as_ref(), message));
+        }
+    }
+
+    /// Fails with every failed check, all of them.
+    pub fn finish(self, what: &str) {
+        eprintln!("{what}: {} checks, {} failed", self.ran, self.failures.len());
+        assert!(self.failures.is_empty(), "{what}: {} of {} checks failed:\n{}", self.failures.len(), self.ran, self.failures.join("\n"));
+    }
+}
+
+impl Report {
+    /// Fails with the failed checks grouped by their message: how many, and the first labels. For sweeps of hundreds of states.
+    pub fn finish_grouped(self, what: &str) {
+        eprintln!("{what}: {} checks, {} failed", self.ran, self.failures.len());
+        let mut groups: Vec<(String, Vec<String>)> = vec![];
+        for failure in &self.failures {
+            let (label, message) = failure.split_once("] ").unwrap_or(("", failure));
+            let message: String = message.chars().take(300).collect();
+            match groups.iter_mut().find(|(m, _)| *m == message) {
+                Some((_, labels)) => labels.push(label.to_string()),
+                None => groups.push((message, vec![label.to_string()])),
+            }
+        }
+        let text: Vec<String> = groups.iter().map(|(m, labels)| format!("{} x {m}\n    e.g. {}", labels.len(), labels.iter().take(3).cloned().collect::<Vec<_>>().join(" | "))).collect();
+        assert!(self.failures.is_empty(), "{what}: {} of {} checks failed:\n{}", self.failures.len(), self.ran, text.join("\n"));
+    }
 }

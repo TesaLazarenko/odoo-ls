@@ -35,6 +35,12 @@ pub struct Fixtures {
     pub tally_card_js: FixtureFile,
     /// tally_card.xml, the templates of TallyCard and of TallyBadge (whose file is not opened)
     pub tally_card_xml: FixtureFile,
+    /// lab.js, components whose template or props are written in the forms C2 covers, and Gauge
+    pub lab_js: FixtureFile,
+    /// lab.xml, the templates of lab.js, with empty expression values and inline handlers
+    pub lab_xml: FixtureFile,
+    /// pad_patch.js, `patch()` of the plain class Pad
+    pub pad_patch_js: FixtureFile,
 
     // Unopened fixtures: the test never opens them, so they are never a tsserver root of their own.
     /// unopened: quiet_greeting.js, home of QuietGreeting component, which extends Greeting
@@ -55,6 +61,8 @@ pub struct Fixtures {
     pub bundle_js: FixtureFile,
     /// unopened: tally.js, home of Tally component
     pub tally_js: FixtureFile,
+    /// unopened: pad.js, the class `pad_patch.js` patches
+    pub pad_js: FixtureFile,
 }
 
 impl Fixtures {
@@ -71,6 +79,9 @@ impl Fixtures {
         let tally_xml = FixtureFile::open(session, &["src", "tally", "tally.xml"]);
         let tally_card_js = FixtureFile::open(session, &["src", "tally", "tally_card.js"]);
         let tally_card_xml = FixtureFile::open(session, &["src", "tally", "tally_card.xml"]);
+        let lab_js = FixtureFile::open(session, &["src", "tally", "lab.js"]);
+        let lab_xml = FixtureFile::open(session, &["src", "tally", "lab.xml"]);
+        let pad_patch_js = FixtureFile::open(session, &["src", "tally", "pad_patch.js"]);
         let quiet_js = FixtureFile::unopened(&["src", "greeting", "quiet_greeting.js"]);
         let shouty_js = FixtureFile::unopened(&["src", "greeting", "shouty_greeting.js"]);
         let report_js = FixtureFile::unopened(&["src", "greeting", "greeting_report.js"]);
@@ -80,7 +91,9 @@ impl Fixtures {
         let mini_js = FixtureFile::unopened(&["lib", "mini", "mini.js"]);
         let bundle_js = FixtureFile::unopened(&["lib", "bundle", "bundle.js"]);
         let tally_js = FixtureFile::unopened(&["src", "tally", "tally.js"]);
+        let pad_js = FixtureFile::unopened(&["src", "tally", "pad.js"]);
         Fixtures {
+            lab_js, lab_xml, pad_patch_js, pad_js,
             js, xml, sub_js, sub_xml, js_utils, lib_imports, import_completions, import_statements, tests_js, tally_xml,
             tally_card_js, tally_card_xml,
             quiet_js, shouty_js, report_js, ext_xml, helpers_js, aliased_js, mini_js, bundle_js, tally_js,
