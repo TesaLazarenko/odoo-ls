@@ -1,7 +1,7 @@
 use lsp_server::Message;
-use lsp_types::notification::{LogMessage, Notification, PublishDiagnostics};
+use lsp_types::notification::{LogMessage, Notification, Progress, PublishDiagnostics, ShowMessage};
 use lsp_types::{LogMessageParams, PublishDiagnosticsParams};
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::S;
 use crate::args::Cli;
@@ -10,7 +10,8 @@ use crate::core::file_mgr::FileMgr;
 use crate::core::odoo::SyncOdoo;
 use crate::threads::SessionInfo;
 use crate::utils::{PathSanitizer, is_addon_path, is_odoo_path, is_python_path};
-use serde_json::json;
+use serde_json::{Value, json};
+use crate::core::odoo::OdooNotification;
 use crate::utils::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -267,29 +268,8 @@ impl CliBackend {
                 if let Ok(msg) = msg {
                     match msg {
                         Message::Notification(n) => {
-                            match n.method.as_str() {
-                                LogMessage::METHOD => {
-                                    let params: LogMessageParams = serde_json::from_value(n.params).unwrap();
-                                    events.push(json!({
-                                        "type": "log",
-                                        "severity": params.typ,
-                                        "message": params.message
-                                    }))
-                                },
-                                PublishDiagnostics::METHOD => {
-                                    let mut diagnostics = vec![];
-                                    let params: PublishDiagnosticsParams = serde_json::from_value(n.params).unwrap();
-                                    for diagnostic in params.diagnostics.iter() {
-                                        diagnostics.push(serde_json::to_value(diagnostic).unwrap());
-                                    }
-                                    events.push(json!({
-                                        "type": "diagnostic",
-                                        "uri": params.uri,
-                                        "version": params.version,
-                                        "diagnostics": diagnostics
-                                    }));
-                                },
-                                _ => {error!("not handled method: {}", n.method)}
+                            if let Some(event) = Self::notification_event(n) {
+                                events.push(event);
                             }
                         },
                         Message::Request(_) => {
@@ -309,6 +289,40 @@ impl CliBackend {
             }
         }
         Self::memprof_attribution(&mut session);
+    }
+
+    /// The event of `output.json` that a notification stands for. The log and the diagnostics are events; the notifications that only
+    /// an editor reads (`$Odoo/...`, the messages and the progress that `notify_user` also sends as a log) are left out.
+    pub fn notification_event(n: lsp_server::Notification) -> Option<Value> {
+        match n.method.as_str() {
+            LogMessage::METHOD => {
+                let params: LogMessageParams = serde_json::from_value(n.params).ok()?;
+                Some(json!({
+                    "type": "log",
+                    "severity": params.typ,
+                    "message": params.message
+                }))
+            },
+            PublishDiagnostics::METHOD => {
+                let params: PublishDiagnosticsParams = serde_json::from_value(n.params).ok()?;
+                let diagnostics: Vec<Value> = params.diagnostics.iter().filter_map(|diagnostic| serde_json::to_value(diagnostic).ok()).collect();
+                Some(json!({
+                    "type": "diagnostic",
+                    "uri": params.uri,
+                    "version": params.version,
+                    "diagnostics": diagnostics
+                }))
+            },
+            ShowMessage::METHOD | Progress::METHOD => None,
+            method if method.starts_with(OdooNotification::PREFIX) => {
+                debug!("notification of the editor, not used in cli mode: {}", method);
+                None
+            },
+            method => {
+                warn!("not handled method: {}", method);
+                None
+            }
+        }
     }
 
     /// Memory profiling (`OLS_MEMPROF`, see `memprof`): report the symbol table and file

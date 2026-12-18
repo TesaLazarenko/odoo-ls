@@ -163,8 +163,8 @@ static arch_eval_file_hooks: LazyLock<Vec<PythonArchEvalFileHook>> = LazyLock::n
         id.set_evaluations(vec![Evaluation::eval_from_symbol(odoo, values, range.clone())]);
     }},*/
     PythonArchEvalFileHook {odoo_entry: true,
-                            trees: vec![((0, 0), (18, 1), (&["odoo", "api"], &["Environment", "registry"])),
-                                ((18, 1), (999, 0), (&["odoo", "orm", "environments"], &["Environment", "registry"]))],
+                            // from 18.1 `def registry(self) -> Registry` (`odoo/orm/environments.py`) gives the type
+                            trees: vec![((0, 0), (18, 1), (&["odoo", "api"], &["Environment", "registry"]))],
                             if_exist_only: true,
                             func: |odoo: &mut SyncOdoo, _entry: EntryPointKey, _file_symbol: SourceFileKey, symbol: SymbolKey| {
         let registry_sym = odoo.get_symbol(odoo.config.odoo_path().as_ref().unwrap(), (&["odoo", "modules", "registry"], &["Registry"]), u32::MAX);

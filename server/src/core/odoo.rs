@@ -202,6 +202,9 @@ pub enum OdooNotification {
 }
 
 impl OdooNotification {
+    /// What every method of the notifications that only an editor reads starts with
+    pub const PREFIX: &'static str = "$Odoo/";
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::JsLsStatus => "$Odoo/jsLsStatus",

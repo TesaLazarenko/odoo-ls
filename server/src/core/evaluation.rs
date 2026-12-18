@@ -1659,16 +1659,23 @@ impl Evaluation {
         }
     }
 
-    /// A subclass of `enum.Enum`.
-    pub(crate) fn is_enum(session: &mut SessionInfo, class: ClassKey) -> bool {
-        let Some(&SymbolKey::Class(enum_class)) = session
-            .sync_odoo
-            .get_symbol("", (&["enum"], &["Enum"]), u32::MAX)
-            .last()
-        else {
-            return false;
-        };
-        ClassSymbol::inherits(session, class, enum_class, &mut None)
+    /// A subclass of `enum.Enum`: one of its bases, at any depth, is that class. Each base is matched by its tree, so `enum` need not be
+    /// built (a class that inherits `Enum` has its file resolved against `enum`, and a class that does not is no enum).
+    pub(crate) fn is_enum(session: &SessionInfo, class: ClassKey) -> bool {
+        let mut seen: HashSet<ClassKey> = HashSet::default();
+        let mut todo: Vec<ClassKey> = vec![class];
+        while let Some(current) = todo.pop() {
+            for base in session.st()[current].bases.iter().filter_map(|base| base.upgrade(session.st())) {
+                if !seen.insert(base) {
+                    continue;
+                }
+                if session.sync_odoo.match_tree_from_any_entry(SymbolKey::Class(base), (&["enum"], &["Enum"])) {
+                    return true;
+                }
+                todo.push(base);
+            }
+        }
+        false
     }
 
     /// The name of a member of an `Enum` in the body of the class: the value assigned, not a member yet.
