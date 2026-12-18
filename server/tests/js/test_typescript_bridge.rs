@@ -1208,7 +1208,8 @@ fn test_no_typescript_process_remains_after_the_shim_was_killed() {
 /// request with one error whose message says which answer it is, and logs every message it receives, one JSON line
 /// each, in `received.jsonl` next to it. Its behaviour is the word in the file `mode` next to it:
 /// `plain` answers each diagnostic request at once; `reorder` holds the second request of a document after the open
-/// (the 2nd of the session) and answers it after the 3rd, which is answered first.
+/// (the 2nd of the session) and answers it after the 3rd, which is answered first; `poison` ends the process at a hover
+/// of a file whose name has `poison` and answers other hovers with `fine`.
 const FAKE_TSC: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 here = os.path.dirname(os.path.abspath(__file__))
@@ -1258,6 +1259,10 @@ while True:
             send(answer(held, "answer to the first request"))
         else:
             send(answer(message, "answer %d" % pulls))
+    elif method == "textDocument/hover":
+        if mode == "poison" and "poison" in message["params"]["textDocument"]["uri"]:
+            os._exit(3)
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"contents": {"kind": "plaintext", "value": "fine"}}})
     elif method == "exit":
         break
     elif method is not None and "id" in message:
@@ -1391,6 +1396,39 @@ fn test_a_late_answer_of_an_older_request_does_not_replace_the_newer_one() {
         messages.iter().any(|m| m.contains("answer to the second request")) && !messages.iter().any(|m| m.contains("answer to the first request")),
         "the main thread must end with the answer to the newer request; it holds {messages:?} (answers reached it in the order {order:?})"
     );
+}
+
+#[cfg(unix)]
+#[test]
+/// A request that ends TypeScript is not sent again to the restarted process (it would end it a second time and spend
+/// two of the three restarts); the next request starts TypeScript again and is answered.
+fn test_a_request_that_ends_typescript_is_not_sent_again() {
+    let _guard = one_at_a_time();
+    let dir = TempDir::new().unwrap();
+    let command = fake_tsc(dir.path(), "poison");
+    start_standalone!(command, odoo, session, events);
+    let work = dir.path().join("work");
+    let poison = TsFile::write(&work, "poison.js", "export const a = 1;\n");
+    let fine = TsFile::write(&work, "fine.js", "export const b = 2;\n");
+    poison.open(&mut session);
+    fine.open(&mut session);
+    let _ = wait_for_log(dir.path(), Duration::from_secs(10), |log| pulls_in(log).len() >= 2);
+    let count = |log: &[serde_json::Value], method: &str, name: &str| log.iter()
+        .filter(|m| m["method"] == method)
+        .filter(|m| name.is_empty() || m["params"]["textDocument"]["uri"].as_str().unwrap_or_default().ends_with(name))
+        .count();
+
+    let hover = session.sync_odoo.tsserver_bridge.as_mut().and_then(|bridge| bridge.get_hover(&poison.path, 0, 14));
+    assert!(hover.is_none(), "no answer from a TypeScript that died on the request, got {hover:?}");
+    let log = fake_log(dir.path());
+    assert_eq!(count(&log, "textDocument/hover", "poison.js"), 1, "the request that ended TypeScript was sent again");
+    assert_eq!(count(&log, "initialize", ""), 1, "TypeScript was started again for the request that ended it");
+
+    let hover = session.sync_odoo.tsserver_bridge.as_mut().and_then(|bridge| bridge.get_hover(&fine.path, 0, 14));
+    let log = fake_log(dir.path());
+    assert!(hover.is_some(), "the next request starts TypeScript again and is answered");
+    assert_eq!(count(&log, "initialize", ""), 2, "one restart for the next request");
+    assert_eq!(count(&log, "textDocument/hover", "poison.js"), 1, "the request that ended TypeScript is not sent after the restart");
 }
 
 // — where tsc is found and how it stops —

@@ -112,6 +112,8 @@ pub struct TsServerBridge {
     sender: crossbeam_channel::Sender<ThreadMessage>,
     /// When the process died, the last five minutes
     deaths: Vec<Instant>,
+    /// The last request was written and its answer did not come (see `request`)
+    request_was_pending: bool,
     /// TypeScript died too often: no more restarts
     given_up: bool,
 }
@@ -436,6 +438,7 @@ impl TsServerBridge {
             command: tsserver_path.to_string(),
             sender: restart_sender,
             deaths: vec![],
+            request_was_pending: false,
             given_up: false,
         };
 
@@ -1175,7 +1178,9 @@ impl TsServerBridge {
             return None;
         }
         let answer = self.request_once(method, params.clone());
-        if answer.is_none() && !matches!(self.child_exited(), Ok(None)) && self.restart() {
+        // a request that was written and whose answer was pending when TypeScript died may be the one that killed it: it is
+        // not sent again (it would spend a second death of the three); the next request starts the process
+        if answer.is_none() && !self.request_was_pending && !matches!(self.child_exited(), Ok(None)) && self.restart() {
             return self.request_once(method, params);
         }
         answer
@@ -1261,8 +1266,11 @@ impl TsServerBridge {
         let id = self.next_id;
         self.next_id += 1;
         debug!("Sent to TypeScript: request {} (id {})", method, id);
+        self.request_was_pending = false;
         self.write_message(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).ok()?;
+        self.request_was_pending = true;
         let response = self.read_response_for_request(id)?;
+        self.request_was_pending = false;
         if let Some(error) = response.get("error") {
             debug!("TypeScript answered {} with an error: {}", method, error);
             return None;
