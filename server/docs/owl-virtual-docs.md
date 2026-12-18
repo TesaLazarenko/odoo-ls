@@ -166,9 +166,11 @@ siblings and their descendants. The preamble declares each local as a `let`:
 
 - `t-set` + `t-value` → `let x = (EXPR);`
 - `t-set` body form → `any` (the body is rendered markup)
-- `t-foreach="COLL" t-as="x"` → the five Owl bindings: `x`, `x_value` (both typed
-  `(COLL)[0]`), `x_index`, `x_first`, `x_last`. Object/Map *keys* are knowingly mistyped as
-  the element (the faithful form needs conditional types; affects hover only).
+- `t-foreach="COLL" t-as="x"` → the five Owl bindings: `x`, `x_value`, `x_index`, `x_first`,
+  `x_last`. `x` and `x_value` come from two helper functions the doc declares when it loops
+  (`FOREACH_HELPERS`, conditional types): over an object `x` is its key (`string`) and `x_value` the
+  value; over a Map the key and the value; over an array, a Set or another iterable, or a string, the
+  element for both. An object with no known key, `any` and `unknown` give `any`.
 
 Shadowed names are deduped (innermost wins) to avoid `let` redeclaration errors. Each emitted
 `let` is recorded (`LocalDecl`) so go-to-definition on a local lands on its XML declaration.
@@ -345,10 +347,49 @@ diagnostics for files the user never opened.
 - Import-graph gaps: factory functions re-exposing a type, aliased imports
   (`import { A as B }`), dynamic `import()`.
 - Closing tag names (`</ChangeLine>`) are not tokenized/navigable.
-- `t-foreach` over plain objects/Maps mistypes the key vars (§2).
 - `ident_tokens` is a lightweight scanner, not a full JS lexer: comments and regex literals
   are not recognized — but neither are they by OWL, so the divergence is nil. Object keys
   named `or`, and the naive `${…}` / `{{…}}` scans, are *deliberate* fidelity, not gaps (§2).
 - Three expression shapes cannot be represented byte-aligned (a JS keyword used as a name,
   `this` as an object shorthand) or are broken in Odoo itself (interpolated `t-ref`) — see the
   corpus test in §2. Their expressions lose all features.
+- A class that is not exported, in a file with an open backtick or an open `/*` comment (the file does not parse): the shim
+  appends `export { A }` to the real text, an open literal or comment swallows it, and the class is not found. Typing `this.`
+  and `foo(` is not affected; a file that parses is not either. Accepted.
+
+### The XML file being typed (`features/xml_repair.rs`)
+
+A template file that does not parse is read after a repair of its text (strict parse first, so a valid file costs nothing).
+Hover, completion, definition and the virtual documents read the repaired tree; diagnostics, ids of data files, rename and
+the references that rename uses read the strict tree only. What is left open:
+
+- A repair is a guess. A closing tag that is not typed yet is written into the blanks before the next closing tag; with no
+  room (the closing tag of the root in column 0) the closing tags are written after the end of the file.
+- A new `<t t-name>` that is finished closes the open template before it. One that is not finished (`<t t-name="x" Привіт`)
+  does not: it is typed inside the open one.
+- A template without a component has no virtual document, in a valid file and in a broken one: no completion of `row.` in its
+  loops, though its name, the links to it and the folds are kept.
+- An unfinished `{{` of a `t-attf-` value completes to the end of its line. A `>` ends an unfinished value only before a
+  line break, `<` or the end of the file.
+- A namespace prefix declared in the file but not on an ancestor of its use: the repair gives up the prefixes of the file.
+- The template names of a file that does not parse are loaded from the repair only when it is open in the editor (and when it
+  is opened broken). Ids of the records of a broken data file stay out.
+- The records of a JS file that does not parse are those of its last good text; a class or template name edited away is kept
+  apart (8 records per file) and given back when the text has it again.
+
+## 9. Component tags: props, names, references, called templates (package D)
+
+Code: `features/owl_tag.rs` (text and scans), `features/owl_callers.rs` (C6), `features/owl_virtual.rs`, `features/js_references.rs`, `core/js_arch_builder.rs` (index).
+
+- **Props of a tag.** A component tag gets one function `__ols_pN` per tag (`owl_tag::tag_props_text`, pure): `const Child = Parent.components["Child"]` and an object literal checked with `@satisfies {__OlsP<typeof Child>}` whose keys are the attributes and whose values are the expressions (so a value has the expected type: literal unions complete, `(ev) => ...` gets parameter types). `t-props` is spread first, `t-component` is a local `__ols_c`. Values that are empty, unbalanced (`balanced_expr`) or a `.signal` stay in functions of their own and the key holds an `any`; `.translate` is a string. The keys are spliced expressions (`SplicedExpr.is_key`): hover and definition are TypeScript's; a definition that lands in our own function (an unknown prop) is dropped, and so is its hover. Keys get no semantic token. The helper types are `@typedef`s in the header of each doc that has tags (`tag_helper_types`): Owl 2 reads `static props` (and the instance `props` type, intersected, when the class declares one), Owl 3 reads `useProps` (`propsSchema` first, then `props`, then any member).
+- **Names of props.** At the member access `(__ols_any).|` of the function of the tag. Never offered: words of the doc (sort text 18), `slots`, `*`, `__ols_*`, members of `Object`; the props already written are left out; required props sort first (TypeScript gives optional members an `insertText`). The edit is over the word, the name only. After `name.` the suffixes are listed without TypeScript. The cursor is placed by `owl_tag::scan_tag` / `tag_zone` on the text of the file, never on the repaired tree. Names that only the index knows (`static props = ["a", "b?"]`, `useProps([...])`, `useProps.static("x", ...)`: `ComponentDescriptor::prop_names`) are added, and answer definition and hover, for the class that is the type definition of the tag.
+- **Names of tags.** `<Ch|`: the keys of `Class.components["|"]` asked of TypeScript at a probe doc (own, inherited, spread and assigned entries), kind CLASS. Nothing in a template that has no component. A closing tag answers as the opening one.
+- **References of a class.** The index keeps the map `components` of each class (`ComponentDescriptor::component_map`: `static components`, `X.components =`, `Object.assign(X.components, ...)`, `patch(X, {components})`). The TypeScript references of the class that fall in an entry say under which key a component has it; the key passes on to subclasses that read the inherited map and to maps that spread it; the templates of those components (and the ones they call) are parsed for tags of that name (no doc is staged, files need not be open). A spread of a variable (`...extra`) is not read.
+- **Called templates (C6).** A template that no component names is typed by the component that calls it (`owl_callers::called_by`): the callers come from `XmlTemplateSymbol::t_calls`, also through a chain of unnamed templates, and from the strings of static fields (`static rowsTemplate = "x"`, `ComponentDescriptor::static_templates`). One component, or one that is the ancestor of the others: that one; else none. A call with `t-call-context` does not count. The variables at the call are the ones all calls agree on (Odoo 17 to 19: also the `t-set` in the body; Odoo 20: the attributes of the call, which are expressions of the caller). Bounds: 64 templates, depth 8, 8 caller files. Docs are per component (all the templates of one XML file that it renders in one doc); a doc of templates in another file than the class's own has a hash of the XML path in its name. No cache, so nothing is stale.
+- **`record` of the field props.** Owl 2: `OwlRecord` in `owl_props.rs`. Odoo 20: `tsserver_bridge::overlay_record_type` patches `record: t.object()` of `standard_field_props.js` and `standard_widget_props.js` in the text TypeScript reads (an overlay: sent as an open document, not a root); the user's text replaces it while the file is open, it is sent again on close and when the file changes on disk.
+
+### Limits of package D
+- **Time of a completion in a large template.** `list_renderer.xml` of Odoo 20 (the largest template of Odoo) answers in about 22 ms, js-AB in 9 ms. The server needs about 1 ms of it (the documents are built once per request, the callers are indexed once per build); the rest is TypeScript's work on a document that is about 40 % longer (the header of the tag types) and is sent whole at each change. Accepted, no redesign.
+- **A component that uses itself** (`const Tree = Tree.components["Tree"]`, `TreeEditor`, `MenuRow`) is `any`: no props, hover or definition. The local hides the class, and no other name reaches it (L3).
+- **A comment in a prop value** (`//` or `/*` anywhere in it, also inside a string such as a URL) makes the prop an `any`: the rule is wider than a comment alone, to be sure that the value cannot swallow the keys after it (L5).
+- **Documents that are emptied, not closed.** A virtual document of ours that is no longer needed is emptied (`didChange` with an empty text), not closed with `didClose`: it stays open in TypeScript for the session. Measured: 200 files opened and closed on Odoo 20 leave 583 MB in TypeScript against 555 MB.

@@ -73,6 +73,11 @@ impl Diag {
         self
     }
 
+    pub fn with_severity(mut self, severity: DiagnosticSeverity) -> Self {
+        self.severity = severity;
+        self
+    }
+
     pub fn code(&self) -> &str {
         &self.code
     }

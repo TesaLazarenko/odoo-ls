@@ -44,6 +44,10 @@ impl<'a> Visitor<'a> for InnermostCall<'_> {
 impl SignatureHelpFeature {
     pub fn get(session: &mut SessionInfo, params: SignatureHelpParams) -> Option<SignatureHelp> {
         let position = params.text_document_position_params.position;
+        let path = crate::core::file_mgr::FileMgr::uri2pathname(params.text_document_position_params.text_document.uri.as_str());
+        if let Some(help) = crate::features::js_nav::signature_help(session, &path, position, params.context.clone()) {
+            return help;
+        }
         let file = opened_file(session, &params.text_document_position_params.text_document.uri)?;
         let file_symbol = file.symbol?;
         let ast = session.file_mgr()[file.info].file_info_ast.ast.as_py_ast().cloned()?;

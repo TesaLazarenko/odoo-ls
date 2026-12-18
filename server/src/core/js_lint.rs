@@ -1365,7 +1365,7 @@ fn split_entries(config: &str) -> Option<Vec<&str>> {
 }
 
 /// JSON as ESLint and oxlint accept it: with a byte order mark, comments, trailing commas. `None` when it is not valid.
-fn parse_json(text: &str) -> Option<Value> {
+pub(crate) fn parse_json(text: &str) -> Option<Value> {
     let mut text = text.trim_start_matches('\u{feff}').to_string();
     // what it leaves of an invalid comment could be valid
     json_strip_comments::strip(&mut text).ok()?;

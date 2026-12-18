@@ -9,7 +9,7 @@ use lsp_types::request::{
     TypeHierarchyPrepare, TypeHierarchySubtypes, TypeHierarchySupertypes,
     CodeActionRequest, CodeLensRequest, DocumentHighlightRequest, InlayHintRequest, SemanticTokensFullDeltaRequest,
     SemanticTokensRangeRequest, DocumentDiagnosticRequest, DocumentLinkRequest, Formatting, RangeFormatting, FoldingRangeRequest, PrepareRenameRequest, Rename, Request,
-    SignatureHelpRequest,
+    SignatureHelpRequest, WillRenameFiles, ExecuteCommand,
 };
 use lsp_types::{
     CallHierarchyServerCapability, ImplementationProviderCapability,
@@ -48,6 +48,8 @@ pub const METHODS: &[&str] = &[
     DocumentDiagnosticRequest::METHOD,
     Formatting::METHOD,
     RangeFormatting::METHOD,
+    WillRenameFiles::METHOD,
+    ExecuteCommand::METHOD,
 ];
 
 /// Declares the capabilities of the requests of `METHODS`; pull diagnostics only for a client
@@ -70,6 +72,7 @@ pub fn capabilities(capabilities: &mut ServerCapabilities, client: &lsp_types::C
         work_done_progress_options: no_progress,
         resolve_provider: Some(false),
     }));
+    capabilities.execute_command_provider = Some(lsp_types::ExecuteCommandOptions { commands: vec![crate::features::js_add_component::COMMAND.to_string()], work_done_progress_options: no_progress });
     capabilities.implementation_provider = Some(ImplementationProviderCapability::Simple(true));
     capabilities.call_hierarchy_provider = Some(CallHierarchyServerCapability::Simple(true));
     capabilities.inlay_hint_provider = Some(OneOf::Right(InlayHintServerCapabilities::Options(InlayHintOptions { work_done_progress_options: no_progress, resolve_provider: Some(false) })));
@@ -149,8 +152,30 @@ pub fn dispatch(session: &mut SessionInfo, method: &str, params: Value) -> Optio
         FoldingRangeRequest::METHOD => handle!(FoldingRangeRequest, crate::features::folding_range::FoldingRangeFeature::get),
         DocumentLinkRequest::METHOD => handle!(DocumentLinkRequest, crate::features::document_link::DocumentLinkFeature::get),
         SignatureHelpRequest::METHOD => handle!(SignatureHelpRequest, crate::features::signature_help::SignatureHelpFeature::get),
-        PrepareRenameRequest::METHOD => handle!(PrepareRenameRequest, crate::features::rename::RenameFeature::prepare),
-        Rename::METHOD => handle!(Rename, crate::features::rename::RenameFeature::rename),
+        PrepareRenameRequest::METHOD => match parse::<<PrepareRenameRequest as Request>::Params>(params) {
+            Ok(params) => match crate::features::js_rename::prepare(session, &params) {
+                Some(found) => answer(found),
+                None => answer(crate::features::rename::RenameFeature::prepare(session, params)),
+            },
+            Err(error) => (None, Some(*error)),
+        },
+        // a refused rename of the JS side is an error with a message, and no edit
+        Rename::METHOD => match parse::<<Rename as Request>::Params>(params) {
+            Ok(params) => match crate::features::js_rename::rename(session, &params) {
+                Some(Ok(edit)) => answer(Some(edit)),
+                Some(Err(message)) => (None, Some(ResponseError { code: -32803, message, data: None })),
+                None => answer(crate::features::rename::RenameFeature::rename(session, params)),
+            },
+            Err(error) => (None, Some(*error)),
+        },
+        ExecuteCommand::METHOD => match parse::<<ExecuteCommand as Request>::Params>(params) {
+            Ok(params) => match crate::features::js_add_component::execute(session, &params.command, &params.arguments) {
+                Some(Ok(())) => answer(None::<Value>),
+                Some(Err(message)) => (None, Some(ResponseError { code: -32803, message, data: None })),
+                None => (None, Some(ResponseError { code: -32601, message: format!("unknown command {}", params.command), data: None })),
+            },
+            Err(error) => (None, Some(*error)),
+        },
         CodeActionRequest::METHOD => handle!(CodeActionRequest, crate::features::code_action::CodeActionFeature::get),
         GotoImplementation::METHOD => handle!(GotoImplementation, crate::features::hierarchy::HierarchyFeature::implementation),
         TypeHierarchyPrepare::METHOD => handle!(TypeHierarchyPrepare, crate::features::hierarchy::HierarchyFeature::prepare_type_hierarchy),
@@ -166,6 +191,7 @@ pub fn dispatch(session: &mut SessionInfo, method: &str, params: Value) -> Optio
         DocumentDiagnosticRequest::METHOD => handle!(DocumentDiagnosticRequest, crate::features::pull_diagnostics::PullDiagnosticsFeature::get),
         Formatting::METHOD => handle!(Formatting, crate::features::formatting::FormattingFeature::document),
         RangeFormatting::METHOD => handle!(RangeFormatting, crate::features::formatting::FormattingFeature::range),
+        WillRenameFiles::METHOD => handle!(WillRenameFiles, crate::features::js_rename::will_rename_files),
         _ => return None,
     })
 }

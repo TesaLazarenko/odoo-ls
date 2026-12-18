@@ -18,7 +18,7 @@ use std::str::FromStr;
 use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Arc, OnceLock};
 use std::cell::{Cell, OnceCell};
 use crate::utils::{HashMap, HashSet};
-use crate::core::{config::{DiagnosticFilter, DiagnosticFilterPathType}, js_arch_builder, js_utils};
+use crate::core::{config::{DiagnosticFilter, DiagnosticFilterPathType}, js_arch_builder, js_registry, js_utils};
 use crate::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
 use crate::core::text_document::TextDocument;
 use crate::features::node_index_ast::IndexedModule;
@@ -69,6 +69,39 @@ struct NoqaScan {
     pub test_comments: Vec<(u32, Vec<String>)>,
 }
 
+
+/// Whether the nearest `jsconfig.json` (else `tsconfig.json`) above the file at `path`, with the files it `extends`, sets
+/// `strict`, `noImplicitAny` or `strictNullChecks`: the user asked for the strict family of TypeScript
+fn user_sets_strictness(path: &str) -> bool {
+    fn sets(config: &std::path::Path, depth: usize) -> bool {
+        let Some(json) = std::fs::read_to_string(config).ok().and_then(|text| crate::core::js_lint::parse_json(&text)) else { return false };
+        let options = json.get("compilerOptions");
+        if ["strict", "noImplicitAny", "strictNullChecks"].iter().any(|key| options.and_then(|o| o.get(*key)).and_then(|v| v.as_bool()) == Some(true)) {
+            return true;
+        }
+        let Some(parent) = json.get("extends").and_then(|v| v.as_str()).filter(|_| depth < 4) else { return false };
+        // a package name is not read: only a path of the project
+        if !parent.starts_with('.') {
+            return false;
+        }
+        let mut next = config.parent().unwrap_or(std::path::Path::new("")).join(parent);
+        if next.extension().is_none() {
+            next.set_extension("json");
+        }
+        sets(&next, depth + 1)
+    }
+    let mut dir = std::path::Path::new(path).parent();
+    while let Some(current) = dir {
+        for name in ["jsconfig.json", "tsconfig.json"] {
+            let config = current.join(name);
+            if config.is_file() {
+                return sets(&config, 0);
+            }
+        }
+        dir = current.parent();
+    }
+    false
+}
 
 /// Select the ruff [`PySourceType`] for a path by extension: `.pyi` → stub,
 /// `.ipynb` → notebook, everything else → regular Python.
@@ -124,6 +157,8 @@ pub fn parse_python(
 #[derive(Debug, Default)]
 pub struct ParsedJs {
     pub component_descriptors: Vec<ComponentDescriptor>,
+    /// The maps `components` this file gives to classes it imports (see [`js_arch_builder::ForeignMap`]).
+    pub foreign_maps: Vec<js_arch_builder::ForeignMap>,
     /// Named declarations, for workspace symbols.
     pub decls: Vec<JsDeclaration>,
     /// The templates the file registers at run time (`templates: {...}`).
@@ -134,6 +169,15 @@ pub struct ParsedJs {
     pub lint_diagnostics: Vec<OxcDiagnostic>,
     pub has_exports: bool,
     pub interface: JsModuleInterface,
+    /// The parser gave up (`ParserReturn::fatal_error`): the program is empty. The index keeps the records of the last
+    /// text that gave a program ([`crate::core::js_last_good`]). A syntax error that the parser recovers from is not fatal.
+    pub fatal: bool,
+    /// The registry keys the file registers and uses ([`crate::core::js_registry`])
+    pub registry: crate::core::js_registry::JsRegistryFile,
+    /// The patches of the file and its classes ([`crate::core::js_patches`])
+    pub patches: crate::core::js_patches::JsPatchFile,
+    /// The props and the components of its classes ([`crate::core::js_components`])
+    pub components: crate::core::js_components::JsComponentFile,
 }
 
 impl ParsedJs {
@@ -144,12 +188,12 @@ impl ParsedJs {
     }
 }
 
-struct ParsedJsImports {
-    imports: Vec<JsImport>, 
-    reexports: Vec<String>,
-    exports: HashMap<String, JsExportKind>,
-    import_bindings: HashMap<String, ImportSource>,
-    interface: JsModuleInterface,
+pub(crate) struct ParsedJsImports {
+    pub(crate) imports: Vec<JsImport>,
+    pub(crate) reexports: Vec<String>,
+    pub(crate) exports: HashMap<String, JsExportKind>,
+    pub(crate) import_bindings: HashMap<String, ImportSource>,
+    pub(crate) interface: JsModuleInterface,
 }
 
 /// Stack size for JS parsing threads, sized for OXC recursive descent on minified libs.
@@ -202,6 +246,7 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     let source_type = SourceType::from_path(os_path).unwrap_or_default();
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, contents, source_type).parse();
+    let fatal = ret.fatal_error;
     let mut syntax_diagnostics: Vec<OxcDiagnostic> = ret.diagnostics.into_vec();
     let parser_module_record = ret.module_record;
 
@@ -223,16 +268,20 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     // Collect template references, component descriptors and declarations before
     // semantic analysis
     let (component_descriptors, decls, inline_templates) = js_arch_builder::visit_file(program, path, &exports, &import_bindings);
+    let foreign_maps = if is_vendored { vec![] } else { js_arch_builder::foreign_component_maps(program, &import_bindings) };
     // Vendored libraries are kept out of workspace symbols for the same reason they
     // are kept out of OXC diagnostics: they are not the user's code, and many are minified.
     let decls = if is_vendored { vec![] } else { decls };
+    let registry = js_registry::extract(program, contents, &exports, &import_bindings);
+    let patches = if is_vendored { Default::default() } else { crate::core::js_patches::extract(program, contents, &exports, &import_bindings, &reexports) };
+    let components = if is_vendored { Default::default() } else { crate::core::js_components::extract(program, contents, &exports, &import_bindings) };
     let has_exports = !parser_module_record.local_export_entries.is_empty()
         || !parser_module_record.indirect_export_entries.is_empty()
         || !parser_module_record.star_export_entries.is_empty();
 
     // Semantic analysis and the linter exist only to produce diagnostics: those of a `static/lib` file are dropped
     if is_lib || !syntax_diagnostics.is_empty() {
-        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
+        return ParsedJs { component_descriptors, foreign_maps, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface, fatal, registry, patches, components };
     }
 
     // Look for more synxtax errors
@@ -242,14 +291,14 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     // Any other `lib/` directory is loaded as a module: the errors that stop it from loading are reported (a
     // redeclaration, a `break` outside a loop), but it is not linted
     if is_vendored || !syntax_diagnostics.is_empty() {
-        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
+        return ParsedJs { component_descriptors, foreign_maps, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface, fatal, registry, patches, components };
     }
     // Look for semantic errors
     let semantic = semantic_ret.semantic;
     // The linter of the file's config (built once per config, see `js_lint`)
     let setup = lint.setup_for(os_path);
     if setup.ignores(os_path) {
-        return ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface };
+        return ParsedJs { component_descriptors, foreign_maps, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics: vec![], interface, fatal, registry, patches, components };
     }
     let rules_off = setup.rules_off(config_comments.into_iter());
     let mut messages = lint_js(os_path, &allocator, semantic, &parser_module_record, &setup);
@@ -269,7 +318,7 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
         .filter(|diagnostic| !js_utils::copies_live_collection(diagnostic, contents) && !js_utils::constructor_returns_object(diagnostic, contents))
         .collect();
 
-    ParsedJs { component_descriptors, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics, interface }
+    ParsedJs { component_descriptors, foreign_maps, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics, interface, fatal, registry, patches, components }
 }
 
 /// What the linter of `setup` says of a file.
@@ -564,6 +613,13 @@ impl FileInfo {
                 _ => {},
             }
         }
+        // the text of a JS file before this change: where the records of the last text that parsed are moved from
+        // (`js_last_good`); an evicted text is not read again
+        let previous_js = if path.ends_with(".js") || path.ends_with(".ts") {
+            session.file_mgr()[key].file_info_ast.text_document.get().map(|text| text.contents().to_string())
+        } else {
+            None
+        };
         // a change of a file that was not opened (its didOpen could not be read)
         if let Some(content) = content
             && !(content.len() == 1 && content[0].range.is_none())
@@ -638,11 +694,12 @@ impl FileInfo {
         session.file_mgr_mut()[key].file_info_ast.text_hash = new_hash;
         session.file_mgr_mut()[key].file_info_ast.indexed_hash = new_hash;
         session.file_mgr_mut()[key].clear_diagnostics();
-        Self::_build_ast(session, key, is_external);
+        Self::_build_ast(session, key, is_external, previous_js);
         true
     }
 
-    pub fn _build_ast(session: &mut SessionInfo, key: FileInfoKey, is_external: bool) {
+    /// `previous_js`: the text of a JS file before the change that is built now, if there was one
+    pub fn _build_ast(session: &mut SessionInfo, key: FileInfoKey, is_external: bool, previous_js: Option<String>) {
         let ext = Path::new(&session.file_mgr()[key].uri).extension().and_then(|s| s.to_str()).map(|s| s.to_string());
         match ext.as_deref() {
             Some("xml") => {
@@ -654,7 +711,7 @@ impl FileInfo {
                 session.file_mgr()[key].record_loaded_text();
             }
             Some("js") | Some("ts") => {
-                FileInfo::build_js_ast(session, key, is_external);
+                FileInfo::build_js_ast(session, key, is_external, previous_js);
                 session.file_mgr()[key].record_loaded_text();
             }
             _ => {
@@ -737,24 +794,24 @@ impl FileInfo {
                     fia.indexed_hash = text_hash;
                     fia.text_document = OnceCell::from(text_document);
                 }
-                FileInfo::apply_parsed_js(session, key, parsed);
+                FileInfo::apply_parsed_js(session, key, *parsed, None);
                 session.file_mgr()[key].record_loaded_text();
             }
         }
     }
 
-    fn build_js_ast(session: &mut SessionInfo, key: FileInfoKey, _is_external: bool) {
+    fn build_js_ast(session: &mut SessionInfo, key: FileInfoKey, _is_external: bool, previous: Option<String>) {
         let parsed = {
             let contents = session.file_mgr()[key].file_info_ast.text_document.get().unwrap().contents();
             parse_js(contents, &session.file_mgr()[key].uri, &session.sync_odoo.js_lint)
         };
-        FileInfo::apply_parsed_js(session, key, parsed);
+        FileInfo::apply_parsed_js(session, key, parsed, previous);
     }
 
     /// Lint a JS file again (its lint config changed), and publish its diagnostics.
     pub fn relint(session: &mut SessionInfo, key: FileInfoKey) {
         if matches!(session.file_mgr()[key].file_info_ast.ast, Ast::JsAst(_)) && session.file_mgr()[key].text_document().is_some() {
-            FileInfo::build_js_ast(session, key, false);
+            FileInfo::build_js_ast(session, key, false, None);
             FileInfo::publish_diagnostics(session, key);
         }
     }
@@ -764,11 +821,44 @@ impl FileInfo {
     /// the file was parsed inline ([`Self::build_js_ast`]) or by a pre-parse worker
     /// ([`Self::apply_preloaded`]), so `js_arch_builder::build` keeps seeing files in
     /// build order either way.
-    fn apply_parsed_js(session: &mut SessionInfo, key: FileInfoKey, parsed: ParsedJs) {
-        session.sync_odoo.component_mgr.index_file(&session.file_mgr()[key].uri.clone(), parsed.component_descriptors);
+    ///
+    /// A file that does not parse at all (`parsed.fatal`) keeps the components of the last text that gave a program,
+    /// moved to the places they have in the text now (`previous`: the text before this change, if it is known), and its
+    /// inline templates; see [`crate::core::js_last_good`].
+    fn apply_parsed_js(session: &mut SessionInfo, key: FileInfoKey, parsed: ParsedJs, previous: Option<String>) {
+        let uri = session.file_mgr()[key].uri.clone();
+        let mut inline_templates = parsed.inline_templates;
+        if parsed.fatal {
+            let SyncOdoo { file_mgr, component_mgr, js_registry, js_patches, .. } = &mut *session.sync_odoo;
+            if let Some(text) = file_mgr[key].file_info_ast.text_document.get() {
+                component_mgr.keep_file(&uri, previous.as_deref(), text.contents());
+                js_registry.keep_file(&uri, previous.as_deref(), text.contents());
+                js_patches.keep_file(&uri, previous.as_deref(), text.contents());
+            }
+            if let Ast::JsAst(old) = &file_mgr[key].file_info_ast.ast {
+                inline_templates = old.inline_templates.clone();
+            }
+            session.sync_odoo.js_components.index_file(&uri, parsed.components, true);
+        } else {
+            session.sync_odoo.js_components.index_file(&uri, parsed.components, parsed.interface.syntax_error);
+            session.sync_odoo.component_mgr.index_file(&uri, parsed.component_descriptors);
+            session.sync_odoo.component_mgr.set_foreign_maps(&uri, parsed.foreign_maps);
+            session.sync_odoo.js_registry.index_file(&uri, parsed.registry);
+            // a text that has a syntax error keeps the patches of the last good one: the members stay while it is typed
+            let text = session.file_mgr()[key].file_info_ast.text_document.get().map(|text| text.contents().to_string());
+            if let Some(text) = text {
+                // a `patch(` that is still in the text but is no patch now (`Parent.prototyp`) is a text in the making too
+                let in_the_making = parsed.interface.syntax_error || (parsed.patches.is_empty() && text.contains("patch("));
+                if in_the_making && session.sync_odoo.js_patches.patch_file(&uri).is_some() {
+                    session.sync_odoo.js_patches.keep_file(&uri, previous.as_deref(), &text);
+                } else {
+                    session.sync_odoo.js_patches.index_file(&uri, &text, parsed.patches);
+                }
+            }
+        }
         session.file_mgr_mut()[key].file_info_ast.ast = Ast::JsAst(JsAst {
             js_decls: parsed.decls,
-            inline_templates: parsed.inline_templates,
+            inline_templates,
             js_imports: parsed.imports,
             js_reexports: parsed.reexports,
             has_exports: parsed.has_exports,
@@ -780,7 +870,7 @@ impl FileInfo {
         session.file_mgr_mut()[key].replace_diagnostics(DiagnosticSource::JS_OXC_LINT, to_diag(parsed.lint_diagnostics));
     }
 
-    fn collect_js_imports(parser_module_record: &oxc::syntax::module_record::ModuleRecord) -> ParsedJsImports {
+    pub(crate) fn collect_js_imports(parser_module_record: &oxc::syntax::module_record::ModuleRecord) -> ParsedJsImports {
         let mut imports: Vec<JsImport> = parser_module_record.requested_modules
             .iter()
             .flat_map(|(spec, requests)| requests.iter().map(|request| JsImport {
@@ -878,7 +968,7 @@ impl FileInfo {
         // still sees a change (see `update`).
         file.file_info_ast.text_hash = text_hash;
         let is_external = session.ep_mgr().is_public_only_path(&session.file_mgr()[key].uri);
-        FileInfo::_build_ast(session, key, is_external);
+        FileInfo::_build_ast(session, key, is_external, None);
     }
 
     /// Scan a parsed module's comment tokens for `noqa` directives and (in test mode)
@@ -960,6 +1050,11 @@ impl FileInfo {
         NoqaScan { blocs, lines, test_comments }
     }
 
+    /// The file was read with a syntax error of XML (it does not parse)
+    pub fn has_xml_syntax_error(&self) -> bool {
+        self.diagnostics.get(&DiagnosticSource::XML_SYNTAX).is_some_and(|diagnostics| !diagnostics.is_empty())
+    }
+
     pub fn replace_diagnostics(&mut self, step: DiagnosticSource, diagnostics: Vec<Diag>) {
         self.need_push = true;
         self.diagnostics.insert(step, diagnostics);
@@ -999,6 +1094,8 @@ impl FileInfo {
         {
             return syntax_diags.clone();
         }
+        // whether the config of the user turns the strict family on, read when the first one of them comes
+        let mut user_strict: Option<bool> = None;
         let mut diagnostics = vec![];
         diagnostics.extend(self.diagnostics.get(&DiagnosticSource::JS_OXC_LINT).cloned().unwrap_or_default());
         diagnostics.extend(self.diagnostics.get(&DiagnosticSource::JS_VALIDATION).cloned().unwrap_or_default());
@@ -1011,6 +1108,11 @@ impl FileInfo {
             let Some(source_diags) = self.diagnostics.get(&source) else { continue };
             for diagnostic in source_diags {
                 if TSSERVER_DIAGS_COVERED_BY_OXC.contains(&diagnostic.code()) { continue }
+                if TSSERVER_DIAGS_STRICT_NOISE.contains(&diagnostic.code())
+                    && !*user_strict.get_or_insert_with(|| user_sets_strictness(&self.uri))
+                {
+                    continue;
+                }
                 diagnostics.push(diagnostic.clone());
             }
         }
@@ -1625,6 +1727,9 @@ impl FileMgr {
         }
         session.file_mgr_mut().drop_file_info(file_info);
         session.sync_odoo.component_mgr.forget_file(file_path);
+        session.sync_odoo.js_registry.forget_file(file_path);
+        session.sync_odoo.js_patches.forget_file(file_path);
+        session.sync_odoo.js_components.forget_file(file_path);
         true
     }
 
@@ -1801,7 +1906,7 @@ pub enum PreloadedFile {
     Js {
         text_hash: u64,
         text_document: TextDocument,
-        parsed: ParsedJs,
+        parsed: Box<ParsedJs>,
     },
 }
 
@@ -1828,7 +1933,15 @@ pub fn offset_to_position_with_line_index(
     encoding: PositionEncoding
 ) -> Position {
     // clamp offset to text length
-    let offset = u32::try_from(offset.min(text.len())).expect("offset fits in u32");
+    let mut offset = offset.min(text.len());
+    // an offset inside a character (a range of a repaired tree) must not stop the server
+    if !text.is_char_boundary(offset) {
+        tracing::error!("offset {offset} is inside a character of the text: rounded down (a range of a repaired tree?)");
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+    }
+    let offset = u32::try_from(offset).expect("offset fits in u32");
     let location = index.source_location(offset.into(), text, encoding);
     let line = u32::try_from(location.line.to_zero_indexed()).expect("row usize fits in u32");
     let character = u32::try_from(location.character_offset.to_zero_indexed())

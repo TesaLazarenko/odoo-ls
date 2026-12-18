@@ -147,6 +147,13 @@ impl<'a> XmlScope<'a> {
         }
     }
 
+    /// The tag, among `views`, of the view element that holds what the spec of an extension around `node` puts or
+    /// changes (see `ViewBase::view_tag_of_spec`)
+    pub fn located_view_tag(&self, node: &Node, views: &[&str]) -> Option<String> {
+        let spec = Self::spec_of(node)?;
+        self.view_base_at(node).view_tag_of_spec(&spec, views)
+    }
+
     /// The base view as the extension that holds `node` leaves it, all its specs applied: what a spec sets may depend on
     /// a later one (`<attribute name="type">object</attribute>` of the list whose action an earlier spec sets).
     pub fn view_base_after(&self, node: &Node) -> Option<xml_expressions::ViewBase> {

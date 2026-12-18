@@ -13,6 +13,17 @@ use crate::{constants::{DiagnosticSource, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTA
 use crate::{core::{file_mgr::NoqaInfo, odoo::{Odoo, OdooNotification, RequestYield, SyncOdoo}}, server::ServerError, utils::PathSanitizer, S};
 
 
+/// Ids of the requests that the server sends keep their prefix on the way to the client: the server thread tells them apart by it
+/// (numbers: the client answers with the number it was given, and `transport.rs` knows only numbers)
+pub const ORPHAN_FROM: i32 = 1_000_000_000;
+static NEXT_REQUEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+static NEXT_ORPHAN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(ORPHAN_FROM);
+
+/// An id of a request that nobody waits for
+pub fn is_orphan_id(id: &RequestId) -> bool {
+    id_text(id).parse::<i32>().is_ok_and(|number| number >= ORPHAN_FROM)
+}
+
 pub struct SessionInfo<'a> {
     sender: Sender<Message>,
     receiver: Receiver<Message>,
@@ -92,16 +103,34 @@ impl <'a> SessionInfo<'a> {
             }
     }
 
+    /// Send a request that nobody waits for (`workspace/applyEdit`). Its id says so (a number from `ORPHAN_FROM` up): the server thread reads the
+    /// answer by that id when it comes and shows a refusal, so no thread of the server ever takes it for the answer of another request.
+    /// An answer that never comes costs nothing.
+    pub fn send_request_no_wait<T: Serialize>(&self, method: &str, params: T) -> Result<(), ServerError> {
+        let param = serde_json::to_value(params)?;
+        let id = RequestId::from(NEXT_ORPHAN.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        self.sender.send(Message::Request(lsp_server::Request { id, method: S!(method), params: param }))
+            .map_err(|e| ServerError::ServerError(format!("Failed to send request ({:?}) ", e)))
+    }
+
     pub fn send_request<T: Serialize, U: DeserializeOwned>(&self, method: &str, params: T) -> Result<Option<U>, ServerError> {
         let param = serde_json::to_value(params)?;
+        let id = RequestId::from(NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % ORPHAN_FROM);
         if let Err(e) = self.sender.send(Message::Request(lsp_server::Request{
-                id: RequestId::from(0), //will be set by Server
+                id: id.clone(), //kept by the Server
                 method: S!(method),
                 params: param
         })) {
             return Err(ServerError::ServerError(format!("Failed to send request ({:?}) ", e)));
         }
-        match self.receiver.recv() {
+        // only the answer with the id of this request is the answer: another one is a late answer of a request nobody waits for
+        let received = loop {
+            match self.receiver.recv() {
+                Ok(Message::Response(r)) if r.id != id => warn!("Answer {} is not the answer of request {}, ignored", r.id, id),
+                other => break other,
+            }
+        };
+        match received {
             Ok(Message::Response(r)) => {
                 //We can't check the response ID because it is set by Server. This is the reason Server must check that the id is correct.
                 if let Some(resp_error) = r.error {
@@ -814,4 +843,85 @@ macro_rules! create_session {
             current_noqa: NoqaInfo::None,
         }
     }};
+}
+
+/// The text of a string id (`Display` of a request id writes it in quotes); a number gives its digits
+pub fn id_text(id: &RequestId) -> String {
+    match serde_json::to_value(id) {
+        Ok(Value::String(text)) => text,
+        Ok(other) => other.to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Why a client did not take an edit that the server sent (`workspace/applyEdit`): an error, or `applied: false`
+pub fn refusal_of(r: &Response) -> Option<String> {
+    r.error.as_ref().map(|e| e.message.clone()).or_else(|| {
+        r.result.as_ref().and_then(|result| (result.get("applied").and_then(Value::as_bool) == Some(false))
+            .then(|| result.get("failureReason").and_then(Value::as_str).unwrap_or("the client did not apply it").to_string()))
+    })
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use crate::core::odoo::SyncOdoo;
+
+    fn answer(id: RequestId, result: Value) -> Message {
+        Message::Response(Response { id, result: Some(result), error: None })
+    }
+
+    /// A late answer of another request is never taken for the answer of the request that waits
+    #[test]
+    fn a_request_takes_only_the_answer_with_its_id() {
+        let mut sync_odoo = SyncOdoo::new();
+        let (s, out) = crossbeam_channel::unbounded();
+        let (client, receiver) = crossbeam_channel::unbounded();
+        let session = SessionInfo::new_from_custom_channel(s, receiver, None, &mut sync_odoo);
+        // an edit that nobody waits for, and the client answers the later request first, and the edit after it
+        session.send_request_no_wait("workspace/applyEdit", serde_json::json!({})).unwrap();
+        let Message::Request(edit) = out.recv().unwrap() else { panic!("not a request") };
+        assert!(is_orphan_id(&edit.id));
+        let waiting = std::thread::spawn({
+            let client = client.clone();
+            move || {
+                let Message::Request(asked) = out.recv_timeout(std::time::Duration::from_secs(10)).unwrap() else { panic!("not a request") };
+                client.send(answer(RequestId::from(999_999), serde_json::json!({"applied": false}))).unwrap();
+                client.send(answer(edit.id, serde_json::json!({"applied": false}))).unwrap();
+                client.send(answer(asked.id, serde_json::json!({"mine": true}))).unwrap();
+            }
+        });
+        let result: Option<Value> = session.send_request("window/workDoneProgress/create", serde_json::json!({})).unwrap();
+        waiting.join().unwrap();
+        assert_eq!(result, Some(serde_json::json!({"mine": true})));
+    }
+
+    /// An edit whose answer never comes blocks nothing
+    #[test]
+    fn an_edit_without_an_answer_blocks_nothing() {
+        let mut sync_odoo = SyncOdoo::new();
+        let (s, out) = crossbeam_channel::unbounded();
+        let (client, receiver) = crossbeam_channel::unbounded();
+        let session = SessionInfo::new_from_custom_channel(s, receiver, None, &mut sync_odoo);
+        session.send_request_no_wait("workspace/applyEdit", serde_json::json!({})).unwrap();
+        session.send_request_no_wait("workspace/applyEdit", serde_json::json!({})).unwrap();
+        let _ = (out.recv().unwrap(), out.recv().unwrap());
+        let waiting = std::thread::spawn(move || {
+            let Message::Request(asked) = out.recv_timeout(std::time::Duration::from_secs(10)).unwrap() else { panic!("not a request") };
+            client.send(answer(asked.id, Value::Null)).unwrap();
+        });
+        let result: Option<Value> = session.send_request("workspace/diagnostic/refresh", serde_json::json!({})).unwrap();
+        waiting.join().unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn a_refusal_is_told_and_an_edit_that_was_applied_is_not() {
+        let applied = Response { id: RequestId::from("a".to_string()), result: Some(serde_json::json!({"applied": true})), error: None };
+        let refused = Response { id: RequestId::from("b".to_string()), result: Some(serde_json::json!({"applied": false, "failureReason": "stale"})), error: None };
+        let broken = Response { id: RequestId::from("c".to_string()), result: None, error: Some(ResponseError { code: -1, message: "no".to_string(), data: None }) };
+        assert_eq!(refusal_of(&applied), None);
+        assert_eq!(refusal_of(&refused), Some("stale".to_string()));
+        assert_eq!(refusal_of(&broken), Some("no".to_string()));
+    }
 }

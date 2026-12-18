@@ -81,6 +81,10 @@ impl JsValidator {
                 }
             }
         }
+        // the services that no module registers; never for a text that does not parse
+        if !interface.syntax_error && session.sync_odoo.entry_point_mgr[session.sync_odoo.symbol_table.get_entry(self.js_symbol)].is_main() {
+            diagnostics.extend(crate::features::registry_keys::validate_js(session, &importer, self.js_symbol.into()));
+        }
         session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::JS_VALIDATION, diagnostics);
         FileInfo::publish_diagnostics(session, file_info);
         session.st_mut().set_build_status(self.js_symbol.into(), BuildSteps::VALIDATION, BuildStatus::DONE);

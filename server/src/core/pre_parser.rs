@@ -371,7 +371,7 @@ fn pre_parse_js(ctx: &WorkerCtx, module_idx: usize, path: &Path) {
     ctx.cache.insert(module_idx, path_str, PreloadedFile::Js {
         text_hash,
         text_document,
-        parsed,
+        parsed: Box::new(parsed),
     });
 }
 

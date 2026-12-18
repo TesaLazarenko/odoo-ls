@@ -15,6 +15,7 @@ use crate::features::definition::DefinitionFeature;
 use crate::features::hierarchy::HierarchyFeature;
 use crate::features::goto_utils::{GotoRequest, GotoSource, GotoSourceType, GotoUtils};
 use crate::features::js_references;
+use crate::features::registry_keys;
 use crate::features::node_index_ast::IndexedModule;
 use crate::features::python_scopes::{NameKind, PythonScopes};
 use crate::features::references_csv::CsvAstReferenceVisitor;
@@ -309,7 +310,7 @@ impl ReferenceFeature {
                     ));
                 }
                 SourceFileKey::XmlFile(xml_file) => {
-                    locations.extend(ReferenceFeature::references_in_xml(session, xml_file, file_info, target));
+                    locations.extend(ReferenceFeature::references_in_xml(session, xml_file, file_info, target, true));
                 }
                 SourceFileKey::CsvFile(csv_file)
                     if matches!(target, ReferenceTarget::String(_)) || csv.reads(&session.st()[csv_file].path) =>
@@ -362,10 +363,20 @@ impl ReferenceFeature {
         file_symbol: XmlFileKey,
         file_info: FileInfoKey,
         target: &ReferenceTarget,
+        tolerant: bool,
     ) -> Vec<Location> {
         let Some(data) = ReferenceFeature::text_of(session, file_info) else {
             return vec![];
         };
+        // the highlight of a file that does not parse is read from its repair; the references that an edit is made of
+        // (rename) are read from files that parse
+        let mut buffer = String::new();
+        if tolerant {
+            let Some(tree) = crate::features::xml_repair::parse(&data, &mut buffer) else {
+                return vec![];
+            };
+            return XmlAstReferenceVisitor::search_target(session, file_symbol, tree.document.root_element(), target);
+        }
         let Ok(document) = roxmltree::Document::parse(&data) else {
             return vec![];
         };
@@ -598,7 +609,19 @@ impl ReferenceFeature {
         if matches!(session.file_mgr()[file_info].file_info_ast.ast, Ast::JsAst(_)) {
             // modules_scope = "dependencies": the modules whose JS spells the identifier are
             // loaded, so that the import graph that tsserver searches is that of "all"
-            if session.sync_odoo.module_index.is_some()
+            // a registry key is named quoted, not as a word: the modules that spell it so are loaded instead
+            let registry_key = registry_keys::js_key_at(session, file_info, line, character);
+            if let Some((category, key)) = &registry_key
+                && registry_keys::load_modules_naming(session, category, key)
+            {
+                BuildScheduler::process_rebuilds(session, true);
+                if ReferenceFeature::stopped(session) {
+                    return None;
+                }
+                crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
+            }
+            if registry_key.is_none()
+                && session.sync_odoo.module_index.is_some()
                 && let Some(word) = ReferenceFeature::identifier_at(session, file_info, line, character)
                 && SyncOdoo::load_modules_mentioning(session, &[word], true, true, None)
             {
@@ -609,6 +632,28 @@ impl ReferenceFeature {
                 crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
             }
             return ReferenceFeature::get_reference_js(session, file_info, line, character, true);
+        }
+        // a tour or a client action named in Python: the registrations and the other Python uses of the loaded modules (no module
+        // is loaded for it: a tour or an action of a module that is not loaded is not resolved, whatever was asked before)
+        if session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().is_some()
+            && let Some(locations) = registry_keys::references_python(session, file_info, line, character)
+        {
+            return Some(locations);
+        }
+        // a registry key named in a view: its uses in the views and the scripts
+        if matches!(file_symbol, SourceFileKey::XmlFile(_)) {
+            if let Some((category, key)) = registry_keys::xml_key_at(session, file_info, line, character)
+                && registry_keys::load_modules_naming(session, &category, &key)
+            {
+                BuildScheduler::process_rebuilds(session, true);
+                if ReferenceFeature::stopped(session) {
+                    return None;
+                }
+                crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
+            }
+            if let Some(locations) = registry_keys::references_xml(session, file_info, line, character) {
+                return Some(locations);
+            }
         }
         //We want to search for references of the definition, and not the current symbol. Let's use definition feature for that
         // Built without the validation first: it is not awaited for a field or a method of a
@@ -983,6 +1028,9 @@ impl ReferenceFeature {
             if let Some(owl_refs) = Self::references_xml_owl(session, file_info, line, character) {
                 return Some(owl_refs);
             }
+            if let Some(owl_refs) = js_references::references_xml_tag(session, file_info, line, character) {
+                return Some(owl_refs);
+            }
             if let Some(owl_refs) = js_references::references_xml_owl_member(session, file_info, line, character) {
                 return Some(owl_refs);
             }
@@ -1031,6 +1079,16 @@ impl ReferenceFeature {
             return if refs.is_empty() { None } else { Some(refs) };
         }
 
+        // a registry key: its uses in JS, and in the views for the categories XML names
+        if let Some(locations) = registry_keys::references_js(session, file_info, line, character, load) {
+            return Some(locations);
+        }
+
+        // a field, a method or a key named in a string of an `orm` call
+        if let Some(locations) = crate::features::orm_strings::references(session, file_info, line, character) {
+            return Some(locations);
+        }
+
         // Everything else: JS references unioned with OWL-template uses, all handled by
         // `js_references` (returns `None` without a tsserver bridge).
         js_references::references_js_owl(session, file_info, line, character)
@@ -1044,9 +1102,11 @@ impl ReferenceFeature {
         let data = session.file_mgr()[file_info].text_document()?.contents();
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, encoding);
 
-        let document = roxmltree::Document::parse(data).ok()?;
+        // a file that does not parse is read after the repair of `xml_repair`
+        let mut buffer = String::new();
+        let tree = crate::features::xml_repair::parse(data, &mut buffer)?;
         let (_attr_name, template_name, _range) =
-            DefinitionFeature::find_template_name_attr(document.root_element(), offset)?;
+            DefinitionFeature::find_template_name_attr(tree.document.root_element(), offset)?;
 
         Self::load_modules_mentioning_template(session, &template_name);
         if Self::stopped(session) {
@@ -1791,7 +1851,7 @@ impl ReferenceFeature {
                         ));
                     }
                     SourceFileKey::XmlFile(xml_file) => {
-                        locations.extend(ReferenceFeature::references_in_xml(session, xml_file, file_info, &target));
+                        locations.extend(ReferenceFeature::references_in_xml(session, xml_file, file_info, &target, false));
                     }
                     SourceFileKey::CsvFile(csv_file) => {
                         locations.extend(ReferenceFeature::references_in_csv(session, csv_file, file_info, &target));

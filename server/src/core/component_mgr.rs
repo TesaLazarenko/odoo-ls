@@ -1,17 +1,47 @@
+use ruff_text_size::{TextRange, TextSize};
 use slotmap::{new_key_type, SlotMap};
 
 use crate::{
     core::{
         js_arch_builder::{
-            ComponentDescriptor, JsExportKind, JsImportKind, JsTemplateRef, SuperClassRef,
+            ComponentDescriptor, ForeignMap, JsExportKind, JsImportKind, JsTemplateRef, SuperClassRef,
         },
         js_import_graph::resolve_import_specifier,
+        js_last_good::{moved, relocate},
     },
     threads::SessionInfo,
     utils::{HashMap, HashSet},
 };
 
-new_key_type! { struct ComponentKey; }
+new_key_type! { pub struct ComponentKey; }
+
+/// `text` has the class `name` at `range`: `class Name`, and the name ends there
+fn class_name_fits(text: &str, range: TextRange, name: &str) -> bool {
+    let (start, end) = (range.start().to_usize(), range.end().to_usize());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.get(start..end) == Some(name)
+        && !text[end..].starts_with(is_word)
+        && text[..start].trim_end().strip_suffix("class").is_some_and(|before| !before.ends_with(is_word))
+}
+
+/// `text` has the string `name` at `range`, between equal quotes
+fn quoted_name_fits(text: &str, range: TextRange, name: &str) -> bool {
+    let (start, end) = (range.start().to_usize(), range.end().to_usize());
+    text.get(start..end) == Some(name)
+        && start > 0
+        && matches!((text[..start].chars().next_back(), text[end..].chars().next()), (Some(a), Some(b)) if a == b && matches!(a, '"' | '\'' | '`'))
+}
+
+/// How many records of a file that its broken text does not hold (yet) are kept to find them again
+const MAX_LOST: usize = 8;
+
+/// A record of a file that does not parse, whose class or template name is not in the text now (it is being edited): the
+/// next text that holds it gives it back. `stub` is the live record that has the class but lost the template.
+#[derive(Debug, Clone)]
+struct LostComponent {
+    descriptor: ComponentDescriptor,
+    stub: Option<ComponentKey>,
+}
 
 // Makes private functions unit-testable without needing to take session
 trait ImportResolver {
@@ -32,6 +62,10 @@ pub struct ComponentMgr {
     by_file: HashMap<String, Vec<ComponentKey>>,
     // keyed by template name
     by_template: HashMap<String, Vec<ComponentKey>>,
+    // keyed by file path: the records a file that does not parse has lost, at most `MAX_LOST` of a file
+    lost: HashMap<String, Vec<LostComponent>>,
+    // keyed by file path: the maps `components` the file gives to classes of other files
+    foreign_maps: HashMap<String, Vec<ForeignMap>>,
 }
 
 impl ComponentMgr {
@@ -53,7 +87,200 @@ impl ComponentMgr {
         }
     }
 
+    /// The file does not parse (`ParsedJs::fatal`): its components stay, with their offsets moved to the text it has
+    /// now (`previous`: the text before the change, if it is known; see [`crate::core::js_last_good::relocate`]). A class
+    /// whose name is not in the text any more (or only at the place of another class) is kept apart in `lost` and given back
+    /// when a text holds it again; a template string that is not in the text is taken from its class the same way.
+    pub fn keep_file(&mut self, path: &str, previous: Option<&str>, text: &str) {
+        let mut kept = vec![];
+        // two records never hold one place
+        let mut taken: HashSet<u32> = HashSet::default();
+        let keys = self.by_file.get(path).cloned().unwrap_or_default();
+        let range_of = |descriptor: &ComponentDescriptor| TextRange::at(TextSize::new(descriptor.class_name_byte), TextSize::of(descriptor.class_name.as_str()));
+        // first the classes that are where the edit leaves them, then the others are looked for: a class never takes the place
+        // of another, and one whose place holds another class now (renamed away) has no link rather than a wrong one
+        let mut places: Vec<Option<TextRange>> = vec![];
+        for &key in &keys {
+            let descriptor = &self.descriptors[key];
+            let name = descriptor.class_name.clone();
+            let place = relocate(previous, text, range_of(descriptor), |text, range| class_name_fits(text, range, &name) && !taken.contains(&range.start().to_u32()), "");
+            if let Some(place) = place {
+                taken.insert(place.start().to_u32());
+            }
+            places.push(place);
+        }
+        for (&key, place) in keys.iter().zip(places.iter_mut()) {
+            if place.is_some() {
+                continue;
+            }
+            let descriptor = &self.descriptors[key];
+            let name = descriptor.class_name.clone();
+            let here = moved(previous, text, range_of(descriptor));
+            if text.get(..here.start().to_usize()).is_some_and(|before| before.trim_end().ends_with("class")) {
+                continue;
+            }
+            *place = relocate(previous, text, range_of(descriptor), |text, range| class_name_fits(text, range, &name) && !taken.contains(&range.start().to_u32()), &name);
+            if let Some(place) = place {
+                taken.insert(place.start().to_u32());
+            }
+        }
+        for (key, moved) in keys.into_iter().zip(places) {
+            let original = self.descriptors[key].clone();
+            let Some(moved) = moved else {
+                // not in the text now: kept apart, the next text may have it again
+                self.remove_component(key);
+                match self.lost.entry(path.to_string()).or_default().iter_mut().find(|lost| lost.stub == Some(key)) {
+                    Some(lost) => lost.stub = None,
+                    None => self.lose(path, original, None),
+                }
+                continue;
+            };
+            self.descriptors[key].class_name_byte = moved.start().to_u32();
+            if let Some(template) = self.descriptors[key].template.clone() {
+                match relocate(previous, text, template.range, |text, range| quoted_name_fits(text, range, &template.t_name), &template.t_name) {
+                    Some(range) => self.descriptors[key].template.as_mut().unwrap().range = range,
+                    None => {
+                        self.unlink_template(key, &template.t_name);
+                        self.descriptors[key].template = None;
+                        self.lose(path, original, Some(key));
+                    }
+                }
+            }
+            // the names of props follow the text as the template does, those that are gone are dropped
+            let names = std::mem::take(&mut self.descriptors[key].prop_names);
+            self.descriptors[key].prop_names = names
+                .into_iter()
+                .filter_map(|(name, range)| {
+                    let range = relocate(previous, text, range, |text, range| text.get(usize::from(range.start())..usize::from(range.end())) == Some(name.as_str()), name.as_str())?;
+                    Some((name, range))
+                })
+                .collect();
+            // the ranges of the entries of the map move with the text as well: those that fall outside it are dropped
+            let map = &mut self.descriptors[key].component_map;
+            map.entries.retain_mut(|(_, range)| {
+                *range = crate::core::js_last_good::moved(previous, text, *range);
+                usize::from(range.end()) <= text.len()
+            });
+            kept.push(key);
+        }
+        if kept.is_empty() {
+            self.by_file.remove(path);
+        } else {
+            self.by_file.insert(path.to_string(), kept);
+        }
+        self.recover(path, text, &mut taken);
+    }
+
+    fn lose(&mut self, path: &str, descriptor: ComponentDescriptor, stub: Option<ComponentKey>) {
+        let lost = self.lost.entry(path.to_string()).or_default();
+        lost.push(LostComponent { descriptor, stub });
+        if lost.len() > MAX_LOST {
+            lost.remove(0);
+        }
+    }
+
+    /// The records that the text holds again (undo, or the name typed back) are given back
+    fn recover(&mut self, path: &str, text: &str, taken: &mut HashSet<u32>) {
+        let Some(lost) = self.lost.remove(path) else {
+            return;
+        };
+        let mut still = vec![];
+        for entry in lost {
+            let LostComponent { descriptor, stub } = &entry;
+            // the live record has its class, only the template is back to find
+            if let Some(stub) = stub.filter(|stub| self.descriptors.contains_key(*stub)) {
+                if let Some(template) = &descriptor.template
+                    && self.descriptors[stub].template.is_none()
+                    && let Some(range) = relocate(None, text, template.range, |text, range| quoted_name_fits(text, range, &template.t_name), &template.t_name)
+                {
+                    let mut template = template.clone();
+                    template.range = range;
+                    self.by_template.entry(template.t_name.clone()).or_default().push(stub);
+                    self.descriptors[stub].template = Some(template);
+                } else {
+                    still.push(entry);
+                }
+                continue;
+            }
+            let name = descriptor.class_name.clone();
+            let name_range = TextRange::at(TextSize::new(descriptor.class_name_byte), TextSize::of(name.as_str()));
+            // the old place holds another class: no link rather than the one of another class
+            let other_class = !class_name_fits(text, name_range, &name) && text.get(..name_range.start().to_usize()).is_some_and(|before| before.trim_end().ends_with("class"));
+            let Some(moved) = relocate(None, text, name_range, |text, range| class_name_fits(text, range, &name) && !taken.contains(&range.start().to_u32()), if other_class { "" } else { &name })
+            else {
+                still.push(entry);
+                continue;
+            };
+            taken.insert(moved.start().to_u32());
+            let mut revived = descriptor.clone();
+            revived.class_name_byte = moved.start().to_u32();
+            let template = revived.template.take();
+            let key = self.descriptors.insert(revived);
+            self.by_file.entry(path.to_string()).or_default().push(key);
+            if let Some(template) = template {
+                match relocate(None, text, template.range, |text, range| quoted_name_fits(text, range, &template.t_name), &template.t_name) {
+                    Some(range) => {
+                        let mut template = template;
+                        template.range = range;
+                        self.by_template.entry(template.t_name.clone()).or_default().push(key);
+                        self.descriptors[key].template = Some(template);
+                    }
+                    None => still.push(LostComponent { descriptor: descriptor.clone(), stub: Some(key) }),
+                }
+            }
+        }
+        if !still.is_empty() {
+            self.lost.insert(path.to_string(), still);
+        }
+    }
+
+    /// The component leaves the storage and the template map (not the map of its file)
+    fn remove_component(&mut self, key: ComponentKey) {
+        if let Some(descriptor) = self.descriptors.remove(key)
+            && let Some(template) = descriptor.template
+        {
+            self.unlink_template(key, &template.t_name);
+        }
+    }
+
+    fn unlink_template(&mut self, key: ComponentKey, t_name: &str) {
+        if let Some(keys) = self.by_template.get_mut(t_name) {
+            keys.retain(|&k| k != key);
+            if keys.is_empty() {
+                self.by_template.remove(t_name);
+            }
+        }
+    }
+
+    pub fn set_foreign_maps(&mut self, path: &str, maps: Vec<ForeignMap>) {
+        if maps.is_empty() {
+            self.foreign_maps.remove(path);
+        } else {
+            self.foreign_maps.insert(path.to_string(), maps);
+        }
+    }
+
+    /// The component a file gives a map `components` to, by the entry of the map that holds `at` in `path`: the key of the entry
+    pub fn foreign_entry_at(&self, session: &SessionInfo, path: &str, at: usize) -> Vec<(ComponentKey, String)> {
+        let mut found = vec![];
+        for foreign in self.foreign_maps.get(path).into_iter().flatten() {
+            for (key, range) in &foreign.map.entries {
+                if !(usize::from(range.start())..=usize::from(range.end())).contains(&at) {
+                    continue;
+                }
+                if let Some(imported) = session.resolve(&foreign.source.specifier, path)
+                    && let Some(target) = self.key_by_import(&imported, &foreign.source.kind)
+                {
+                    found.push((target, key.to_string()));
+                }
+            }
+        }
+        found
+    }
+
     pub fn forget_file(&mut self, path: &str) {
+        self.lost.remove(path);
+        self.foreign_maps.remove(path);
         let Some(components) = self.by_file.remove(path) else {
             return;
         };
@@ -187,6 +414,30 @@ impl ComponentMgr {
         false // cycle
     }
     
+    /// Every component of the index.
+    pub fn iter_components(&self) -> impl Iterator<Item = &ComponentDescriptor> {
+        self.descriptors.values()
+    }
+
+    /// The component whose own template is `template_name` (see [`Self::component_for_template`]), as a key.
+    pub fn key_for_template(&self, session: &SessionInfo, template_name: &str) -> Option<ComponentKey> {
+        self.component_key_for_template(template_name, session)
+    }
+
+    /// The components that hold `template_name` as a string of a static field (`static rowsTemplate = "m.Rows"`).
+    pub fn keys_with_static_template(&self, template_name: &str) -> Vec<ComponentKey> {
+        self.descriptors.iter().filter(|(_, descriptor)| descriptor.static_templates.iter().any(|name| name == template_name)).map(|(key, _)| key).collect()
+    }
+
+    /// Of `keys`, the one that is the ancestor of all the others (or the only one); `None` when no one is, the components are unrelated.
+    pub fn common_base(&self, session: &SessionInfo, keys: &[ComponentKey]) -> Option<ComponentKey> {
+        keys.iter().copied().find(|&candidate| keys.iter().all(|&other| other == candidate || self.is_ancestor(candidate, other, session)))
+    }
+
+    pub fn descriptor(&self, key: ComponentKey) -> Option<&ComponentDescriptor> {
+        self.descriptors.get(key)
+    }
+
     /// The subclasses of the components in `file_paths`
     pub fn subclasses_of_files(&self, session: &SessionInfo, file_paths: &[String]) -> Vec<&ComponentDescriptor> {
         let subclasses = self.subclass_keys_of_files(file_paths, session);
@@ -279,6 +530,9 @@ mod tests {
                 range: TextRange::default(),
                 t_name: t_name.to_string(),
             }),
+            prop_names: vec![],
+            static_templates: vec![],
+            component_map: Default::default(),
         }
     }
 
@@ -643,5 +897,63 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    const JS: &str = "class Greeting extends Component {\n  static template = \"m.Greeting\";\n  setup() {}\n}\nclass Other extends Component {\n  static template = 'm.Other';\n}\n";
+
+    fn kept_in_file() -> ComponentMgr {
+        let at = |needle: &str| JS.find(needle).unwrap() as u32;
+        let mut greeting = desc("a.js", "Greeting", None, Some("m.Greeting"));
+        greeting.class_name_byte = at("Greeting");
+        greeting.template.as_mut().unwrap().range = TextRange::at(at("m.Greeting").into(), 10u32.into());
+        let mut other = desc("a.js", "Other", None, Some("m.Other"));
+        other.class_name_byte = at("Other");
+        other.template.as_mut().unwrap().range = TextRange::at(at("m.Other").into(), 7u32.into());
+        let mut mgr = ComponentMgr::default();
+        mgr.index_file("a.js", vec![greeting, other]);
+        mgr
+    }
+
+    fn places(mgr: &ComponentMgr, text: &str) -> Vec<(String, String, String)> {
+        mgr.components_in_file("a.js")
+            .map(|c| {
+                let name = &text[c.class_name_byte as usize..][..c.class_name.len()];
+                let template = c.template.as_ref().map(|t| text[t.range.start().to_usize()..t.range.end().to_usize()].to_string()).unwrap_or_default();
+                (c.class_name.clone(), name.to_string(), template)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_keeps_its_components_moved_with_the_text() {
+        let mut mgr = kept_in_file();
+        // a line with non-ASCII text above, and a broken method
+        let broken = format!("// Привіт 日本語 😀\n{}", JS.replace("setup() {}", "setup() { this."));
+        mgr.keep_file("a.js", Some(JS), &broken);
+        assert_eq!(places(&mgr, &broken), [
+            ("Greeting".to_string(), "Greeting".to_string(), "m.Greeting".to_string()),
+            ("Other".to_string(), "Other".to_string(), "m.Other".to_string()),
+        ]);
+        assert_eq!(mgr.components_by_template("m.Other").count(), 1);
+        // the same without the previous text (evicted): the needle is searched
+        let mut mgr = kept_in_file();
+        mgr.keep_file("a.js", None, &broken);
+        assert_eq!(places(&mgr, &broken).len(), 2);
+        assert!(places(&mgr, &broken).iter().all(|(name, at, template)| name == at && template.starts_with("m.")));
+    }
+
+    #[test]
+    fn a_class_or_a_template_string_that_is_gone_is_dropped() {
+        let mut mgr = kept_in_file();
+        // the class `Other` is renamed, the template string of `Greeting` is changed
+        let broken = JS.replace("class Other", "class Another").replace("\"m.Greeting\"", "\"m.Greetin\"");
+        mgr.keep_file("a.js", Some(JS), &broken);
+        let left: Vec<_> = mgr.components_in_file("a.js").map(|c| (c.class_name.clone(), c.template.is_some())).collect();
+        assert_eq!(left, [("Greeting".to_string(), false)]);
+        assert_eq!(mgr.components_by_template("m.Greeting").count(), 0);
+        assert_eq!(mgr.components_by_template("m.Other").count(), 0);
+        // nothing left: the file is not listed
+        mgr.keep_file("a.js", Some(&broken), "");
+        assert_eq!(mgr.components_in_file("a.js").count(), 0);
     }
 }

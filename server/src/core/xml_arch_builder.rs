@@ -18,6 +18,9 @@ pub struct XmlArchBuilder {
     pub is_in_main_ep: bool,
     pub web_asset: bool,
     pub xml_symbol: XmlFileKey,
+    /// The text of a file that does not parse and the repair its templates are read from (see
+    /// [`Self::load_template_names_of_repair`]): a name with a byte that the repair changed is not one of the file.
+    pub(super) repaired: Option<(String, String)>,
 }
 
 impl XmlArchBuilder {
@@ -26,8 +29,41 @@ impl XmlArchBuilder {
         Self {
             is_in_main_ep: false,
             web_asset,
-            xml_symbol
+            xml_symbol,
+            repaired: None,
         }
+    }
+
+    /// The template names of a web asset that does not parse, read from the repair of its text (`xml_repair`), for the files
+    /// that name them (`t-call`, `static template`): the names of its templates and what they call, nothing else. The
+    /// builder only registers the names: the diagnostics of the load are thrown away, no validation is queued and the
+    /// symbol is marked so that none runs: a repaired tree never gives a diagnostic. Only for a file open in the editor.
+    pub fn load_template_names_of_repair(&mut self, session: &mut SessionInfo, node: &Node, original: &str, repaired: &str) {
+        if !session.st().ready_for_step(self.xml_symbol.into(), BuildSteps::ARCH) {
+            return;
+        }
+        self.repaired = Some((original.to_string(), repaired.to_string()));
+        session.st_mut()[self.xml_symbol].repaired = true;
+        let path = session.st()[self.xml_symbol].path.clone();
+        session.st_mut().dynamic_xml_ids.forget(&path);
+        session.st_mut()[self.xml_symbol].set_build_status(BuildSteps::ARCH, BuildStatus::IN_PROGRESS);
+        let ep = session.st().get_entry(self.xml_symbol);
+        self.is_in_main_ep = session.ep_mgr()[ep].typ() == EntryPointType::MAIN || session.ep_mgr()[ep].typ() == EntryPointType::ADDON;
+        let mut thrown_away = vec![];
+        self.load_frontend_data(session, node, &mut thrown_away);
+        session.st_mut()[self.xml_symbol].set_build_status(BuildSteps::ARCH, BuildStatus::DONE);
+    }
+
+    /// An end offset of the tree, in the text of the file: the closing tags that the repair appends are not in it.
+    pub(super) fn end_in_file(&self, end: usize) -> usize {
+        self.repaired.as_ref().map_or(end, |(original, _)| end.min(original.len()))
+    }
+
+    /// A byte of `range` is not the one of the file: the repair changed it.
+    pub(super) fn is_repaired_in(&self, range: ruff_text_size::TextRange) -> bool {
+        let Some((original, repaired)) = &self.repaired else { return false };
+        let range = range.start().to_usize()..range.end().to_usize();
+        original.get(range.clone()) != repaired.get(range)
     }
 
     pub fn load_arch(&mut self, session: &mut SessionInfo, file_info: FileInfoKey, node: &Node) {
@@ -37,6 +73,7 @@ impl XmlArchBuilder {
         let mut diagnostics = vec![];
         let path = session.st()[self.xml_symbol].path.clone();
         session.st_mut().dynamic_xml_ids.forget(&path);
+        session.st_mut()[self.xml_symbol].repaired = false;
         session.st_mut()[self.xml_symbol].set_build_status(BuildSteps::ARCH, BuildStatus::IN_PROGRESS);
         if DEBUG_STEPS {
             info!("ARCH       - XML: {}", session.st()[self.xml_symbol].path);

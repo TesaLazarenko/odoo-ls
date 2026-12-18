@@ -69,6 +69,9 @@ impl CompletionFeature {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
         let py_ast = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned()?;
+        if let Some(list) = crate::features::registry_keys::completion_python(session, file_info, line, character) {
+            return Some(CompletionResponse::List(list));
+        }
         let ast = py_ast.get_stmts();
         let is_completion_invoked = completion_context.as_ref().is_none_or(|context| {
             context.trigger_kind == lsp_types::CompletionTriggerKind::INVOKED

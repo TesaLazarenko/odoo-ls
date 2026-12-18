@@ -660,6 +660,31 @@ OLS05077, DiagnosticSetting::Warning, "With t-inherit-mode:'extension', t-name i
 */
 OLS05078, DiagnosticSetting::Error, "XML ID of module '{0}', which is not in the dependencies of module '{1}'",
 /**
+* The value of `widget` of a field or of `name` of a `<widget>` in a view names no widget that any module registers
+* (`fields`, `formatters` or `view_widgets` of the registry). Odoo warns and falls back to the default widget.
+*/
+OLS05079, DiagnosticSetting::Warning, "Unknown widget '{0}'",
+/**
+* The `js_class` of a view names no view that any module registers (`views` of the registry).
+*/
+OLS05080, DiagnosticSetting::Warning, "Unknown view class '{0}' (js_class)",
+/**
+* A template uses a component tag that is not in the `static components` of the component that owns the template.
+*/
+OLS05081, DiagnosticSetting::Warning, "Component '{0}' is not in the static components of '{1}'",
+/**
+* A component tag passes a prop that the component does not declare. Info in Owl 3, where props are not checked at run time.
+*/
+OLS05082, DiagnosticSetting::Warning, "'{0}' is not a prop of component '{1}'",
+/**
+* A component tag leaves out a prop that the component requires.
+*/
+OLS05083, DiagnosticSetting::Warning, "Component '{1}' requires the prop '{0}'",
+/**
+* A template of a component reads a name that the component does not have.
+*/
+OLS05084, DiagnosticSetting::Info, "'{0}' is not a member of component '{1}'",
+/**
 * Template not found
 */
 OLS06000, DiagnosticSetting::Error, "Template not found",
@@ -680,4 +705,8 @@ OLS06002, DiagnosticSetting::Info, "Cannot find module '{0}'",
 * transpiled `import` gives `undefined` for it.
 */
 OLS06003, DiagnosticSetting::Info, "'{0}' is not exported by '{1}'",
+/**
+* `useService` or `dependencies` names a service that no module registers (`services` of the registry).
+*/
+OLS06004, DiagnosticSetting::Warning, "Unknown service '{0}'",
 }

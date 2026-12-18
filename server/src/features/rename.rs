@@ -1645,6 +1645,11 @@ impl RenameFeature {
         let file = opened_file(session, &params.text_document.uri)?;
         let file_symbol = file.symbol_or_loader(session)?;
         let text = session.file_mgr()[file.info].text_document()?.contents().to_string();
+        // an XML file that does not parse is read by the other features after a repair, never for an edit: a rename from
+        // it would miss the file itself
+        if session.file_mgr()[file.info].uri.ends_with(".xml") && roxmltree::Document::parse(&text).is_err() {
+            return None;
+        }
         let offset = session.file_mgr()[file.info].position_to_offset(
             params.position.line,
             params.position.character,

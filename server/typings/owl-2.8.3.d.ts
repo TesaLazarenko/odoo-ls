@@ -1,5 +1,6 @@
 // `dist/types/owl.d.ts` of the npm package `@odoo/owl` 2.8.3 (https://github.com/odoo/owl, LGPL-3.0-only), verbatim
-// below this comment. OdooLS hands it to tsserver as the types of `@odoo/owl` for the Odoo versions on Owl 2
+// below this comment except the default of the environment of `Component` and `useEnv`, which is `OdooLsEnv` (a global
+// type of the declarations of OdooLS, see `core::js_declarations`) instead of `any`. OdooLS hands it to tsserver as the types of `@odoo/owl` for the Odoo versions on Owl 2
 // (17-19), when the package is not installed next to Odoo (see `core::tsserver_paths`).
 declare class VToggler {
     key: string;
@@ -352,7 +353,7 @@ interface StaticComponentProperties {
     };
 }
 declare type ComponentConstructor<P extends Props = any, E = any> = (new (props: P, env: E, node: ComponentNode) => Component<P, E>) & StaticComponentProperties;
-declare class Component<Props = any, Env = any> {
+declare class Component<Props = any, Env = OdooLsEnv> {
     static template: string;
     static props?: Schema;
     static defaultProps?: any;
@@ -521,7 +522,7 @@ declare function useRef<T extends HTMLElement = HTMLElement>(name: string): {
  * This hook is useful as a building block for some customized hooks, that may
  * need a reference to the env of the component calling them.
  */
-declare function useEnv<E extends Env>(): E;
+declare function useEnv<E extends Env = OdooLsEnv>(): E;
 /**
  * This hook is a simple way to let components use a sub environment.  Note that
  * like for all hooks, it is important that this is only called in the

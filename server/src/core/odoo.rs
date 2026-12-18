@@ -4,6 +4,7 @@ use crate::core::component_mgr::ComponentMgr;
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
 use crate::core::file_mgr::{AstKind, FileInfo, PreloadedFile};
+use crate::core::js_declarations;
 use crate::core::js_module_scope;
 use crate::core::dynamic_xml_ids::DynamicXmlIds;
 use crate::core::js_lint::JsLint;
@@ -308,6 +309,17 @@ pub struct SyncOdoo {
     pub tsserver_bridge: Option<TsServerBridge>,
     pub js_templates: HashMap<String, WeakSet<XmlTemplateKey>>,
     pub component_mgr: ComponentMgr,
+    /// The registry keys of the JS files ([`crate::core::js_registry`])
+    pub js_registry: crate::core::js_registry::JsRegistryMgr,
+    /// The registrations of the modules that are not loaded, and the files validated against a key (F-1, F-4)
+    pub unloaded_keys: crate::core::js_registry::UnloadedKeys,
+    pub key_users: crate::core::js_registry::KeyUsers,
+    /// The members that `patch()` adds to classes ([`crate::core::js_patches`])
+    pub js_patches: crate::core::js_patches::JsPatchMgr,
+    /// The props and the components of the classes of the JS files ([`crate::core::js_components`])
+    pub js_components: crate::core::js_components::JsComponentMgr,
+    /// What the checks of the templates read, so that a change of it checks them again
+    pub component_users: crate::core::js_component_users::ComponentUsers,
     /// The lint configs of the JS files (`js_lint_config`, the project's, Odoo's profile).
     pub js_lint: Arc<JsLint>,
     /// Persistent index of all the modules of the addons paths (`modules_scope =
@@ -416,6 +428,12 @@ impl Clone for SyncOdoo {
             tsserver_bridge: None,
             js_templates: self.js_templates.clone(),
             component_mgr: self.component_mgr.clone(),
+            js_registry: self.js_registry.clone(),
+            unloaded_keys: self.unloaded_keys.clone(),
+            key_users: self.key_users.clone(),
+            js_patches: self.js_patches.clone(),
+            js_components: self.js_components.clone(),
+            component_users: self.component_users.clone(),
             js_lint: self.js_lint.clone(),
             module_index: self.module_index.clone(),
             modules_added_at_runtime: self.modules_added_at_runtime,
@@ -634,6 +652,12 @@ impl SyncOdoo {
             tsserver_bridge: None,
             js_templates: HashMap::default(),
             component_mgr: ComponentMgr::default(),
+            js_registry: Default::default(),
+            unloaded_keys: Default::default(),
+            key_users: Default::default(),
+            js_patches: Default::default(),
+            js_components: Default::default(),
+            component_users: Default::default(),
             js_lint: Arc::default(),
             module_index: None,
             modules_added_at_runtime: false,
@@ -674,6 +698,12 @@ impl SyncOdoo {
         //drop all entries, except entries of opened files
         session.sync_odoo.entry_point_mgr.reset_entry_points(&mut session.sync_odoo.symbol_table, false);
         session.sync_odoo.component_mgr = ComponentMgr::default();
+        session.sync_odoo.js_registry = Default::default();
+        session.sync_odoo.unloaded_keys = Default::default();
+        session.sync_odoo.key_users = Default::default();
+        session.sync_odoo.js_patches = Default::default();
+        session.sync_odoo.js_components = Default::default();
+        session.sync_odoo.component_users = Default::default();
         SyncOdoo::init(session, config);
     }
 
@@ -2138,6 +2168,10 @@ impl SyncOdoo {
             return;
         };
         session.sync_odoo.unloadable_modules.remove(name.as_str());
+        // the keys that its JS files register
+        if path.extension().is_some_and(|ext| ext == "js") {
+            crate::core::js_registry::UnloadedKeys::refresh_path(session, path);
+        }
         SyncOdoo::rebuild_waiters_of(session, &name);
     }
 
@@ -3481,6 +3515,30 @@ impl SyncOdoo {
         }
     }
 
+    /// The registrations changed (F-4): the files validated against a key whose answer changed are validated again.
+    pub(crate) fn revalidate_key_users(session: &mut SessionInfo) {
+        let mut users = std::mem::take(&mut session.sync_odoo.key_users);
+        let changed = users.changed(session);
+        session.sync_odoo.key_users = users;
+        for sym in changed {
+            if let Some(source_file) = sym.as_source_file_key() {
+                SymbolTable::invalidate(session, source_file, BuildSteps::VALIDATION);
+            }
+        }
+    }
+
+    /// A JS file that the checks of the templates read changed (G-5): the files validated against it are validated again.
+    pub(crate) fn revalidate_component_users(session: &mut SessionInfo) {
+        let mut users = std::mem::take(&mut session.sync_odoo.component_users);
+        let changed = users.changed(session);
+        session.sync_odoo.component_users = users;
+        for sym in changed {
+            if let Some(source_file) = sym.as_source_file_key() {
+                SymbolTable::invalidate(session, source_file, BuildSteps::VALIDATION);
+            }
+        }
+    }
+
     /// Schedule revalidation for all language-dependent symbols.
     pub(crate) fn revalidate_language_dependents(session: &mut SessionInfo) {
         let to_revalidate = session.sync_odoo.language_dependents.drain_valid(&session.sync_odoo.symbol_table);
@@ -3797,6 +3855,9 @@ impl Odoo {
                         let Position { line, character } = params.text_document_position_params.position;
                         // OWL-template JS expressions first; everything else → XML hover.
                         // @todo: check if not breaking python-related hover
+                        if let Some(hover) = crate::features::registry_keys::hover_xml(session, file_info, line, character) {
+                            return Ok(Some(hover));
+                        }
                         if let Some(hover) = owl_virtual::hover_xml_owl(session, file_info, line, character) {
                             return Ok(Some(hover));
                         }
@@ -4068,22 +4129,64 @@ impl Odoo {
                 let ast_kind = session.file_mgr()[file_info].file_info_ast.ast.kind();
                 match ast_kind {
                     AstKind::JsAst => {
+                        // the keys of a registry, at a string that names one; else TypeScript answers
+                        if let Some(list) = crate::features::registry_keys::completion_js(session, file_info, params.text_document_position.position.line, params.text_document_position.position.character) {
+                            return Ok(Some(CompletionResponse::List(list)));
+                        }
+                        // the names of an `orm` call: models, methods, fields
+                        if let Some(list) = crate::features::orm_strings::completion(session, file_info, params.text_document_position.position.line, params.text_document_position.position.character) {
+                            return Ok(Some(CompletionResponse::List(list)));
+                        }
                         let module_scope = js_module_scope::importable_module_prefixes(session, &path);
+                        let (line, character) = (params.text_document_position.position.line, params.text_document_position.position.character);
+                        let copy = crate::core::js_patches::copy_at_cursor(session, file_info, line, character);
+                        // names that only other modules add are hidden after `this.` and nowhere else
+                        let native = {
+                            let file = &session.file_mgr()[file_info];
+                            let offset = file.position_to_offset(line, character, session.sync_odoo.encoding);
+                            let before = file.text_document().map(|td| td.contents()[..offset.min(td.contents().len())].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$').to_string());
+                            before.filter(|before| before.ends_with("this.")).and_then(|_| session.sync_odoo.js_patches.native_names(session, &path, module_scope.as_deref()))
+                        };
+                        let (copy_line, copy_character) = crate::core::js_patches::to_copy_position(session, &path, line, character);
                         if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
-                            let list = bridge.completion_list_for_content(
-                                &path,
-                                params.text_document_position.position.line,
-                                params.text_document_position.position.character,
-                                trigger_kind,
-                                true,
-                                module_scope.as_deref(),
-                            );
+                            let mut list = bridge.completion_list_for_content(&path, line, character, trigger_kind, true, module_scope.as_deref(), native.as_ref());
+                            // inside a patch the real file offers words only where `super.` and the value of `super.x()` are
+                            // typed: the class copy, at the same position, knows
+                            // in the body of a patch that is a variable `this` is the object of the file: only the copy has the class
+                            let in_tail = (copy_line, copy_character) != (line, character);
+                            if let Some(copy) = copy && (in_tail || list.items.iter().all(|item| item.sort_text.as_deref() == Some("18"))) {
+                                bridge.flush_copy_of(&path);
+                                let from_copy = bridge.completion_list_for_content(&copy, copy_line, copy_character, trigger_kind, true, module_scope.as_deref(), native.as_ref());
+                                if in_tail {
+                                    // the class of the real file and the copy both: what the real file knows of `this` plus the copy's entries
+                                    let mut merged = from_copy;
+                                    merged.items.extend(std::mem::take(&mut list.items));
+                                    // one entry of a name: the typed one, never a plain word (sort text "18") over it
+                                    let plain = |item: &lsp_types::CompletionItem| item.sort_text.as_deref() == Some("18");
+                                    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                                    let mut kept: Vec<lsp_types::CompletionItem> = Vec::with_capacity(merged.items.len());
+                                    for item in merged.items {
+                                        match at.get(&item.label) {
+                                            Some(&index) => if plain(&kept[index]) && !plain(&item) { kept[index] = item; },
+                                            None => { at.insert(item.label.clone(), kept.len()); kept.push(item); }
+                                        }
+                                    }
+                                    merged.items = kept;
+                                    list = merged;
+                                } else if from_copy.items.iter().any(|item| item.sort_text.as_deref() != Some("18")) {
+                                    list = from_copy;
+                                }
+                            }
                             return Ok(Some(CompletionResponse::List(list)));
                         }
                         return Ok(None);
                     },
                     AstKind::XmlAst => {
-                        // the data and views of a module (fields, models, XML ids), else an OWL expression
+                        // a registry key of a view (`widget=""`), then the data and views of a module (fields, models, XML
+                        // ids), else an OWL expression
+                        if let Some(list) = crate::features::registry_keys::completion_xml(session, file_info, params.text_document_position.position.line, params.text_document_position.position.character) {
+                            return Ok(Some(CompletionResponse::List(list)));
+                        }
                         if let Some(list) = XmlCompletionFeature::autocomplete(
                             session,
                             file_symbol,
@@ -4142,7 +4245,7 @@ impl Odoo {
             return Ok(item);
         };
 
-        item.detail = details.detail;
+        item.detail = details.detail.map(|detail| crate::core::js_patches::clean_names(session, Some(&resolve.file), &detail));
         item.documentation = details.documentation;
         // A virtual-doc item's edits are in coordinates the client never saw — never apply them.
         if !details.additional_text_edits.is_empty()
@@ -4269,6 +4372,11 @@ impl Odoo {
                 Odoo::update_file_index(session, &path, file_extension, false, true);
             }
         }
+        js_declarations::sync_declarations(session);
+        // a change on disk is no key press: the members document that it made waits for no request
+        if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
+            bridge.send_members_now();
+        }
     }
 
     /// Whether the main entry holds the file at `path`.
@@ -4301,6 +4409,7 @@ impl Odoo {
                             // and the module's importable JS.
                             let type_files = js_module_scope::type_files_for(session, &sanitized_path);
                             let importable_files = js_module_scope::importable_files_for(session, &sanitized_path);
+                            let declaration_scope = js_module_scope::declaration_scope_for(session, &sanitized_path);
                             crate::features::owl_props::open_props_doc(
                                 session,
                                 &sanitized_path,
@@ -4309,6 +4418,11 @@ impl Odoo {
                             if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
                                 bridge.stage_permanent_roots(&type_files);
                                 bridge.stage_permanent_roots(&importable_files);
+                                bridge.add_declaration_scope(&declaration_scope);
+                            }
+                            // the documents of ours join the project of this send, not a second one
+                            js_declarations::sync_declarations(session);
+                            if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
                                 bridge.open_file(&sanitized_path, &params.text_document.text);
                                 // `open_file` only sends when the file is a new root; covers re-opens.
                                 bridge.commit_staged_roots();
@@ -4321,6 +4435,18 @@ impl Odoo {
                         }]), params.text_document.version);
                         if updated && matches!(file_extension, "xml" | "csv") {
                             DynamicXmlIds::loaded_file_changed(session, &sanitized_path);
+                        }
+                        if updated && file_extension == "js" {
+                            // the text of the editor is the one the index holds from now on
+                            js_declarations::sync_declarations(session);
+                            // an open is no key press: the members document that it made is sent now, not before the next request
+                            if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
+                                bridge.send_members_now();
+                            }
+                        }
+                        if file_extension == "js" {
+                            // the models this file names, now that it is open: the typed rows
+                            crate::core::js_rows::sync(session);
                         }
                         if valid {
                             session.sync_odoo.opened_files.push(sanitized_path.to_string());
@@ -4337,6 +4463,13 @@ impl Odoo {
                                 return
                             }
                             let tree_path = path.to_tree_path();
+                            // the registry keys of a file outside the workspace are validated once the editor opens it
+                            if matches!(file_extension, "xml" | "js") && !SyncOdoo::is_in_workspace_or_entry(session, &sanitized_path)
+                                && let Some(symbol) = SyncOdoo::symbol_of_file(session, &path, false)
+                            {
+                                SymbolTable::invalidate(session, symbol, BuildSteps::VALIDATION);
+                                BuildScheduler::process_rebuilds(session, false);
+                            }
 
                             if !Odoo::is_in_main_entry(session, &path) {
                                 // modules_scope = "dependencies": a file of a module that is not
@@ -4367,7 +4500,8 @@ impl Odoo {
                                 }
                                 EntryPointMgr::create_new_custom_entry_for_path(session, &tree_path.sanitize_cow(), &sanitized_path);
                                 BuildScheduler::process_rebuilds(session, false);
-                            } else if updated {
+                            } else if updated || (file_extension == "xml" && session.file_mgr().get_file_info(&sanitized_path).is_some_and(|info| session.file_mgr()[info].has_xml_syntax_error())) {
+                                // a file that does not parse is loaded again once it is open: its template names come from its repair
                                 Odoo::update_file_index(session, &path, file_extension, true, false);
                             }
                         }
@@ -4478,6 +4612,8 @@ impl Odoo {
                 }
             }
         }
+        // the declarations follow the text that was read back
+        js_declarations::sync_declarations(session);
         session
             .sync_odoo
             .entry_point_mgr
@@ -4688,6 +4824,7 @@ impl Odoo {
             SyncOdoo::revalidate_uses_of_paths(session, &[old_path, new_path]);
             BuildScheduler::process_rebuilds(session, false);
         }
+        js_declarations::sync_declarations(session);
     }
 
     pub fn handle_did_create(session: &mut SessionInfo, params: CreateFilesParams) {
@@ -4708,6 +4845,7 @@ impl Odoo {
         let paths: Vec<String> = params.files.iter().map(|f| FileMgr::uri2pathname(&f.uri)).collect();
         SyncOdoo::revalidate_uses_of_paths(session, &paths);
         BuildScheduler::process_rebuilds(session, false);
+        js_declarations::sync_declarations(session);
     }
 
     pub fn handle_did_delete(session: &mut SessionInfo, params: DeleteFilesParams) {
@@ -4734,6 +4872,7 @@ impl Odoo {
         let paths: Vec<String> = params.files.iter().map(|f| FileMgr::uri2pathname(&f.uri)).collect();
         SyncOdoo::revalidate_uses_of_paths(session, &paths);
         BuildScheduler::process_rebuilds(session, false);
+        js_declarations::sync_declarations(session);
     }
 
     pub fn handle_did_change(session: &mut SessionInfo, params: DidChangeTextDocumentParams) {
@@ -4770,6 +4909,11 @@ impl Odoo {
         }
         if session.sync_odoo.state_init != InitState::NOT_READY && valid && updated {
             Odoo::update_file_index(session, path_buf, file_extension, false, false);
+            if file_extension == "js" {
+                // before the change reaches TypeScript, so that its diagnostics already see the new types; sends
+                // nothing unless a registration changed in a way that shows
+                js_declarations::sync_declarations(session);
+            }
             if ["js", "ts"].contains(&file_extension)
                 && let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
                     for change in &params.content_changes {

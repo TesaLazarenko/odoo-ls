@@ -228,6 +228,7 @@ impl WorkspaceSymbolFeature {
             return Err(cancelled());
         }
         WorkspaceSymbolFeature::browse_owl_templates(session, &query, &mut matches);
+        WorkspaceSymbolFeature::browse_registry_keys(session, &query, &mut matches);
         WorkspaceSymbolFeature::browse_unloaded_models(session, &query, &mut matches);
         Ok(Some(WorkspaceSymbolResponse::Nested(matches.finish(session, can_resolve_location_range))))
     }
@@ -321,6 +322,25 @@ impl WorkspaceSymbolFeature {
             let range = session.st()[template].range;
             let kind = SymbolTable::get_lsp_symbol_kind(SymbolKey::XmlTemplate(template));
             results.push_at(session, kind, &name, &path, Some(container), Some(range));
+        }
+    }
+
+    /**
+     * The keys that the loaded JS files register in the registries (`registry.category("fields").add("char", ..)`): the
+     * symbol is the key, its container the category. The files of `static/tests` are left out, and no module that is not
+     * loaded is read.
+     */
+    fn browse_registry_keys(session: &mut SessionInfo, query: &str, results: &mut Matches) {
+        let mut matches: Vec<(String, String, String, ruff_text_size::TextRange)> = vec![];
+        for found in session.sync_odoo.js_registry.all_adds() {
+            if crate::core::js_registry::is_test_path(found.path) || found.record.key.is_empty() || !string_fuzzy_contains(&found.record.key, query) {
+                continue;
+            }
+            let Some(category) = session.sync_odoo.js_registry.category_path(session, found.path, &found.record.category) else { continue };
+            matches.push((found.record.key.to_string(), category.replace(crate::core::js_registry::SEP, "/"), found.path.to_string(), found.record.range));
+        }
+        for (name, category, path, range) in matches {
+            results.push_at(session, SymbolKind::KEY, &name, &path, Some(category), Some(range));
         }
     }
 

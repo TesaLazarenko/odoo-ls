@@ -275,6 +275,10 @@ impl HierarchyFeature {
     }
 
     pub fn implementation(session: &mut SessionInfo, params: GotoImplementationParams) -> Option<GotoImplementationResponse> {
+        let path = crate::core::file_mgr::FileMgr::uri2pathname(params.text_document_position_params.text_document.uri.as_str());
+        if let Some(found) = crate::features::js_nav::implementation(session, &path, params.text_document_position_params.position) {
+            return found;
+        }
         let symbols = Self::symbols_at(session, &params.text_document_position_params);
         let mut implementations: Vec<SymbolKey> = vec![];
         for symbol in symbols {

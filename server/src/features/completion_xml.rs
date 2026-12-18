@@ -12,6 +12,7 @@ use crate::core::odoo::SyncOdoo;
 use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey};
 use crate::features::completion::{add_model_attributes, add_model_name_items, add_xml_id_items};
 use crate::features::xml_ast_utils::{XmlAstUtils, XmlScope};
+use crate::features::xml_repair;
 use crate::threads::SessionInfo;
 use crate::Sy;
 
@@ -19,7 +20,8 @@ pub struct XmlCompletionFeature;
 
 impl XmlCompletionFeature {
     /// The completion at the position of an XML file of a module, or `None` when the cursor is in
-    /// nothing this completes (or the file does not parse, as while a tag is being typed).
+    /// nothing this completes. A file that does not parse (while a tag is being typed) is read after the repair of
+    /// `xml_repair`, with the attribute being typed in it.
     pub fn autocomplete(session: &mut SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey, line: u32, character: u32) -> Option<CompletionList> {
         if !matches!(file_symbol, SourceFileKey::XmlFile(_)) {
             return None;
@@ -27,14 +29,24 @@ impl XmlCompletionFeature {
         let from_module = session.st().find_module(file_symbol)?;
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
         let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
-        let document = roxmltree::Document::parse(&data).ok()?;
-        let (node, scope) = document.root_element().children()
-            .find_map(|child| Self::node_at(session, child, offset, XmlScope { module: Some(from_module), ..XmlScope::default() }))?;
+        let mut buffer = String::new();
+        let tree = xml_repair::parse(&data, &mut buffer)?;
+        let root_scope = XmlScope { module: Some(from_module), ..XmlScope::default() };
         let mut items = vec![];
+        // `<field name="par|` or `<field name="par|/>`: the value is not in the tree, it is the one that is being typed
+        if let Some(open) = tree.open_values.iter().find(|open| open.value.start <= offset && offset <= open.value.end) {
+            let (node, scope) = tree.document.root_element().children()
+                .find_map(|child| Self::node_starting_at(session, child, open.element, root_scope))?;
+            let typed = data.get(open.value.start..offset)?;
+            Self::complete_attribute(session, &mut items, file_symbol, from_module, &node, &scope, &open.name, typed)?;
+            return Some(CompletionList { is_incomplete: false, items });
+        }
+        let (node, scope) = tree.document.root_element().children()
+            .find_map(|child| Self::node_at(session, child, offset, root_scope))?;
         if node.is_text() {
             // `<field name="model">res.part|</field>` of a view, `res_model` of an action
             let (Some(_), Some("model" | "res_model")) = (scope.record_model.filter(|m| !m.is_empty()), scope.field_name) else { return None };
-            let typed = data.get(node.range().start..offset)?.trim_start();
+            let typed = tree.text.get(node.range().start..offset)?.trim_start();
             if typed.contains(char::is_whitespace) {
                 return None;
             }
@@ -42,24 +54,36 @@ impl XmlCompletionFeature {
             return Some(CompletionList { is_incomplete: false, items });
         }
         let attr = node.attributes().find(|attr| attr.range_value().start <= offset && offset <= attr.range_value().end)?;
+        // a value the repair changed (`&`, `<`) is not the one of the file
+        if data.get(attr.range_value()) != tree.text.get(attr.range_value()) {
+            return None;
+        }
         // the value up to the cursor
-        let offsets = XmlAstUtils::attr_value_offsets(&attr, &data)?;
+        let offsets = XmlAstUtils::attr_value_offsets(&attr, tree.text)?;
         let typed_len = offsets.iter().position(|&o| o >= offset)?;
         let typed = attr.value().get(..typed_len)?;
+        Self::complete_attribute(session, &mut items, file_symbol, from_module, &node, &scope, attr.name(), typed)?;
+        Some(CompletionList { is_incomplete: false, items })
+    }
+
+    /// The items of the attribute `name` of `node`, whose value is typed up to `typed`. `None`: this attribute is not
+    /// completed.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_attribute(session: &mut SessionInfo, items: &mut Vec<CompletionItem>, file_symbol: SourceFileKey, from_module: ModuleKey, node: &Node, scope: &XmlScope, name: &str, typed: &str) -> Option<()> {
         let tag = node.tag_name().name();
         let parent_tag = node.parent_element().map(|parent| parent.tag_name().name());
-        match (tag, attr.name()) {
-            ("record" | "function", "model") => add_model_name_items(session, &mut items, file_symbol, typed),
+        match (tag, name) {
+            ("record" | "function", "model") => add_model_name_items(session, items, file_symbol, typed),
             ("field", "name") => {
                 let model = scope.model_name(session)?;
-                Self::add_members(session, &mut items, from_module, &model, typed, true);
+                Self::add_members(session, items, from_module, &model, typed, true);
             },
             ("button", "name") => {
                 if node.attribute("type") == Some("action") {
                     return None;
                 }
                 let model = scope.model_name(session)?;
-                Self::add_members(session, &mut items, from_module, &model, typed, false);
+                Self::add_members(session, items, from_module, &model, typed, false);
             },
             ("field", "ref") if parent_tag == Some("record") => {
                 // the records of the comodel of the field, when it is known; any action is an
@@ -70,17 +94,29 @@ impl XmlCompletionFeature {
                     _ => None,
                 };
                 let filter = comodel.filter(|comodel| comodel.as_str() != "ir.actions.actions");
-                Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, filter.as_ref());
+                Self::add_xml_ids(session, items, file_symbol, from_module, typed, filter.as_ref());
             },
-            (_, "groups") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("res.groups"))),
-            ("menuitem", "parent") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.menu"))),
-            ("menuitem", "action") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, None),
-            ("template", "inherit_id") => Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.view"))),
+            (_, "groups") => Self::add_xml_ids(session, items, file_symbol, from_module, typed, Some(&Sy!("res.groups"))),
+            ("menuitem", "parent") => Self::add_xml_ids(session, items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.menu"))),
+            ("menuitem", "action") => Self::add_xml_ids(session, items, file_symbol, from_module, typed, None),
+            ("template", "inherit_id") => Self::add_xml_ids(session, items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.view"))),
             (_, "t-call") if scope.in_qweb_template && XmlAstUtils::is_static_t_call(typed) =>
-                Self::add_xml_ids(session, &mut items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.view"))),
+                Self::add_xml_ids(session, items, file_symbol, from_module, typed, Some(&Sy!("ir.ui.view"))),
             _ => return None,
         }
-        Some(CompletionList { is_incomplete: false, items })
+        Some(())
+    }
+
+    /// The element that starts at `element`, with the scope it is in (the scope of the children of its parent)
+    fn node_starting_at<'a, 'input>(session: &mut SessionInfo, node: Node<'a, 'input>, element: usize, scope: XmlScope<'a>) -> Option<(Node<'a, 'input>, XmlScope<'a>)> {
+        if !node.is_element() || element < node.range().start || element > node.range().end {
+            return None;
+        }
+        if node.range().start == element {
+            return Some((node, scope));
+        }
+        let child_scope = scope.for_children(session, &node);
+        node.children().find_map(|child| Self::node_starting_at(session, child, element, child_scope))
     }
 
     /// The element whose attribute holds `offset`, or the text node holding it, with the scope

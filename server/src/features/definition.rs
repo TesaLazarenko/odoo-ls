@@ -6,6 +6,7 @@ use crate::core::tsserver_bridge;
 use crate::core::symbols::symbol_keys::SourceFileKey;
 use crate::features::goto_utils::{GotoRequest, GotoSource, GotoSourceType, GotoUtils};
 use crate::features::owl_virtual;
+use crate::features::registry_keys;
 use crate::features::owl_xml_utils::{TEMPLATE_NAME_ATTRS, is_template_extension};
 use crate::threads::SessionInfo;
 
@@ -21,6 +22,14 @@ impl DefinitionFeature {
     ) -> Option<GotoDefinitionResponse> {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let ast_kind = session.file_mgr()[file_info].file_info_ast.ast.kind();
+        // a registry key named in a view (`widget="char"`, `js_class`, the tag of a client action)
+        if ast_kind == AstKind::XmlAst && let Some(response) = registry_keys::definition_xml(session, file_info, line, character) {
+            return Some(response);
+        }
+        // a tour or a client action named in Python
+        if ast_kind == AstKind::PythonAst && let Some(response) = registry_keys::definition_python(session, file_info, line, character) {
+            return Some(response);
+        }
         let definitions_sources = match ast_kind {
             AstKind::Pending => return None,
             AstKind::PythonAst => GotoUtils::get_symbols(session, GotoRequest::Definition, file_symbol, file_info, line, character),
@@ -59,17 +68,47 @@ impl DefinitionFeature {
             }
         }
 
+        // a registry key (`useService("orm")`): its registrations; a key nothing registers goes on to TypeScript
+        if let Some(response) = registry_keys::definition_js(session, file_info, line, character) {
+            return Some(response);
+        }
+
+        // a model, a method or a field named in a string of an `orm` call
+        if let Some(response) = crate::features::orm_strings::definition(session, file_info, line, character) {
+            return Some(response);
+        }
+
         let file_path = session.file_mgr()[file_info].uri.clone();
-        let locs: Vec<Location> = if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
-            bridge.get_definition(&file_path, line, character)
-                .iter()
-                // A props doc (`this.props` itself, a prop `static props` does not name) is internal.
-                .filter(|loc| !owl_virtual::is_owl_artifact_path(&loc.0))
-                .map(tsserver_bridge::ts_to_lsp_location)
-                .collect()
-        } else {
-            vec![]
+        let mut raw = match session.sync_odoo.tsserver_bridge.as_mut() {
+            Some(bridge) => bridge.get_definition(&file_path, line, character),
+            None => vec![],
         };
+        // inside a patch the real file knows nothing of `super`: the class copy, at the same position, does
+        if raw.is_empty()
+            && let Some(copy) = crate::core::js_patches::copy_at_cursor(session, file_info, line, character)
+            && let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut()
+        {
+            bridge.flush_copy_of(&file_path);
+            let (copy_line, copy_character) = crate::core::js_patches::to_copy_position(session, &file_path, line, character);
+            if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
+                raw = bridge.get_definition(&copy, copy_line, copy_character);
+            }
+        }
+        let mut mapped: Vec<tsserver_bridge::TsLocation> = vec![];
+        for loc in &raw {
+            let place = match crate::core::js_patches::real_location(session, loc) {
+                Some(place) => place,
+                // A props doc (`this.props` itself, a prop `static props` does not name) is internal.
+                None => (!owl_virtual::is_owl_artifact_path(&loc.0)).then(|| loc.clone()),
+            };
+            // the members document and the copy say the same place; two modules that add the name give both places
+            for place in place.into_iter().chain(crate::core::js_patches::other_definitions(session, loc)) {
+                if !mapped.contains(&place) {
+                    mapped.push(place);
+                }
+            }
+        }
+        let locs: Vec<Location> = mapped.iter().map(tsserver_bridge::ts_to_lsp_location).collect();
         if locs.is_empty() {
             return None;
         }
@@ -90,7 +129,10 @@ impl DefinitionFeature {
         let data = session.file_mgr()[file_info]
             .text_document()?.contents();
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, encoding);
-        let document = roxmltree::Document::parse(data).ok()?;
+        // a file that does not parse is read after the repair of `xml_repair`
+        let mut buffer = String::new();
+        let tree = crate::features::xml_repair::parse(data, &mut buffer)?;
+        let document = &tree.document;
 
         // A template-name value (an xml_id): `t-name` → the component class; `t-call` /
         // `t-inherit` → the `<t t-name>` declaration. A dynamic name (`t-call="{{tpl}}"`)

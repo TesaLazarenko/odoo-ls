@@ -119,7 +119,9 @@ impl DocumentLinkFeature {
     /// The attributes of an XML file that are the path of a file of a module.
     fn xml(session: &mut SessionInfo, info: FileInfoKey) -> Option<Vec<DocumentLink>> {
         let text = session.file_mgr()[info].text_document()?.contents().to_string();
-        let document = roxmltree::Document::parse(&text).ok()?;
+        let mut buffer = String::new();
+        let tree = crate::features::xml_repair::parse(&text, &mut buffer)?;
+        let document = tree.document;
         let mut links = vec![];
         for node in document.descendants().filter(|node| node.is_element()) {
             for attribute in node.attributes() {

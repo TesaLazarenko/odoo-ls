@@ -36,9 +36,10 @@ impl DocumentSymbolFeature {
             }
         } else if file_info_bw.uri.ends_with(".xml") {
             let data = file_info_bw.text_document()?.contents();
-            let document = roxmltree::Document::parse(data);
-            if let Ok(document) = document {
-                DocumentSymbolFeature::visit_xml_document(session, document, &mut results, file_info);
+            // the outline of a file that does not parse is the one of its repair
+            let mut buffer = String::new();
+            if let Some(tree) = crate::features::xml_repair::parse(data, &mut buffer) {
+                DocumentSymbolFeature::visit_xml_document(session, tree.document, &mut results, file_info);
             }
         }
         if results.is_empty() {

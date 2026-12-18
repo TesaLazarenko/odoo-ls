@@ -318,6 +318,7 @@ impl BuildScheduler {
         if session.sync_odoo.serving_inline {
             return true;
         }
+        let had_work = Self::has_work_or_pending(session);
         let done = Self::defer_invalidations(session, |session| Self::process_rebuilds_impl(session, no_validation));
         // work is left: a rebuild was requested (interrupted, or built for a request), it goes on in the same progress
         let resumed = done && Self::has_work_or_pending(session) && session.has_delayed_rebuilds()
@@ -328,6 +329,10 @@ impl BuildScheduler {
             let _ = session.send_request::<(), ()>(<lsp_types::request::WorkspaceDiagnosticRefresh as lsp_types::request::Request>::METHOD, ());
         }
         crate::core::odoo::SyncOdoo::watch_lint_configs(session);
+        // the fields of a model that was built: the typed rows of the open JS files follow
+        if had_work && done {
+            crate::core::js_rows::sync(session);
+        }
         done
     }
 
@@ -357,6 +362,11 @@ impl BuildScheduler {
         session.sync_odoo.import_cache = Some(ImportCache::default());
         // invalidations requested by builds done out of this loop, for a request for example
         SymbolTable::apply_pending_invalidations(session);
+        // a registration of the JS files changed: the files validated against that key
+        if session.sync_odoo.state_init == InitState::ODOO_READY {
+            crate::core::odoo::SyncOdoo::revalidate_key_users(session);
+            crate::core::odoo::SyncOdoo::revalidate_component_users(session);
+        }
         // how many times each was built in this rebuild: a file invalidated again by what is built after it is built
         // again, a few times (not forever, if two invalidate each other)
         let mut already_arch_rebuilt: HashMap<Tree, u8> = HashMap::default();

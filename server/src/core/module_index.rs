@@ -575,6 +575,29 @@ impl ModuleIndex {
         found
     }
 
+    /// The JS files of the modules `names` (outside `static/lib`) whose text holds every one of `needles`, each given to
+    /// `f` with its module and path; in up to 8 threads, the results in no particular order. The text of a file is
+    /// dropped after `f`.
+    pub fn map_js_files<R: Send>(&self, names: &[String], needles: &[&str], f: impl Fn(&str, &Path, &str) -> Option<R> + Sync) -> Vec<R> {
+        let dirs: Vec<(String, PathBuf)> = names.iter().filter_map(|n| self.by_name.get(n).map(|e| (e.name.clone(), PathBuf::from(&e.path)))).collect();
+        let f = &f;
+        let per_module = par_filter_map(&dirs, |(name, dir)| {
+            let mut out = vec![];
+            walk_files(dir, may_hold_templates, |file| {
+                if file.extension().is_some_and(|x| x == "js")
+                    && let Ok(text) = fs::read_to_string(&file)
+                    && needles.iter().all(|n| text.contains(n))
+                    && let Some(found) = f(name, &file, &text)
+                {
+                    out.push(found);
+                }
+                false
+            });
+            (!out.is_empty()).then_some(out)
+        });
+        per_module.into_iter().flatten().collect()
+    }
+
     /// The modules whose code can use what the modules `targets` define: those that depend on
     /// one of them (transitively) or whose Python files import one of them (`imports`), and
     /// the modules that reach these in the same way. The targets are included.
@@ -799,6 +822,16 @@ fn walk_files(dir: &Path, enter: impl Fn(&Path, &str) -> bool, mut found: impl F
         }
     }
     false
+}
+
+/// The Python files of the module in `dir`, outside `static`, `i18n` and the hidden directories
+pub fn python_files(dir: &Path) -> Vec<PathBuf> {
+    files_with_extension(dir, "py", |_, name| !matches!(name, "static" | "i18n" | "node_modules"))
+}
+
+/// The JS files of the module in `dir`, outside `lib`, `node_modules` and `i18n`
+pub fn javascript_files(dir: &Path) -> Vec<PathBuf> {
+    files_with_extension(dir, "js", |_, name| !matches!(name, "lib" | "i18n" | "node_modules"))
 }
 
 /// The files of `dir` with the extension `extension`, in the directories `enter` accepts

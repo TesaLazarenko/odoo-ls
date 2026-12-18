@@ -148,7 +148,10 @@ impl FoldingRangeFeature {
 
     /// An element over several lines, up to the line before its closing tag; a comment.
     fn xml(session: &SessionInfo, info: FileInfoKey, text: &str, ranges: &mut Vec<FoldingRange>) {
-        let Ok(document) = roxmltree::Document::parse(text) else { return };
+        // the folds of a file that does not parse are those of its repair; its text may be longer than `text`
+        let mut buffer = String::new();
+        let Some(tree) = crate::features::xml_repair::parse(text, &mut buffer) else { return };
+        let (document, text) = (tree.document, tree.text);
         let line_of = |offset: usize| session.file_mgr()[info].offset_to_position(offset as u32, session.sync_odoo.encoding).line;
         for node in document.descendants() {
             let range = node.range();

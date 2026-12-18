@@ -22,7 +22,6 @@ pub struct Server {
     pub connection: Option<Connection>,
     client_process_id: u32,
     receivers_w_to_s: Vec<Receiver<Message>>,
-    msg_id: i32,
     /// The requests of the server the client has not answered.
     sent_request_ids: std::collections::HashSet<RequestId>,
     main_thread: JoinHandle<()>,
@@ -113,7 +112,6 @@ impl Server {
         Self {
             connection: Some(conn),
             client_process_id: 0,
-            msg_id: 0,
             sent_request_ids: std::collections::HashSet::new(),
             receivers_w_to_s,
             main_thread,
@@ -256,6 +254,18 @@ impl Server {
                                 }
                             ]
                         }),
+                        will_rename: Some(FileOperationRegistrationOptions {
+                            filters: vec![
+                                FileOperationFilter {
+                                    scheme: Some(S!("file")),
+                                    pattern: FileOperationPattern { glob: S!("**/*.js"), matches: Some(lsp_types::FileOperationPatternKind::File), options: None },
+                                },
+                                FileOperationFilter {
+                                    scheme: Some(S!("file")),
+                                    pattern: FileOperationPattern { glob: S!("**"), matches: Some(lsp_types::FileOperationPatternKind::Folder), options: None },
+                                },
+                            ]
+                        }),
                         ..WorkspaceFileOperationsServerCapabilities::default()
                     })
                 }),
@@ -303,6 +313,18 @@ impl Server {
         self.generic_sender_to_main.send(ThreadMessage::LSPMessage(Message::Notification(lsp_server::Notification { method: S!("custom/server/register_capabilities"), params: serde_json::Value::Null }))).unwrap();
         self.generic_sender_to_main.send(ThreadMessage::LSPMessage(Message::Notification(lsp_server::Notification { method: S!("custom/server/init"), params: serde_json::Value::Null }))).unwrap();
         Ok(())
+    }
+
+    /// The answer of `workspace/applyEdit`: an error, or `applied: false`, is shown to the user
+    fn take_orphan(&self, r: lsp_server::Response) {
+        let refused = crate::threads::refusal_of(&r);
+        if let Some(why) = refused && let Some(connection) = self.connection.as_ref() {
+            let params = lsp_types::ShowMessageParams { typ: lsp_types::MessageType::WARNING, message: format!("The edit of the server was not applied: {why}") };
+            let _ = connection.sender.send(Message::Notification(lsp_server::Notification {
+                method: <lsp_types::notification::ShowMessage as lsp_types::notification::Notification>::METHOD.to_string(),
+                params: serde_json::to_value(&params).unwrap_or_default(),
+            }));
+        }
     }
 
     fn wait_initialize(&self) -> Result<(RequestId, serde_json::Value), ServerError> {
@@ -472,9 +494,8 @@ impl Server {
                 self.forward_message(msg);
             } else { // comes from threads
                 match msg {
-                    Message::Request(mut r) => {
-                        r.id = RequestId::from(self.msg_id);
-                        self.msg_id += 1;
+                    Message::Request(r) => {
+                        // the id of a thread is unique and a number: it is kept, the answer comes back by it
                         self.sent_request_ids.insert(r.id.clone());
                         self.connection.as_ref().unwrap().sender.send(Message::Request(r)).unwrap();
                     },
@@ -542,6 +563,11 @@ impl Server {
             Message::Response(r) => {
                 if !self.sent_request_ids.remove(&r.id) {
                     warn!("Response to no request, ignored: {}", r.id);
+                    return;
+                }
+                // the answer to a request that nobody waits for is read here, by its id
+                if crate::threads::is_orphan_id(&r.id) {
+                    self.take_orphan(r);
                     return;
                 }
                 if DEBUG_THREADS {

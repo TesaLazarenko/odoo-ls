@@ -256,10 +256,12 @@ impl GotoUtils {
             // File can be invalid (not valid UTF-8 and so text_document is empty)
             return vec![];
         };
-        let document = roxmltree::Document::parse(&data);
+        // a file that does not parse is read after the repair of `xml_repair`
+        let mut buffer = String::new();
+        let tree = crate::features::xml_repair::parse(&data, &mut buffer);
         let mut sources = vec![];
-        if let Ok(document) = document {
-            let root = document.root_element();
+        if let Some(tree) = tree {
+            let root = tree.document.root_element();
             let (xml_ast_results, origin_range) = XmlAstUtils::get_symbols(session, file_symbol, root, offset, true);
             for xml_ast_result in xml_ast_results {
                 sources.push({

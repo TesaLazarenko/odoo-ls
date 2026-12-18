@@ -433,7 +433,7 @@ impl XmlArchBuilder {
     }
 
     fn load_qweb_template(&mut self, session: &mut SessionInfo, node: &Node, found_id: Option<String>, for_web: bool, diagnostics: &mut Vec<Diag>) -> bool {
-        let mut found_t_name = Self::collect_t_name(node);
+        let mut found_t_name = Self::collect_t_name(node).filter(|(_, range)| !self.is_repaired_in(*range));
         // An extension modifies the inherited template in place: Odoo ignores its t-name
         if is_template_extension(*node)
             && let Some(t_name_attr) = node.attribute_node("t-name")
@@ -449,15 +449,16 @@ impl XmlArchBuilder {
             self.xml_symbol,
             found_id.as_ref().map(|id| oyarn!("{}", id)),
             found_t_name.clone(),
-            TextRange::new(TextSize::new(node.range().start as u32), TextSize::new(node.range().end as u32)),
+            TextRange::new(TextSize::new(node.range().start as u32), TextSize::new(self.end_in_file(node.range().end) as u32)),
             for_web
         );
-        let t_calls = Self::collect_t_calls(node);
+        let mut t_calls = Self::collect_t_calls(node);
+        t_calls.retain(|(_, range)| !self.is_repaired_in(*range));
         if !t_calls.is_empty() {
             session.st_mut()[data].t_calls = t_calls;
         }
         // Record the `t-inherit` target — powers find-references of a template name.
-        if let Some(t_inherit) = Self::collect_t_inherit(node) {
+        if let Some(t_inherit) = Self::collect_t_inherit(node).filter(|(_, range)| !self.is_repaired_in(*range)) {
             session.st_mut()[data].t_inherit = Some(t_inherit);
         }
         if let Some((t_name, range)) = &found_t_name && !t_name.contains(".") {

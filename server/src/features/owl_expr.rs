@@ -158,6 +158,20 @@ pub(super) fn interp_chunk_ranges(value: &str) -> Vec<(usize, usize)> {
     })
 }
 
+/// [`interp_chunk_ranges`], and the chunk that is being typed: an opener without its closer takes the rest of its line.
+/// Owl compiles no such value, but the editor completes it.
+pub(super) fn interp_chunk_ranges_open(value: &str) -> Vec<(usize, usize)> {
+    let mut chunks = interp_chunk_ranges(value);
+    let from = chunks.last().map_or(0, |(_, end)| end + if value[*end..].starts_with("}}") { 2 } else { 1 });
+    let rest = &value[from.min(value.len())..];
+    if let Some(at) = rest.find("{{").into_iter().chain(rest.find("#{")).min() {
+        let inner = from + at + 2;
+        let end = value[inner..].find('\n').map_or(value.len(), |n| inner + n);
+        chunks.push((inner, end));
+    }
+    chunks
+}
+
 /// Inner byte ranges of each `${ … }` substitution of a template literal — the only part of
 /// one that is code. Faithful to the regex OWL compiles them with in `processExpr`, which
 /// runs over the raw token and is therefore escape-blind: `\${…}` is a substitution too.
@@ -239,6 +253,30 @@ pub(super) fn this_token_at(expr: &str, offset: usize) -> bool {
     !before.ends_with('.') || before.ends_with("...")
 }
 
+/// The members that `expr` reads off `this`: `this.name` and `this?.name`, as `(offset of the name, its length)`. Not `a.this.name`,
+/// not a text in a string.
+pub(super) fn this_members(expr: &str) -> Vec<(usize, usize)> {
+    let tokens = ident_tokens(expr);
+    let mut found = vec![];
+    for (index, &(start, end)) in tokens.iter().enumerate() {
+        if &expr[start..end] != "this" {
+            continue;
+        }
+        let before = expr[..start].trim_end();
+        if before.ends_with('.') && !before.ends_with("...") {
+            continue;
+        }
+        let rest = &expr[end..];
+        let after_dot = rest.trim_start().strip_prefix("?.").or_else(|| rest.trim_start().strip_prefix('.'));
+        let Some(after_dot) = after_dot else { continue };
+        let name_start = expr.len() - after_dot.len() + (after_dot.len() - after_dot.trim_start().len());
+        if let Some(&(s, e)) = tokens.get(index + 1) && s == name_start {
+            found.push((s, e - s));
+        }
+    }
+    found
+}
+
 /// Compile one OWL expression, as sliced from the XML, to JS: decode the XML entities
 /// ([`decode_entities`]), then rewrite OWL's word-operators (`and`/`or`/`gt`/…) to their JS
 /// equivalents — context-free, like OWL's own rewrite (see [`OWL_WORD_OPS`]).
@@ -269,7 +307,7 @@ pub(super) fn compile_owl_expr(expr: &str) -> String {
 /// The names Owl 2 does not look up in the rendering context (its `RESERVED_WORDS`), and the
 /// JS keywords: a keyword is no member name to splice (`this.typeof` would not even parse),
 /// and OWL reads `typeof `, `in ` and `new ` as operators anyway.
-const OWL2_NOT_IN_CONTEXT: &[&str] = &[
+pub(super) const OWL2_NOT_IN_CONTEXT: &[&str] = &[
     // `RESERVED_WORDS` of Owl 2's `inline_expressions.ts`
     "true", "false", "NaN", "null", "undefined", "debugger", "console", "window", "in", "instanceof", "new",
     "function", "return", "eval", "void", "Math", "RegExp", "Array", "Object", "Date", "__globals__",
@@ -383,6 +421,37 @@ pub(super) fn compile_owl2_expr(expr: &str, is_local: impl Fn(&str) -> bool) -> 
     }
     out.push_str(&compiled[copied..]);
     (out, inserts)
+}
+
+/// Whether the brackets and the strings of `text` are all closed, none closes what it did not open: an expression that can stand
+/// between other parts of a text without swallowing them.
+pub fn balanced_expr(text: &str) -> bool {
+    let mut stack: Vec<u8> = vec![];
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => stack.push(b')'),
+            b'[' => stack.push(b']'),
+            b'{' => stack.push(b'}'),
+            b')' | b']' | b'}' if stack.pop() != Some(bytes[i]) => return false,
+            quote @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                loop {
+                    match bytes.get(i) {
+                        None => return false,
+                        Some(b'\\') => i += 1,
+                        Some(c) if *c == quote => break,
+                        Some(_) => {}
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    stack.is_empty()
 }
 
 #[cfg(test)]

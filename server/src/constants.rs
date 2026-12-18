@@ -191,6 +191,14 @@ pub const LAMBDA_NAME: &str = "<lambda>";
 /// The scope of a comprehension (`[x for x in xs]`): its `for` targets, not those of the enclosing scope.
 pub const COMPREHENSION_NAME: &str = "<comprehension>";
 
+/// The "strict" family of TypeScript (implicit any, possibly null): noise in plain JS, dropped unless the nearest
+/// `jsconfig.json` or `tsconfig.json` of the user sets `strict`, `noImplicitAny` or `strictNullChecks`
+pub const TSSERVER_DIAGS_STRICT_NOISE: &[&str] = &[
+    "tsserver_7005", "tsserver_7006", "tsserver_7031", "tsserver_7034", "tsserver_7053",
+    "tsserver_2531", "tsserver_2532", "tsserver_2533", "tsserver_2721", "tsserver_2722",
+    "tsserver_18047", "tsserver_18048", "tsserver_18049",
+];
+
 /// tsserver diags to drop: the oxc rule named next to each already catches it
 pub const TSSERVER_DIAGS_COVERED_BY_OXC: &[&str] = &[
     "tsserver_1117",  // oxc_eslint(no-dupe-keys)

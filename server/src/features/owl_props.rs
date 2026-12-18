@@ -14,6 +14,8 @@
 //! }
 //! ```
 //!
+//! `record` of a field or widget shape (`standardFieldProps`, `standardWidgetProps`) is the `Record` of Odoo (`OwlRecord`).
+//!
 //! `OwlProps` maps the type tsserver infers for `static props` itself, so the doc names only the
 //! classes: an edit of a prop needs no new doc, and a prop's definition is its key in
 //! `static props` (the mapped type keeps the link to it). A prop whose type is not one of the
@@ -26,7 +28,7 @@
 //! file under `// @ts-check`, nor while such a file is open (it may extend or use a class of another file); only to
 //! an exported class (the augmentation names the export)
 //! that extends something, whose `static props` is an object literal (not the array form, nor
-//! a variable), which declares no `props` of its own, and whose JSDoc has no `@extends` /
+//! a variable; or an object literal assigned after the class, `Class.props = {...}`, the style of Odoo 17), which declares no `props` of its own, and whose JSDoc has no `@extends` /
 //! `@augments` (the class types its props itself, e.g. `@extends {Component<Props>}`).
 //!
 //! The props doc of a file the client has open lives as long as the file (see
@@ -35,7 +37,7 @@
 //! nothing changes there.
 
 use oxc::allocator::Allocator;
-use oxc::ast::ast::{Class, ClassElement, Declaration, Expression, Statement};
+use oxc::ast::ast::{AssignmentTarget, Class, ClassElement, Declaration, Expression, Statement};
 use oxc::parser::Parser;
 use oxc::span::{GetSpan, SourceType};
 use oxc::syntax::module_record::ExportExportName;
@@ -62,15 +64,17 @@ type OwlPropType<T> =
     T extends { type: infer U } ? OwlPropType<U> :
     any;
 type OwlOptionalKeys<S> = { [K in keyof S]: S[K] extends { optional: boolean } ? K : never }[keyof S];
-type OwlRequiredProps<S, K extends keyof S> = { [P in K]: OwlPropType<S[P]> };
-type OwlOptionalProps<S, K extends keyof S> = { [P in K]?: OwlPropType<S[P]> };
+type OwlRecord<S, F> = S extends { record: { type: ObjectConstructor }; readonly: { type: BooleanConstructor } } ? import(\"@web/views/fields/standard_field_props\").StandardFieldProps[\"record\"] : F;
+type OwlPropOf<S, P extends keyof S> = P extends \"record\" ? OwlRecord<S, OwlPropType<S[P]>> : OwlPropType<S[P]>;
+type OwlRequiredProps<S, K extends keyof S> = { [P in K]: OwlPropOf<S, P> };
+type OwlOptionalProps<S, K extends keyof S> = { [P in K]?: OwlPropOf<S, P> };
 type OwlProps<S> = OwlRequiredProps<S, Exclude<keyof S, OwlOptionalKeys<S> | \"*\">>
     & OwlOptionalProps<S, Exclude<OwlOptionalKeys<S>, \"*\">>
     & { [key: string]: any };
 ";
 
 /// The names [`OWL_PROPS_TYPES`] declares.
-const OWL_PROPS_TYPE_NAMES: [&str; 5] = ["OwlPropType", "OwlOptionalKeys", "OwlRequiredProps", "OwlOptionalProps", "OwlProps"];
+const OWL_PROPS_TYPE_NAMES: [&str; 7] = ["OwlPropType", "OwlOptionalKeys", "OwlRequiredProps", "OwlOptionalProps", "OwlProps", "OwlRecord", "OwlPropOf"];
 
 /// Whether a path is a props doc.
 pub(crate) fn is_props_doc_path(path: &str) -> bool {
@@ -134,6 +138,7 @@ fn typed_classes_inner(source: &str) -> Option<Vec<String>> {
             }
         })
         .collect();
+    let assigned = assigned_props(&ret.program.body);
     let mut classes = vec![];
     let mut previous_end = 0;
     for statement in ret.program.body.iter() {
@@ -155,7 +160,7 @@ fn typed_classes_inner(source: &str) -> Option<Vec<String>> {
             // In the augmentation, a class of a helper's name would hide the helper.
             && !OWL_PROPS_TYPE_NAMES.contains(&name)
             && !leading.contains("@extends") && !leading.contains("@augments")
-            && types_its_props(class, source)
+            && types_its_props(class, source, assigned.contains(name))
         {
             classes.push(name.to_string());
         }
@@ -163,13 +168,28 @@ fn typed_classes_inner(source: &str) -> Option<Vec<String>> {
     Some(classes)
 }
 
-/// Whether `class` extends something, has a `static props` that is an object literal, and
-/// declares no `props` of its own (a field, an accessor, a method or a `this.props =`).
-fn types_its_props(class: &Class, source: &str) -> bool {
+/// The names of the objects that get a top-level `Name.props = {...}` (an object literal).
+fn assigned_props<'a>(body: &'a [Statement<'a>]) -> HashSet<&'a str> {
+    let mut names = HashSet::default();
+    for statement in body {
+        let Statement::ExpressionStatement(statement) = statement else { continue };
+        let Expression::AssignmentExpression(assignment) = &statement.expression else { continue };
+        let AssignmentTarget::StaticMemberExpression(member) = &assignment.left else { continue };
+        let Expression::Identifier(object) = &member.object else { continue };
+        if member.property.name == "props" && matches!(assignment.right, Expression::ObjectExpression(_)) {
+            names.insert(object.name.as_str());
+        }
+    }
+    names
+}
+
+/// Whether `class` extends something, has a `static props` that is an object literal (`assigned`: or, without a `static props` of its own, a
+/// `Class.props = {...}` follows it), and declares no `props` of its own (a field, an accessor, a method or a `this.props =`).
+fn types_its_props(class: &Class, source: &str, assigned: bool) -> bool {
     if class.heritage.is_none() {
         return false;
     }
-    let mut literal = false;
+    let mut literal = assigned;
     for element in class.body.body.iter() {
         let is_props = element.property_key().is_some_and(|key| key.is_specific_static_name("props"));
         if !is_props {
@@ -177,6 +197,7 @@ fn types_its_props(class: &Class, source: &str) -> bool {
         }
         match element {
             ClassElement::PropertyDefinition(prop) if prop.r#static => {
+                // its own `static props` is what `typeof Class.props` is: an assignment after it changes nothing
                 literal = matches!(prop.value, Some(Expression::ObjectExpression(_)));
             }
             _ if element.r#static() => {}
@@ -232,6 +253,8 @@ fn set_ts_check(session: &mut SessionInfo, js_path: &str, is_checked: bool) {
     for path in bridge.set_ts_check(js_path, is_checked) {
         send_props_doc(session, &path);
     }
+    // `env` is typed only while no file is checked (see `js_declarations`)
+    crate::core::js_declarations::sync_declarations(session);
 }
 
 /// Send the props doc of an open file as it is now, if it has one (see [`open_props_doc`]).
@@ -313,8 +336,26 @@ class Renamed extends Component {
     static props = { name: String };
 }
 export { Renamed as Other };
+export class After extends Component {}
+After.props = { name: String };
+export class AfterArray extends Component {}
+AfterArray.props = ["name"];
+export class StaticArrayThenAssigned extends Component {
+    static props = ["name"];
+}
+StaticArrayThenAssigned.props = { name: String };
+export class StaticLiteralThenAssigned extends Component {
+    static props = { name: String };
+}
+StaticLiteralThenAssigned.props = { name: String, more: Number };
+export class AfterOwn extends Component {
+    props = {};
+}
+AfterOwn.props = { name: String };
+const holder = {};
+holder.props = { name: String };
 "#;
-        assert_eq!(typed_classes(source).unwrap(), vec!["Literal", "ExportedLater", "Spread"]);
+        assert_eq!(typed_classes(source).unwrap(), vec!["Literal", "ExportedLater", "Spread", "After", "StaticLiteralThenAssigned"]);
     }
 
     #[test]

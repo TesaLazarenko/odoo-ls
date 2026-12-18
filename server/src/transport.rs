@@ -337,6 +337,22 @@ mod tests {
         (receiver.into_iter().map(label).collect(), result)
     }
 
+    /// The answers of the client to requests of the server come through by their numbers, in order, out of order, and the one of
+    /// a request that nobody waits for (an id from `ORPHAN_FROM` up)
+    #[test]
+    fn answers_come_through_by_their_numbers() {
+        let orphan = crate::threads::ORPHAN_FROM + 1;
+        let answer = |id: i64| framed(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":null}}"#));
+        let (found, result) = read_with(&[answer(1), answer(2)].concat(), &[1, 2]);
+        assert!(result.is_ok() && found == ["response 1", "response 2"], "{found:?}");
+        let (found, result) = read_with(&[answer(2), answer(i64::from(orphan)), answer(1)].concat(), &[1, 2, orphan]);
+        assert!(result.is_ok() && found == ["response 2", format!("response {orphan}").as_str(), "response 1"], "{found:?}");
+        // a client that writes the number as a string
+        let text = framed(&format!(r#"{{"jsonrpc":"2.0","id":"{orphan}","result":null}}"#));
+        let (found, _) = read_with(&text, &[orphan]);
+        assert_eq!(found, [format!("response {orphan}")]);
+    }
+
     /// The size of a response is longer than it, by exactly the frame after it: that frame is part of the content, which
     /// is no JSON. The request that waits fails, the content is not read again, and the frame after it is read.
     #[test]

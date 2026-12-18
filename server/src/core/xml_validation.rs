@@ -39,6 +39,11 @@ impl XmlValidator {
         if !session.st().ready_for_step(self.xml_symbol.into(), BuildSteps::VALIDATION) {
             return;
         }
+        // the templates of a file that does not parse come from a repair: nothing is said about it but the syntax error
+        if session.st()[self.xml_symbol].repaired {
+            session.st_mut().set_build_status(self.xml_symbol.into(), BuildSteps::VALIDATION, BuildStatus::DONE);
+            return;
+        }
         session.st_mut().set_build_status(self.xml_symbol.into(), BuildSteps::VALIDATION, BuildStatus::IN_PROGRESS);
         if DEBUG_STEPS {
             info!("VALIDATION - XML FILE: {}", &session.st()[self.xml_symbol].path);
@@ -65,6 +70,12 @@ impl XmlValidator {
         let (file_info, loaded) = FileMgr::get_or_recreate_file_info(session, self.xml_symbol.into());
         if !loaded {
             return;
+        }
+        // the widgets and view classes that no module registers
+        let path = session.file_mgr()[file_info].uri.clone();
+        if let Some(text) = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string()) {
+            diagnostics.extend(crate::features::registry_keys::validate_xml(session, &path, &text, self.module, self.xml_symbol.into()));
+            diagnostics.extend(crate::features::template_checks::validate_xml(session, &path, &text, self.xml_symbol.into()));
         }
         session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::XML_VALIDATION, diagnostics);
         FileInfo::publish_diagnostics(session, file_info);

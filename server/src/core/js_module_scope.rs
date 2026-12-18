@@ -40,9 +40,22 @@ pub fn type_files_for(session: &SessionInfo, path: &str) -> Vec<String> {
     };
     let mut files = vec![];
     for dep in dependency_closure(session, module_key) {
-        collect_type_files(&Path::new(&session.st()[dep].path).join("static"), &mut files);
+        let root = Path::new(&session.st()[dep].path);
+        collect_type_files(&root.join("static"), &mut files);
+        // Odoo 17 keeps the types of its own services (`rpc`, `orm`, ...) out of `static`. Never `main.d.ts` of the
+        // same directory: its `declare module "@odoo/owl"` hides the real types of Owl.
+        let services = root.join("tooling/types/services.d.ts");
+        if session.st()[dep].dir_name.as_str() == "web" && services.is_file() {
+            files.push(services.sanitize());
+        }
     }
     files
+}
+
+/// The prefixes of the modules whose services the declarations of ours state for a file at `path`: its module and
+/// the dependencies of that (see [`crate::core::js_declarations`]). Empty when the file belongs to no module.
+pub fn declaration_scope_for(session: &SessionInfo, path: &str) -> Vec<String> {
+    module_of_path(session, path).map(|module| closure_prefixes(session, module)).unwrap_or_default()
 }
 
 /// The JS files tsserver should carry as project roots so that a file in `path`'s module can
@@ -70,13 +83,16 @@ pub fn importable_files_for(session: &SessionInfo, path: &str) -> Vec<String> {
 /// `None` when the file belongs to no module.
 pub fn importable_module_prefixes(session: &SessionInfo, path: &str) -> Option<Vec<String>> {
     let module = module_of_path(session, path)?;
-    Some(
-        dependency_closure(session, module)
-            .into_iter()
-            // Trailing separator: `web` must not claim `web_editor`.
-            .map(|dep| format!("{}/", session.st()[dep].path))
-            .collect(),
-    )
+    Some(closure_prefixes(session, module))
+}
+
+/// The prefixes of the files of `module` and of its dependency closure, whatever the file is (an XML file too)
+pub fn closure_prefixes(session: &SessionInfo, module: ModuleKey) -> Vec<String> {
+    dependency_closure(session, module)
+        .into_iter()
+        // Trailing separator: `web` must not claim `web_editor`.
+        .map(|dep| format!("{}/", session.st()[dep].path))
+        .collect()
 }
 
 /// `module` itself followed by its transitive manifest dependencies. Dependencies naming a module

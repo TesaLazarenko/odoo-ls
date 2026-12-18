@@ -172,6 +172,7 @@ mod tests {
     use super::*;
     use crate::core::odoo::SyncOdoo;
     use lsp_types::MessageType;
+    use lsp_types::notification::LogMessage;
     use lsp_server::Message;
 
     /// Without `window.workDoneProgress` (the `--parse` mode, a client that does not support
@@ -200,27 +201,40 @@ mod tests {
             work_done_progress: Some(true),
             ..Default::default()
         });
-        let (s, r) = crossbeam_channel::unbounded();
+        let (s, relay_in) = crossbeam_channel::unbounded::<Message>();
+        let (out, r) = crossbeam_channel::unbounded::<Message>();
         let (responses, receiver) = crossbeam_channel::unbounded();
-        // the answers of the client to `window/workDoneProgress/create`
-        for _ in 0..3 {
-            responses.send(Message::Response(lsp_server::Response { id: 0.into(), result: None, error: None })).unwrap();
-        }
-        let mut session = SessionInfo::new_from_custom_channel(s, receiver, None, &mut sync_odoo);
-        let kinds = |r: &crossbeam_channel::Receiver<Message>| -> Vec<(String, i64)> {
-            r.try_iter().filter_map(|message| match message {
-                Message::Notification(n) if n.method == Progress::METHOD => {
-                    Some((n.params["value"]["kind"].as_str().unwrap().to_string(), n.params["token"].as_i64().unwrap()))
+        // the client: answers every request by its id (`window/workDoneProgress/create`)
+        std::thread::spawn(move || {
+            for message in relay_in {
+                if let Message::Request(request) = &message {
+                    let _ = responses.send(Message::Response(lsp_server::Response { id: request.id.clone(), result: None, error: None }));
                 }
-                Message::Request(r) => Some(("create".to_string(), r.params["token"].as_i64().unwrap())),
-                _ => None,
-            }).collect()
+                let _ = out.send(message);
+            }
+        });
+        let mut session = SessionInfo::new_from_custom_channel(s, receiver, None, &mut sync_odoo);
+        // everything the session sent up to now: it ends with a marker that goes through the same relay
+        let kinds = |session: &SessionInfo, r: &crossbeam_channel::Receiver<Message>| -> Vec<(String, i64)> {
+            session.log_message(MessageType::INFO, "sync".to_string());
+            let mut seen = vec![];
+            while let Ok(message) = r.recv_timeout(std::time::Duration::from_secs(10)) {
+                match message {
+                    Message::Notification(n) if n.method == LogMessage::METHOD && n.params["message"] == "sync" => break,
+                    Message::Notification(n) if n.method == Progress::METHOD => {
+                        seen.push((n.params["value"]["kind"].as_str().unwrap().to_string(), n.params["token"].as_i64().unwrap()))
+                    }
+                    Message::Request(r) => seen.push(("create".to_string(), r.params["token"].as_i64().unwrap())),
+                    _ => {}
+                }
+            }
+            seen
         };
         // a short rebuild
         let mut reporter = ProgressReporterRemaining::new();
         reporter.report_progress(&mut session, 3);
         rebuild_stopped(&mut session, false);
-        assert_eq!(kinds(&r), vec![], "a short rebuild shows no progress");
+        assert_eq!(kinds(&session, &r), vec![], "a short rebuild shows no progress");
         // a long rebuild, interrupted with work left, then resumed and finished
         let mut reporter = ProgressReporterRemaining::new();
         std::thread::sleep(PROGRESS_DELAY);
@@ -230,7 +244,7 @@ mod tests {
         reporter.report_progress(&mut session, 100);
         rebuild_stopped(&mut session, false);
         let names = |kinds: Vec<(String, i64)>| kinds.into_iter().map(|(kind, token)| format!("{kind} {token}")).collect::<Vec<_>>();
-        assert_eq!(names(kinds(&r)), ["create 1", "begin 1", "report 1", "report 1", "end 1"]);
+        assert_eq!(names(kinds(&session, &r)), ["create 1", "begin 1", "report 1", "report 1", "end 1"]);
         // the loading: one progress whatever the number of rebuilds; even a short one reports in it
         begin_scope(&mut session);
         for _ in 0..3 {
@@ -239,6 +253,6 @@ mod tests {
             rebuild_stopped(&mut session, false);
         }
         end_scope(&mut session);
-        assert_eq!(names(kinds(&r)), ["create 2", "begin 2", "report 2", "report 2", "report 2", "end 2"]);
+        assert_eq!(names(kinds(&session, &r)), ["create 2", "begin 2", "report 2", "report 2", "report 2", "end 2"]);
     }
 }

@@ -205,6 +205,13 @@ impl ModuleSymbol {
                 let diag = build_syntax_diagnostic(session, file_info, &error);
                 session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::XML_SYNTAX, Vec::from_iter(diag));
                 FileInfo::publish_diagnostics(session, file_info);
+                // the template names of an open web asset stay known while it is typed, from the repair of its text
+                if web_asset && session.file_mgr()[file_info].opened {
+                    let mut buffer = String::new();
+                    if let Some(tree) = crate::features::xml_repair::parse(&data, &mut buffer) {
+                        XmlArchBuilder::new(xml_sym, web_asset).load_template_names_of_repair(session, &tree.document.root_element(), &data, tree.text);
+                    }
+                }
             }
         }
     }

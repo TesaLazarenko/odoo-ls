@@ -9,6 +9,31 @@ use std::path::{Path, PathBuf};
 use crate::core::js_utils::{owl_major_version_of_web, read_module_header};
 use crate::utils::{HashMap, HashSet, PathSanitizer};
 
+/// The module whose `patch()` the declaration of [`patch_declaration`] augments.
+pub const PATCH_MODULE: &str = "@web/core/utils/patch";
+
+/// The declaration for `patch` of [`PATCH_MODULE`], a block of the helpers document of [`crate::core::js_declarations`],
+/// when the Odoo of `paths` needs it.
+///
+/// Odoo 17-19 type `extension` as `U` alone, so `this` in a method of the patch is no more than the object literal, and
+/// the class members are lost (18, 19) or the names to override are kept only by luck of `@template {T} U` (17).
+/// Odoo 20 writes `U & ThisType<T & U>` in its JSDoc and needs nothing. It is decided from the file, not from a
+/// version: no `ThisType` in `patch.js` gives the declaration, and no `patch.js` (the module is not there) gives none.
+/// `U extends Partial<T>` keeps the names a patch may override in completion, and `T` the base parameter types.
+/// The helpers document is a module, so this augments: it adds an overload to the JSDoc signature of the function (it
+/// does not replace it).
+pub fn patch_declaration(paths: &HashMap<String, Vec<String>>) -> Option<String> {
+    let patch_js = paths.get("@web/*")?.iter()
+        .map(|glob| PathBuf::from(glob.strip_suffix('*').unwrap_or(glob)).join("core/utils/patch.js"))
+        .find(|file| file.is_file())?;
+    if std::fs::read_to_string(&patch_js).ok()?.contains("ThisType") {
+        return None;
+    }
+    Some(format!(
+        "// `this` in the methods of a `patch()`. The second overload is for a patch that adds a method that the members document\n// does not have yet: the first one would lose `this` for every method then.\ndeclare module \"{PATCH_MODULE}\" {{\n    type Mine<T, U> = 0 extends (1 & T) ? U : T & U;\n    type Loose<T> = {{ [K in keyof T]?: T[K] extends (...args: infer A) => any ? (...args: A) => any : any }};\n    export function patch<T, U extends Partial<T>>(objToPatch: T, extension: U & ThisType<Mine<T, U>>): () => void;\n    export function patch<T, U extends Loose<T>>(objToPatch: T, extension: U & ThisType<Mine<T, U>>): () => void;\n}}\n"
+    ))
+}
+
 /// Generate the mapping of paths and glob-patterns to feed the tsserver. e.g.
 /// ```ignore
 ///   "@web/*" -> ["/path/to/addons/web/static/src/*"]
@@ -67,7 +92,8 @@ fn add_owl2_types(web: &Path, paths: &mut HashMap<String, Vec<String>>) {
 fn write_owl2_types() -> Option<PathBuf> {
     let dir = crate::utils::odoo_ls_cache_dir("typings")
         .unwrap_or_else(|| std::env::temp_dir().join("odoo-ls").join("typings"))
-        .join("owl-2.8.3");
+        // not `owl-2.8.3`: another version of the server, with other text, would swap the file back and forth
+        .join("owl-2.8.3-env");
     let file = dir.join("owl.d.ts");
     if std::fs::read_to_string(&file).is_ok_and(|text| text == OWL2_TYPES) {
         return Some(file);
@@ -183,6 +209,40 @@ fn lib_module_path(lib_root: &Path, file: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paths_of(web_src: &Path) -> HashMap<String, Vec<String>> {
+        let mut paths = HashMap::default();
+        paths.insert("@web/*".to_string(), vec![web_src.join("*").sanitize()]);
+        paths
+    }
+
+    fn odoo_with_patch(patch_js: Option<&str>) -> (assert_fs::TempDir, HashMap<String, Vec<String>>) {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let src = dir.path().join("web/static/src");
+        std::fs::create_dir_all(src.join("core/utils")).unwrap();
+        if let Some(text) = patch_js {
+            std::fs::write(src.join("core/utils/patch.js"), text).unwrap();
+        }
+        let paths = paths_of(&src);
+        (dir, paths)
+    }
+
+    #[test]
+    fn patch_declaration_is_decided_from_the_jsdoc_of_the_file() {
+        let (_dir, paths) = odoo_with_patch(Some("/** @template {Partial<T>} U */\nexport function patch(objToPatch, extension) {}\n"));
+        let content = patch_declaration(&paths).expect("no ThisType: declared");
+        assert!(content.contains("declare module \"@web/core/utils/patch\""));
+        assert!(content.contains("patch<T, U extends Partial<T>>(objToPatch: T, extension: U & ThisType<Mine<T, U>>): () => void;"));
+        let (_dir, paths) = odoo_with_patch(Some(" * @param {U & ThisType<T & U>} extension\nexport function patch() {}\n"));
+        assert_eq!(patch_declaration(&paths), None, "Odoo has ThisType");
+    }
+
+    #[test]
+    fn patch_declaration_needs_the_module() {
+        let (_dir, paths) = odoo_with_patch(None);
+        assert_eq!(patch_declaration(&paths), None, "no patch.js");
+        assert_eq!(patch_declaration(&HashMap::default()), None, "no @web");
+    }
 
     #[test]
     fn module_paths_mirror_url_to_module_path() {

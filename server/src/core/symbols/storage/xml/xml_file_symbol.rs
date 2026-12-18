@@ -21,6 +21,9 @@ pub struct XmlFileSymbol {
     pub dependents: DependentsTable,
     pub processed_text_hash: u64,
     pub noqas: NoqaInfo,
+    /// Its template names come from the repair of a text that does not parse (`XmlArchBuilder::load_template_names_of_repair`):
+    /// it is never validated
+    pub repaired: bool,
 
     parent: ModuleKey,
     pub(in crate::core::symbols::storage) data_symbols: HashSet<XmlDataKey>,
@@ -46,6 +49,7 @@ impl XmlFileSymbol {
             dependents: DependentsTable::default(),
             processed_text_hash: 0,
             noqas: NoqaInfo::None,
+            repaired: false,
         }
     }
 

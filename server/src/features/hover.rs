@@ -21,6 +21,9 @@ impl HoverFeature {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
         let py_ast = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned()?;
+        if let Some(hover) = crate::features::registry_keys::hover_python(session, file_info, line, character) {
+            return Some(hover);
+        }
         let (analyse_ast_result, range, expr, call_expr) = AstUtils::get_symbols(session, &py_ast, file_symbol, offset as u32);
         // the range is what the answer is about: the name of the attribute and not the whole chain before it, the
         // segment of a path in a string and not the whole string. A client keeps the answer while the pointer is in it
@@ -60,14 +63,13 @@ impl HoverFeature {
         crate::core::file_mgr::FileMgr::ensure_ast(session, file_info);
         let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
         let data = session.file_mgr()[file_info].text_document()?.contents().to_string();
-        let document = match roxmltree::Document::parse(&data) {
-            Ok(doc) => doc,
-            Err(_) => {
-                warn!("Failed to parse XML document for hover at line {}, character {} in file {}", line, character, session.file_mgr()[file_info].uri);
-                return None;
-            }
+        // a file that does not parse is read after the repair of `xml_repair`: the rest of it keeps its hover
+        let mut buffer = String::new();
+        let Some(tree) = crate::features::xml_repair::parse(&data, &mut buffer) else {
+            warn!("Failed to parse XML document for hover at line {}, character {} in file {}", line, character, session.file_mgr()[file_info].uri);
+            return None;
         };
-        let root = document.root_element();
+        let root = tree.document.root_element();
         let (symbols, range) = XmlAstUtils::get_symbols(session, file_symbol, root, offset, true);
         if symbols.is_empty() {
             return None;
@@ -147,16 +149,38 @@ impl HoverFeature {
     }
 
     pub fn hover_js(session: &mut SessionInfo, file_path: &str, line: u32, character: u32) -> Option<Hover> {
-        if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut()
-            && let Some(hover) = bridge.get_hover(file_path, line, character) {
-                return Some(Hover { contents:
-                    HoverContents::Markup(MarkupContent {
-                        kind: lsp_types::MarkupKind::Markdown,
-                        value: hover
-                    }),
-                    range: None
-                })
+        if let Some(hover) = crate::features::registry_keys::hover_js(session, file_path, line, character) {
+            return Some(hover);
+        }
+        if let Some(file_info) = session.file_mgr().get_file_info(file_path)
+            && let Some(hover) = crate::features::orm_strings::hover(session, file_info, line, character)
+        {
+            return Some(hover);
+        }
+        let mut text = session.sync_odoo.tsserver_bridge.as_mut()?.get_hover(file_path, line, character);
+        // the name of a member in its own patch: the real file shows the form of the members document (`(property) name?: ...`), the
+        // class copy the method or the getter that is written there
+        let on_member_name = session.file_mgr().get_file_info(file_path).is_some_and(|file_info| {
+            let offset = session.file_mgr()[file_info].position_to_offset(line, character, session.sync_odoo.encoding);
+            crate::core::js_patches::site_at(session, file_path, offset).is_some_and(|site| site.in_copy && !site.assigned.iter().any(|place| place.start().to_usize() <= offset && offset <= place.end().to_usize()))
+                && crate::core::js_patches::copy_at_cursor(session, file_info, line, character).is_some()
+        });
+        // inside a patch the real file types `super.x()` and what comes of it as `any`: the class copy knows
+        let wants_copy = (on_member_name && text.as_deref().is_some_and(|text| text.contains("(property)") || text.contains("?:")))
+            || text.as_deref().is_none_or(|text| text.trim_end().ends_with(": any\n```") || text.trim_end().ends_with("any\n```"));
+        if wants_copy
+            && let Some(file_info) = session.file_mgr().get_file_info(file_path)
+            && let Some(copy) = crate::core::js_patches::copy_at_cursor(session, file_info, line, character)
+            && let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut()
+        {
+            bridge.flush_copy_of(file_path);
+            let (copy_line, copy_character) = crate::core::js_patches::to_copy_position(session, file_path, line, character);
+            let bridge = session.sync_odoo.tsserver_bridge.as_mut()?;
+            if let Some(from_copy) = bridge.get_hover(&copy, copy_line, copy_character) {
+                text = Some(from_copy);
             }
-        None
+        }
+        let text = text.map(|hover| crate::core::js_patches::clean_names(session, Some(file_path), &hover));
+        text.map(|hover| Hover { contents: HoverContents::Markup(MarkupContent { kind: lsp_types::MarkupKind::Markdown, value: hover }), range: None })
     }
 }

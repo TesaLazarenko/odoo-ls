@@ -1,6 +1,6 @@
 use crate::utils::HashMap;
 
-use oxc::ast::ast::{ArrowFunctionExpression, BindingPattern, Class, ClassElement, Expression, Function, FunctionType, MethodDefinition, MethodDefinitionKind, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, VariableDeclarator};
+use oxc::ast::ast::{ArrowFunctionExpression, AssignmentTarget, BindingPattern, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, Function, FunctionType, MethodDefinition, MethodDefinitionKind, ObjectProperty, ObjectPropertyKind, Program, PropertyKey, Statement, VariableDeclarator};
 use crate::Sy;
 use crate::constants::OYarn;
 use lsp_types::SymbolKind;
@@ -25,7 +25,7 @@ pub enum JsExportKind {
 
 /// Named import: `import { cat } from "wild"` (cat is one of the named exports of wild)
 /// Default import: `import tiger from "zoo"` (binds the name tiger to the default export of zoo)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JsImportKind {
     Named(String),
     Default,
@@ -34,7 +34,7 @@ pub enum JsImportKind {
 /// For `import { cat as tiger } from "@mod/file"`:
 /// - specifier: "@mod/file"
 /// - kind: JsImportKind::Named("cat")
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImportSource {
     pub specifier: String,
     pub kind: JsImportKind,
@@ -70,6 +70,71 @@ pub struct ComponentDescriptor {
     /// How this class is exported — direct import vs shim for the OWL virtual doc.
     pub export_kind: JsExportKind,
     pub template: Option<JsTemplateRef>,
+    /// The names of the props that TypeScript cannot read, with the range of the name in the string that declares it (quotes and
+    /// a trailing `?` excluded): `static props = ["a", "b?"]` (Owl 2), `useProps(["a", "b?"])` and `useProps.static("a", ...)`
+    /// (Owl 3). Empty for the other forms: TypeScript reads their keys.
+    pub prop_names: Vec<(OYarn, TextRange)>,
+    /// The strings that the static fields of the class hold (`static rowsTemplate = "m.Rows"`, and the values of an object such as
+    /// `static subTemplates = {...}`), except `template`: the class renders the template of that name by a call, if one is called
+    /// so. Compared with the name of a template when it is asked for.
+    pub static_templates: Vec<String>,
+    /// The map `components` of the class: what the references of a class need (docs/work/js-impl/DESIGN-D.md, step 7)
+    pub component_map: ComponentMap,
+}
+
+/// The entries of the map `components` of a class, as the module writes them: `static components = {...}`, `X.components = {...}`,
+/// `Object.assign(X.components, {...})`, `patch(X, { components: {...} })`.
+#[derive(Debug, Clone, Default)]
+pub struct ComponentMap {
+    /// The key (the tag), and the range of the value (`Child` of `Child`, `{ Alias: Renamed }` and `{ Child }`)
+    pub entries: Vec<(OYarn, TextRange)>,
+    /// The classes whose map is spread in: `UsesA` of `...UsesA.components`
+    pub spreads: Vec<OYarn>,
+    /// Where the spread classes that the file imports come from (the others are of the file itself)
+    pub spread_imports: Vec<(OYarn, ImportSource)>,
+    /// Whether the class has a map of its own (a `static components` or `X.components =`), else it reads the one it inherits
+    pub own: bool,
+}
+
+/// A map `components` that a file gives to a class it imports (`patch(Imported, { components: {...} })`):
+/// where the class comes from, and the map; the ranges are in the file that writes it.
+#[derive(Debug, Clone)]
+pub struct ForeignMap {
+    pub source: ImportSource,
+    pub map: ComponentMap,
+}
+
+/// The maps of [`assigned_component_maps`] whose class is not one of the file but an import of it.
+pub fn foreign_component_maps(program: &Program<'_>, import_bindings: &HashMap<String, ImportSource>) -> Vec<ForeignMap> {
+    let top_level = top_level_classes(program);
+    assigned_component_maps(program)
+        .into_iter()
+        .filter(|(class, _)| !top_level.iter().any(|(name, _)| name == class))
+        .filter_map(|(class, map)| Some(ForeignMap { source: import_bindings.get(&class)?.clone(), map }))
+        .collect()
+}
+
+impl ComponentMap {
+    /// Read the properties of an object literal into the map.
+    fn add_object(&mut self, object: &oxc::ast::ast::ObjectExpression) {
+        for property in object.properties.iter() {
+            match property {
+                ObjectPropertyKind::ObjectProperty(property) => {
+                    if let Some(key) = get_key_name(&property.key) {
+                        self.entries.push((Sy!(key), span_to_range(property.value.span())));
+                    }
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    if let Expression::StaticMemberExpression(member) = &spread.argument
+                        && member.property.name == "components"
+                        && let Expression::Identifier(object) = &member.object
+                    {
+                        self.spreads.push(Sy!(object.name.to_string()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A named declaration worth offering in workspace symbols: a class, a top-level function or a
@@ -192,6 +257,9 @@ impl<'a, 'e> Visit<'a> for JSArchBuilderVisitor<'e> {
                 super_class: self.super_class(it),
                 template: class_template(it),
                 export_kind,
+                prop_names: class_prop_names(it),
+                static_templates: class_static_templates(it),
+                component_map: class_component_map(it),
             });
         }
         walk::walk_class(self, it);
@@ -259,27 +327,260 @@ impl<'a, 'e> Visit<'a> for JSArchBuilderVisitor<'e> {
     }
 }
 
-/// Find `static template = "..."` inside the class body.
+/// The template name written by `value` (a string literal, or a template literal without substitution)
+/// and the byte range of its content, quotes excluded.
+fn template_name(value: &Expression) -> Option<JsTemplateRef> {
+    let (span, t_name) = match value {
+        Expression::StringLiteral(lit) => (lit.span, lit.value.display().to_string()),
+        Expression::TemplateLiteral(lit) if lit.expressions.is_empty() && lit.quasis.len() == 1 => {
+            let quasi = &lit.quasis[0];
+            (lit.span, quasi.value.cooked.as_ref().map_or_else(|| quasi.value.raw.to_string(), |cooked| cooked.display().to_string()))
+        }
+        _ => return None,
+    };
+    Some(JsTemplateRef {
+        range: TextRange::new(TextSize::new(span.start + 1), TextSize::new(span.end.saturating_sub(1))),
+        t_name,
+    })
+}
+
+/// The map of the `static components` of `class`.
+fn class_component_map(class: &Class) -> ComponentMap {
+    let mut map = ComponentMap::default();
+    for element in &class.body.body {
+        if let ClassElement::PropertyDefinition(prop) = element
+            && prop.r#static
+            && get_key_name(&prop.key).as_deref() == Some("components")
+        {
+            map.own = true;
+            if let Some(Expression::ObjectExpression(object)) = &prop.value {
+                map.add_object(object);
+            }
+        }
+    }
+    map
+}
+
+/// The top-level statements that give a class a map: `X.components = {...}`, `Object.assign(X.components, {...})` and
+/// `patch(X, { components: {...} })`; the name of the class and the map.
+fn assigned_component_maps(program: &Program<'_>) -> Vec<(String, ComponentMap)> {
+    let is_components_of = |expression: &Expression| -> Option<String> {
+        let Expression::StaticMemberExpression(member) = expression else { return None };
+        let Expression::Identifier(object) = &member.object else { return None };
+        (member.property.name == "components").then(|| object.name.to_string())
+    };
+    let mut found = vec![];
+    for statement in program.body.iter() {
+        let Statement::ExpressionStatement(statement) = statement else { continue };
+        match &statement.expression {
+            Expression::AssignmentExpression(assignment) => {
+                let AssignmentTarget::StaticMemberExpression(member) = &assignment.left else { continue };
+                let Expression::Identifier(object) = &member.object else { continue };
+                if member.property.name == "components" && let Expression::ObjectExpression(value) = &assignment.right {
+                    let mut map = ComponentMap { own: true, ..Default::default() };
+                    map.add_object(value);
+                    found.push((object.name.to_string(), map));
+                }
+            }
+            Expression::CallExpression(call) => {
+                let args: Vec<&Expression> = call.arguments.iter().filter_map(|arg| arg.as_expression()).collect();
+                match &call.callee {
+                    Expression::StaticMemberExpression(callee)
+                        if callee.property.name == "assign" && matches!(&callee.object, Expression::Identifier(object) if object.name == "Object") =>
+                    {
+                        let Some(class) = args.first().and_then(|target| is_components_of(target)) else { continue };
+                        let mut map = ComponentMap::default();
+                        for arg in &args[1..] {
+                            if let Expression::ObjectExpression(object) = arg {
+                                map.add_object(object);
+                            }
+                        }
+                        found.push((class, map));
+                    }
+                    Expression::Identifier(callee) if callee.name == "patch" => {
+                        let (Some(Expression::Identifier(class)), Some(Expression::ObjectExpression(patch))) = (args.first(), args.get(1)) else { continue };
+                        for property in patch.properties.iter() {
+                            if let ObjectPropertyKind::ObjectProperty(property) = property
+                                && get_key_name(&property.key).as_deref() == Some("components")
+                                && let Expression::ObjectExpression(object) = &property.value
+                            {
+                                let mut map = ComponentMap::default();
+                                map.add_object(object);
+                                found.push((class.name.to_string(), map));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The strings the static fields of `class` hold (see [`ComponentDescriptor::static_templates`]).
+fn class_static_templates(class: &Class) -> Vec<String> {
+    let mut found = vec![];
+    for element in &class.body.body {
+        let ClassElement::PropertyDefinition(prop) = element else { continue };
+        if !prop.r#static || matches!(get_key_name(&prop.key).as_deref(), None | Some("template") | Some("props") | Some("components")) {
+            continue;
+        }
+        match &prop.value {
+            Some(Expression::ObjectExpression(object)) => {
+                for property in object.properties.iter() {
+                    if let ObjectPropertyKind::ObjectProperty(property) = property
+                        && let Some(template) = template_name(&property.value)
+                    {
+                        found.push(template.t_name);
+                    }
+                }
+            }
+            Some(value) => found.extend(template_name(value).map(|template| template.t_name)),
+            None => {}
+        }
+    }
+    found
+}
+
+/// The name of a prop written as a string, `"label"` or `"size?"`: the name and the range of it between the quotes.
+fn prop_name_of(value: &Expression) -> Option<(OYarn, TextRange)> {
+    let Expression::StringLiteral(lit) = value else { return None };
+    let text = lit.value.as_str()?;
+    let name = text.strip_suffix('?').unwrap_or(text);
+    if name.is_empty() {
+        return None;
+    }
+    let start = lit.span.start + 1;
+    Some((Sy!(name.to_string()), TextRange::new(TextSize::new(start), TextSize::new(start + name.len() as u32))))
+}
+
+/// The names of the array `["a", "b?"]`, if `value` is one.
+fn prop_names_of_array(value: &Expression) -> Vec<(OYarn, TextRange)> {
+    let Expression::ArrayExpression(array) = value else { return vec![] };
+    array.elements.iter().filter_map(|element| element.as_expression().and_then(prop_name_of)).collect()
+}
+
+/// The props of a class that are named in strings (see [`ComponentDescriptor::prop_names`]).
+fn class_prop_names(class: &Class) -> Vec<(OYarn, TextRange)> {
+    struct Calls(Vec<(OYarn, TextRange)>);
+    impl<'a> Visit<'a> for Calls {
+        fn visit_call_expression(&mut self, it: &oxc::ast::ast::CallExpression<'a>) {
+            match &it.callee {
+                Expression::Identifier(callee) if callee.name == "useProps" => {
+                    if let Some(first) = it.arguments.first().and_then(|arg| arg.as_expression()) {
+                        self.0.extend(prop_names_of_array(first));
+                    }
+                }
+                Expression::StaticMemberExpression(callee)
+                    if callee.property.name == "static" && matches!(&callee.object, Expression::Identifier(object) if object.name == "useProps") =>
+                {
+                    if let Some(name) = it.arguments.first().and_then(|arg| arg.as_expression()).and_then(prop_name_of) {
+                        self.0.push(name);
+                    }
+                }
+                _ => {}
+            }
+            walk::walk_call_expression(self, it);
+        }
+        // a class inside has its own record
+        fn visit_class(&mut self, _it: &Class<'a>) {}
+    }
+    let mut names = vec![];
+    for element in &class.body.body {
+        if let ClassElement::PropertyDefinition(prop) = element
+            && prop.r#static
+            && get_key_name(&prop.key).as_deref() == Some("props")
+            && let Some(value) = &prop.value
+        {
+            names.extend(prop_names_of_array(value));
+        }
+    }
+    let mut calls = Calls(vec![]);
+    for element in &class.body.body {
+        calls.visit_class_element(element);
+    }
+    names.extend(calls.0);
+    names
+}
+
+/// The top-level `Class.props = ["a", "b?"]` statements (the style of Odoo 17): object name and names.
+fn assigned_prop_names(program: &Program<'_>) -> Vec<(String, Vec<(OYarn, TextRange)>)> {
+    let mut found = vec![];
+    for statement in program.body.iter() {
+        let Statement::ExpressionStatement(statement) = statement else { continue };
+        let Expression::AssignmentExpression(assignment) = &statement.expression else { continue };
+        let AssignmentTarget::StaticMemberExpression(member) = &assignment.left else { continue };
+        let Expression::Identifier(object) = &member.object else { continue };
+        if member.property.name == "props" {
+            let names = prop_names_of_array(&assignment.right);
+            if !names.is_empty() {
+                found.push((object.name.to_string(), names));
+            }
+        }
+    }
+    found
+}
+
+/// Find `static template = "..."` (or with backticks) inside the class body.
 fn class_template(class: &Class) -> Option<JsTemplateRef> {
     for element in &class.body.body {
         let ClassElement::PropertyDefinition(prop) = element else {
             continue;
-        }; 
+        };
         if !prop.r#static || get_key_name(&prop.key).as_deref() != Some("template") {
             continue;
         }
-        let Some(Expression::StringLiteral(lit)) = &prop.value else {
+        let Some(template) = prop.value.as_ref().and_then(template_name) else {
             continue;
         };
-        return Some(JsTemplateRef {
-            range: TextRange::new(
-                TextSize::new(lit.span.start + 1),
-                TextSize::new(lit.span.end.saturating_sub(1)),
-            ),
-            t_name: lit.value.display().to_string(),
-        });
+        return Some(template);
     }
-    None 
+    None
+}
+
+/// The classes declared at the top level of the module (`class A {}`, `export class A {}`, `export default class A {}`):
+/// name and byte offset of the name.
+fn top_level_classes<'a>(program: &Program<'a>) -> Vec<(&'a str, u32)> {
+    let mut found = vec![];
+    for statement in program.body.iter() {
+        let class = match statement {
+            Statement::ClassDeclaration(class) => Some(class),
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(class),
+                _ => None,
+            },
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::ClassDeclaration(class) => Some(class),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(id) = class.and_then(|class| class.id.as_ref()) {
+            found.push((id.name.as_str(), id.span.start));
+        }
+    }
+    found
+}
+
+/// The top-level `Class.template = "..."` statements (the style of Odoo 17): object name and template.
+/// The caller keeps those whose object is a class of the file.
+fn assigned_templates(program: &Program<'_>) -> Vec<(String, JsTemplateRef)> {
+    let mut found = vec![];
+    for statement in program.body.iter() {
+        let Statement::ExpressionStatement(statement) = statement else { continue };
+        let Expression::AssignmentExpression(assignment) = &statement.expression else { continue };
+        let AssignmentTarget::StaticMemberExpression(member) = &assignment.left else { continue };
+        let Expression::Identifier(object) = &member.object else { continue };
+        if member.property.name != "template" {
+            continue;
+        }
+        if let Some(template) = template_name(&assignment.right) {
+            found.push((object.name.to_string(), template));
+        }
+    }
+    found
 }
 
 pub fn visit_file(
@@ -290,6 +591,34 @@ pub fn visit_file(
 ) -> (Vec<ComponentDescriptor>, Vec<JsDeclaration>, Vec<String>) {
     let mut visitor = JSArchBuilderVisitor::new(file_path.to_string(), exports, import_bindings);
     visitor.visit_program(program);
+    // Assigned after the class, so it wins over a `static template` (runtime order)
+    // to the class of the module's top level, never a namesake inside a function
+    let top_level = top_level_classes(program);
+    for (class_name, template) in assigned_templates(program) {
+        let Some((_, byte)) = top_level.iter().rev().find(|(name, _)| *name == class_name) else { continue };
+        if let Some(descriptor) = visitor.descriptors.iter_mut().find(|d| d.class_name == class_name && d.class_name_byte == *byte) {
+            descriptor.template = Some(template);
+        }
+    }
+    for (class_name, names) in assigned_prop_names(program) {
+        let Some((_, byte)) = top_level.iter().rev().find(|(name, _)| *name == class_name) else { continue };
+        if let Some(descriptor) = visitor.descriptors.iter_mut().find(|d| d.class_name == class_name && d.class_name_byte == *byte) {
+            descriptor.prop_names.extend(names);
+        }
+    }
+    for (class_name, map) in assigned_component_maps(program) {
+        let Some((_, byte)) = top_level.iter().rev().find(|(name, _)| *name == class_name) else { continue };
+        if let Some(descriptor) = visitor.descriptors.iter_mut().find(|d| d.class_name == class_name && d.class_name_byte == *byte) {
+            let target = &mut descriptor.component_map;
+            target.own |= map.own;
+            target.entries.extend(map.entries);
+            target.spreads.extend(map.spreads);
+        }
+    }
+    for descriptor in visitor.descriptors.iter_mut() {
+        let map = &mut descriptor.component_map;
+        map.spread_imports = map.spreads.iter().filter_map(|name| Some((name.clone(), import_bindings.get(name.as_str())?.clone()))).collect();
+    }
     (visitor.descriptors, visitor.decls, visitor.inline_templates)
 }
 
@@ -335,6 +664,62 @@ mod tests {
         assert_eq!(kind("Foo"), JsExportKind::Named);
         assert_eq!(kind("Bar"), JsExportKind::None);
         assert_eq!(kind("Baz"), JsExportKind::Default);
+    }
+
+    fn template_of(src: &str, class: &str) -> Option<(String, String)> {
+        let descs = descriptors_of(src, &[]);
+        let template = descs.iter().find(|d| d.class_name == class)?.template.clone()?;
+        let shown = src[usize::from(template.range.start())..usize::from(template.range.end())].to_string();
+        Some((template.t_name, shown))
+    }
+
+    #[test]
+    fn template_in_backticks_without_substitution_is_linked() {
+        let src = "class A { static template = `m.A`; }\nclass B { static template = `m.${x}`; }";
+        assert_eq!(template_of(src, "A"), Some(("m.A".to_string(), "m.A".to_string())));
+        assert_eq!(template_of(src, "B"), None);
+    }
+
+    #[test]
+    fn template_assigned_after_the_class_is_linked_in_either_quoting() {
+        let src = "class A {}\nA.template = \"m.A\";\nclass B {}\nB.template = 'm.B';\nclass C {}\nC.template = `m.C`;";
+        assert_eq!(template_of(src, "A"), Some(("m.A".to_string(), "m.A".to_string())));
+        assert_eq!(template_of(src, "B"), Some(("m.B".to_string(), "m.B".to_string())));
+        assert_eq!(template_of(src, "C"), Some(("m.C".to_string(), "m.C".to_string())));
+    }
+
+    #[test]
+    fn template_assigned_goes_to_the_class_of_the_top_level() {
+        let src = "function wrap() { class Twin {} }\nexport class Twin {}\nTwin.template = \"m.Twin\";\nfunction other() { class Only {} }\nOnly.template = \"m.Only\";\nexport default class Dflt {}\nDflt.template = \"m.D\";";
+        let descs = descriptors_of(src, &[]);
+        let twins: Vec<_> = descs.iter().filter(|d| d.class_name == "Twin").collect();
+        assert_eq!(twins.len(), 2);
+        assert!(twins[0].template.is_none(), "the namesake inside a function");
+        assert_eq!(twins[1].template.as_ref().map(|t| t.t_name.as_str()), Some("m.Twin"));
+        assert_eq!(template_of(src, "Only"), None, "no class of that name at the top level");
+        assert_eq!(template_of(src, "Dflt").map(|t| t.0), Some("m.D".to_string()));
+    }
+
+    #[test]
+    fn template_assigned_to_a_non_class_or_inside_a_function_is_not_linked() {
+        let src = "class A {}\nconst o = {};\no.template = \"m.O\";\nImported.template = \"m.I\";\nfunction f() { A.template = \"m.A\"; }\nA.template = x;\nA.other = \"m.X\";";
+        assert_eq!(template_of(src, "A"), None);
+        assert_eq!(descriptors_of(src, &[]).len(), 1);
+    }
+
+    #[test]
+    fn prop_names_maps_and_static_templates_are_indexed() {
+        let src = "class A { static props = [\"a\", \"b?\"]; static components = { X, Y: Z, ...B.components }; static rows = \"m.Rows\"; }\nclass B { setup() { useProps.static(\"s\", t.string()); } }\nObject.assign(B.components, { W });\nB.props = [\"p\"];";
+        let descs = descriptors_of(src, &[]);
+        let (a, b) = (&descs[0], &descs[1]);
+        let names = |d: &ComponentDescriptor| d.prop_names.iter().map(|(n, r)| (n.to_string(), src[usize::from(r.start())..usize::from(r.end())].to_string())).collect::<Vec<_>>();
+        assert_eq!(names(a), vec![("a".to_string(), "a".to_string()), ("b".to_string(), "b".to_string())]);
+        assert_eq!(names(b), vec![("s".to_string(), "s".to_string()), ("p".to_string(), "p".to_string())]);
+        let keys: Vec<String> = a.component_map.entries.iter().map(|(k, _)| k.to_string()).collect();
+        assert_eq!(keys, vec!["X", "Y"]);
+        assert!(a.component_map.own && a.component_map.spreads.iter().any(|s| s.as_str() == "B"));
+        assert!(!b.component_map.own && b.component_map.entries.len() == 1);
+        assert_eq!(a.static_templates, vec!["m.Rows".to_string()]);
     }
 
     #[test]

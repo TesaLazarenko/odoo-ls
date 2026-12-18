@@ -1461,6 +1461,26 @@ impl ViewBase {
         })
     }
 
+    /// The tag, among `views`, of the nearest view element around what the extension spec `spec` (an `<xpath>` or a
+    /// located element, with its `position`) puts or changes: the view whose type the widgets there are of.
+    pub fn view_tag_of_spec(&self, spec: &Node, views: &[&str]) -> Option<String> {
+        let selected = if spec.has_tag_name("xpath") { self.selected(spec.attribute("expr")?) } else { self.located(spec) }?;
+        // inside the element, or changing its attributes: the element is the first one that may be the view; beside
+        // it: what holds it is
+        let mut at = match spec.attribute("position").unwrap_or("inside") {
+            "inside" | "attributes" => Some(selected),
+            _ => self.elements[selected].parent,
+        };
+        while let Some(index) = at {
+            let element = &self.elements[index];
+            if views.contains(&element.tag.as_str()) {
+                return Some(element.tag.clone());
+            }
+            at = element.parent;
+        }
+        None
+    }
+
     /// The `attribute` of the element that `node` selects.
     fn located_attribute(&self, node: &Node, attribute: &str) -> Option<String> {
         if !node.has_attribute("position") {
