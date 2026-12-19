@@ -28,6 +28,7 @@ mod test_semantic_tokens;
 mod test_converted_xml_ids;
 mod test_core_imports;
 mod test_external_edit;
+mod test_env_class_edit;
 mod test_shadowed_modules;
 mod test_auto_install_deps;
 mod test_operand_guards;

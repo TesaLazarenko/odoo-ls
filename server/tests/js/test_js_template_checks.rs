@@ -1057,3 +1057,268 @@ export class Broken extends Component {
     });
     r.finish("owned templates beside an ownerless one");
 }
+
+// ————————————— OLS05084 in the template of a subclass: a read of a member in the JS does not define it ——————————————
+
+fn sp_parent_js() -> String {
+    component(owl3(), "SpParent", "", "", "")
+}
+
+fn sp_patch_js(member: &str) -> String {
+    format!("/** @odoo-module **/
+import {{ patch }} from \"@web/core/utils/patch\";
+import {{ SpParent }} from \"@module_tc/t/sp_parent\";
+
+patch(SpParent.prototype, {{
+    {member}() {{}},
+}});
+")
+}
+
+/// The subclass reads `spMember` (`this.spMember()`), assigns `spAssigned`, has a getter `spGetter`, and only reads `spRead`
+fn sp_sub_js() -> String {
+    format!("{}import {{ SpParent }} from \"./sp_parent\";
+
+export class SpSub extends SpParent {{
+    static template = \"module_tc.SpSub\";
+    setup() {{
+        this.spAssigned = 1;
+        this.spMember();
+        this.spRead();
+        if (this.spRead) {{
+            this.spRead.x = 1;
+        }}
+    }}
+    get spGetter() {{
+        return 1;
+    }}
+}}
+", header(owl3(), ""))
+}
+
+fn sp_xml() -> String {
+    let t = |name: &str| format!("t-out=\"{}\"", m(name));
+    format!(
+        "<templates>
+    <t t-name=\"module_tc.SpParent\">
+        <div>
+            <span class=\"p_member\" {}/>
+        </div>
+    </t>
+    <t t-name=\"module_tc.SpSub\">
+        <div>
+            <span class=\"s_member\" {}/>
+            <span class=\"s_assigned\" {}/>
+            <span class=\"s_getter\" {}/>
+            <span class=\"s_read\" {}/>
+        </div>
+    </t>
+</templates>
+",
+        t("spMember"), t("spMember"), t("spAssigned"), t("spGetter"), t("spRead")
+    )
+}
+
+#[test]
+/// OLS05084 in the template of a subclass that has its own template: a read of the member in the JS of the subclass
+/// (`this.spMember()`, `this.spRead.x`) does not make it known, a place that may define it does (`this.spAssigned = ..`,
+/// `get spGetter`, a patch of the parent). The patch of the parent is edited: the member goes from it and both templates are
+/// reported, it comes back and both reports go.
+fn test_g4_member_read_in_the_subclass_is_not_defined_by_the_read() {
+    let rig = rig(false);
+    let owl3 = owl3();
+    write_module_tc(&rig.root, owl3);
+    write(&rig.root, "module_tc/static/src/t/sp_parent.js", &sp_parent_js());
+    write(&rig.root, "module_tc/static/src/t/sp_patch.js", &sp_patch_js("spMember"));
+    write(&rig.root, "module_tc/static/src/t/sp_sub.js", &sp_sub_js());
+    write(&rig.root, "module_tc/static/src/t/sp.xml", &sp_xml());
+    fg_start!(rig, odoo, session, events);
+    let xml = Doc::open(&mut session, &tc(&rig, "sp.xml"));
+    let mut patch = Doc::open(&mut session, &tc(&rig, "sp_patch.js"));
+    let prefix = if owl3 { "this." } else { "" };
+    let at = |class: &str, name: &str| want(span(&xml, &format!("class=\"{class}\" t-out=\"{prefix}|{name}|\"")), INFO, m_member(name, if class == "p_member" { "SpParent" } else { "SpSub" }));
+    let mut r = Report::default();
+    // the reports of the four lines of the subclass, and of the line of the parent
+    let check = |session: &mut SessionInfo, member_known: bool| {
+        let on = |session: &mut SessionInfo, class: &str, wants: &[Want]| expect_reports_on(session, &xml.path, UNKNOWN_MEMBER, xml.line(class), wants);
+        on(session, "p_member", &if member_known { vec![] } else { vec![at("p_member", "spMember")] });
+        on(session, "s_member", &if member_known { vec![] } else { vec![at("s_member", "spMember")] });
+        on(session, "s_assigned", &[]);
+        on(session, "s_getter", &[]);
+        // only read in the JS, defined nowhere: reported whatever the patch holds
+        on(session, "s_read", &[at("s_read", "spRead")]);
+    };
+    r.check("the patch defines the member: it is known to both templates", || check(&mut session, true));
+    r.check("the member goes from the patch: the template of the subclass is reported like the one of the parent", || {
+        patch.set_text(&mut session, &sp_patch_js("spOther"));
+        check(&mut session, false);
+        assert_eq!(xml.text(), xml.original(), "the template was touched");
+    });
+    r.check("the member comes back: both reports go", || {
+        patch.set_text(&mut session, &sp_patch_js("spMember"));
+        check(&mut session, true);
+    });
+    r.finish("OLS05084 in the template of a subclass");
+}
+
+// ——————————— the reports of an XML file are kept while it is typed (no empty publication in between) ————————————————
+
+fn sx_host_js() -> String {
+    component(owl3(), "SxHost", "", "", "")
+}
+
+fn sx_xml() -> String {
+    format!(
+        "<templates>
+    <t t-name=\"module_tc.SxHost\">
+        <div>
+            <span class=\"sx_missing\" t-out=\"{}\"/>
+        </div>
+    </t>
+</templates>
+",
+        m("sxMissing")
+    )
+}
+
+/// The codes of every publication of the file since the last call, in order
+fn published(session: &mut SessionInfo, path: &str) -> Vec<Vec<String>> {
+    use lsp_server::Message;
+    use lsp_types::notification::{Notification, PublishDiagnostics};
+    use lsp_types::PublishDiagnosticsParams;
+    let mut all = vec![];
+    while let Some(message) = session._consume_message() {
+        if let Message::Notification(n) = message && n.method == PublishDiagnostics::METHOD {
+            let params: PublishDiagnosticsParams = serde_json::from_value(n.params).unwrap();
+            if FileMgr::uri2pathname(params.uri.as_str()) == path {
+                all.push(params.diagnostics.iter().map(code_str).collect());
+            }
+        }
+    }
+    all
+}
+
+#[test]
+/// Each didChange of a template that has an OLS05084 publishes the report again without a publication of `[]` between: a
+/// client would show it vanish and come back. A syntax error shows only the syntax error (OLS05000), and the repair brings the
+/// report back; an empty file shows nothing, and the text again brings it back.
+fn test_xml_reports_are_kept_while_the_file_is_typed() {
+    let rig = rig(false);
+    write_module_tc(&rig.root, owl3());
+    write(&rig.root, "module_tc/static/src/t/sx_host.js", &sx_host_js());
+    write(&rig.root, "module_tc/static/src/t/sx_host.xml", &sx_xml());
+    fg_start!(rig, odoo, session, events);
+    let path = tc(&rig, "sx_host.xml");
+    let mut doc = Doc::open(&mut session, &path);
+    let original = sx_xml();
+    let mut r = Report::default();
+    let has = |codes: &Vec<String>, code: &str| codes.iter().any(|c| c == code);
+    r.check("at start the report is there", || {
+        published(&mut session, &path);
+        assert_eq!(count(&mut session, &path, UNKNOWN_MEMBER), 1);
+    });
+    r.check("edits that change nothing but the place: every publication still has the report", || {
+        for round in 1..=4 {
+            // `round` blank lines after the opening tag move the report
+            doc.set_text(&mut session, &original.replacen("<templates>\n", &format!("<templates>\n{}", "\n".repeat(round)), 1));
+            let pubs = published(&mut session, &path);
+            assert!(!pubs.is_empty(), "round {round}: nothing was published for a moved report");
+            for codes in &pubs {
+                assert!(has(codes, UNKNOWN_MEMBER), "round {round}: a publication without the report: {pubs:?}");
+            }
+            assert_eq!(count(&mut session, &path, UNKNOWN_MEMBER), 1, "round {round}");
+        }
+    });
+    r.check("a syntax error: only the syntax error is shown, no report of the last text", || {
+        doc.set_text(&mut session, &original.replacen("</div>", "", 1));
+        let pubs = published(&mut session, &path);
+        assert!(!pubs.is_empty(), "the syntax error was not published");
+        for codes in &pubs {
+            assert!(!has(codes, UNKNOWN_MEMBER), "a stale template report beside the syntax error: {pubs:?}");
+        }
+        assert_eq!(pubs.last().unwrap(), &vec!["OLS05000".to_string()], "the last publication: {pubs:?}");
+        let now: Vec<String> = diags(&mut session, &path).iter().map(code_str).collect();
+        assert_eq!(now, ["OLS05000"]);
+    });
+    r.check("the syntax error is fixed: the report is back and the syntax error is gone", || {
+        doc.set_text(&mut session, &original);
+        let pubs = published(&mut session, &path);
+        assert!(!pubs.is_empty(), "the repair was not published");
+        let last = pubs.last().unwrap();
+        assert!(has(last, UNKNOWN_MEMBER) && !has(last, "OLS05000"), "the last publication: {pubs:?}");
+        assert_eq!(count(&mut session, &path, UNKNOWN_MEMBER), 1);
+    });
+    r.check("an empty file shows nothing; the text again brings the report back", || {
+        doc.set_text(&mut session, "");
+        let pubs = published(&mut session, &path);
+        for codes in &pubs {
+            assert!(!has(codes, UNKNOWN_MEMBER), "a stale template report for an empty file: {pubs:?}");
+        }
+        assert!(diags(&mut session, &path).is_empty(), "an empty file has reports");
+        doc.set_text(&mut session, &original);
+        let pubs = published(&mut session, &path);
+        assert!(pubs.last().is_some_and(|codes| has(codes, UNKNOWN_MEMBER)), "{pubs:?}");
+    });
+    r.finish("the reports of an XML file while it is typed");
+}
+
+// ———————— OLS05084: destructuring targets and a method after a comment that ends with a period are definitions ————————
+
+const SD_DEFINED: [&str; 5] = ["sdArr1", "sdArr2", "sdObj", "sdLeaf", "sdComment"];
+const SD_READ: [&str; 4] = ["sdReadCall", "sdReadArray", "sdReadObject", "sdReadTemplate"];
+
+fn sd_sub_js() -> String {
+    format!("{}import {{ SpParent }} from \"./sp_parent\";
+
+export class SdSub extends SpParent {{
+    static template = \"module_tc.SdSub\";
+    async setup() {{
+        [this.sdArr1, this.sdArr2] = await this.load();
+        ({{ k: this.sdObj, j: this.sdNest.sdLeaf }} = await this.load());
+        this.show(this.sdReadCall, 1);
+        return [this.sdReadArray];
+    }}
+    other() {{
+        const a = {{ a: this.sdReadObject }};
+        return a + `${{this.sdReadTemplate}}`;
+    }}
+    // Some sentence.
+    sdComment() {{}}
+}}
+", header(owl3(), ""))
+}
+
+fn sd_xml() -> String {
+    let rows: String = SD_DEFINED.iter().chain(SD_READ.iter())
+        .map(|n| format!("            <span class=\"{n}_c\" t-out=\"{}\"/>\n", m(n))).collect();
+    format!("<templates>\n    <t t-name=\"module_tc.SdSub\">\n        <div>\n{rows}        </div>\n    </t>\n</templates>\n")
+}
+
+#[test]
+/// A member that the JS of the subclass assigns through a destructuring pattern (`[this.m, this.n] = ..`,
+/// `({ k: this.m, j: this.x.y } = ..)`) or defines as a method after a comment line that ends with a period is known: its
+/// template is silent. A member that the JS only reads (`foo(this.m, x)`, `return [this.m]`, `{ a: this.m }`, a template
+/// literal) is reported.
+fn test_g4_destructuring_targets_define_members_and_reads_do_not() {
+    let rig = rig(false);
+    write_module_tc(&rig.root, owl3());
+    write(&rig.root, "module_tc/static/src/t/sp_parent.js", &sp_parent_js());
+    write(&rig.root, "module_tc/static/src/t/sd_sub.js", &sd_sub_js());
+    write(&rig.root, "module_tc/static/src/t/sd.xml", &sd_xml());
+    fg_start!(rig, odoo, session, events);
+    let xml = Doc::open(&mut session, &tc(&rig, "sd.xml"));
+    let prefix = if owl3() { "this." } else { "" };
+    let mut r = Report::default();
+    for name in SD_DEFINED {
+        r.check(format!("{name} is defined: silent"), || {
+            expect_reports_on(&mut session, &xml.path, UNKNOWN_MEMBER, xml.line(&format!("{name}_c")), &[]);
+        });
+    }
+    for name in SD_READ {
+        r.check(format!("{name} is only read: reported"), || {
+            let wants = [want(span(&xml, &format!("class=\"{name}_c\" t-out=\"{prefix}|{name}|\"")), INFO, m_member(name, "SdSub"))];
+            expect_reports_on(&mut session, &xml.path, UNKNOWN_MEMBER, xml.line(&format!("{name}_c")), &wants);
+        });
+    }
+    r.finish("definitions and reads of members in the subclass");
+}
