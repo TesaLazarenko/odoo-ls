@@ -40,6 +40,20 @@ use super::python_arch_eval::PythonArchEval;
 type PythonArchEvalHookFile = fn (odoo: &mut SyncOdoo, entry: EntryPointKey, file_symbol: SourceFileKey, symbol: SymbolKey);
 pub(crate) type Version = (u32, u32); // (major, minor)
 
+/// The `Environment` class and its file, looked up where it is defined: `odoo/api.py` before 18.1,
+/// `odoo/orm/environments.py` from 18.1 (`odoo.api` only re-exports it there, and a dependency on the
+/// re-exporting package would miss the rebuild of the class).
+fn get_environment_class(odoo: &mut SyncOdoo) -> Option<(SourceFileKey, SymbolKey)> {
+    let tree: TreeStrSlice = if odoo.version >= (18, 1) {
+        (&["odoo", "orm", "environments"], &["Environment"])
+    } else {
+        (&["odoo", "api"], &["Environment"])
+    };
+    let class = odoo.get_symbol(odoo.config.odoo_path().as_ref().unwrap(), tree, u32::MAX).last().copied()?;
+    let file = odoo.symbol_table.get_file(class)?;
+    Some((file, class))
+}
+
 pub fn get_base_model_symbol(odoo: &mut SyncOdoo) -> Option<SymbolKey> {
     let base_model_tree: TreeStrSlice = if odoo.version >= (18, 1) {
         (&["odoo", "orm", "models"], &["BaseModel"])
@@ -64,12 +78,7 @@ static arch_eval_file_hooks: LazyLock<Vec<PythonArchEvalFileHook>> = LazyLock::n
                         ((18, 1), (999, 0), (&["odoo", "orm", "models"], &["BaseModel", "env"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry: EntryPointKey, file_symbol: SourceFileKey, symbol: SymbolKey| {
-        let env_files = odoo.get_symbol(odoo.config.odoo_path().as_ref().unwrap(), (&["odoo", "api"], &[]), u32::MAX);
-        let Some(env_file) = env_files.last().and_then(|&f| f.as_source_file_key()) else {
-            return;
-        };
-        let env_classes = odoo.symbol_table.get_symbol(env_file.into(), (&[], &["Environment"]), u32::MAX);
-        let Some(&env_class) = env_classes.last() else {
+        let Some((env_file, env_class)) = get_environment_class(odoo) else {
             return;
         };
         let env = &mut odoo.symbol_table[symbol.unwrap_variable_key()];
@@ -127,12 +136,7 @@ static arch_eval_file_hooks: LazyLock<Vec<PythonArchEvalFileHook>> = LazyLock::n
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry: EntryPointKey, file_symbol: SourceFileKey, symbol: SymbolKey| {
         // --------- (Web)Request.env: Environment | None ---------
-        let env_file_syms = odoo.get_symbol(odoo.config.odoo_path().as_ref().unwrap(), (&["odoo", "api"], &[]), u32::MAX);
-        let Some(env_file) = env_file_syms.last().and_then(|&f| f.as_source_file_key()) else {
-            return;
-        };
-        let env_class_syms = odoo.symbol_table.get_symbol(env_file.into(), (&[], &["Environment"]), u32::MAX);
-        let Some(&env_class) = env_class_syms.last() else {
+        let Some((env_file, env_class)) = get_environment_class(odoo) else {
             return;
         };
         // env is a property (function) before 15.3, and an instance variable in 15.3+.

@@ -374,7 +374,8 @@ impl Checks<'_, '_> {
         let mut called: Option<bool> = None;
         let mut candidates: Option<Vec<String>> = None;
         for (name, range) in names {
-            let in_files = |files: &[String], name: &str| files.iter().any(|path| self.mgr().has_word(path, name, || text_of(session, path)));
+            // a read of the member (`this.m()`) does not make it known: only a place that may define it
+            let in_files = |files: &[String], name: &str| files.iter().any(|path| self.mgr().has_member_def(path, name, || text_of(session, path)));
             if in_files(&chain_paths, &name) {
                 continue;
             }

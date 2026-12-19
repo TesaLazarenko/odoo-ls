@@ -693,7 +693,11 @@ impl FileInfo {
         }
         session.file_mgr_mut()[key].file_info_ast.text_hash = new_hash;
         session.file_mgr_mut()[key].file_info_ast.indexed_hash = new_hash;
-        session.file_mgr_mut()[key].clear_diagnostics();
+        // The reports of an XML file all come from its rebuild (syntax, arch, validation), which replaces
+        // each of them: kept until then, they do not vanish and come back on each edit
+        if !session.file_mgr()[key].uri.ends_with(".xml") {
+            session.file_mgr_mut()[key].clear_diagnostics();
+        }
         Self::_build_ast(session, key, is_external, previous_js);
         true
     }

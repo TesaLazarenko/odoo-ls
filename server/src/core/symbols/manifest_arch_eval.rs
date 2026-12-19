@@ -200,9 +200,18 @@ impl ModuleSymbol {
                 let mut xml_builder = XmlArchBuilder::new(xml_sym, web_asset);
                 xml_builder.load_arch(session, file_info, &root);
             },
-            Err(_) if data.is_empty() => {},
+            Err(_) if data.is_empty() => {
+                // nothing is built for an empty file: the reports of its last text go
+                for source in [DiagnosticSource::XML_SYNTAX, DiagnosticSource::XML_ARCH, DiagnosticSource::XML_VALIDATION] {
+                    session.file_mgr_mut()[file_info].replace_diagnostics(source, vec![]);
+                }
+                FileInfo::publish_diagnostics(session, file_info);
+            },
             Err(error) => {
                 let diag = build_syntax_diagnostic(session, file_info, &error);
+                // a file that does not parse says nothing but its syntax error: the reports of its last text go
+                session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::XML_ARCH, vec![]);
+                session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::XML_VALIDATION, vec![]);
                 session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::XML_SYNTAX, Vec::from_iter(diag));
                 FileInfo::publish_diagnostics(session, file_info);
                 // the template names of an open web asset stay known while it is typed, from the repair of its text

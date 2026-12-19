@@ -721,6 +721,12 @@ impl JsComponentMgr {
         self.text(path, text).is_none_or(|text| contains_word(&text, word))
     }
 
+    /// Whether the file may define the member `word` ([`contains_member_def`]); a file that cannot be read
+    /// defines every member
+    pub fn has_member_def(&self, path: &str, word: &str, text: impl FnOnce() -> Option<String>) -> bool {
+        self.text(path, text).is_none_or(|text| contains_member_def(&text, word))
+    }
+
     /// Note that something that [`Self::stamp`] answers for was read
     pub fn note_read(&self, dep: Dep) {
         self.touch(dep);
@@ -1089,6 +1095,56 @@ pub fn contains_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(at, _)| {
         !text[..at].chars().next_back().is_some_and(is_word) && !text[at + word.len()..].chars().next().is_some_and(is_word)
     })
+}
+
+/// Whether `word` is a word of `text` in a place that may define it: any occurrence counts
+/// (`m() {`, `get m`, `m:`, `{ m } = this`, `"m"`) except a read after a dot (`this.m`, `x?.m`),
+/// which counts only when it is assigned: `this.m = ..`, `X.prototype.m = ..`, or as a target of a
+/// destructuring assignment (`[this.m] = ..`, `({ k: this.m } = ..)`)
+pub fn contains_member_def(text: &str, word: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    text.match_indices(word).any(|(at, _)| {
+        let before = &text[..at];
+        let after = &text[at + word.len()..];
+        if before.chars().next_back().is_some_and(is_word) || after.chars().next().is_some_and(is_word) {
+            return false;
+        }
+        // a dot on the same line (`this.m`, `this\n    .m`); a dot that ends a line ends a sentence of a comment
+        !before.trim_end_matches([' ', '\t']).ends_with('.') || is_assigned_target(after)
+    })
+}
+
+/// Whether the text after a member (`this.m|...`) assigns it: `= ..`, or the end of a destructuring
+/// pattern followed by `= ..` (`[this.m, x] = ..`, `({ k: this.m } = ..)`)
+fn is_assigned_target(after: &str) -> bool {
+    let is_assign = |rest: &str| rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>");
+    let mut rest = after.trim_start();
+    loop {
+        if is_assign(rest) {
+            return true;
+        }
+        if !rest.starts_with([',', ']', '}']) {
+            return false;
+        }
+        // to the bracket that closes the pattern the member is in
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' if depth == 0 => return false,
+                ']' | '}' if depth == 0 => {
+                    end = Some(i + 1);
+                    break;
+                }
+                ')' | ']' | '}' => depth -= 1,
+                ';' if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        let Some(end) = end else { return false };
+        rest = rest[end..].trim_start();
+    }
 }
 
 /// The identifier-like words of a text
