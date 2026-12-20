@@ -14,7 +14,8 @@ pub fn get_diagnostics_for_path(session: &mut SessionInfo, path: &str) -> Vec<Di
                 let params: PublishDiagnosticsParams = serde_json::from_value(n.params).expect("Unable to parse PublishDiagnosticsParams");
                 let params_path = FileMgr::uri2pathname(params.uri.as_str());
                 if params_path == path {
-                    res.extend(params.diagnostics);
+                    // publishDiagnostics carries the whole file each time, so the last one wins
+                    res = params.diagnostics;
                 }
             }
     }
@@ -44,7 +45,7 @@ pub fn get_diagnostics_test_comments(session: &mut SessionInfo, path: &str) -> V
 }
 
 pub fn diag_on_line(diagnostics: &[lsp_types::Diagnostic], line: u32) -> Vec<&lsp_types::Diagnostic> {
-    diagnostics.iter().filter(|d| d.range.start.line <= line && d.range.end.line >= line).collect()
+    diagnostics.iter().filter(|d| d.range.start.line == line).collect()
 }
 
 /**
@@ -113,9 +114,56 @@ pub fn verify_diagnostics_against_doc(
     }
 }
 
+fn diagnostic_code(diagnostic: &Diagnostic) -> Option<String> {
+    match &diagnostic.code {
+        Some(NumberOrString::String(code)) => Some(code.clone()),
+        Some(NumberOrString::Number(number)) => Some(number.to_string()),
+        None => None,
+    }
+}
+
+/// Like [`verify_diagnostics_against_doc`], but also compares the multiplicities of the codes: a diagnostic
+/// reported twice on a line where the test comment expects it once is a failure.
+#[track_caller]
+pub fn verify_diagnostics_against_doc_exact(diagnostics: &[Diagnostic], doc_diag: &[(u32, Vec<String>)]) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut found: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for diagnostic in diagnostics {
+        let code = diagnostic_code(diagnostic)
+            .unwrap_or_else(|| panic!("Diagnostic code is None on line {}", diagnostic.range.start.line + 1));
+        found.entry(diagnostic.range.start.line).or_default().push(code);
+    }
+    let mut expected: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for (line, codes) in doc_diag {
+        expected.entry(*line).or_default().extend(codes.iter().cloned());
+    }
+    let mut lines: BTreeSet<u32> = BTreeSet::new();
+    lines.extend(found.keys().copied());
+    lines.extend(expected.keys().copied());
+    for line in lines {
+        let mut found_codes = found.remove(&line).unwrap_or_default();
+        let mut expected_codes = expected.remove(&line).unwrap_or_default();
+        found_codes.sort();
+        expected_codes.sort();
+        assert_eq!(
+            found_codes,
+            expected_codes,
+            "Diagnostics on line {}: found {:?}, expected {:?} from test comments",
+            line + 1,
+            found_codes,
+            expected_codes
+        );
+    }
+}
+
 #[track_caller]
 pub fn check_xml_diagnostic(diagnostics: &[Diagnostic], ols_code: &str, line: u32, severity: DiagnosticSeverity) {
-    let line_diagnostics = diag_on_line(diagnostics, line);
+    // XML diagnostics for an element may span its opening to closing tag; the comment can sit on any line of it.
+    let line_diagnostics: Vec<&Diagnostic> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.range.start.line <= line && diagnostic.range.end.line >= line)
+        .collect();
     assert_eq!(
         line_diagnostics.len(), 1,
         "Expected exactly 1 diagnostic at line {line}, found {}: {:?}",

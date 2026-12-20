@@ -65,6 +65,10 @@ OLS01010, DiagnosticSetting::Error, "Missing keyword-only argument(s): {0}",
  */
 OLS01011, DiagnosticSetting::Error, "{0} got some positional-only arguments passed as keyword arguments: '{1}'",
 /**
+ * A name is used at run time, but it is declared only under `if TYPE_CHECKING:` (a type checker sees it, Python does not).
+ */
+OLS01012, DiagnosticSetting::Warning, "{0} is defined only under TYPE_CHECKING: NameError when this code runs",
+/**
 * Check your python environment, the effective your sys.path and your addon paths.
 */
 OLS02001, DiagnosticSetting::Warning, "{0} not found",

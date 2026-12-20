@@ -26,6 +26,7 @@ variables of generic classes and functions. Code: `server/src/core/generics.rs`,
 | Star targets | `head, *rest = items` | `rest`: `list[Item]` (of a `tuple[A, B, C]`, the positions it takes) |
 | Unions of names | `IdType = int \| NewId`, `Alias: TypeAlias = int \| Item`, then `x: IdType` | `int \| NewId`: the classes, also when imported; `TypeAlias` is no type of the alias |
 | Odoo `mapped` | `records.mapped("name")` | `list[str]`: what the `__get__` of the field class gives |
+| `typing.cast` | `cast(Item, v)`, `cast("Item \| None", v)`, `cast(typ=..., val=...)` | the instance of the named type (`Item`, `Item \| None`), also through import aliases, module attributes, re-exports, `from ... import *` and assignment aliases, and `Self`/`"Self"` in a method; an unknown type stays unknown |
 
 Hover shows the type arguments: `dict[str, Item]`, `tuple[int, Item]`.
 
@@ -96,8 +97,35 @@ of a comprehension and of a tuple are exact. A signature shows the name of a typ
   `Optional["Item"]`, `"Item" | None`, `"list[Item]"`): the expression it holds, evaluated at the
   end of the scope of the annotation, then of its module, as `typing.get_type_hints` does late.
   One that does not parse or names nothing is unknown (`"Lator" | None` is not `None`), never
-  the type `str`; its diagnostics are dropped. Hover, go-to-definition and rename do not see
-  into it.
+  the type `str`; its diagnostics are dropped. Hover, go-to-definition, Find References, rename
+  and semantic tokens see the names inside it (`"Item"`, `list["Item"]`, also through implicit
+  concatenation and escapes); `Literal[...]` values and `Annotated[...]` metadata are not
+  annotation expressions, also through import aliases. The string type argument of a
+  `typing.cast` call is an annotation context too, also through import aliases and re-exports.
+- `TYPE_CHECKING` imported from another module is resolved statically from the source file's AST
+  for canonical `TYPE_CHECKING` re-exports and `from ... import *`; a source module that binds the
+  name to something else shadows it for the importer. Only the name `TYPE_CHECKING` is traced
+  across modules: a source that re-exports it under another name
+  (`from typing import TYPE_CHECKING as TC`, then `from .source import TC`) is not followed, while
+  the importer may alias `TYPE_CHECKING` (`from .source import TYPE_CHECKING as TC`).
+- Annotations are lazy with `from __future__ import annotations` (PEP 563), in `.pyi` stubs, and
+  on Python 3.14+ (PEP 649/749): a name declared later (`def f() -> Later` before `class Later`,
+  in `list[Later]`, `Callable[..., Later]` and unions) is looked up at the end of its scope and
+  module, with its PEP 695 type parameters in scope. A class-body annotation sees the class
+  namespace (`class C: Alias = int; x: Alias`, also a class declared below it in the body). With
+  PEP 563 a method annotation does not see the fields of its class (`-> date` keeps the module's
+  `date`). On Python 3.14+ annotations see closure locals of enclosing functions, and a method
+  annotation is evaluated lazily with its directly enclosing class namespace; a nested function,
+  a `type` alias in a method body and a nested class do not see an enclosing class namespace, and
+  a class's own type-parameter bounds hide its body. An eager PEP 695 function annotation in a
+  class body is evaluated there and sees the class namespace too. PEP 695 bounds and `type` alias
+  values are lazy in every version and see closure locals in functions and the enclosing class
+  namespace directly in a class body (except a class's own bounds hiding its body). Removing
+  `from __future__ import annotations` by an edit makes annotations eager again, except on Python
+  3.14+.
+- A literal tuple or list star for the arguments of `typing.cast` (`cast(*(Item, None))`,
+  `cast(*(), Item, x)`) and `cast(typ=..., val=...)` give the type; a dynamic spread or malformed
+  call shape stays unknown or gets the usual argument diagnostics.
 
 ## Measurements
 

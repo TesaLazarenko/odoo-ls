@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use itertools::Itertools;
 use ruff_python_ast::Expr;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use crate::core::generics::{self, Bindings};
 use crate::core::symbols::function_symbol::{Argument, ArgumentType};
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
@@ -65,12 +65,46 @@ fn signature_types(
     names
 }
 
+/// Whether a type argument or callable signature of `ptr` holds an unresolved alternative (which would be
+/// printed as `Any`): the written annotation is shown instead of pretending the type is `list[Any]`.
+fn has_unknown_type_part(ptr: &EvaluationSymbolPtr, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let alternatives_unknown = |alternatives: &[EvaluationSymbolPtr]| {
+        alternatives.is_empty()
+            || alternatives.iter().any(|ptr| has_unknown_type_part(ptr, depth + 1))
+    };
+    if let Some(args) = generics::type_args(ptr)
+        && args.iter().any(|alternatives| alternatives_unknown(alternatives))
+    {
+        return true;
+    }
+    if let Some(callable) = generics::signature(ptr) {
+        if alternatives_unknown(&callable.returns) {
+            return true;
+        }
+        match &callable.params {
+            generics::CallableParams::Positional(params) => {
+                if params.iter().any(|alternatives| alternatives_unknown(alternatives)) {
+                    return true;
+                }
+            },
+            generics::CallableParams::ParamSpec(_) | generics::CallableParams::Of(_) | generics::CallableParams::Any => {},
+        }
+    }
+    false
+}
+
 fn signature_type(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> Option<String> {
     if matches!(ptr, EvaluationSymbolPtr::NONE) {
         return Some(S!("None"));
     }
     match ptr.upgrade_weak(session.st()) {
-        Some(SymbolKey::Class(_)) if !generics::is_typing_internal(session, ptr) => Some(generics::display_values(session, std::slice::from_ref(ptr))),
+        Some(SymbolKey::Class(_)) if !generics::is_typing_internal(session, ptr) => {
+            (!has_unknown_type_part(ptr, 0))
+                .then(|| generics::display_values(session, std::slice::from_ref(ptr)))
+        },
         Some(SymbolKey::Class(_)) | None => None,
         // a variable here is one nothing is known of
         Some(symbol) if symbol.typ() == SymType::VARIABLE => None,
@@ -84,22 +118,135 @@ fn annotation_text(session: &SessionInfo, symbol: SymbolKey, range: TextRange) -
     let file = session.st().get_file(symbol)?;
     let info = session.file_mgr().get_file_info(session.st().file_path(file))?;
     let text = session.file_mgr()[info].text_document()?.contents().get(range.start().to_usize()..range.end().to_usize())?.to_string();
-    // a forward reference: without its quotes
-    let unquoted = ['"', '\''].iter().find_map(|&quote| text.strip_prefix(quote)?.strip_suffix(quote).filter(|inner| !inner.contains(quote)));
-    Some(unquoted.unwrap_or(&text).split_whitespace().join(" "))
+    // a forward reference: without its quotes (single, double or triple)
+    let unquoted = if let Some(inner) = text.strip_prefix("\"\"\"").and_then(|text| text.strip_suffix("\"\"\"")) {
+        inner
+    } else if let Some(inner) = text.strip_prefix("\'\'\'").and_then(|text| text.strip_suffix("\'\'\'")) {
+        inner
+    } else {
+        ['"', '\''].iter().find_map(|&quote| text.strip_prefix(quote)?.strip_suffix(quote).filter(|inner| !inner.contains(quote))).unwrap_or(&text)
+    };
+    Some(normalize_annotation_text(unquoted))
+}
+
+/// Collapse whitespace outside string literals only, so `Literal["a  b"]` keeps the spaces of its value.
+fn normalize_annotation_text(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut pending_space = false;
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            pending_space = !result.is_empty();
+            continue;
+        }
+        if pending_space {
+            result.push(' ');
+            pending_space = false;
+        }
+        if c == '"' || c == '\'' {
+            let triple = chars.clone().take(2).collect::<String>() == format!("{c}{c}");
+            let quote = if triple { format!("{c}{c}{c}") } else { c.to_string() };
+            result.push_str(&quote);
+            if triple {
+                chars.next();
+                chars.next();
+            }
+            let mut escaped = false;
+            let mut closing = 0usize;
+            for next in chars.by_ref() {
+                result.push(next);
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if next == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if !triple && next == c {
+                    break;
+                }
+                if triple {
+                    if next == c {
+                        closing += 1;
+                        if closing == 3 {
+                            break;
+                        }
+                    } else {
+                        closing = 0;
+                    }
+                    // the loop consumed characters of the closing quote; the count above covers them
+                }
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result.trim().to_string()
+}
+
+fn annotations_are_lazy(session: &SessionInfo, scope: SymbolKey) -> bool {
+    if let Some(file) = session.st().get_file(scope) {
+        if session.st().future_annotations(file) {
+            return true;
+        }
+        if session.st().file_path(file).ends_with(".pyi") {
+            return true;
+        }
+    }
+    let version = &session.sync_odoo.python_version;
+    version.first().copied().unwrap_or(0) > 3
+        || (version.first() == Some(&3) && version.get(1).copied().unwrap_or(0) >= 14)
+}
+
+fn annotation_is_quoted(session: &SessionInfo, symbol: SymbolKey, range: TextRange) -> bool {
+    session.st().get_file(symbol)
+        .and_then(|file| session.file_mgr().get_file_info(session.st().file_path(file)))
+        .and_then(|info| session.file_mgr()[info].text_document().map(|text| {
+            let text = text.contents();
+            let slice = text.get(range.start().to_usize()..range.end().to_usize()).unwrap_or("");
+            let slice = slice.trim_start();
+            slice.starts_with('"') || slice.starts_with('\'')
+        }))
+        .unwrap_or(false)
+}
+
+/// The simple alias name an annotation spells: `UserId`, or `"UserId"` / `"UserId"`.
+fn annotation_alias_name(annotation: &Expr) -> Option<String> {
+    match annotation {
+        Expr::Name(name) => Some(name.id.to_string()),
+        Expr::StringLiteral(string) => {
+            let name = string.value.to_str().trim();
+            let name = if let Some(inner) = name.strip_prefix("\"\"\"").and_then(|text| text.strip_suffix("\"\"\"")) {
+                inner
+            } else if let Some(inner) = name.strip_prefix("\'\'\'").and_then(|text| text.strip_suffix("\'\'\'")) {
+                inner
+            } else {
+                ['"', '\''].iter().find_map(|&quote| name.strip_prefix(quote)?.strip_suffix(quote)).unwrap_or(name)
+            };
+            (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| name.to_string())
+        },
+        _ => None,
+    }
 }
 
 /// `Explicit: TypeAlias = int | str`, `UserId = NewType(...)`: an annotation that is the name of a type alias is
 /// shown by that name, as pyright does, not by the types it stands for. A type variable is not an alias.
-fn names_type_alias(session: &SessionInfo, scope: SymbolKey, name: &str, position: u32) -> bool {
+fn names_type_alias(session: &SessionInfo, scope: SymbolKey, name: &str, position: u32, late: bool) -> bool {
     if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return false;
     }
-    let found = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(position)).symbols;
-    !found.is_empty() && found.iter().all(|&symbol| {
-        let resolved = generics::resolve_imports(session, symbol);
-        matches!(resolved, SymbolKey::Variable(v) if !session.st()[v].is_import_variable) && !generics::is_type_var(session, resolved)
-    })
+    let is_alias = |found: Vec<SymbolKey>| {
+        !found.is_empty() && found.iter().all(|&symbol| {
+            let resolved = generics::resolve_imports(session, symbol);
+            matches!(resolved, SymbolKey::Variable(v) if !session.st()[v].is_import_variable) && !generics::is_type_var(session, resolved)
+        })
+    };
+    let mut found = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(position)).symbols;
+    if !is_alias(found.clone()) && (late || annotations_are_lazy(session, scope)) {
+        found = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(u32::MAX)).symbols;
+    }
+    is_alias(found)
 }
 
 /// `*x: *tuple[int, str]`, `**kw: Unpack[Movie]`: the types of several arguments at once.
@@ -142,19 +289,34 @@ pub fn argument_presentation(session: &mut SessionInfo, function_key: FunctionKe
     if item.is_some() && is_unpacked_annotation(annotation) {
         return written(session);
     }
-    if let Expr::Name(alias) = annotation
-        && names_type_alias(session, function.into(), alias.id.as_str(), annotation.range().start().to_u32())
+    if let Some(alias) = annotation_alias_name(annotation)
+        && names_type_alias(
+            session,
+            function.into(),
+            &alias,
+            annotation.range().start().to_u32(),
+            annotations_are_lazy(session, function.into()) || annotation_is_quoted(session, function.into(), annotation.range()),
+        )
     {
         return written(session);
     }
     let mut evaluations = session.st()[variable].evaluations.clone();
     if evaluations.is_empty() {
-        // the function has not been evaluated yet
-        let position = annotation.range().start();
+        // the function has not been evaluated yet: use its definition-time scope and position, as arch evaluation does
+        let function_symbol = &session.st()[function_key];
+        let has_type_params = session.st().iter_symbols(function_key.into()).any(|(_, sections)| {
+            sections.values().flatten().any(|symbol| matches!(symbol, SymbolKey::Variable(v) if session.st()[*v].is_type_param))
+        });
+        let (scope, position): (SymbolKey, TextSize) = if has_type_params {
+            (function_key.into(), annotation.range().start())
+        } else {
+            let parent: SymbolKey = session.st().parent(function_key).unwrap_or_else(|| function_key.into());
+            (parent, TextSize::new(function_symbol.range.start().to_u32()))
+        };
         let mut dependencies = vec![vec![], vec![]];
         evaluations = match item {
-            Some(item) => Evaluation::of_star_parameter(session, annotation, function, &position, item == 1, &mut dependencies).0,
-            None => Evaluation::eval_from_ast(session, annotation, function, &position, true, &mut dependencies).0,
+            Some(item) => Evaluation::of_star_parameter_for_function(session, annotation, function_key, function, &position, item == 1, &mut dependencies).0,
+            None => Evaluation::eval_annotation_of_function(session, annotation, function_key, scope, &position, &mut dependencies).0,
         };
     }
     let mut types = vec![];
@@ -217,7 +379,13 @@ fn return_presentation(
     let written = session.st()[function_key].returns_range
         .and_then(|range| Some((range, annotation_text(session, function_key.into(), range)?)));
     if let Some((range, text)) = &written
-        && names_type_alias(session, function_key.into(), text, range.start().to_u32())
+        && names_type_alias(
+            session,
+            function_key.into(),
+            text,
+            range.start().to_u32(),
+            annotations_are_lazy(session, function_key.into()) || annotation_is_quoted(session, function_key.into(), *range),
+        )
     {
         return text.clone();
     }
@@ -350,6 +518,15 @@ fn get_weak_type_info(
         SymbolKey::PythonPackage(_) | SymbolKey::Module(_) => TypeInfo::VALUE(S!("Module")),
         SymbolKey::Namespace(_) => TypeInfo::VALUE(S!("Namespace")),
         SymbolKey::Class(class_key) => get_class_type_info(session, eval_weak, result_sym_key, class_key, show_class_objects), // TODO: Maybe do something special if it is a descriptor
+        // a PEP 695 type parameter (`T` of `def f[T](x: T)`, `class C[T]`) or a legacy TypeVar/ParamSpec: shown by its name
+        SymbolKey::Variable(variable_key)
+            if session.st()[variable_key].is_type_param
+                || generics::is_type_var(session, result_sym_key)
+                || generics::is_param_spec(session, result_sym_key) =>
+        {
+            let name = session.st()[variable_key].name.to_string();
+            TypeInfo::VALUE(if eval_weak.instance == Some(false) { format!("type[{name}]") } else { name })
+        }
         SymbolKey::XmlRecord(xml_field_record_key) => {
             let xml_record = &session.st()[xml_field_record_key];
             match xml_record.get_field_text(XmlFieldName::Type, session.st()) {

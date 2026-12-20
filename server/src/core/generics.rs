@@ -15,10 +15,14 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 
-use crate::constants::SymType;
+use crate::constants::{BuildStatus, SymType};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak};
 use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
 use crate::core::odoo::SyncOdoo;
+use crate::core::import_resolver::resolve_import_stmt;
+use ruff_python_ast::{Alias, ExceptHandler, Expr, Identifier, Stmt};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_text_size::{Ranged, TextRange};
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::{Argument, ArgumentType};
 use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey, VariableKey, Wk};
@@ -175,6 +179,403 @@ pub fn special_form(session: &SessionInfo, sym: SymbolKey) -> Option<SpecialForm
         .then_some(form)
 }
 
+/// The `typing.cast` or `typing_extensions.cast` function `sym` names, through import aliases, modules
+/// (`typing_extensions.cast`) and single-valued assignment aliases (`alias = cast`), also through an alias
+/// declared after a function of the same module (which runs once the module is loaded). A variable with several
+/// possible values is an alias only when every branch is a typing.cast. A re-export variable resolves to a
+/// cast function for call validation.
+pub fn cast_target(session: &mut SessionInfo, sym: SymbolKey) -> Option<SymbolKey> {
+    if !matches!(sym, SymbolKey::Variable(_)) {
+        return is_typing_cast_symbol(session, sym).then(|| normalize_cast_target(session, sym));
+    }
+    const MAX_ALIAS_DEPTH: usize = 32;
+    let mut seen: Vec<SymbolKey> = Vec::new();
+    cast_target_inner(session, sym, &mut seen, MAX_ALIAS_DEPTH)
+}
+
+fn is_typing_cast_symbol(session: &mut SessionInfo, symbol: SymbolKey) -> bool {
+    session.st().name(symbol) == "cast"
+        && TYPING_MODULES
+            .iter()
+            .any(|module| session.sync_odoo.match_tree_from_any_entry(symbol, (&[module], &["cast"])))
+}
+
+fn normalize_cast_target(session: &mut SessionInfo, target: SymbolKey) -> SymbolKey {
+    if matches!(target, SymbolKey::Function(_)) {
+        return target;
+    }
+    let SymbolKey::Variable(variable) = target else { return target };
+    if let Some(function) = session.st()[variable]
+        .evaluations
+        .iter()
+        .find_map(|evaluation| {
+            evaluation
+                .symbol
+                .get_symbol_ptr()
+                .upgrade_weak(session.st())
+                .filter(|symbol| matches!(symbol, SymbolKey::Function(_)))
+        })
+    {
+        return function;
+    }
+    for module in TYPING_MODULES {
+        if let Some(function) = session
+            .sync_odoo
+            .get_symbol("", (&[module], &["cast"]), u32::MAX)
+            .into_iter()
+            .find(|symbol| matches!(symbol, SymbolKey::Function(_)))
+        {
+            return function;
+        }
+    }
+    target
+}
+
+fn cast_target_inner(
+    session: &mut SessionInfo,
+    sym: SymbolKey,
+    seen: &mut Vec<SymbolKey>,
+    depth: usize,
+) -> Option<SymbolKey> {
+    if depth == 0 || seen.contains(&sym) {
+        return None;
+    }
+    seen.push(sym);
+    let result = cast_target_step(session, sym, seen, depth);
+    seen.pop();
+    result
+}
+
+fn cast_target_from_module_definition(
+    session: &mut SessionInfo,
+    file: crate::core::symbols::symbol_keys::SourceFileKey,
+    definition: ModuleAliasDefinition,
+    parent: SymbolKey,
+    seen: &mut Vec<SymbolKey>,
+    depth: usize,
+) -> Option<SymbolKey> {
+    match definition {
+        ModuleAliasDefinition::Import { module, level, alias } => {
+            let results = resolve_import_stmt(
+                session,
+                file.into(),
+                module.as_ref(),
+                std::slice::from_ref(&alias),
+                level,
+                None,
+            );
+            let mut candidates = results.into_iter().flat_map(|result| result.symbols);
+            let first = candidates.next()?;
+            let target = cast_target_inner(session, first, seen, depth - 1)?;
+            for candidate in candidates {
+                cast_target_inner(session, candidate, seen, depth - 1)?;
+            }
+            Some(target)
+        }
+        ModuleAliasDefinition::Value(value) => {
+            let mut deps = vec![vec![], vec![], vec![]];
+            let (evaluations, _) = Evaluation::eval_from_ast(
+                session,
+                &value,
+                parent,
+                &value.range().start(),
+                false,
+                &mut deps,
+            );
+            let mut target = None;
+            for evaluation in evaluations {
+                let candidate = evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st())?;
+                let candidate_target = cast_target_inner(session, candidate, seen, depth - 1)?;
+                if target.is_none() {
+                    target = Some(candidate_target);
+                }
+            }
+            target
+        }
+    }
+}
+
+fn cast_target_step(
+    session: &mut SessionInfo,
+    sym: SymbolKey,
+    seen: &mut Vec<SymbolKey>,
+    depth: usize,
+) -> Option<SymbolKey> {
+    let current = sym;
+    if matches!(current, SymbolKey::Variable(_)) {
+        let resolved = resolve_imports_building(session, current);
+        if resolved != current {
+            if seen.contains(&resolved) {
+                return None;
+            }
+            return cast_target_inner(session, resolved, seen, depth - 1);
+        }
+    }
+    if is_typing_cast_symbol(session, current) {
+        return Some(normalize_cast_target(session, current));
+    }
+    let SymbolKey::Variable(variable) = current else { return None };
+    if session.st()[variable].evaluations.is_empty() {
+        let file = session.st().get_file(current)?;
+        let parent: SymbolKey = session.st()[variable].parent().into();
+        let module_level = matches!(parent.typ(), SymType::FILE | SymType::PACKAGE(_) | SymType::CLASS);
+        if module_level {
+            let variable_range = session.st()[variable].range;
+            // A module/class alias is often read before its own statement runs (from a function defined above it):
+            // read the definition from the AST first, without cloning the AST or building the file when the
+            // matched definition already settles whether it is a cast alias.
+            if let Some(definition) = find_module_alias_definition(session, file, variable_range) {
+                return cast_target_from_module_definition(session, file, definition, parent, seen, depth);
+            }
+            if session.st().build_status(file.into(), crate::constants::BuildSteps::ARCH_EVAL)
+                != BuildStatus::IN_PROGRESS
+            {
+                crate::core::build_scheduler::BuildScheduler::build_now(
+                    session,
+                    file,
+                    crate::constants::BuildSteps::ARCH_EVAL,
+                );
+            }
+        }
+    }
+    let next_symbols: Vec<SymbolKey> = {
+        let evaluations = &session.st()[variable].evaluations;
+        if evaluations.is_empty() {
+            return None;
+        }
+        let mut next_symbols = Vec::with_capacity(evaluations.len());
+        for evaluation in evaluations {
+            let ptr = evaluation.symbol.get_symbol_ptr();
+            let next = ptr.upgrade_weak(session.st())?;
+            // An annotated assignment stores its annotation's type evaluation beside the value's
+            // (`alias: Any = cast`): a type instantiation is not an alternative callee.
+            if matches!(next, SymbolKey::Variable(_) | SymbolKey::Class(_))
+                && ptr.has_weak()
+                && ptr.get_weak().instance == Some(true)
+                && !matches!(ptr, EvaluationSymbolPtr::SELF(_))
+            {
+                continue;
+            }
+            if next == current {
+                return None;
+            }
+            next_symbols.push(next);
+        }
+        next_symbols
+    };
+    let mut target = None;
+    for next in next_symbols {
+        let next_target = cast_target_inner(session, next, seen, depth - 1)?;
+        if target.is_none() {
+            target = Some(next_target);
+        }
+    }
+    target
+}
+
+enum ModuleAliasDefinition {
+    Import {
+        module: Option<Identifier>,
+        level: u32,
+        alias: Alias,
+    },
+    Value(Expr),
+}
+
+enum TargetValue<'a> {
+    NoMatch,
+    Found(&'a Expr),
+    Unselectable,
+}
+
+fn target_contains_range(expr: &Expr, range: TextRange) -> bool {
+    match expr {
+        Expr::Name(name) => name.range == range,
+        Expr::Tuple(tuple) => tuple.elts.iter().any(|elt| target_contains_range(elt, range)),
+        Expr::List(list) => list.elts.iter().any(|elt| target_contains_range(elt, range)),
+        Expr::Starred(starred) => target_contains_range(&starred.value, range),
+        _ => false,
+    }
+}
+
+fn select_elements_value<'a>(elts: &[Expr], value: Option<&'a Expr>, range: TextRange) -> TargetValue<'a> {
+    for (index, elt) in elts.iter().enumerate() {
+        if !target_contains_range(elt, range) {
+            continue;
+        }
+        if matches!(elt, Expr::Starred(_))
+            || elts[..index].iter().any(|previous| matches!(previous, Expr::Starred(_)))
+        {
+            return TargetValue::Unselectable;
+        }
+        let rhs_elts: &[Expr] = match value {
+            Some(Expr::Tuple(tuple)) => &tuple.elts,
+            Some(Expr::List(list)) => &list.elts,
+            _ => return TargetValue::Unselectable,
+        };
+        let Some(rhs_value) = rhs_elts.get(index) else {
+            return TargetValue::Unselectable;
+        };
+        return select_target_value(elt, Some(rhs_value), range);
+    }
+    TargetValue::NoMatch
+}
+
+fn select_target_value<'a>(target: &Expr, value: Option<&'a Expr>, range: TextRange) -> TargetValue<'a> {
+    match target {
+        Expr::Name(name) if name.range == range => match value {
+            Some(value) => TargetValue::Found(value),
+            None => TargetValue::Unselectable,
+        },
+        Expr::Name(_) => TargetValue::NoMatch,
+        Expr::Tuple(tuple) => select_elements_value(&tuple.elts, value, range),
+        Expr::List(list) => select_elements_value(&list.elts, value, range),
+        Expr::Starred(_) | Expr::Named(_) => {
+            if target_contains_range(target, range) {
+                TargetValue::Unselectable
+            } else {
+                TargetValue::NoMatch
+            }
+        }
+        _ => TargetValue::NoMatch,
+    }
+}
+
+struct NamedAliasVisitor<'a> {
+    range: TextRange,
+    value: Option<&'a Expr>,
+}
+
+impl<'a> Visitor<'a> for NamedAliasVisitor<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.value.is_some() {
+            return;
+        }
+        match expr {
+            Expr::Named(named)
+                if matches!(named.target.as_ref(), Expr::Name(name) if name.range == self.range) =>
+            {
+                let value: &'a Expr = named.value.as_ref();
+                self.value = Some(value);
+            }
+            Expr::Lambda(_) => {}
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+}
+
+/// The module or class statement that binds the name at `range` (`alias = cast`, `from typing import cast`,
+/// `late, _ = cast, None`, `alias := cast`), for a variable that has not been evaluated yet because its function is
+/// evaluated before the statement.
+fn find_module_alias_definition(session: &mut SessionInfo, file: crate::core::symbols::symbol_keys::SourceFileKey, range: TextRange) -> Option<ModuleAliasDefinition> {
+    let path = session.st().file_path(file).to_string();
+    let file_info = session.file_mgr().get_file_info(&path)?;
+    let py_ast = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast()?;
+    fn walk(stmts: &[Stmt], range: TextRange) -> Option<ModuleAliasDefinition> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Import(import) => {
+                    if let Some(alias) = import.names.iter().find(|alias| alias.range == range) {
+                        return Some(ModuleAliasDefinition::Import { module: None, level: 0, alias: alias.clone() });
+                    }
+                }
+                Stmt::ImportFrom(import) => {
+                    if let Some(alias) = import.names.iter().find(|alias| alias.range == range) {
+                        return Some(ModuleAliasDefinition::Import {
+                            module: import.module.clone(),
+                            level: import.level,
+                            alias: alias.clone(),
+                        });
+                    }
+                }
+                Stmt::Assign(assign) => {
+                    let assign_value: &Expr = &assign.value;
+                    for target in assign.targets.iter() {
+                        match select_target_value(target, Some(assign_value), range) {
+                            TargetValue::Found(value) => return Some(ModuleAliasDefinition::Value(value.clone())),
+                            TargetValue::Unselectable => return None,
+                            TargetValue::NoMatch => {}
+                        }
+                    }
+                }
+                Stmt::AnnAssign(assign) => {
+                    match select_target_value(&assign.target, assign.value.as_deref(), range) {
+                        TargetValue::Found(value) => return Some(ModuleAliasDefinition::Value(value.clone())),
+                        TargetValue::Unselectable => return None,
+                        TargetValue::NoMatch => {}
+                    }
+                }
+                Stmt::If(if_stmt) => {
+                    if let Some(found) = walk(&if_stmt.body, range) {
+                        return Some(found);
+                    }
+                    for clause in if_stmt.elif_else_clauses.iter() {
+                        if let Some(found) = walk(&clause.body, range) {
+                            return Some(found);
+                        }
+                    }
+                }
+                Stmt::Try(try_stmt) => {
+                    if let Some(found) = walk(&try_stmt.body, range)
+                        .or_else(|| walk(&try_stmt.orelse, range))
+                        .or_else(|| walk(&try_stmt.finalbody, range))
+                    {
+                        return Some(found);
+                    }
+                    for handler in try_stmt.handlers.iter() {
+                        let ExceptHandler::ExceptHandler(handler) = handler;
+                        if let Some(found) = walk(&handler.body, range) {
+                            return Some(found);
+                        }
+                    }
+                }
+                Stmt::With(with_stmt) => {
+                    if let Some(found) = walk(&with_stmt.body, range) {
+                        return Some(found);
+                    }
+                }
+                Stmt::For(for_stmt) => {
+                    if let Some(found) = walk(&for_stmt.body, range).or_else(|| walk(&for_stmt.orelse, range)) {
+                        return Some(found);
+                    }
+                }
+                Stmt::While(while_stmt) => {
+                    if let Some(found) = walk(&while_stmt.body, range).or_else(|| walk(&while_stmt.orelse, range)) {
+                        return Some(found);
+                    }
+                }
+                Stmt::Match(match_stmt) => {
+                    for case in match_stmt.cases.iter() {
+                        if let Some(found) = walk(&case.body, range) {
+                            return Some(found);
+                        }
+                    }
+                }
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {},
+                _ => {},
+            }
+            let mut named = NamedAliasVisitor { range, value: None };
+            named.visit_stmt(stmt);
+            if let Some(value) = named.value {
+                return Some(ModuleAliasDefinition::Value(value.clone()));
+            }
+        }
+        None
+    }
+    walk(py_ast.get_stmts(), range)
+}
+
+/// `typing.cast` or `typing_extensions.cast` (`sym` may be an alias or an import through another module).
+pub fn is_cast(session: &mut SessionInfo, sym: SymbolKey) -> bool {
+    cast_target(session, sym).is_some()
+}
+
 /// `typing.LiteralString` (PEP 675): a subtype of `str`, for the server `str` itself, so that the overloads of the
 /// methods of `str` (`(self: LiteralString) -> LiteralString` and `(self) -> str`) give the same type.
 pub fn is_literal_string(session: &SessionInfo, sym: SymbolKey) -> bool {
@@ -212,9 +613,11 @@ pub fn resolve_imports_building(session: &mut SessionInfo, sym: SymbolKey) -> Sy
             break;
         }
         if session.st()[v].evaluations.is_empty()
-            && let Some(file) = session.st().get_file(current) {
-                crate::core::build_scheduler::BuildScheduler::build_now(session, file, crate::constants::BuildSteps::ARCH_EVAL);
-            }
+            && let Some(file) = session.st().get_file(current)
+            && session.st().build_status(file.into(), crate::constants::BuildSteps::ARCH_EVAL) != BuildStatus::IN_PROGRESS
+        {
+            crate::core::build_scheduler::BuildScheduler::build_now(session, file, crate::constants::BuildSteps::ARCH_EVAL);
+        }
         let var = &session.st()[v];
         if var.evaluations.len() != 1 {
             break;
@@ -510,7 +913,7 @@ pub fn param_types(session: &mut SessionInfo, f: FunctionKey, index: usize) -> O
     let (variable, annotation, position) = (arg.symbol.upgrade(session.st())?, arg.annotation.clone(), func.body_range.start());
     let Some(expression) = annotation.as_deref() else { return Some((vec![], None)) };
     if session.st()[variable].evaluations.is_empty() {
-        let (evals, _) = Evaluation::eval_from_ast(session, expression, f, &position, true, &mut vec![vec![], vec![]]);
+        let (evals, _) = Evaluation::eval_annotation_of_function(session, expression, f, f, &position, &mut vec![vec![], vec![]]);
         session.st_mut()[variable].evaluations = evals;
     }
     let types = session.st()[variable].evaluations.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
@@ -1049,7 +1452,7 @@ fn infer_call_bindings_impl(
         // A stub evaluated before the modules it imports from (`builtins` and `collections.abc`)
         // may have left an annotation unevaluated: evaluate it now, once.
         if session.st()[variable].evaluations.is_empty() && let Some(annotation) = annotation {
-            let (evals, _) = Evaluation::eval_from_ast(session, &annotation, scope, &position, true, &mut vec![vec![], vec![]]);
+            let (evals, _) = Evaluation::eval_annotation_of_function(session, &annotation, func_key, scope, &position, &mut vec![vec![], vec![]]);
             session.st_mut()[variable].evaluations = evals;
         }
         session.st()[variable].evaluations.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect()
@@ -1094,7 +1497,12 @@ fn vararg_types(
 ) -> Vec<EvaluationSymbolPtr> {
     // as for the other parameters of a stub: evaluate now what was left unevaluated
     if session.st()[variable].evaluations.is_empty() {
-        let (evals, _) = Evaluation::of_star_parameter(session, annotation, scope, position, false, &mut vec![vec![], vec![]]);
+        let (evals, _) = match scope {
+            SymbolKey::Function(function) => Evaluation::of_star_parameter_for_function(
+                session, annotation, function, scope, position, false, &mut vec![vec![], vec![]]
+            ),
+            _ => Evaluation::of_star_parameter(session, annotation, scope, position, false, &mut vec![vec![], vec![]]),
+        };
         session.st_mut()[variable].evaluations = evals;
     }
     let held = session.st()[variable].evaluations.first().map(|eval| eval.symbol.get_symbol_ptr().clone());

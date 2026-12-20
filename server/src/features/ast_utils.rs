@@ -2,18 +2,617 @@ use crate::constants::{BuildSteps, SymType};
 use crate::core::build_scheduler::BuildScheduler;
 use crate::core::evaluation::{AnalyzeAstResult, Evaluation, ExprOrIdent};
 use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
-use crate::core::symbols::symbol_keys::{SourceFileKey, SymbolKey};
+use crate::core::symbols::symbol_keys::{FunctionKey, SourceFileKey, SymbolKey};
+use crate::core::symbols::storage::SymbolTable;
 use crate::core::import_resolver::{resolve_from_stmt, resolve_import_stmt};
 use crate::features::node_index_ast::IndexedModule;
 use crate::threads::SessionInfo;
 use crate::S;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt, walk_alias, walk_except_handler, walk_parameter, walk_keyword, walk_pattern_keyword, walk_type_param, walk_pattern};
-use ruff_python_ast::{Alias, AtomicNodeIndex, ExceptHandler, Expr, ExprAttribute, ExprCall, ExprStringLiteral, ExprSubscript, Identifier, Keyword, Parameter, Pattern, PatternKeyword, Stmt, StringLiteral, TypeParam};
+use ruff_python_ast::visitor::transformer::{Transformer, walk_comprehension, walk_expr as walk_expr_mut, walk_f_string, walk_interpolated_string_element, walk_keyword as walk_keyword_mut, walk_parameter as walk_parameter_mut, walk_parameters, walk_t_string};
+use ruff_python_ast::str_prefix::StringLiteralPrefix;
+use ruff_python_ast::{Alias, AtomicNodeIndex, BytesLiteral, Comprehension, ExceptHandler, Expr, ExprAttribute, ExprCall, ExprStringLiteral, ExprSubscript, FString, Identifier, InterpolatedStringElement, Keyword, Parameter, Parameters, Pattern, PatternKeyword, Stmt, StringLiteral, TString, TypeParam};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use tracing::warn;
 
+/// An annotation written as a string (`"Item"`, `"list['Item']"`, `"It" "em"`), parsed as an expression whose
+/// ranges are the ranges of the file. `literal_range` is the range of the whole string expression; `nested` holds
+/// the same for every string literal inside it (whatever the spelling of the enclosing subscript), parsed from its
+/// already decoded value.
+#[derive(Clone, Debug)]
+pub struct ParsedStringAnnotation {
+    pub literal_range: TextRange,
+    pub expr: Expr,
+    pub nested: Vec<ParsedStringAnnotation>,
+}
+
+impl ParsedStringAnnotation {
+    /// This annotation and the string annotations nested in it, by the range of their string literal.
+    pub fn flatten(self, out: &mut Vec<(TextRange, Expr)>) {
+        // Iterative: a nested chain is already bounded when parsing, but flattening does not depend on that bound.
+        let mut stack = vec![self];
+        while let Some(annotation) = stack.pop() {
+            out.push((annotation.literal_range, annotation.expr));
+            stack.extend(annotation.nested.into_iter().rev());
+        }
+    }
+}
+
+/// Where each byte of a decoded annotation string is in the file. A byte produced by an escape maps to the whole
+/// escape (`\u0049`), a byte written as-is to its own place; an implicitly concatenated string maps one part after
+/// another.
+struct AnnotationMap {
+    starts: Vec<u32>,
+    ends: Vec<u32>,
+    tail: u32,
+}
+
+impl AnnotationMap {
+    fn offset(&self, at: TextSize) -> TextSize {
+        let index = at.to_usize();
+        let offset = self.starts.get(index).copied().unwrap_or(self.tail);
+        TextSize::new(offset)
+    }
+
+    fn range(&self, range: TextRange) -> TextRange {
+        if self.starts.is_empty() {
+            let tail = TextSize::new(self.tail);
+            return TextRange::new(tail, tail);
+        }
+        let start = range.start().to_usize();
+        let end = range.end().to_usize();
+        let start_offset = self.starts.get(start).copied().unwrap_or(self.tail);
+        let end_offset = if end > start {
+            self.ends.get((end - 1).min(self.ends.len() - 1)).copied().unwrap_or(start_offset)
+        } else {
+            start_offset
+        };
+        TextRange::new(TextSize::new(start_offset), TextSize::new(end_offset.max(start_offset)))
+    }
+
+    /// The span in the file of the bytes `start..end` of the decoded text this map describes.
+    fn span(&self, start: usize, end: usize) -> (u32, u32) {
+        if self.starts.is_empty() {
+            return (self.tail, self.tail);
+        }
+        let source_start = self.starts.get(start).copied().unwrap_or(self.tail);
+        let source_end = if end > start {
+            self.ends.get((end - 1).min(self.ends.len() - 1)).copied().unwrap_or(source_start)
+        } else {
+            source_start
+        };
+        (source_start, source_end.max(source_start))
+    }
+}
+
+/// The decoded content of the string literal parts, mapped to the file. `text` is the text the parts' ranges
+/// refer to: the file itself, or the decoded value of an outer string annotation for a string inside it.
+fn annotation_map(text: &str, parts: &[StringLiteral], outer: Option<&AnnotationMap>) -> Option<AnnotationMap> {
+    let capacity = parts.iter().map(|part| part.as_str().len()).sum();
+    let mut starts = Vec::with_capacity(capacity);
+    let mut ends = Vec::with_capacity(capacity);
+    let mut last_end = 0u32;
+    let translate = |start: usize, end: usize| -> (u32, u32) {
+        match outer {
+            Some(outer) => outer.span(start, end),
+            None => (start as u32, end as u32),
+        }
+    };
+    for part in parts {
+        let content = part.content_range();
+        let content_start = content.start().to_usize();
+        let content_end = content.end().to_usize();
+        let raw = text.get(content_start..content_end)?;
+        let decoded = part.as_str();
+        let (_, content_last_end) = translate(content_start, content_end);
+        last_end = content_last_end;
+        if raw == decoded {
+            for index in 0..decoded.len() {
+                let (start, end) = translate(content_start + index, content_start + index + 1);
+                starts.push(start);
+                ends.push(end.max(start));
+            }
+            continue;
+        }
+        let raw_string = matches!(part.flags.prefix(), StringLiteralPrefix::Raw { .. });
+        let pieces = decode_string_content(raw, decoded, raw_string)?;
+        for (ch, raw_start, raw_end) in pieces {
+            let (start, end) = translate(content_start + raw_start, content_start + raw_end);
+            for _ in 0..ch.len_utf8() {
+                starts.push(start);
+                ends.push(end.max(start));
+            }
+        }
+    }
+    // The end of the content of this map's own parts, also for a nested map: the content may end before the outer
+    // decoded annotation does (`list['Item']`, the nested content ends at the closing quote of `'Item'`).
+    let tail = last_end;
+    Some(AnnotationMap { starts, ends, tail })
+}
+
+fn read_hex(bytes: &[u8], at: &mut usize, count: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..count {
+        let byte = *bytes.get(*at)?;
+        let digit = (byte as char).to_digit(16)?;
+        value = value.checked_mul(16)?.checked_add(digit)?;
+        *at += 1;
+    }
+    Some(value)
+}
+
+fn unicode_char(value: u32) -> Option<char> {
+    match value {
+        // the parser replaces surrogates with the replacement character
+        0xD800..=0xDFFF => Some('\u{FFFD}'),
+        _ => char::from_u32(value),
+    }
+}
+
+fn push_mapped(pieces: &mut Vec<(char, usize, usize)>, decoded: &str, at: &mut usize, character: char, start: usize, end: usize) -> Option<()> {
+    let actual = decoded.get(*at..)?.chars().next()?;
+    if actual != character {
+        return None;
+    }
+    *at += actual.len_utf8();
+    pieces.push((character, start, end));
+    Some(())
+}
+
+/// The characters of the raw content of a Python string literal and the span of each in it, checked against the
+/// decoded value `decoded`. `None` when the escapes do not align with `decoded` or are malformed.
+fn decode_string_content(raw: &str, decoded: &str, raw_string: bool) -> Option<Vec<(char, usize, usize)>> {
+    let mut pieces = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    let mut decoded_at = 0;
+    while index < raw.len() {
+        let ch = raw[index..].chars().next()?;
+        let start = index;
+        if ch != '\\' || raw_string {
+            index += ch.len_utf8();
+            push_mapped(&mut pieces, decoded, &mut decoded_at, ch, start, index)?;
+            continue;
+        }
+        index += 1;
+        if index >= raw.len() {
+            return None;
+        }
+        let escaped = raw[index..].chars().next()?;
+        if escaped == '\n' {
+            index += 1;
+            continue;
+        }
+        if escaped == '\r' {
+            index += 1;
+            if bytes.get(index) == Some(&b'\n') {
+                index += 1;
+            }
+            continue;
+        }
+        index += escaped.len_utf8();
+        let character = match escaped {
+            '\\' => '\\',
+            '\'' => '\'',
+            '"' => '"',
+            'a' => '\x07',
+            'b' => '\x08',
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\x0b',
+            '0'..='7' => {
+                let mut value = escaped.to_digit(8)?;
+                let mut count = 1;
+                while count < 3 {
+                    let Some(byte) = bytes.get(index).copied() else { break };
+                    if !(b'0'..=b'7').contains(&byte) {
+                        break;
+                    }
+                    value = value * 8 + (byte - b'0') as u32;
+                    index += 1;
+                    count += 1;
+                }
+                char::from_u32(value)?
+            }
+            'x' => unicode_char(read_hex(bytes, &mut index, 2)?)?,
+            'u' => unicode_char(read_hex(bytes, &mut index, 4)?)?,
+            'U' => unicode_char(read_hex(bytes, &mut index, 8)?)?,
+            'N' => {
+                if bytes.get(index) != Some(&b'{') {
+                    return None;
+                }
+                let close = raw[index..].find('}')?;
+                if close <= 1 {
+                    return None;
+                }
+                index += close + 1;
+                let character = decoded.get(decoded_at..)?.chars().next()?;
+                decoded_at += character.len_utf8();
+                pieces.push((character, start, index));
+                continue;
+            }
+            other => {
+                push_mapped(&mut pieces, decoded, &mut decoded_at, '\\', start, start + 1)?;
+                push_mapped(&mut pieces, decoded, &mut decoded_at, other, start + 1, index)?;
+                continue;
+            }
+        };
+        push_mapped(&mut pieces, decoded, &mut decoded_at, character, start, index)?;
+    }
+    (decoded_at == decoded.len()).then_some(pieces)
+}
+
+struct RangeRelocator<'a>(&'a AnnotationMap);
+
+impl Transformer for RangeRelocator<'_> {
+    fn visit_expr(&self, expr: &mut Expr) {
+        macro_rules! relocate {
+            ($node:expr) => {
+                $node.range = self.0.range($node.range)
+            };
+        }
+        match expr {
+            Expr::Call(call) => {
+                call.range_start = self.0.offset(call.range_start);
+                call.arguments.range = self.0.range(call.arguments.range);
+            }
+            Expr::Attribute(attribute) => {
+                relocate!(attribute);
+                attribute.attr.range = self.0.range(attribute.attr.range);
+            }
+            Expr::Name(name) => relocate!(name),
+            Expr::Subscript(subscript) => relocate!(subscript),
+            Expr::StringLiteral(string) => relocate!(string),
+            Expr::BytesLiteral(bytes) => relocate!(bytes),
+            Expr::NumberLiteral(node) => relocate!(node),
+            Expr::BooleanLiteral(node) => relocate!(node),
+            Expr::NoneLiteral(node) => relocate!(node),
+            Expr::EllipsisLiteral(node) => relocate!(node),
+            Expr::BoolOp(node) => relocate!(node),
+            Expr::Named(node) => relocate!(node),
+            Expr::BinOp(node) => relocate!(node),
+            Expr::UnaryOp(node) => relocate!(node),
+            Expr::Lambda(node) => relocate!(node),
+            Expr::If(node) => relocate!(node),
+            Expr::Dict(node) => relocate!(node),
+            Expr::Set(node) => relocate!(node),
+            Expr::ListComp(node) => relocate!(node),
+            Expr::SetComp(node) => relocate!(node),
+            Expr::DictComp(node) => relocate!(node),
+            Expr::Generator(node) => relocate!(node),
+            Expr::Await(node) => relocate!(node),
+            Expr::Yield(node) => relocate!(node),
+            Expr::YieldFrom(node) => relocate!(node),
+            Expr::Compare(node) => relocate!(node),
+            Expr::FString(node) => relocate!(node),
+            Expr::TString(node) => relocate!(node),
+            Expr::Starred(node) => relocate!(node),
+            Expr::List(node) => relocate!(node),
+            Expr::Tuple(node) => relocate!(node),
+            Expr::Slice(node) => relocate!(node),
+            Expr::IpyEscapeCommand(node) => relocate!(node),
+        }
+        walk_expr_mut(self, expr);
+    }
+
+    fn visit_keyword(&self, keyword: &mut Keyword) {
+        keyword.range = self.0.range(keyword.range);
+        if let Some(arg) = keyword.arg.as_mut() {
+            arg.range = self.0.range(arg.range);
+        }
+        walk_keyword_mut(self, keyword);
+    }
+
+    fn visit_comprehension(&self, comprehension: &mut Comprehension) {
+        comprehension.range = self.0.range(comprehension.range);
+        walk_comprehension(self, comprehension);
+    }
+
+    fn visit_parameters(&self, parameters: &mut Parameters) {
+        parameters.range = self.0.range(parameters.range);
+        for parameter in parameters.posonlyargs.iter_mut().chain(parameters.args.iter_mut()).chain(parameters.kwonlyargs.iter_mut()) {
+            parameter.range = self.0.range(parameter.range);
+        }
+        walk_parameters(self, parameters);
+    }
+
+    fn visit_parameter(&self, parameter: &mut Parameter) {
+        parameter.range = self.0.range(parameter.range);
+        parameter.name.range = self.0.range(parameter.name.range);
+        walk_parameter_mut(self, parameter);
+    }
+
+    fn visit_string_literal(&self, string_literal: &mut StringLiteral) {
+        string_literal.range = self.0.range(string_literal.range);
+    }
+
+    fn visit_bytes_literal(&self, bytes_literal: &mut BytesLiteral) {
+        bytes_literal.range = self.0.range(bytes_literal.range);
+    }
+
+    fn visit_f_string(&self, f_string: &mut FString) {
+        f_string.range = self.0.range(f_string.range);
+        walk_f_string(self, f_string);
+    }
+
+    fn visit_t_string(&self, t_string: &mut TString) {
+        t_string.range = self.0.range(t_string.range);
+        walk_t_string(self, t_string);
+    }
+
+    fn visit_interpolated_string_element(&self, element: &mut InterpolatedStringElement) {
+        match element {
+            InterpolatedStringElement::Interpolation(interpolation) => {
+                interpolation.range = self.0.range(interpolation.range);
+                if let Some(format_spec) = interpolation.format_spec.as_mut() {
+                    format_spec.range = self.0.range(format_spec.range);
+                }
+            }
+            InterpolatedStringElement::Literal(literal) => {
+                literal.range = self.0.range(literal.range);
+            }
+        }
+        walk_interpolated_string_element(self, element);
+    }
+}
+
+/// How many string literals an annotation may nest in another before the innermost ones are left unparsed. This
+/// bounds the recursion of both parsing and flattening whichever textual spelling (escaped quotes) builds the chain.
+const MAX_ANNOTATION_NESTING_DEPTH: usize = 32;
+
+fn parse_annotation_value(value: &str, map: &AnnotationMap, literal_range: TextRange) -> Option<ParsedStringAnnotation> {
+    parse_annotation_value_at_depth(value, map, literal_range, 0)
+}
+
+fn parse_annotation_value_at_depth(value: &str, map: &AnnotationMap, literal_range: TextRange, depth: usize) -> Option<ParsedStringAnnotation> {
+    if depth > MAX_ANNOTATION_NESTING_DEPTH {
+        return None;
+    }
+    let parsed = match ruff_python_parser::parse_expression(value) {
+        Ok(parsed) => parsed,
+        Err(_) => ruff_python_parser::parse_parenthesized_expression_range(value, TextRange::new(TextSize::ZERO, TextSize::of(value))).ok()?,
+    };
+    let mut expr = parsed.into_expr();
+    let nested = std::cell::RefCell::new(vec![]);
+    {
+        struct Nested<'a> {
+            value: &'a str,
+            map: &'a AnnotationMap,
+            nested: &'a std::cell::RefCell<Vec<ParsedStringAnnotation>>,
+            depth: usize,
+        }
+        impl Transformer for Nested<'_> {
+            fn visit_expr(&self, expr: &mut Expr) {
+                if let Expr::StringLiteral(string) = expr {
+                    // Parse every nested string literal, whatever the spelling of the subscript: only the
+                    // resolved typing special forms (`Literal`, `Annotated`, also through aliases and shadows)
+                    // say whether a nested string is an annotation, and that is PythonScopes' decision.
+                    if self.depth < MAX_ANNOTATION_NESTING_DEPTH
+                        && let Some(inner_map) = annotation_map(self.value, string.value.as_slice(), Some(self.map))
+                    {
+                        let key = self.map.range(string.range());
+                        if let Some(parsed) = parse_annotation_value_at_depth(string.value.to_str(), &inner_map, key, self.depth + 1) {
+                            self.nested.borrow_mut().push(parsed);
+                        }
+                    }
+                    return;
+                }
+                walk_expr_mut(self, expr);
+            }
+        }
+        let collector = Nested { value, map, nested: &nested, depth };
+        collector.visit_expr(&mut expr);
+    }
+    let nested = nested.into_inner();
+    RangeRelocator(map).visit_expr(&mut expr);
+    Some(ParsedStringAnnotation { literal_range, expr, nested })
+}
+
+/// Parses a string annotation (`"Item"`, `"list['Item']"`, `"It" "em"`, escaped quotes or names) into an expression
+/// whose ranges are in `text` (the whole file); every nested string literal is parsed from its value in `nested`.
+pub fn parse_annotation_string(string: &ExprStringLiteral, text: &str) -> Option<ParsedStringAnnotation> {
+    let map = annotation_map(text, string.value.as_slice(), None)?;
+    parse_annotation_value(string.value.to_str(), &map, string.range())
+}
+
 pub struct AstUtils {}
+
+/// How the engine evaluates a written annotation (PEP 563/649/695): the API to call and the scope/position matching
+/// what `PythonArchEval` passes when it builds the annotated symbol.
+#[derive(Clone, Copy)]
+enum AnnotationEvalContext {
+    /// A parameter or return annotation of a function.
+    Function {
+        function: FunctionKey,
+        parent_scope: SymbolKey,
+        type_params_end: Option<TextSize>,
+        position: TextSize,
+    },
+    /// A variable or attribute annotation (`AnnAssign`) in its body scope.
+    Annotation {
+        scope: SymbolKey,
+        position: TextSize,
+    },
+    /// A PEP 695 bound/default or the value of a `type` alias: always lazy, in its type-parameter/body scope.
+    Lazy {
+        scope: SymbolKey,
+        skip_start: bool,
+        position: TextSize,
+    },
+}
+
+fn type_params_contain_offset(type_params: Option<&ruff_python_ast::TypeParams>, offset: TextSize) -> bool {
+    let Some(type_params) = type_params else { return false; };
+    type_params.type_params.iter().any(|type_param| {
+        let exprs: [Option<&Expr>; 2] = match type_param {
+            TypeParam::TypeVar(t) => [t.bound.as_deref(), t.default.as_deref()],
+            TypeParam::ParamSpec(t) => [None, t.default.as_deref()],
+            TypeParam::TypeVarTuple(t) => [None, t.default.as_deref()],
+        };
+        exprs.into_iter().flatten().any(|expr| expr.range().contains(offset))
+    })
+}
+
+struct WrittenAnnotationVisitor<'t> {
+    table: &'t SymbolTable,
+    offset: TextSize,
+    scope: SymbolKey,
+    found: Option<AnnotationEvalContext>,
+}
+
+impl<'t> WrittenAnnotationVisitor<'t> {
+    fn child_symbol(&self, name: &str, range: &TextRange) -> Option<SymbolKey> {
+        self.table.get_positioned_symbol(self.scope, name, range)
+    }
+}
+
+impl<'a, 't> Visitor<'a> for WrittenAnnotationVisitor<'t> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if self.found.is_some() {
+            return;
+        }
+        match stmt {
+            Stmt::FunctionDef(def) => {
+                let function_scope = self
+                    .child_symbol(def.name.id.as_str(), &def.range)
+                    .filter(|scope| matches!(scope, SymbolKey::Function(_)));
+                let function_key = match function_scope {
+                    Some(SymbolKey::Function(function)) => Some(function),
+                    _ => None,
+                };
+                let type_params = def.type_params.as_deref();
+                if type_params_contain_offset(type_params, self.offset)
+                    && let Some(function) = function_key
+                {
+                    self.found = Some(AnnotationEvalContext::Lazy {
+                        scope: SymbolKey::from(function),
+                        skip_start: true,
+                        position: TextSize::new(u32::MAX),
+                    });
+                    return;
+                }
+                let in_parameter = def.parameters.iter().any(|parameter| {
+                    parameter.annotation().is_some_and(|annotation| annotation.range().contains(self.offset))
+                });
+                let in_return = def.returns.as_ref().is_some_and(|returns| returns.range().contains(self.offset));
+                if (in_parameter || in_return)
+                    && let Some(function) = function_key
+                {
+                    self.found = Some(AnnotationEvalContext::Function {
+                        function,
+                        parent_scope: self.scope,
+                        type_params_end: type_params.map(|params| params.range.end()),
+                        // As in `PythonArchEval`: a parameter annotation is evaluated at the `def`, a return
+                        // annotation after its signature.
+                        position: if in_return { def.range.end() } else { def.range.start() },
+                    });
+                    return;
+                }
+                let previous = self.scope;
+                if let Some(scope) = function_scope {
+                    self.scope = scope;
+                }
+                for stmt in def.body.iter() {
+                    self.visit_stmt(stmt);
+                    if self.found.is_some() {
+                        break;
+                    }
+                }
+                self.scope = previous;
+            }
+            Stmt::ClassDef(def) => {
+                let class_scope = self
+                    .child_symbol(def.name.id.as_str(), &def.range)
+                    .filter(|scope| matches!(scope, SymbolKey::Class(_)));
+                if type_params_contain_offset(def.type_params.as_deref(), self.offset)
+                    && let Some(scope) = class_scope
+                {
+                    self.found = Some(AnnotationEvalContext::Lazy {
+                        scope,
+                        skip_start: true,
+                        position: TextSize::new(u32::MAX),
+                    });
+                    return;
+                }
+                let previous = self.scope;
+                if let Some(scope) = class_scope {
+                    self.scope = scope;
+                }
+                for stmt in def.body.iter() {
+                    self.visit_stmt(stmt);
+                    if self.found.is_some() {
+                        break;
+                    }
+                }
+                self.scope = previous;
+            }
+            Stmt::TypeAlias(alias) => {
+                // A `type` statement's bounds and value are annotation scopes of the scope where the statement is
+                // written: directly in a class body they see that class namespace, in a function body its locals.
+                if type_params_contain_offset(alias.type_params.as_deref(), self.offset) {
+                    self.found = Some(AnnotationEvalContext::Lazy {
+                        scope: self.scope,
+                        skip_start: false,
+                        position: TextSize::new(u32::MAX),
+                    });
+                } else if alias.value.range().contains(self.offset) {
+                    self.found = Some(AnnotationEvalContext::Lazy {
+                        scope: self.scope,
+                        skip_start: false,
+                        position: alias.range.start(),
+                    });
+                }
+            }
+            Stmt::AnnAssign(assign) => {
+                if assign.annotation.range().contains(self.offset) {
+                    self.found = Some(AnnotationEvalContext::Annotation {
+                        scope: self.scope,
+                        position: assign.range.start(),
+                    });
+                }
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, _: &'a Expr) {}
+}
+
+fn written_annotation_context(
+    session: &SessionInfo,
+    stmts: &[Stmt],
+    file_symbol: SourceFileKey,
+    offset: TextSize,
+) -> Option<AnnotationEvalContext> {
+    // Fast path for the common case (a name in code, not in an annotation): the builder recorded every annotation
+    // and PEP 695 lazily evaluated range (sorted by start), so an offset outside all of them needs no AST walk.
+    let table = session.st();
+    let range_contains = |ranges: &[TextRange]| {
+        let index = ranges.partition_point(|range| range.start() <= offset);
+        index > 0 && ranges[index - 1].contains(offset)
+    };
+    let in_annotation = range_contains(table.annotation_ranges(file_symbol))
+        || range_contains(table.lazy_type_ranges(file_symbol));
+    if !in_annotation {
+        return None;
+    }
+    let mut visitor = WrittenAnnotationVisitor {
+        table,
+        offset,
+        scope: file_symbol.into(),
+        found: None,
+    };
+    for stmt in stmts.iter() {
+        visitor.visit_stmt(stmt);
+        if visitor.found.is_some() {
+            break;
+        }
+    }
+    visitor.found
+}
 
 impl AstUtils {
 
@@ -48,29 +647,35 @@ impl AstUtils {
             warn!("expr not found");
             return (AnalyzeAstResult::default(), None, None, None);
         };
+        let stmts = py_ast.get_stmts();
         if matches!(expr, ExprOrIdent::Expr(Expr::StringLiteral(_)))
             && let Some(annotation) = Self::string_annotation_at(session, py_ast, file_symbol, offset) {
                 let mut visitor = ExprFinderVisitor { offset: TextSize::new(offset), expr: None, string_ctx: None };
                 visitor.visit_expr(&annotation);
                 if let Some(found) = visitor.expr {
-                    // a type parameter of the `def` or `class` the annotation is of
-                    if let Some((end, names)) = Self::type_params_scope_at(py_ast.get_stmts(), TextSize::new(offset))
-                        && Self::root_name(&found).is_some_and(|root| names.contains(&root)) {
-                            let scope = session.st().get_scope_symbol(file_symbol, offset, true);
-                            let (result, range) = Self::get_symbol_in(session, file_symbol, scope, &found, end);
-                            return (result, range, None, None);
-                        }
-                    // evaluated late: it sees the whole file
-                    let (result, range) = Self::get_symbol_from_expr_at(session, file_symbol, &found, offset, TextSize::new(u32::MAX));
+                    // a type parameter of the `def` or `class` the annotation is of, else evaluated late: it sees
+                    // the whole scope (and under lazy annotations it sees its class/function/type-parameter scope)
+                    let (result, range) = Self::get_symbol_from_annotation(session, stmts, file_symbol, &found, offset);
                     // otherwise the string may be a model (`order: 'sale.order'`)
                     if result.evaluations.iter().any(|evaluation| evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st()).is_some()) {
                         return (result, range, None, None);
                     }
                 }
             }
+        // Navigation inside a written annotation, a PEP 695 bound/default or a `type` alias value: evaluate it with
+        // the same lazy annotation scope as the engine (PEP 563 skips class fields for a method annotation, PEP 649
+        // sees the class namespace where appropriate, PEP 695 sees its type parameters), not as an expression read
+        // eagerly at the offset. A string literal is left to the path above and to model/module strings below.
+        if !matches!(expr, ExprOrIdent::Expr(Expr::StringLiteral(_)))
+            && let Some(context) = written_annotation_context(session, stmts, file_symbol, TextSize::new(offset))
+            && let ExprOrIdent::Expr(expr_ref) = &expr
+        {
+            let (result, range) = Self::eval_annotation_context(session, expr_ref, context, false);
+            return (result, range, Some(expr), string_ctx);
+        }
         // `def f[T](x: T) -> T`, `class C[T](Base[T])`: the type parameters are seen by the annotations and bases, that
         // see the other names where the `def` or the `class` is
-        if let Some((end, names)) = Self::type_params_scope_at(py_ast.get_stmts(), TextSize::new(offset))
+        if let Some((end, names)) = Self::type_params_scope_at(stmts, TextSize::new(offset))
             && Self::root_name(&expr).is_some_and(|root| names.contains(&root)) {
                 let scope = session.st().get_scope_symbol(file_symbol, offset, true);
                 let (result, range) = Self::get_symbol_in(session, file_symbol, scope, &expr, end);
@@ -78,7 +683,7 @@ impl AstUtils {
             }
         // the value of `type X = ...` is evaluated when it is used: it sees the names of the whole scope, X too, and
         // the type parameters of the statement
-        if let Some((end, names)) = Self::type_alias_at(py_ast.get_stmts(), TextSize::new(offset)) {
+        if let Some((end, names)) = Self::type_alias_at(stmts, TextSize::new(offset)) {
             let max_infer = match Self::root_name(&expr).is_some_and(|root| names.contains(&root)) {
                 true => end,
                 false => TextSize::new(u32::MAX),
@@ -93,11 +698,11 @@ impl AstUtils {
     /// When `offset` is in the value or the type parameters of a `type X = ...` statement: its end and the names of its
     /// type parameters, that are seen there only.
     pub fn type_alias_at(stmts: &[Stmt], offset: TextSize) -> Option<(TextSize, Vec<&str>)> {
-        let stmt = stmts.iter().find(|stmt| stmt.range().contains_inclusive(offset))?;
+        let stmt = stmts.iter().find(|stmt| stmt.range().contains(offset))?;
         let bodies: Vec<&[Stmt]> = match stmt {
             Stmt::TypeAlias(alias) => {
-                let in_params = alias.type_params.as_deref().is_some_and(|params| params.range.contains_inclusive(offset));
-                return (in_params || alias.value.range().contains_inclusive(offset))
+                let in_params = alias.type_params.as_deref().is_some_and(|params| params.range.contains(offset));
+                return (in_params || alias.value.range().contains(offset))
                     .then(|| (alias.range.end(), alias.type_params.as_deref().map(Self::type_param_names).unwrap_or_default()));
             },
             Stmt::FunctionDef(def) => vec![&def.body],
@@ -109,6 +714,7 @@ impl AstUtils {
             Stmt::With(stmt) => vec![&stmt.body],
             Stmt::For(stmt) => vec![&stmt.body, &stmt.orelse],
             Stmt::While(stmt) => vec![&stmt.body, &stmt.orelse],
+            Stmt::Match(stmt) => stmt.cases.iter().map(|case| &case.body[..]).collect(),
             _ => vec![],
         };
         bodies.into_iter().find_map(|body| Self::type_alias_at(body, offset))
@@ -149,7 +755,8 @@ impl AstUtils {
     }
 
     /// The end of the PEP 695 type parameters whose scope holds `offset`, and their names: the type parameters, the
-    /// annotations of their `def` or the bases of their `class`. Not the defaults nor the decorators, evaluated outside.
+    /// annotations of their `def`, the bases of their `class` or the value of their `type`. Not the defaults nor the
+    /// decorators, evaluated outside.
     pub fn type_params_scope_at(stmts: &[Stmt], offset: TextSize) -> Option<(TextSize, Vec<&str>)> {
         let stmt = stmts.iter().find(|stmt| stmt.range().contains(offset))?;
         let bodies: Vec<&[Stmt]> = match stmt {
@@ -168,6 +775,13 @@ impl AstUtils {
                         return Some((type_params.range.end(), Self::type_param_names(type_params)));
                     }
                 vec![&def.body]
+            },
+            Stmt::TypeAlias(alias) => {
+                if let Some(type_params) = alias.type_params.as_deref()
+                    && (type_params.range.contains(offset) || alias.value.range().contains(offset)) {
+                        return Some((alias.range.end(), Self::type_param_names(type_params)));
+                    }
+                vec![]
             },
             Stmt::If(s) => std::iter::once(&s.body[..]).chain(s.elif_else_clauses.iter().map(|clause| &clause.body[..])).collect(),
             Stmt::For(s) => vec![&s.body, &s.orelse],
@@ -192,6 +806,83 @@ impl AstUtils {
 
     pub fn get_symbol_from_expr<'a>(session: &mut SessionInfo, file_symbol: SourceFileKey, expr: &ExprOrIdent<'a>, offset: u32) -> (AnalyzeAstResult, Option<TextRange>) {
         Self::get_symbol_from_expr_at(session, file_symbol, expr, offset, expr.range().end())
+    }
+
+    /// Resolves a part of an annotation written as a string: evaluated late, it may name what is declared later in the file.
+    /// The type parameters of the `def` or `class` the annotation is of are its names too (`def f[T](x: "list[T]")`).
+    pub fn get_symbol_from_annotation<'a>(
+        session: &mut SessionInfo,
+        stmts: &[Stmt],
+        file_symbol: SourceFileKey,
+        expr: &ExprOrIdent<'a>,
+        offset: u32,
+    ) -> (AnalyzeAstResult, Option<TextRange>) {
+        if let Some((end, names)) = Self::type_params_scope_at(stmts, TextSize::new(offset))
+            && Self::root_name(expr).is_some_and(|root| names.contains(&root))
+        {
+            let scope = session.st().get_scope_symbol(file_symbol, offset, true);
+            return Self::get_symbol_in(session, file_symbol, scope, expr, end);
+        }
+        if let Some(context) = written_annotation_context(session, stmts, file_symbol, TextSize::new(offset))
+            && let ExprOrIdent::Expr(parsed) = expr
+            // A string literal inside a parsed annotation string (`"Literal['Item']"`, metadata of
+            // `"Annotated['Item', 'meta']"`) is a value PythonScopes did not keep as an annotation string: do not
+            // evaluate it as a forward reference.
+            && !matches!(parsed, Expr::StringLiteral(_))
+        {
+            return Self::eval_annotation_context(session, parsed, context, true);
+        }
+        Self::get_symbol_from_expr_at(session, file_symbol, expr, offset, TextSize::new(u32::MAX))
+    }
+
+    /// Resolves `expr` in a written annotation (parameter/return annotation, `AnnAssign`, PEP 695 bound/default or
+    /// `type` alias value) with the lazy evaluation scope of the engine. `None` when `expr` is not in one.
+    pub fn get_symbol_from_written_annotation(
+        session: &mut SessionInfo,
+        stmts: &[Stmt],
+        file_symbol: SourceFileKey,
+        expr: &ExprOrIdent,
+        offset: u32,
+    ) -> Option<(AnalyzeAstResult, Option<TextRange>)> {
+        let ExprOrIdent::Expr(parsed) = expr else { return None; };
+        let context = written_annotation_context(session, stmts, file_symbol, TextSize::new(offset))?;
+        Some(Self::eval_annotation_context(session, parsed, context, false))
+    }
+
+    fn eval_annotation_context(
+        session: &mut SessionInfo,
+        expr: &Expr,
+        context: AnnotationEvalContext,
+        late_string: bool,
+    ) -> (AnalyzeAstResult, Option<TextRange>) {
+        let mut dependencies: Vec<Vec<SourceFileKey>> = vec![];
+        let (evaluations, diagnostics) = match context {
+            AnnotationEvalContext::Function { function, parent_scope, type_params_end, position } => {
+                let eval_scope = if !late_string && type_params_end.is_some() {
+                    SymbolKey::from(function)
+                } else {
+                    parent_scope
+                };
+                AstUtils::build_scope(session, eval_scope);
+                let position = if late_string {
+                    TextSize::new(u32::MAX)
+                } else {
+                    type_params_end.unwrap_or(position)
+                };
+                Evaluation::eval_annotation_of_function(session, expr, function, eval_scope, &position, &mut dependencies)
+            }
+            AnnotationEvalContext::Annotation { scope, position } => {
+                AstUtils::build_scope(session, scope);
+                let max_infer = if late_string { TextSize::new(u32::MAX) } else { position };
+                Evaluation::eval_annotation(session, expr, scope, &max_infer, &mut dependencies)
+            }
+            AnnotationEvalContext::Lazy { scope, skip_start, position } => {
+                AstUtils::build_scope(session, scope);
+                let max_infer = if late_string { TextSize::new(u32::MAX) } else { position };
+                Evaluation::eval_lazy_annotation_in_scope(session, expr, scope, &max_infer, &mut dependencies, skip_start)
+            }
+        };
+        (AnalyzeAstResult { evaluations, diagnostics }, Some(expr.range()))
     }
 
     fn get_symbol_from_expr_at<'a>(session: &mut SessionInfo, file_symbol: SourceFileKey, expr: &ExprOrIdent<'a>, offset: u32, max_infer: TextSize) -> (AnalyzeAstResult, Option<TextRange>) {
@@ -726,11 +1417,9 @@ impl<'a> Visitor<'a> for ExprFinderVisitor<'a> {
         if self.expr.is_none() {
             let ExceptHandler::ExceptHandler(ref handler) = *except_handler;
             if let Some(ref ident) = handler.name
-                && ident.clone().range().contains(self.offset) {
+                && ident.range().contains(self.offset) {
                     self.expr = Some(ExprOrIdent::Ident(ident));
                 }
-        } else {
-            walk_except_handler(self, except_handler);
         }
     }
 
@@ -743,24 +1432,18 @@ impl<'a> Visitor<'a> for ExprFinderVisitor<'a> {
 
     fn visit_keyword(&mut self, keyword: &'a Keyword) {
         walk_keyword(self, keyword);
-
-        if self.expr.is_none() {
-            if let Some(ref ident) = keyword.arg
-                && ident.range().contains(self.offset) {
-                    self.expr = Some(ExprOrIdent::Ident(ident));
-                }
-        } else {
-            walk_keyword(self, keyword)
+        if self.expr.is_none()
+            && let Some(ref ident) = keyword.arg
+            && ident.range().contains(self.offset)
+        {
+            self.expr = Some(ExprOrIdent::Ident(ident));
         }
     }
 
     fn visit_pattern_keyword(&mut self, pattern_keyword: &'a PatternKeyword) {
         walk_pattern_keyword(self, pattern_keyword);
-
-        if self.expr.is_none() && pattern_keyword.clone().attr.range().contains(self.offset) {
+        if self.expr.is_none() && pattern_keyword.attr.range().contains(self.offset) {
             self.expr = Some(ExprOrIdent::Ident(&pattern_keyword.attr));
-        } else {
-            walk_pattern_keyword(self, pattern_keyword);
         }
     }
 
@@ -834,15 +1517,120 @@ impl<'a> Visitor<'a> for ExprFinderVisitor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::AstUtils;
-    use ruff_python_ast::{Expr, ExprStringLiteral, Identifier};
-    use ruff_text_size::{TextRange, TextSize};
+    use super::{AnnotationMap, AstUtils, RangeRelocator, decode_string_content, parse_annotation_string};
+    use ruff_python_ast::visitor::transformer::Transformer;
+    use ruff_python_ast::visitor::{Visitor, walk_arguments, walk_bytes_literal, walk_comprehension, walk_expr, walk_f_string, walk_interpolated_string_element, walk_keyword, walk_parameter, walk_parameters, walk_string_literal, walk_t_string};
+    use ruff_python_ast::{Arguments, BytesLiteral, Comprehension, Expr, ExprStringLiteral, FString, Identifier, InterpolatedStringElement, Keyword, Parameter, Parameters, StringLiteral, TString};
+    use ruff_text_size::{Ranged, TextRange, TextSize};
 
     fn parse_string(code: &str) -> ExprStringLiteral {
         match ruff_python_parser::parse_expression(code).unwrap().into_expr() {
             Expr::StringLiteral(string) => string,
             other => panic!("not a string: {other:?}"),
         }
+    }
+
+    fn parse_annotation(code: &str) -> super::ParsedStringAnnotation {
+        let string = parse_string(code);
+        parse_annotation_string(&string, code).expect("annotation parses")
+    }
+
+    fn name_ranges(expr: &Expr) -> Vec<(String, TextRange)> {
+        struct Names(Vec<(String, TextRange)>);
+        impl<'a> Visitor<'a> for Names {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::Name(name) = expr {
+                    self.0.push((name.id.to_string(), name.range));
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut names = Names(vec![]);
+        names.visit_expr(expr);
+        names.0
+    }
+
+    fn names_in_file(code: &str, expr: &Expr) -> Vec<(String, String)> {
+        name_ranges(expr).into_iter().map(|(name, range)| (name, code[range].to_string())).collect()
+    }
+
+    fn expected_names(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect()
+    }
+
+    fn all_ranges(expr: &Expr) -> Vec<TextRange> {
+        struct Ranges(Vec<TextRange>);
+        impl<'a> Visitor<'a> for Ranges {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                self.0.push(expr.range());
+                walk_expr(self, expr);
+            }
+
+            fn visit_arguments(&mut self, arguments: &'a Arguments) {
+                self.0.push(arguments.range);
+                walk_arguments(self, arguments);
+            }
+
+            fn visit_comprehension(&mut self, comprehension: &'a Comprehension) {
+                self.0.push(comprehension.range);
+                walk_comprehension(self, comprehension);
+            }
+
+            fn visit_parameters(&mut self, parameters: &'a Parameters) {
+                self.0.push(parameters.range);
+                for parameter in parameters.iter_non_variadic_params() {
+                    self.0.push(parameter.range);
+                }
+                walk_parameters(self, parameters);
+            }
+
+            fn visit_parameter(&mut self, parameter: &'a Parameter) {
+                self.0.push(parameter.range);
+                self.0.push(parameter.name.range);
+                walk_parameter(self, parameter);
+            }
+
+            fn visit_keyword(&mut self, keyword: &'a Keyword) {
+                self.0.push(keyword.range);
+                if let Some(arg) = &keyword.arg {
+                    self.0.push(arg.range);
+                }
+                walk_keyword(self, keyword);
+            }
+
+            fn visit_f_string(&mut self, f_string: &'a FString) {
+                self.0.push(f_string.range);
+                walk_f_string(self, f_string);
+            }
+
+            fn visit_t_string(&mut self, t_string: &'a TString) {
+                self.0.push(t_string.range);
+                walk_t_string(self, t_string);
+            }
+
+            fn visit_interpolated_string_element(&mut self, element: &'a InterpolatedStringElement) {
+                self.0.push(element.range());
+                if let InterpolatedStringElement::Interpolation(interpolation) = element
+                    && let Some(format_spec) = &interpolation.format_spec
+                {
+                    self.0.push(format_spec.range);
+                }
+                walk_interpolated_string_element(self, element);
+            }
+
+            fn visit_string_literal(&mut self, string_literal: &'a StringLiteral) {
+                self.0.push(string_literal.range);
+                walk_string_literal(self, string_literal);
+            }
+
+            fn visit_bytes_literal(&mut self, bytes_literal: &'a BytesLiteral) {
+                self.0.push(bytes_literal.range);
+                walk_bytes_literal(self, bytes_literal);
+            }
+        }
+        let mut ranges = Ranges(vec![]);
+        ranges.visit_expr(expr);
+        ranges.0
     }
 
     /// Text found in the file for `needle`, a piece of the string written in `code`
@@ -893,5 +1681,183 @@ mod tests {
         assert_eq!(AstUtils::index_in_name(&name("os", 7, 9), TextSize::new(8)), Some(1));
         // `import ｏｓ`: written with 6 bytes in the file, for the 2 bytes of the name `os`
         assert_eq!(AstUtils::index_in_name(&name("os", 7, 13), TextSize::new(10)), None);
+    }
+
+    #[test]
+    fn test_decode_string_content_escapes() {
+        let name_escape = r"\N{LATIN CAPITAL LETTER I}";
+        let raw = format!("{name_escape}tem");
+        let escape_len = name_escape.len();
+        assert_eq!(
+            decode_string_content(&raw, "Item", false),
+            Some(vec![
+                ('I', 0, escape_len),
+                ('t', escape_len, escape_len + 1),
+                ('e', escape_len + 1, escape_len + 2),
+                ('m', escape_len + 2, escape_len + 3),
+            ])
+        );
+        assert_eq!(decode_string_content(r"\u0049", "I", false), Some(vec![('I', 0, 6)]));
+        assert_eq!(decode_string_content(r"\U00000049", "I", false), Some(vec![('I', 0, 10)]));
+        assert_eq!(decode_string_content(r"\uD800", "\u{FFFD}", false), Some(vec![('\u{FFFD}', 0, 6)]));
+        assert_eq!(decode_string_content(r"\U0000D800", "\u{FFFD}", false), Some(vec![('\u{FFFD}', 0, 10)]));
+        assert_eq!(
+            decode_string_content(r#"\'\"\\"#, "'\"\\", false),
+            Some(vec![('\'', 0, 2), ('"', 2, 4), ('\\', 4, 6)])
+        );
+        assert_eq!(decode_string_content(r"\101", "A", false), Some(vec![('A', 0, 4)]));
+        assert_eq!(decode_string_content("a\\\nb", "ab", false), Some(vec![('a', 0, 1), ('b', 3, 4)]));
+        assert_eq!(decode_string_content(r"\9", r"\9", false), Some(vec![('\\', 0, 1), ('9', 1, 2)]));
+        assert_eq!(decode_string_content(r"\n", r"\n", true), Some(vec![('\\', 0, 1), ('n', 1, 2)]));
+
+        // out of range, malformed or not matching the decoded value
+        assert_eq!(decode_string_content(r"\U00110000", "", false), None);
+        assert_eq!(decode_string_content(r"\u0041", "B", false), None);
+        assert_eq!(decode_string_content(r"\N{LATIN CAPITAL LETTER A", "A", false), None);
+        assert_eq!(decode_string_content(r"\N{}", "", false), None);
+        assert_eq!(decode_string_content(r"\x4", "", false), None);
+        assert_eq!(decode_string_content("abc", "ab", false), None);
+    }
+
+    #[test]
+    fn test_parse_annotation_string_unicode_escapes() {
+        let code = r#""list[\N{LATIN CAPITAL LETTER I}tem]""#;
+        let parsed = parse_annotation(code);
+        assert_eq!(
+            names_in_file(code, &parsed.expr),
+            expected_names(&[("list", "list"), ("Item", r"\N{LATIN CAPITAL LETTER I}tem")])
+        );
+
+        let code = r#""list[\u0049tem]""#;
+        let parsed = parse_annotation(code);
+        assert_eq!(
+            names_in_file(code, &parsed.expr),
+            expected_names(&[("list", "list"), ("Item", r"\u0049tem")])
+        );
+
+        for code in [r#""list['\uD800']""#, r#""list['\U0000D800']""#] {
+            let parsed = parse_annotation(code);
+            assert_eq!(names_in_file(code, &parsed.expr), expected_names(&[("list", "list")]));
+        }
+    }
+
+    #[test]
+    fn test_parse_annotation_string_escaped_quotes_and_backslashes() {
+        let code = r#""'a\\b' + list[\"Item\"]""#;
+        let string = parse_string(code);
+        let parsed = parse_annotation_string(&string, code).expect("parses");
+        assert_eq!(names_in_file(code, &parsed.expr), expected_names(&[("list", "list")]));
+        let Expr::BinOp(binop) = &parsed.expr else { panic!("not a binop") };
+        let Expr::StringLiteral(literal) = &*binop.left else { panic!("not a string") };
+        assert_eq!(&code[literal.range], r#"'a\\b'"#);
+        assert_eq!(parsed.nested.len(), 1);
+        assert_eq!(&code[parsed.nested[0].literal_range], r#"\"Item\""#);
+        assert_eq!(names_in_file(code, &parsed.nested[0].expr), expected_names(&[("Item", "Item")]));
+    }
+
+    #[test]
+    fn test_parse_annotation_string_concat_non_ascii() {
+        let code = r#""list[" "étem]""#;
+        let parsed = parse_annotation(code);
+        assert_eq!(
+            names_in_file(code, &parsed.expr),
+            expected_names(&[("list", "list"), ("étem", "étem")])
+        );
+
+        let code = r#""list[" "\N{LATIN CAPITAL LETTER I}tem]""#;
+        let parsed = parse_annotation(code);
+        assert_eq!(
+            names_in_file(code, &parsed.expr),
+            expected_names(&[("list", "list"), ("Item", r"\N{LATIN CAPITAL LETTER I}tem")])
+        );
+    }
+
+    #[test]
+    fn test_parse_annotation_string_nested_and_flatten() {
+        let code = r#""list['Item']""#;
+        let string = parse_string(code);
+        let parsed = parse_annotation_string(&string, code).expect("parses");
+        assert_eq!(names_in_file(code, &parsed.expr), expected_names(&[("list", "list")]));
+        assert_eq!(parsed.nested.len(), 1);
+        let nested_range = parsed.nested[0].literal_range;
+        assert_eq!(&code[nested_range], "'Item'");
+        assert_eq!(names_in_file(code, &parsed.nested[0].expr), expected_names(&[("Item", "Item")]));
+        let mut flat = vec![];
+        parsed.flatten(&mut flat);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].0, string.range());
+        assert_eq!(flat[1].0, nested_range);
+    }
+
+    #[test]
+    fn test_parse_annotation_string_parses_all_nested_string_literals() {
+        // Nested string literals are parsed whatever the spelling of the subscript: PythonScopes decides whether
+        // `Literal`, `Annotated` (or an alias/shadow of them) makes them annotations.
+        for (code, expected) in [
+            (r#""Literal['Item']""#, 1),
+            (r#""typing.Literal['Item']""#, 1),
+            (r#""Annotated['Item', 'meta']""#, 2),
+            (r#""typing.Annotated[list['Item'], 'meta']""#, 2),
+            (r#""Annotated['Item', list['meta']]""#, 2),
+            (r#""list['Item']""#, 1),
+        ] {
+            let parsed = parse_annotation(code);
+            assert_eq!(parsed.nested.len(), expected, "{code}");
+        }
+        let code = r#""Annotated['Item', 'meta']""#;
+        let parsed = parse_annotation(code);
+        assert_eq!(&code[parsed.nested[0].literal_range], "'Item'");
+        assert_eq!(names_in_file(code, &parsed.nested[0].expr), expected_names(&[("Item", "Item")]));
+        assert_eq!(&code[parsed.nested[1].literal_range], "'meta'");
+        assert_eq!(names_in_file(code, &parsed.nested[1].expr), expected_names(&[("meta", "meta")]));
+    }
+
+    #[test]
+    fn test_range_relocator_moves_every_nested_range() {
+        let value = "[lambda x=1: [b'ab' for y in x], f'{x:>{w}}', b'cd', dict(k=1)]";
+        let mut expr = ruff_python_parser::parse_expression(value).unwrap().into_expr();
+        let before = all_ranges(&expr);
+        let shift = 100u32;
+        let length = value.len() as u32;
+        let map = AnnotationMap {
+            starts: (0..length).map(|index| shift + index).collect(),
+            ends: (0..length).map(|index| shift + index + 1).collect(),
+            tail: shift + length,
+        };
+        RangeRelocator(&map).visit_expr(&mut expr);
+        let after = all_ranges(&expr);
+        assert_eq!(after.len(), before.len());
+        let shift = TextSize::new(shift);
+        for (before, after) in before.into_iter().zip(after) {
+            assert_eq!(after, TextRange::new(before.start() + shift, before.end() + shift));
+        }
+    }
+
+    #[test]
+    fn test_type_params_scope_in_type_alias() {
+        let code = "type Alias[T] = \"list[T]\"\n";
+        let suite = ruff_python_parser::parse_module(code).unwrap().into_suite();
+        let stmts = suite.as_slice();
+        let end = TextSize::new(code.trim_end().len() as u32);
+        let t_in_params = code.find("T]").unwrap();
+        assert_eq!(AstUtils::type_params_scope_at(stmts, TextSize::new(t_in_params as u32)), Some((end, vec!["T"])));
+        let t_in_value = code.rfind('T').unwrap();
+        assert_eq!(AstUtils::type_params_scope_at(stmts, TextSize::new(t_in_value as u32)), Some((end, vec!["T"])));
+        let alias_name = code.find("Alias").unwrap();
+        assert_eq!(AstUtils::type_params_scope_at(stmts, TextSize::new(alias_name as u32)), None);
+
+        let code = "type Alias[T] = list[T]\n";
+        let suite = ruff_python_parser::parse_module(code).unwrap().into_suite();
+        let stmts = suite.as_slice();
+        let end = TextSize::new(code.trim_end().len() as u32);
+        let t_in_value = code.rfind('T').unwrap();
+        assert_eq!(AstUtils::type_params_scope_at(stmts, TextSize::new(t_in_value as u32)), Some((end, vec!["T"])));
+
+        let code = "def f():\n    if True:\n        type Alias[T] = \"list[T]\"\n";
+        let suite = ruff_python_parser::parse_module(code).unwrap().into_suite();
+        let stmts = suite.as_slice();
+        let end = TextSize::new(code.trim_end().len() as u32);
+        let t_in_value = code.rfind('T').unwrap();
+        assert_eq!(AstUtils::type_params_scope_at(stmts, TextSize::new(t_in_value as u32)), Some((end, vec!["T"])));
     }
 }

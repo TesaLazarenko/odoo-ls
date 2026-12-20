@@ -1,6 +1,7 @@
 use crate::core::symbols::storage::symbol_mgr::SectionSymbols;
-use crate::{constants::{BuildStatus, BuildSteps, MissingDataSource, OYarn}, core::{file_mgr::NoqaInfo, symbols::{storage::{FileSystemSymbolParent, dependency_mgr::{DependenciesTable, DependentsTable}}}}, oyarn};
-use crate::utils::HashMap;
+use crate::{constants::{BuildStatus, BuildSteps, MissingDataSource, OYarn}, core::{file_mgr::NoqaInfo, static_condition::TypingAliases, symbols::{storage::{FileSystemSymbolParent, dependency_mgr::{DependenciesTable, DependentsTable}}, symbol_keys::SymbolKey}}, oyarn};
+use crate::utils::{HashMap, HashSet};
+use ruff_text_size::TextRange;
 
 use super::symbol_mgr::{SectionRange, SymbolMgr};
 
@@ -19,6 +20,19 @@ pub struct FileSymbol {
     pub dependencies: DependenciesTable,
     pub dependents: DependentsTable,
     pub processed_text_hash: u64,
+    /// `from __future__ import annotations`: annotations are evaluated lazily (PEP 563).
+    pub future_annotations: bool,
+    /// Written annotations (`x: T`, `-> T`, parameter annotations), where a name is not used at run time.
+    pub annotation_ranges: Vec<TextRange>,
+    /// Bodies of the `if TYPE_CHECKING:` branches, where names declared only for type checking may be used.
+    pub type_checking_ranges: Vec<TextRange>,
+    /// Values of `type X = ...` and PEP 695 bounds, evaluated lazily at run time.
+    pub lazy_type_ranges: Vec<TextRange>,
+    /// Imports and shadows of `typing`/`typing_extensions` and `TYPE_CHECKING` at module level.
+    pub typing_aliases: TypingAliases,
+    /// Names assigned at run time through `global`/`nonlocal`, by the scope they write to (the source file for
+    /// `global`, the nearest enclosing function for `nonlocal`); suppresses OLS01012 in that scope.
+    pub runtime_declared_names: HashMap<SymbolKey, HashSet<OYarn>>,
     pub noqas: NoqaInfo,
 
     //Trait SymbolMgr
@@ -48,6 +62,12 @@ impl FileSymbol {
             dependencies: DependenciesTable::default(),
             dependents: DependentsTable::default(),
             processed_text_hash: 0,
+            future_annotations: false,
+            annotation_ranges: vec![],
+            type_checking_ranges: vec![],
+            lazy_type_ranges: vec![],
+            typing_aliases: TypingAliases::default(),
+            runtime_declared_names: HashMap::default(),
             not_found_models: HashMap::default(),
             noqas: NoqaInfo::None,
         };

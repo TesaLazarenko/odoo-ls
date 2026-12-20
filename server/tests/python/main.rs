@@ -12,6 +12,7 @@ mod test_basics;
 mod test_buildsteps;
 mod test_call_candidates;
 mod test_cached_property;
+mod test_cast;
 mod test_containers;
 mod test_decorators;
 mod test_completion_trigger_kind;
@@ -24,6 +25,7 @@ mod test_inherited_parameters;
 mod test_signatures;
 mod test_type_display_gaps;
 mod test_none_narrowing;
+mod test_lazy_annotations;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
 mod test_static_conditions;
@@ -120,6 +122,17 @@ fn test_features() {
         &test_lsp_features::test_semantic_tokens_range_and_delta,
         &test_lsp_features::test_formatting,
         &test_lsp_features::test_hover_same_type_keeps_its_value,
+        &test_lsp_features::test_string_annotation_navigation_and_tokens,
+    ]);
+}
+
+#[test]
+fn test_cast() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_cast::test_cast_gives_the_type,
+        &test_cast::test_cast_aliases_keywords_and_diagnostics,
+        &test_cast::test_cast_reexports_self_and_starred_forms,
     ]);
 }
 
@@ -262,6 +275,27 @@ fn test_type_display_gaps() {
         &test_type_display_gaps::test_gap_class_name_hover_unchanged,
         &test_type_display_gaps::test_gap_callable_param_spec,
         &test_type_display_gaps::test_gap_inlay_hint_after_none_narrowing,
+    ]);
+}
+
+#[test]
+fn test_lazy_annotations() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_lazy_annotations::test_lazy_annotations_resolve,
+        &test_lazy_annotations::test_class_field_below_does_not_shadow_module_annotation,
+        &test_lazy_annotations::test_class_field_above_does_not_shadow_module_annotation,
+        &test_lazy_annotations::test_lazy_compound_annotations_and_type_params,
+        &test_lazy_annotations::test_class_body_annotation_sees_class_namespace,
+        &test_lazy_annotations::test_type_param_precedence_over_local_and_module_names,
+        &test_lazy_annotations::test_pep695_bounds_and_type_aliases_are_lazy,
+        &test_lazy_annotations::test_lazy_cycles_do_not_hang,
+        &test_lazy_annotations::test_pep649_closure_annotations_on_python_314,
+        &test_lazy_annotations::test_pep649_method_and_nested_annotations_see_class_namespace,
+        &test_lazy_annotations::test_pep695_closure_and_class_scope_bounds,
+        &test_lazy_annotations::test_eager_generic_annotations_see_enclosing_class_only,
+        &test_lazy_annotations::test_without_future_import_annotation_is_not_lazy,
+        &test_lazy_annotations::test_without_future_import_annotation_is_lazy_on_python_314,
     ]);
 }
 

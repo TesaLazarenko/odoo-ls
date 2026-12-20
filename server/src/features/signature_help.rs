@@ -10,6 +10,7 @@ use ruff_text_size::{Ranged, TextSize};
 
 use crate::constants::SymType;
 use crate::core::evaluation::Evaluation;
+use crate::core::generics::{self, Bindings};
 use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey};
 use crate::core::symbols::SymbolTable;
@@ -69,15 +70,20 @@ impl SignatureHelpFeature {
                 let Some(symbol) = target.upgrade_weak(session.st()) else { continue };
                 let bound = target.has_weak() && target.get_weak().instance == Some(true)
                     || target.has_weak() && matches!(target.get_weak().context.get(crate::core::evaluation_context::ContextKey::IsAttrOfInstance), Some(crate::core::evaluation_context::ContextValue::BOOLEAN(true)));
-                let (function, skip_first) = match symbol {
+                let is_constructor = matches!(symbol, SymbolKey::Class(_));
+                let (function, skip_first, bindings) = match symbol {
                     SymbolKey::Function(f) => {
                         let in_class = session.st().get_in_parents(f.into(), &[SymType::CLASS], true).is_some();
                         let func = &session.st()[f];
-                        (f, in_class && !func.is_static && (bound || func.is_class_method))
+                        let bindings = target.has_weak().then(|| generics::bindings(&target.get_weak().context).cloned()).flatten();
+                        (f, in_class && !func.is_static && (bound || func.is_class_method), bindings)
                     },
                     // a class called: its constructor
                     SymbolKey::Class(_) => match SymbolTable::get_member_symbol(session, symbol, "__init__", None, true, false, true, false, false).0.first() {
-                        Some(&SymbolKey::Function(init)) => (init, true),
+                        Some(&SymbolKey::Function(init)) => {
+                            let bindings = generics::bindings_for(session, symbol, generics::type_args(&target), symbol);
+                            (init, true, (!bindings.is_empty()).then_some(bindings))
+                        },
                         _ => continue,
                     },
                     _ => continue,
@@ -86,7 +92,7 @@ impl SignatureHelpFeature {
                     continue;
                 }
                 seen.push(function);
-                signatures.push(Self::signature(session, function, skip_first, matches!(symbol, SymbolKey::Class(_))));
+                signatures.push(Self::signature(session, function, skip_first, is_constructor, bindings.as_ref()));
             }
         }
         if signatures.is_empty() {
@@ -98,7 +104,7 @@ impl SignatureHelpFeature {
 
     /// `name(a: int, b=…, *args, c, **kwargs) -> int`, each parameter with its offsets in the
     /// label; the parameters as hover shows them, the result as written, none for a constructor.
-    fn signature(session: &mut SessionInfo, function: FunctionKey, skip_first: bool, constructor: bool) -> SignatureInformation {
+    fn signature(session: &mut SessionInfo, function: FunctionKey, skip_first: bool, constructor: bool, bindings: Option<&Bindings>) -> SignatureInformation {
         let func = &session.st()[function];
         let (func_name, args, returns_range, doc_string) = (func.name.to_string(), func.args.clone(), func.returns_range, func.doc_string.clone());
         let has_vararg = args.iter().any(|a| a.arg_type == ArgumentType::VARARG);
@@ -115,7 +121,7 @@ impl SignatureHelpFeature {
             if arg.symbol.upgrade(session.st()).is_none() {
                 continue;
             }
-            let mut text = argument_presentation(session, function, index, arg, None);
+            let mut text = argument_presentation(session, function, index, arg, bindings);
             if arg.default_value.is_some() {
                 text += "=…";
             }

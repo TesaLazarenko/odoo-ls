@@ -311,11 +311,13 @@ impl PythonArchEval {
                 stmt_delete.targets.iter().for_each(|del_target_expr| self.visit_expr(session, del_target_expr));
             },
             Stmt::TypeAlias(stmt_type_alias) => {
+                let scope = *self.sym_stack.last().unwrap();
+                self.eval_pep695_bounds(session, scope, stmt_type_alias.type_params.as_deref(), false);
                 self.visit_expr(session, &stmt_type_alias.value);
                 // the name is what the value is, as for `Name = value`
                 let assigns =
                     python_utils::unpack_assign(&[*stmt_type_alias.name.clone()], None, Some(&stmt_type_alias.value));
-                self.handle_assigns(session, assigns, &stmt_type_alias.range);
+                self.handle_assigns(session, assigns, &stmt_type_alias.range, true);
             },
             Stmt::Raise(stmt_raise) => {
                 if let Some(stmt_exc) = stmt_raise.exc.as_ref() { self.visit_expr(session, stmt_exc) }
@@ -642,6 +644,10 @@ impl PythonArchEval {
             }
             return;
         }
+        let is_typing_from = level == 0
+            && from_stmt.is_some_and(|module| matches!(module.as_str(), "typing" | "typing_extensions"));
+        let affects_typing_aliases = !is_typing_from
+            && name_aliases.iter().any(|alias| alias.name.as_str() == "TYPE_CHECKING");
         let import_results: Vec<ImportResult> = resolve_import_stmt(
             session,
             self.file.into(),
@@ -651,6 +657,26 @@ impl PythonArchEval {
             Some(&mut self.diagnostics));
 
         for import_result in import_results.iter() {
+            // A `TYPE_CHECKING` re-exported by another file decides whether an `if TYPE_CHECKING:` branch is
+            // typing-only in this file's ARCH: rebuild this file's ARCH when the source file changes, also when
+            // the source does not bind the name yet and gains it later.
+            if affects_typing_aliases {
+                let imported_files: Vec<SourceFileKey> = import_result
+                    .symbols
+                    .iter()
+                    .filter_map(|symbol| session.st().get_file(*symbol))
+                    .collect();
+                for import_file in imported_files {
+                    // A cyclic `from ... import TYPE_CHECKING` must not add an ARCH dependency on the file that is
+                    // still building this import: it would form a cycle and change the build order.
+                    let source_building = SymbolKey::from(import_file)
+                        .as_buildable_symbol_key()
+                        .is_some_and(|buildable| session.st().build_status(buildable, BuildSteps::ARCH) == BuildStatus::IN_PROGRESS);
+                    if !source_building {
+                        session.st_mut().add_dependency(self.file, import_file, BuildSteps::ARCH, BuildSteps::ARCH);
+                    }
+                }
+            }
             let variable = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &import_result.var_name, &import_result.range);
             let Some(SymbolKey::Variable(variable_key)) = variable else {
                 continue;
@@ -758,7 +784,7 @@ impl PythonArchEval {
         }
     }
 
-    fn handle_assigns(&mut self, session: &mut SessionInfo, assigns: Vec<Assign>, range: &TextRange){
+    fn handle_assigns(&mut self, session: &mut SessionInfo, assigns: Vec<Assign>, range: &TextRange, value_is_type_alias: bool){
         // the values of the attribute targets are all evaluated before any symbol is created
         let mut pending_ext: Vec<Option<PendingExtSymbol>> = assigns
             .iter()
@@ -794,7 +820,7 @@ impl PythonArchEval {
                         if annotation.is_none() && assign.value.is_none() {
                             continue;
                         }
-                        let mut ann_evaluations = annotation.map(|annotation| Evaluation::eval_from_ast(session, annotation, parent, &range.start(), true, &mut deps));
+                        let mut ann_evaluations = annotation.map(|annotation| Evaluation::eval_annotation(session, annotation, parent, &range.start(), &mut deps));
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                         // an annotation naming a function or a module (`guess: callable`) is no type: nothing is known
                         if let Some((evaluations, _)) = ann_evaluations.as_mut() {
@@ -822,7 +848,18 @@ impl PythonArchEval {
                         let current = *self.sym_stack.last().unwrap();
                         let value_scope = if scope == current { parent.into() } else { current };
                         let value_evaluations = assign.value.as_ref().map(|value| {
-                            Evaluation::eval_from_ast(session, value, value_scope, &range.start(), false, &mut deps)
+                            if value_is_type_alias {
+                                Evaluation::eval_lazy_annotation_in_scope(
+                                    session,
+                                    value,
+                                    value_scope,
+                                    &range.start(),
+                                    &mut deps,
+                                    false,
+                                )
+                            } else {
+                                Evaluation::eval_from_ast(session, value, value_scope, &range.start(), false, &mut deps)
+                            }
                         });
                         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                         let mut take_value = false;
@@ -941,6 +978,8 @@ impl PythonArchEval {
                             parent.into(),
                             self.file,
                             self.current_step,
+                            false,
+                            false,
                         );
                         session.st_mut()[variable_key].type_var_bound = bound;
                     } else {
@@ -1101,7 +1140,7 @@ impl PythonArchEval {
         } else if assign.index.is_some() { //the value is the indexed element of an iterable, so its evaluation would be wrong
             vec![]
         } else if let Some(annotation) = assign.annotation.as_ref() {
-            let (evaluations, diags) = Evaluation::eval_from_ast(session, annotation, scope, &range.start(), true, &mut deps);
+            let (evaluations, diags) = Evaluation::eval_annotation(session, annotation, scope, &range.start(), &mut deps);
             self.diagnostics.extend(diags);
             evaluations
         } else if let Some(value) = assign.value.as_ref() {
@@ -1171,7 +1210,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             Some(value) => python_utils::unpack_assign(&[*ann_assign_stmt.target.clone()], Some(&ann_assign_stmt.annotation), Some(value)),
             None => python_utils::unpack_assign(&[*ann_assign_stmt.target.clone()], Some(&ann_assign_stmt.annotation), None)
         };
-        self.handle_assigns(session, assigns, &ann_assign_stmt.range);
+        self.handle_assigns(session, assigns, &ann_assign_stmt.range, false);
     }
 
     fn _visit_assign(&mut self, session: &mut SessionInfo, assign_stmt: &StmtAssign) {
@@ -1180,13 +1219,13 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         }
         self.visit_expr(session, &assign_stmt.value);
         let assigns = python_utils::unpack_assign(&assign_stmt.targets, None, Some(&assign_stmt.value));
-        self.handle_assigns(session, assigns, &assign_stmt.range);
+        self.handle_assigns(session, assigns, &assign_stmt.range, false);
     }
 
     fn visit_named_expr(&mut self, session: &mut SessionInfo, named_expr: &ExprNamed) {
         self.visit_expr(session, &named_expr.value);
         let assigns = python_utils::unpack_assign(&[*named_expr.target.clone()], None, Some(&named_expr.value));
-        self.handle_assigns(session, assigns, &named_expr.range);
+        self.handle_assigns(session, assigns, &named_expr.range, false);
     }
 
     /// Whether the base `base` is `typing.Protocol` or `Protocol[...]`.
@@ -1618,11 +1657,17 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         scope: SymbolKey,
         file: SourceFileKey,
         step: BuildSteps,
+        lazy: bool,
+        skip_start: bool,
     ) -> Vec<EvaluationSymbolPtr> {
         let mut bound = vec![];
         for expr in exprs {
             let mut deps = vec![vec![], vec![]];
-            let (evals, _) = Evaluation::eval_from_ast(session, expr, scope, &TextSize::new(u32::MAX), true, &mut deps);
+            let (evals, _) = if lazy {
+                Evaluation::eval_lazy_annotation_in_scope(session, expr, scope, &TextSize::new(u32::MAX), &mut deps, skip_start)
+            } else {
+                Evaluation::eval_from_ast(session, expr, scope, &TextSize::new(u32::MAX), true, &mut deps)
+            };
             session.st_mut().insert_dependencies(file, &deps, step);
             for eval in evals {
                 let ptr = eval.symbol.get_symbol_ptr().clone();
@@ -1640,6 +1685,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         session: &mut SessionInfo,
         scope: SymbolKey,
         type_params: Option<&ruff_python_ast::TypeParams>,
+        skip_start: bool,
     ) {
         let Some(type_params) = type_params else { return };
         for type_param in type_params.type_params.iter() {
@@ -1656,7 +1702,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 Some(bound) => vec![bound.clone()],
                 None => vec![],
             };
-            let bound = Self::eval_type_var_bound(session, &exprs, scope, self.file, self.current_step);
+            let bound = Self::eval_type_var_bound(session, &exprs, scope, self.file, self.current_step, true, skip_start);
             session.st_mut()[variable].type_var_bound = bound;
         }
     }
@@ -1715,7 +1761,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         session.st_mut()[loc_sym].generics = None;
         // `class C[T](Base[T])`: the bases see the type parameters, declared in the class.
         let pep695 = Self::pep695_type_params(session, loc_sym.into(), class_stmt.type_params.as_deref());
-        self.eval_pep695_bounds(session, loc_sym.into(), class_stmt.type_params.as_deref());
+        self.eval_pep695_bounds(session, loc_sym.into(), class_stmt.type_params.as_deref(), true);
         if pep695.is_some() {
             self.sym_stack.push(loc_sym.into());
         }
@@ -1918,7 +1964,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         let f = function_sym_key.unwrap_function_key();
         python_utils::expressions_of_def(func_stmt).for_each(|expression| self.visit_expr(session, expression));
         // `def f[T](x: T) -> T`: the annotations see the type parameters, declared in the function.
-        self.eval_pep695_bounds(session, f.into(), func_stmt.type_params.as_deref());
+        self.eval_pep695_bounds(session, f.into(), func_stmt.type_params.as_deref(), true);
         let (annotation_scope, annotation_position) =
             match Self::pep695_type_params(session, f.into(), func_stmt.type_params.as_deref()) {
                 Some((_, end)) => (SymbolKey::from(f), end),
@@ -1945,11 +1991,11 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                     if !self.file_mode {
                         deps.push(vec![]);
                     }
-                    let (eval, diags) = Evaluation::eval_from_ast(session,
+                    let (eval, diags) = Evaluation::eval_annotation_of_function(session,
                                                 annotation,
+                                                f,
                                                 annotation_scope,
                                                 &annotation_position,
-                                                true,
                                                 &mut deps);
                     session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                     let arg_name = arg.parameter.name.id.as_str();
@@ -1985,8 +2031,11 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                     (None, None) => continue,
                 };
                 let mut deps = self.new_deps();
-                let (eval, diags) =
-                    Evaluation::eval_from_ast(session, typed_by, typed_in, &position, annotated, &mut deps);
+                let (eval, diags) = if annotated {
+                    Evaluation::eval_annotation_of_function(session, typed_by, f, typed_in, &position, &mut deps)
+                } else {
+                    Evaluation::eval_from_ast(session, typed_by, typed_in, &position, false, &mut deps)
+                };
                 session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
                 let arg_name = arg.parameter.name.id.as_str();
                 let arg_sym = session.st()[f].symbols().get(arg_name).unwrap().get(&0).unwrap()[0];
@@ -2006,8 +2055,8 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             let Some(parameter) = parameter else { continue };
             let Some(annotation) = parameter.annotation.as_deref() else { continue };
             let mut deps = self.new_deps();
-            let (eval, diags) = Evaluation::of_star_parameter(
-                session, annotation, annotation_scope, &annotation_position, keywords, &mut deps);
+            let (eval, diags) = Evaluation::of_star_parameter_for_function(
+                session, annotation, f, annotation_scope, &annotation_position, keywords, &mut deps);
             session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
             let arg_sym = session.st()[f].symbols().get(parameter.name.id.as_str()).unwrap().get(&0).unwrap()[0];
             let v = arg_sym.unwrap_variable_key();
@@ -2833,12 +2882,12 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 Some((_, end)) => (SymbolKey::from(func_sym), end),
                 None => (parent, *max_infer),
             };
-            let (mut evaluations, diags) = Evaluation::eval_from_ast(
+            let (mut evaluations, diags) = Evaluation::eval_annotation_of_function(
                 session,
                 returns_ann,
+                func_sym,
                 scope,
                 &max_infer,
-                true,
                 &mut deps,
             );
             // an annotation that is not found: the `None` that stands for no result says nothing
@@ -3172,9 +3221,9 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             returned
         };
         let args = if func_stmt.is_async {
-            vec![yielded, vec![]]
+            vec![yielded, vec![EvaluationSymbolPtr::ANY]]
         } else {
-            vec![yielded, vec![], returned]
+            vec![yielded, vec![EvaluationSymbolPtr::ANY], returned]
         };
         let ptr = generics::with_type_args(generics::weak(generator, Some(true)), args);
         session.st_mut()[f].evaluations = vec![Evaluation::eval_from_ptr(&ptr)];

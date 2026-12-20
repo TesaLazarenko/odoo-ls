@@ -553,3 +553,683 @@ pub fn test_hover_same_type_keeps_its_value(mut session: SessionInfo) {
     let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, at.line, at.character).unwrap();
     assert!(hover.contains("def g(") && hover.contains("Doc of a"), "{hover}");
 }
+
+/// Hover, go to definition, Find References and rename see names inside annotation strings, including nested
+/// quoted strings, implicit concatenation (same line and multiline), escapes, non-ASCII names, attributes and PEP 695
+/// type parameters; `typing.cast` and its import/assignment aliases are annotation contexts, a user function named
+/// `cast` is not; `Literal[...]` values and `Annotated[...]` metadata are not annotation expressions.
+pub fn test_string_annotation_navigation_and_tokens(mut session: SessionInfo) {
+    use lsp_types::{Range, SemanticTokensParams, SemanticTokensResult};
+    use odoo_ls_server::core::odoo::{Odoo, SyncOdoo};
+    use odoo_ls_server::features::references::ReferenceFeature;
+
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions/string_annotations_lsp.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).unwrap();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    let line_of = |marker: &str| lines.iter().position(|line| line.contains(marker)).unwrap_or_else(|| panic!("no line {marker}"));
+    let position = |line: usize, byte: usize| -> Position {
+        Position { line: line as u32, character: lines[line][..byte].encode_utf16().count() as u32 }
+    };
+    let at = |marker: &str, needle: &str, nth: usize| -> Position {
+        let line = line_of(marker);
+        let byte = lines[line].match_indices(needle).nth(nth).unwrap_or_else(|| panic!("no {needle} #{nth} in {marker}")).0;
+        position(line, byte)
+    };
+    let range_on = |line: usize, byte: usize, len: usize| -> Range {
+        Range { start: position(line, byte), end: position(line, byte + len) }
+    };
+    let range_of = |marker: &str, needle: &str, nth: usize| -> Range {
+        let line = line_of(marker);
+        let byte = lines[line].match_indices(needle).nth(nth).unwrap_or_else(|| panic!("no {needle} #{nth} in {marker}")).0;
+        range_on(line, byte, needle.len())
+    };
+    let declaration = range_of("class Item:", "Item", 0);
+    // Find References adds the declaration with the whole range of the symbol (`class Item` through its body). The
+    // end of the declaration is the last non-blank line of its indented body, before the next non-indented statement.
+    let full_declaration = |start_line: usize| -> Range {
+        let mut end_line = start_line;
+        let mut next = start_line + 1;
+        while next < lines.len() {
+            let line = lines[next];
+            if line.trim().is_empty() {
+                next += 1;
+                continue;
+            }
+            if line.chars().next().is_some_and(char::is_whitespace) {
+                end_line = next;
+                next += 1;
+                continue;
+            }
+            break;
+        }
+        Range { start: position(start_line, 0), end: position(end_line, lines[end_line].len()) }
+    };
+    let declaration_full = full_declaration(line_of("class Item:"));
+    let inner = at("inner:", "Item", 0);
+    let mut positives: Vec<(&str, Position, Range)> = vec![
+        ("plain", at("plain:", "Item", 0), range_of("plain:", "Item", 0)),
+        ("inner", inner, range_of("inner:", "Item", 0)),
+        ("union", at("union:", "Item", 0), range_of("union:", "Item", 0)),
+        ("nested", at("nested:", "Item", 0), range_of("nested:", "Item", 0)),
+        ("nested_quoted", at("nested_quoted:", "Item", 0), range_of("nested_quoted:", "Item", 0)),
+        ("escaped_quotes", at("escaped_quotes:", "Item", 0), range_of("escaped_quotes:", "Item", 0)),
+        ("escaped_name", at("escaped_name:", "\\u0049tem", 0), range_of("escaped_name:", "\\u0049tem", 0)),
+        (
+            "named_escape",
+            at("named_escape:", r"\N{LATIN CAPITAL LETTER I}tem", 0),
+            range_of("named_escape:", r"\N{LATIN CAPITAL LETTER I}tem", 0),
+        ),
+        ("concat_list", at("concat_list:", "Item", 0), range_of("concat_list:", "Item", 0)),
+        ("metadata annotation", at("metadata:", "Item", 0), range_of("metadata:", "Item", 0)),
+        ("annotated_string annotation", at("annotated_string:", "Item", 0), range_of("annotated_string:", "Item", 0)),
+        ("annotated_alias annotation", at("annotated_alias:", "Item", 0), range_of("annotated_alias:", "Item", 0)),
+        ("generic_holder", at("generic_holder:", "Item", 0), range_of("generic_holder:", "Item", 0)),
+        ("alias declaration target", at("AliasToItem = Item", "Item", 1), range_of("AliasToItem = Item", "Item", 1)),
+    ];
+    // same-line implicit concatenation: `"It" "em"` maps to the text between the outer quotes
+    let concat_tokens = {
+        let line = line_of("concat:");
+        let text = lines[line];
+        let quotes: Vec<usize> = text.match_indices('"').map(|(index, _)| index).collect();
+        assert_eq!(quotes.len(), 4, "two string parts in `{text}`");
+        let start = quotes[0] + 1;
+        let end = quotes[3];
+        let range = Range { start: position(line, start), end: position(line, end) };
+        let cursor = position(line, quotes[2] + 1);
+        positives.push(("concat", cursor, range));
+        vec![
+            range_on(line, quotes[0] + 1, quotes[1] - (quotes[0] + 1)),
+            range_on(line, quotes[2] + 1, quotes[3] - (quotes[2] + 1)),
+        ]
+    };
+    // multiline implicit concatenation with the name in one part
+    {
+        let line = line_of("concat_multiline:") + 2;
+        let byte = lines[line].find("Item").unwrap();
+        positives.push(("concat_multiline", position(line, byte), range_on(line, byte, 4)));
+    }
+    // multiline implicit concatenation splitting the name
+    let (split_multiline, split_tokens, split_cursor) = {
+        let first = line_of("concat_split_multiline:") + 1;
+        let second = first + 1;
+        let first_quote = lines[first].find('"').unwrap();
+        let second_quotes: Vec<usize> = lines[second].match_indices('"').map(|(index, _)| index).collect();
+        assert_eq!(second_quotes.len(), 2, "one string part on `{}`", lines[second]);
+        let start = first_quote + 1;
+        let end = second_quotes[1];
+        let range = Range { start: position(first, start), end: position(second, end) };
+        let tokens = vec![range_on(first, start, 2), range_on(second, second_quotes[0] + 1, 2)];
+        let cursor = position(second, second_quotes[0] + 1);
+        (range, tokens, cursor)
+    };
+    positives.push(("concat_split_multiline", split_cursor, split_multiline));
+    // casts: typing.cast, typing_extensions.cast, aliased imports, module and assignment aliases
+    for (name, marker) in [
+        ("typing.cast", "a = typing.cast"),
+        ("typing_extensions.cast", "b = typing_extensions.cast"),
+        ("module alias cast", "c = te.cast"),
+        ("assigned module alias cast", "d = mod_alias.cast"),
+        ("imported cast", "e = cast"),
+        ("aliased import cast", "f = alias_cast"),
+        ("extensions aliased cast", "g = ext_alias"),
+        ("assigned cast alias", "h = te_alias"),
+        ("keyword cast", "i = cast"),
+    ] {
+        positives.push((name, at(marker, "Item", 0), range_of(marker, "Item", 0)));
+    }
+
+    let negatives: Vec<(&str, Position, Range)> = vec![
+        ("metadata value", at("metadata:", "Item", 1), range_of("metadata:", "Item", 1)),
+        ("literal value", at("literal:", "Item", 0), range_of("literal:", "Item", 0)),
+        ("literal string value", at("literal_string:", "Item", 0), range_of("literal_string:", "Item", 0)),
+        ("literal alias value", at("literal_alias:", "Item", 0), range_of("literal_alias:", "Item", 0)),
+        ("annotated string metadata", at("annotated_string:", "Item", 1), range_of("annotated_string:", "Item", 1)),
+        ("annotated alias metadata", at("annotated_alias:", "Item", 1), range_of("annotated_alias:", "Item", 1)),
+        ("user defined cast", at("fake = cast", "Item", 0), range_of("fake = cast", "Item", 0)),
+        ("cast parameter", at("parameter_cast =", "Item", 0), range_of("parameter_cast =", "Item", 0)),
+        ("cast local", at("assigned_cast =", "Item", 0), range_of("assigned_cast =", "Item", 0)),
+        ("cast prospective local", at("prospective_cast =", "Item", 0), range_of("prospective_cast =", "Item", 0)),
+    ];
+
+    let mut failures = vec![];
+
+    // hover: the class `Item`, not `str`
+    for (name, position, _) in positives.iter() {
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, position.line, position.character).unwrap_or_default();
+        if !hover.contains("(class) Item") || hover.contains("str") {
+            failures.push(format!("hover of {name} at {position:?}: {hover:?}"));
+        }
+    }
+    for (name, position, _) in negatives.iter() {
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, position.line, position.character).unwrap_or_default();
+        if hover.contains("(class) Item") || hover.contains("class Item") {
+            failures.push(format!("negative hover of {name} at {position:?}: {hover:?}"));
+        }
+    }
+
+    // go to definition: `class Item` below the annotations, once
+    for (name, position, _) in positives.iter() {
+        let locations = common::get_definition_locs(&mut session, file_symbol, file_info, position.line, position.character);
+        let on_declaration = locations.iter().any(|location| {
+            let range = location.target_selection_range;
+            range.start.line == declaration.start.line && range.start.character <= declaration.start.character
+                && declaration.end.character <= range.end.character
+        });
+        if !on_declaration || locations.len() != 1 {
+            failures.push(format!("definition of {name} at {position:?}: {locations:?}"));
+        }
+    }
+    for (name, position, _) in negatives.iter() {
+        let locations = common::get_definition_locs(&mut session, file_symbol, file_info, position.line, position.character);
+        if locations.iter().any(|location| location.target_selection_range.start.line == declaration.start.line) {
+            failures.push(format!("negative definition of {name} at {position:?}: {locations:?}"));
+        }
+    }
+
+    // Find References: every positive occurrence and the declaration, with exact ranges, once; no negative string
+    let references = ReferenceFeature::get_references(&mut session, file_symbol, file_info, inner.line, inner.character).unwrap_or_default();
+    let mut expected_locations: Vec<Range> = positives.iter().map(|(_, _, range)| *range).collect();
+    expected_locations.push(declaration_full);
+    expected_locations.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut found_locations: Vec<Range> = references.iter().map(|location| location.range).collect();
+    found_locations.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if found_locations != expected_locations {
+        failures.push(format!("references of Item:\n  found: {found_locations:?}\n  expected: {expected_locations:?}"));
+    }
+    for (name, _, range) in negatives.iter() {
+        if found_locations.contains(range) {
+            failures.push(format!("references include {name}: {range:?}"));
+        }
+    }
+
+    // Finding references to the class that holds the annotations keeps its declaration (its range encloses the
+    // annotated strings)
+    let holder_declaration_line = line_of("class Holder:") as u32;
+    let holder_refs = ReferenceFeature::get_references(&mut session, file_symbol, file_info, holder_declaration_line, 6).unwrap_or_default();
+    let holder_declarations: Vec<_> = holder_refs
+        .iter()
+        .filter(|location| location.range.start == Position { line: holder_declaration_line, character: 0 })
+        .collect();
+    if holder_declarations.len() != 1 {
+        failures.push(format!("references of Holder must have its declaration once: {holder_refs:?}"));
+    }
+
+    // rename from several positive positions: the same full edits, with exact ranges and new text; the declaration
+    // is edited at its name only
+    let mut expected_edit_ranges: Vec<Range> = positives.iter().map(|(_, _, range)| *range).collect();
+    expected_edit_ranges.push(declaration);
+    let mut expected_edits: Vec<(Range, String)> = expected_edit_ranges.iter().map(|range| (*range, "RenamedItem".to_string())).collect();
+    expected_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    for (name, position, _) in positives.iter() {
+        let Some(edit) = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+            text_document_position: document_position(&path, *position),
+            new_name: "RenamedItem".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        }) else {
+            failures.push(format!("rename from {name} at {position:?}: no edit"));
+            continue;
+        };
+        let mut edits: Vec<(Range, String)> = edit.changes.unwrap().into_values().flatten()
+            .map(|edit| (edit.range, edit.new_text))
+            .collect();
+        edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+        if edits != expected_edits {
+            failures.push(format!("rename from {name}:\n  found: {edits:?}\n  expected: {expected_edits:?}"));
+        }
+    }
+    for (name, position, _) in negatives.iter() {
+        let edit = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+            text_document_position: document_position(&path, *position),
+            new_name: "RenamedItem".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        });
+        let has_edits = edit
+            .and_then(|edit| edit.changes)
+            .is_some_and(|edits| edits.into_values().any(|edits| !edits.is_empty()));
+        if has_edits {
+            failures.push(format!("negative rename of {name} at {position:?} produced edits"));
+        }
+    }
+
+    // renaming `Item` inside the `\N{...}` escape replaces the mapped range only, keeping the surrounding
+    // `"list[` and `]"` of the annotation string
+    let named_escape_position = at("named_escape:", r"\N{LATIN CAPITAL LETTER I}tem", 0);
+    let named_escape_range = range_of("named_escape:", r"\N{LATIN CAPITAL LETTER I}tem", 0);
+    if let Some(edit) = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+        text_document_position: document_position(&path, named_escape_position),
+        new_name: "RenamedItem".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    }) {
+        let named_line = line_of("named_escape:");
+        let edits: Vec<_> = edit.changes.unwrap_or_default().into_values().flatten()
+            .filter(|edit| edit.range.start.line as usize == named_line)
+            .collect();
+        if edits.len() != 1 || edits[0].range != named_escape_range || edits[0].new_text != "RenamedItem" {
+            failures.push(format!("rename of named escape at {named_escape_range:?}: {edits:?}"));
+        } else {
+            let text = lines[named_line];
+            let start_byte = edits[0].range.start.character as usize;
+            let end_byte = edits[0].range.end.character as usize;
+            let replaced = format!("{}{}{}", &text[..start_byte], edits[0].new_text, &text[end_byte..]);
+            if !replaced.contains("\"list[RenamedItem]\"") {
+                failures.push(format!("rename of named escape changed the annotation around the name: {replaced:?}"));
+            }
+        }
+    } else {
+        failures.push("rename from the named escape gave no edit".to_string());
+    }
+
+    // semantic tokens: names inside annotations are colored once at their exact ranges; `Literal[...]` values and
+    // `Annotated` metadata are not.
+    let uri = FileMgr::pathname2uri(&path);
+    let Ok(Some(SemanticTokensResult::Tokens(tokens))) = Odoo::handle_semantic_tokens(&mut session, SemanticTokensParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    }) else { panic!("semantic tokens") };
+    let mut decoded: Vec<(u32, u32, u32, u32)> = vec![];
+    let (mut line, mut start) = (0u32, 0u32);
+    for token in &tokens.data {
+        if token.delta_line > 0 { line += token.delta_line; start = token.delta_start } else { start += token.delta_start }
+        decoded.push((line, start, start + token.length, token.token_type));
+    }
+    let legend = odoo_ls_server::features::semantic_tokens::SemanticTokensFeature::legend();
+    let class_type = legend.token_types.iter().position(|token| *token == lsp_types::SemanticTokenType::CLASS).unwrap() as u32;
+    let duplicates: Vec<_> = decoded.iter().enumerate().filter(|(index, token)| {
+        decoded[..*index].contains(token)
+    }).map(|(_, token)| *token).collect();
+    if !duplicates.is_empty() {
+        failures.push(format!("duplicate semantic tokens: {duplicates:?}"));
+    }
+    let tokens_in = |range: Range| -> Vec<(u32, u32, u32)> {
+        decoded.iter()
+            .filter(|&&(line, start, end, _)| {
+                line == range.start.line && start == range.start.character && end == range.end.character
+            })
+            .map(|&(_, start, end, token_type)| (start, end, token_type))
+            .collect()
+    };
+    let token_overlaps = |token_line: u32, token_start: u32, token_end: u32, range: Range| -> bool {
+        if token_line < range.start.line || token_line > range.end.line {
+            return false;
+        }
+        if range.start.line == range.end.line {
+            return token_line == range.start.line
+                && token_start < range.end.character
+                && range.start.character < token_end;
+        }
+        if token_line == range.start.line {
+            return token_end > range.start.character;
+        }
+        if token_line == range.end.line {
+            return token_start < range.end.character;
+        }
+        true
+    };
+    let utf16_to_byte = |text: &str, units: u32| -> usize {
+        let mut seen = 0u32;
+        for (byte, ch) in text.char_indices() {
+            if seen >= units {
+                return byte;
+            }
+            let width = ch.len_utf16() as u32;
+            if seen + width > units {
+                return byte;
+            }
+            seen += width;
+        }
+        text.len()
+    };
+    let source_of_range = |range: Range| -> String {
+        if range.start.line != range.end.line {
+            return String::new();
+        }
+        let line_text = lines.get(range.start.line as usize).copied().unwrap_or("");
+        let start = utf16_to_byte(line_text, range.start.character);
+        let end = utf16_to_byte(line_text, range.end.character);
+        line_text.get(start..end).unwrap_or("").to_string()
+    };
+    for (name, _, range) in positives.iter() {
+        let pieces: Vec<Range> = match *name {
+            "concat" => concat_tokens.clone(),
+            "concat_split_multiline" => split_tokens.clone(),
+            _ => vec![*range],
+        };
+        let mut expected_overlapping: Vec<(u32, u32, u32)> = pieces
+            .iter()
+            .map(|piece| (piece.start.line, piece.start.character, piece.end.character))
+            .collect();
+        expected_overlapping.sort();
+        let mut found_overlapping: Vec<(u32, u32, u32)> = decoded.iter()
+            .filter(|&&(line, start, end, _)| token_overlaps(line, start, end, *range))
+            .map(|&(line, start, end, _)| (line, start, end))
+            .collect();
+        found_overlapping.sort();
+        if found_overlapping != expected_overlapping {
+            failures.push(format!(
+                "semantic token ranges of {name} at {range:?}: found {found_overlapping:?}, expected {expected_overlapping:?}"
+            ));
+        }
+        for piece in pieces.iter() {
+            let found = tokens_in(*piece);
+            let expected = vec![(piece.start.character, piece.end.character, class_type)];
+            if found != expected {
+                failures.push(format!("semantic tokens of {name} at {piece:?}: {found:?}, expected {expected:?}"));
+            }
+        }
+        if matches!(*name, "concat" | "concat_split_multiline") {
+            for &(token_line, token_start, token_end, _) in decoded.iter()
+                .filter(|&&(line, start, end, _)| token_overlaps(line, start, end, *range))
+            {
+                let token_range = Range {
+                    start: Position { line: token_line, character: token_start },
+                    end: Position { line: token_line, character: token_end },
+                };
+                let text = source_of_range(token_range);
+                if text.contains(['\'', '"']) || text.chars().any(char::is_whitespace) {
+                    failures.push(format!(
+                        "semantic token of {name} covers quotes or whitespace at {token_range:?}: {text:?}"
+                    ));
+                }
+            }
+        }
+    }
+    for (name, _, range) in negatives.iter() {
+        let found: Vec<_> = decoded.iter()
+            .filter(|&&(line, start, end, _)| token_overlaps(line, start, end, *range))
+            .copied()
+            .collect();
+        if !found.is_empty() {
+            failures.push(format!("semantic tokens overlap {name} at {range:?}: {found:?}"));
+        }
+    }
+
+    // attribute annotation `"Outer.Inner"`: hover, definition, references, rename on the attribute name
+    let inner_attr_marker = "attribute:";
+    let attribute_inner = at(inner_attr_marker, "Inner", 0);
+    let attribute_inner_range = range_of(inner_attr_marker, "Inner", 0);
+    let attribute_outer_range = range_of(inner_attr_marker, "Outer", 0);
+    let inner_declaration = range_of("class Inner:", "Inner", 0);
+    for (name, range) in [("Outer", attribute_outer_range), ("Inner", attribute_inner_range)] {
+        let found = tokens_in(range);
+        let expected = vec![(range.start.character, range.end.character, class_type)];
+        if found != expected {
+            failures.push(format!("semantic tokens of attribute annotation {name} at {range:?}: {found:?}, expected {expected:?}"));
+        }
+    }
+    let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, attribute_inner.line, attribute_inner.character).unwrap_or_default();
+    if !hover.contains("(class) Inner") || hover.contains("str") {
+        failures.push(format!("hover of attribute annotation Inner: {hover:?}"));
+    }
+    let locations = common::get_definition_locs(&mut session, file_symbol, file_info, attribute_inner.line, attribute_inner.character);
+    if locations.len() != 1 || locations[0].target_selection_range.start.line != inner_declaration.start.line {
+        failures.push(format!("definition of attribute annotation Inner: {locations:?}"));
+    }
+    let attr_references = ReferenceFeature::get_references(&mut session, file_symbol, file_info, attribute_inner.line, attribute_inner.character).unwrap_or_default();
+    let attr_ranges: Vec<Range> = attr_references.iter().map(|location| location.range).collect();
+    if !attr_ranges.contains(&attribute_inner_range) || attr_ranges.len() != 2 {
+        failures.push(format!("references of Inner must be its declaration and attribute annotation once: {attr_ranges:?}"));
+    }
+    let mut attr_edits: Vec<(Range, String)> = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+        text_document_position: document_position(&path, attribute_inner),
+        new_name: "RenamedInner".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    }).and_then(|edit| edit.changes).map(|changes| changes.into_values().flatten().map(|edit| (edit.range, edit.new_text)).collect()).unwrap_or_default();
+    attr_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut expected_attr_edits = vec![
+        (attribute_inner_range, "RenamedInner".to_string()),
+        (inner_declaration, "RenamedInner".to_string()),
+    ];
+    expected_attr_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if attr_edits != expected_attr_edits {
+        failures.push(format!("rename of Inner edits:\n  found: {attr_edits:?}\n  expected: {expected_attr_edits:?}"));
+    }
+
+    // non-ASCII identifier inside a string annotation
+    let unicode_annotation = at("unicode:", "Élément", 0);
+    let unicode_range = range_of("unicode:", "Élément", 0);
+    let unicode_declaration = range_of("class Élément:", "Élément", 0);
+    let unicode_declaration_full = full_declaration(line_of("class Élément:"));
+    let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, unicode_annotation.line, unicode_annotation.character).unwrap_or_default();
+    if !hover.contains("(class) Élément") || hover.contains("str") {
+        failures.push(format!("hover of unicode annotation: {hover:?}"));
+    }
+    let locations = common::get_definition_locs(&mut session, file_symbol, file_info, unicode_annotation.line, unicode_annotation.character);
+    if locations.len() != 1 || locations[0].target_selection_range.start.line != unicode_declaration.start.line {
+        failures.push(format!("definition of unicode annotation: {locations:?}"));
+    }
+    let unicode_references = ReferenceFeature::get_references(&mut session, file_symbol, file_info, unicode_annotation.line, unicode_annotation.character).unwrap_or_default();
+    let unicode_ranges: Vec<Range> = unicode_references.iter().map(|location| location.range).collect();
+    if !unicode_ranges.contains(&unicode_range) || !unicode_ranges.contains(&unicode_declaration_full) || unicode_ranges.len() != 2 {
+        failures.push(format!("references of unicode annotation: {unicode_ranges:?}"));
+    }
+    let mut unicode_edits: Vec<(Range, String)> = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+        text_document_position: document_position(&path, unicode_annotation),
+        new_name: "Renommé".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    }).and_then(|edit| edit.changes).map(|changes| changes.into_values().flatten().map(|edit| (edit.range, edit.new_text)).collect()).unwrap_or_default();
+    unicode_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut expected_unicode_edits = vec![
+        (unicode_range, "Renommé".to_string()),
+        (unicode_declaration, "Renommé".to_string()),
+    ];
+    expected_unicode_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if unicode_edits != expected_unicode_edits {
+        failures.push(format!("rename of unicode annotation:\n  found: {unicode_edits:?}\n  expected: {expected_unicode_edits:?}"));
+    }
+    let unicode_token_expected = vec![(unicode_range.start.character, unicode_range.end.character, class_type)];
+    let unicode_tokens = tokens_in(unicode_range);
+    if unicode_tokens != unicode_token_expected {
+        failures.push(format!("semantic tokens of unicode annotation: {unicode_tokens:?}, expected {unicode_token_expected:?}"));
+    }
+
+    // PEP 695 type parameter named in a string annotation: definition, references, rename and token type
+    let type_param_marker = "def generic[T]";
+    let type_param_position = at(type_param_marker, "T", 0);
+    let type_param_range = range_of(type_param_marker, "T", 0);
+    let generic_line = line_of(type_param_marker);
+    let generic_annotation_positions: Vec<Position> = ["x: \"list[T]\"", "\"T\""].iter().flat_map(|needle| {
+        let byte = lines[generic_line].find(needle).unwrap();
+        let offset = if *needle == "x: \"list[T]\"" { byte + needle.find('T').unwrap() } else { byte + 1 };
+        [position(generic_line, offset)]
+    }).collect();
+    let generic_ranges: Vec<Range> = ["x: \"list[T]\"", "\"T\""].iter().flat_map(|needle| {
+        let byte = lines[generic_line].find(needle).unwrap();
+        let offset = if *needle == "x: \"list[T]\"" { byte + needle.find('T').unwrap() } else { byte + 1 };
+        [range_on(generic_line, offset, 1)]
+    }).collect();
+    for (index, position) in generic_annotation_positions.iter().enumerate() {
+        let locations = common::get_definition_locs(&mut session, file_symbol, file_info, position.line, position.character);
+        let on_param = locations.iter().any(|location| {
+            let range = location.target_selection_range;
+            range.start.line == type_param_position.line && range.start.character <= type_param_position.character
+                && type_param_position.character <= range.end.character
+        });
+        if !on_param || locations.len() != 1 {
+            failures.push(format!("definition of generic string T #{index}: {locations:?}"));
+        }
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, position.line, position.character).unwrap_or_default();
+        if !hover.contains("T: T") || hover.contains("str") {
+            failures.push(format!("hover of generic string T #{index} must show the type parameter T: {hover:?}"));
+        }
+        let refs = ReferenceFeature::get_references(&mut session, file_symbol, file_info, position.line, position.character).unwrap_or_default();
+        let mut ranges: Vec<Range> = refs.iter().map(|location| location.range).collect();
+        ranges.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+        let mut expected_ranges = vec![type_param_range, generic_ranges[0], generic_ranges[1]];
+        expected_ranges.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+        if ranges != expected_ranges {
+            failures.push(format!("references of generic T #{index}:\n  found: {ranges:?}\n  expected: {expected_ranges:?}"));
+        }
+    }
+    let mut generic_edits: Vec<(Range, String)> = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+        text_document_position: document_position(&path, generic_annotation_positions[0]),
+        new_name: "U".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    }).and_then(|edit| edit.changes).map(|changes| changes.into_values().flatten().map(|edit| (edit.range, edit.new_text)).collect()).unwrap_or_default();
+    generic_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut expected_generic_edits = vec![
+        (type_param_range, "U".to_string()),
+        (generic_ranges[0], "U".to_string()),
+        (generic_ranges[1], "U".to_string()),
+    ];
+    expected_generic_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if generic_edits != expected_generic_edits {
+        failures.push(format!("rename of generic T:\n  found: {generic_edits:?}\n  expected: {expected_generic_edits:?}"));
+    }
+    let type_parameter_type = legend.token_types.iter().position(|token| *token == lsp_types::SemanticTokenType::TYPE_PARAMETER).unwrap() as u32;
+    for (index, range) in generic_ranges.iter().enumerate() {
+        let token_types: Vec<u32> = tokens_in(*range).into_iter().map(|(_, _, token_type)| token_type).collect();
+        if token_types != [type_parameter_type] {
+            failures.push(format!("semantic tokens of generic string T #{index} at {range:?}: {token_types:?}"));
+        }
+    }
+
+    // PEP 695 type parameter of a `type` alias named in a string annotation: definition, references, rename, token
+    let alias_marker = "type Alias[T] = \"list[T]\"";
+    let alias_parameter_range = range_of(alias_marker, "T", 0);
+    let alias_string_position = at(alias_marker, "T", 1);
+    let alias_string_range = range_of(alias_marker, "T", 1);
+    let locations = common::get_definition_locs(&mut session, file_symbol, file_info, alias_string_position.line, alias_string_position.character);
+    let on_alias_param = locations.len() == 1 && {
+        let range = locations[0].target_selection_range;
+        range.start.line == alias_parameter_range.start.line
+            && range.start.character <= alias_parameter_range.start.character
+            && alias_parameter_range.end.character <= range.end.character
+    };
+    if !on_alias_param {
+        failures.push(format!("definition of T in the type alias string annotation: {locations:?}"));
+    }
+    let alias_hover = common::get_hover_markdown(&mut session, file_symbol, file_info, alias_string_position.line, alias_string_position.character).unwrap_or_default();
+    if !alias_hover.contains("T: T") || alias_hover.contains("str") {
+        failures.push(format!("hover of T in the type alias string annotation must show the type parameter T: {alias_hover:?}"));
+    }
+    let alias_refs = ReferenceFeature::get_references(&mut session, file_symbol, file_info, alias_string_position.line, alias_string_position.character).unwrap_or_default();
+    let mut alias_ranges: Vec<Range> = alias_refs.iter().map(|location| location.range).collect();
+    alias_ranges.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut expected_alias_ranges = vec![alias_parameter_range, alias_string_range];
+    expected_alias_ranges.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if alias_ranges != expected_alias_ranges {
+        failures.push(format!(
+            "references of T in the type alias string annotation:\n  found: {alias_ranges:?}\n  expected: {expected_alias_ranges:?}"
+        ));
+    }
+    let mut alias_edits: Vec<(Range, String)> = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+        text_document_position: document_position(&path, alias_string_position),
+        new_name: "U".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    }).and_then(|edit| edit.changes).map(|changes| changes.into_values().flatten().map(|edit| (edit.range, edit.new_text)).collect()).unwrap_or_default();
+    alias_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut expected_alias_edits = vec![
+        (alias_parameter_range, "U".to_string()),
+        (alias_string_range, "U".to_string()),
+    ];
+    expected_alias_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if alias_edits != expected_alias_edits {
+        failures.push(format!("rename of T in the type alias string annotation:\n  found: {alias_edits:?}\n  expected: {expected_alias_edits:?}"));
+    }
+    let alias_token_types: Vec<u32> = tokens_in(alias_string_range).into_iter().map(|(_, _, token_type)| token_type).collect();
+    if alias_token_types != [type_parameter_type] {
+        failures.push(format!("semantic tokens of T in the type alias string annotation: {alias_token_types:?}"));
+    }
+
+    // a variable bound to the class inside a string annotation: navigation and a `variable` semantic token
+    let var_alias_marker = "var_alias:";
+    let var_alias_position = at(var_alias_marker, "AliasToItem", 0);
+    let var_alias_range = range_of(var_alias_marker, "AliasToItem", 0);
+    let alias_decl_marker = "AliasToItem = Item";
+    let alias_decl_range = range_of(alias_decl_marker, "AliasToItem", 0);
+    let var_alias_hover = common::get_hover_markdown(&mut session, file_symbol, file_info, var_alias_position.line, var_alias_position.character).unwrap_or_default();
+    if !var_alias_hover.contains("AliasToItem: Item") || var_alias_hover.contains("str") {
+        failures.push(format!("hover of variable alias in a string annotation must show the alias bound to Item: {var_alias_hover:?}"));
+    }
+    let var_alias_locations = common::get_definition_locs(&mut session, file_symbol, file_info, var_alias_position.line, var_alias_position.character);
+    let on_alias_decl = var_alias_locations.len() == 1 && {
+        let range = var_alias_locations[0].target_selection_range;
+        range.start.line == alias_decl_range.start.line
+            && range.start.character <= alias_decl_range.start.character
+            && alias_decl_range.end.character <= range.end.character
+    };
+    if !on_alias_decl {
+        failures.push(format!("definition of AliasToItem in a string annotation: {var_alias_locations:?}"));
+    }
+    let var_alias_refs = ReferenceFeature::get_references(&mut session, file_symbol, file_info, var_alias_position.line, var_alias_position.character).unwrap_or_default();
+    let mut var_alias_ranges: Vec<Range> = var_alias_refs.iter().map(|location| location.range).collect();
+    var_alias_ranges.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut expected_var_alias_ranges = vec![alias_decl_range, var_alias_range];
+    expected_var_alias_ranges.sort_by_key(|range| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if var_alias_ranges != expected_var_alias_ranges {
+        failures.push(format!(
+            "references of AliasToItem:\n  found: {var_alias_ranges:?}\n  expected: {expected_var_alias_ranges:?}"
+        ));
+    }
+    let mut var_alias_edits: Vec<(Range, String)> = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+        text_document_position: document_position(&path, var_alias_position),
+        new_name: "RenamedAlias".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    }).and_then(|edit| edit.changes).map(|changes| changes.into_values().flatten().map(|edit| (edit.range, edit.new_text)).collect()).unwrap_or_default();
+    var_alias_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    let mut expected_var_alias_edits = vec![
+        (alias_decl_range, "RenamedAlias".to_string()),
+        (var_alias_range, "RenamedAlias".to_string()),
+    ];
+    expected_var_alias_edits.sort_by_key(|(range, _)| (range.start.line, range.start.character, range.end.line, range.end.character));
+    if var_alias_edits != expected_var_alias_edits {
+        failures.push(format!(
+            "rename of AliasToItem:\n  found: {var_alias_edits:?}\n  expected: {expected_var_alias_edits:?}"
+        ));
+    }
+    let variable_type = legend.token_types.iter().position(|token| *token == lsp_types::SemanticTokenType::VARIABLE).unwrap() as u32;
+    let var_alias_token_expected = vec![(var_alias_range.start.character, var_alias_range.end.character, variable_type)];
+    let var_alias_tokens = tokens_in(var_alias_range);
+    if var_alias_tokens != var_alias_token_expected {
+        failures.push(format!("semantic tokens of variable alias: {var_alias_tokens:?}, expected {var_alias_token_expected:?}"));
+    }
+
+    // malformed and empty annotation strings neither parse as annotations nor panic, and do not resolve, reference
+    // or rename the Item class
+    for marker in ["bad_syntax:", "empty_string:"] {
+        let line = line_of(marker);
+        let text = lines[line];
+        let quote = text.find('"').unwrap_or_else(|| panic!("no string in `{text}`"));
+        let character = (quote + 1) as u32;
+        let hover = common::get_hover_markdown(&mut session, file_symbol, file_info, line as u32, character).unwrap_or_default();
+        if hover.contains("Item") || hover.contains("class Item") {
+            failures.push(format!("malformed annotation `{marker}` hovered as Item: {hover:?}"));
+        }
+        let locations = common::get_definition_locs(&mut session, file_symbol, file_info, line as u32, character);
+        if locations.iter().any(|location| location.target_selection_range.start.line == declaration.start.line) {
+            failures.push(format!("malformed annotation `{marker}` resolved to Item: {locations:?}"));
+        }
+        let references = ReferenceFeature::get_references(&mut session, file_symbol, file_info, line as u32, character).unwrap_or_default();
+        if references.iter().any(|location| location.range.start.line == declaration.start.line) {
+            failures.push(format!("malformed annotation `{marker}` referenced Item: {references:?}"));
+        }
+        let rename = odoo_ls_server::features::rename::RenameFeature::rename(&mut session, lsp_types::RenameParams {
+            text_document_position: document_position(&path, Position { line: line as u32, character }),
+            new_name: "RenamedItem".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        });
+        let has_edits = rename
+            .and_then(|edit| edit.changes)
+            .is_some_and(|changes| changes.into_values().any(|edits| !edits.is_empty()));
+        if has_edits {
+            failures.push(format!("malformed annotation `{marker}` produced a rename edit"));
+        }
+        let literal_range = Range {
+            start: position(line, quote),
+            end: position(line, text.len()),
+        };
+        let token_hits: Vec<_> = decoded
+            .iter()
+            .filter(|&&(token_line, start, end, _)| token_overlaps(token_line, start, end, literal_range))
+            .copied()
+            .collect();
+        if !token_hits.is_empty() {
+            failures.push(format!("malformed annotation `{marker}` got semantic tokens: {token_hits:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

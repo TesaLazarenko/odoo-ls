@@ -41,6 +41,8 @@ pub struct ClassSymbol {
     /// A decorator whose result is not known (`def to_instance(cls): return cls()`): the name may be anything, so
     /// the calls of methods through it are not checked.
     pub uncertain_decorators: bool,
+    /// Declared only under `if TYPE_CHECKING:`: the type checker sees it, Python does not at run time.
+    pub type_checking_only: bool,
     /// Type parameters and type arguments given to the bases, for a generic class only.
     pub generics: Option<Box<crate::core::generics::ClassGenerics>>,
     pub range: TextRange,
@@ -78,6 +80,7 @@ impl ClassSymbol {
             values_keys: None,
             decorated_value: None,
             uncertain_decorators: false,
+            type_checking_only: false,
             generics: None,
             _model: None,
             noqas: NoqaInfo::None,

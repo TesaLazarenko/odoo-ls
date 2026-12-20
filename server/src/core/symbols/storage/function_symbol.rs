@@ -7,6 +7,7 @@ use ruff_text_size::{TextRange, TextSize};
 
 use crate::{constants::{BuildStatus, BuildSteps, OYarn}, core::{evaluation::{Evaluation, EvaluationSymbolPtr}, generics, file_mgr::NoqaInfo, symbols::{SymbolTable, symbol_keys::{FunctionKey, SymbolKey, VariableKey, Wk}}}, oyarn, threads::SessionInfo};
 use crate::core::evaluation_context::Context;
+use crate::core::static_condition::TypingScope;
 
 use super::{symbol_mgr::{SectionRange, SymbolMgr}};
 
@@ -38,6 +39,9 @@ pub struct FunctionSymbol {
     pub is_property: bool,
     pub doc_string: Option<String>,
     pub node_index: AtomicNodeIndex,
+    /// The final typing-alias scope of the function body: the methods of classes nested in it are built later
+    /// and still see the closures of the enclosing function.
+    pub typing_scope: Option<Box<TypingScope>>,
     pub diagnostics: HashMap<BuildSteps, Vec<Diag>>, //only temporary used for CLASS and FUNCTION to be collected like others are stored on FileInfo
     pub evaluations: Vec<Evaluation>, //Vec, because sometimes a single allocation can be ambiguous, like ''' a = "5" if X else 5 '''
     pub(super) current_build_step: BuildSteps,
@@ -60,6 +64,8 @@ pub struct FunctionSymbol {
     /// `@x.setter` / `@x.deleter def x(...)`: a method of the property `x`, which the name
     /// still means (the getter); looked up by position only.
     pub is_property_accessor: bool,
+    /// Declared only under `if TYPE_CHECKING:`: the type checker sees it, Python does not at run time.
+    pub type_checking_only: bool,
     /// What its decorators make of the name, when not the function itself (see `core::decorators`).
     pub decorated: Option<Box<crate::core::decorators::Decorated>>,
     /// What its decorators made of it, when not the function itself, also when its own calls
@@ -100,6 +106,7 @@ impl FunctionSymbol {
             is_property: false,
             diagnostics: HashMap::default(),
             node_index: AtomicNodeIndex::default(),
+            typing_scope: None,
             doc_string: None,
             evaluations: vec![],
             current_build_step: BuildSteps::ARCH,
@@ -112,6 +119,7 @@ impl FunctionSymbol {
             is_wrapper: false,
             changes_arguments: false,
             is_property_accessor: false,
+            type_checking_only: false,
             decorated: None,
             decorated_value: None,
             returned_params: vec![],

@@ -23,7 +23,10 @@ use crate::core::file_mgr::FileInfoKey;
 use crate::core::import_resolver::resolve_import_stmt;
 use crate::core::python_arch_builder_hooks::PythonArchBuilderHooks;
 use crate::core::python_utils;
-use crate::core::static_condition::StaticTarget;
+use crate::core::static_condition::{
+    StaticTarget, TypingAliasKind, TypingAliases, TypingLocalBinding, TypingScope, TypingScopeKind,
+    type_checking_branch_resolved,
+};
 use crate::core::symbols::ClassSymbol;
 use crate::core::symbols::symbol_keys::ClassKey;
 use crate::core::symbols::symbol_table_impl::MemberCache;
@@ -70,6 +73,24 @@ pub struct PythonArchBuilder {
     narrowings: std::cell::Cell<usize>,
     /// The target of an assignment is visited.
     in_target: bool,
+    /// Imports and shadows of `typing`/`typing_extensions` and `TYPE_CHECKING` in nested scopes. The module scope is
+    /// stored on the file symbol.
+    typing_scopes: Vec<TypingScope>,
+    /// The module's final typing aliases, used by the bodies of functions (which run after the module is loaded).
+    module_final_typing_aliases: Option<TypingAliases>,
+    /// Nesting depth of `if TYPE_CHECKING:` branches: bindings there are not runtime declarations.
+    type_checking_depth: usize,
+    /// `global` names declared in each function being built.
+    declared_globals: HashMap<SymbolKey, HashSet<String>>,
+    /// `nonlocal` names declared in each function being built.
+    declared_nonlocals: HashMap<SymbolKey, HashSet<String>>,
+}
+
+/// The typing-alias state of the file and of the lexical scopes being built.
+#[derive(Clone, Debug)]
+struct TypingState {
+    aliases: TypingAliases,
+    scopes: Vec<TypingScope>,
 }
 
 /// The sections a `raise` and a `return` leave a part of a `try` from.
@@ -102,6 +123,11 @@ impl PythonArchBuilder {
             named_exprs: 0,
             narrowings: std::cell::Cell::new(0),
             in_target: false,
+            typing_scopes: vec![],
+            module_final_typing_aliases: None,
+            type_checking_depth: 0,
+            declared_globals: HashMap::default(),
+            declared_nonlocals: HashMap::default(),
         })
     }
 
@@ -178,6 +204,16 @@ impl PythonArchBuilder {
                 }
             };
             if self.file_mode {
+                let future_annotations = ast.iter().any(|stmt| {
+                    matches!(
+                        stmt,
+                        Stmt::ImportFrom(import_from)
+                            if import_from.level == 0
+                                && import_from.module.as_ref().is_some_and(|module| module.as_str() == "__future__")
+                                && import_from.names.iter().any(|alias| alias.name.as_str() == "annotations")
+                    )
+                });
+                session.st_mut().set_future_annotations(self.file, future_annotations);
                 let source = DynamicSource {
                     own: PythonArchBuilder::created_xml_ids(session, self.file, ast),
                     files: PythonArchBuilder::converted_files(session, self.file, ast),
@@ -204,7 +240,45 @@ impl PythonArchBuilder {
                 session.current_noqa = noqas;
                 old
             };
+            let standalone_module_aliases = if self.file_mode { None } else { session.st().typing_aliases(self.file).cloned() };
+            let function_for_typing_scope = if self.file_mode {
+                // Functions run after the module is loaded: their bodies see the final module aliases, while
+                // top-level code (and classes defined there) sees the aliases as the statements are reached.
+                // Imported `TYPE_CHECKING` re-exports are resolved statically from the source AST: no import is
+                // resolved or built while computing the aliases.
+                let file_path = session.st().file_path(self.file).to_string();
+                let resolver = StaticTypingResolver::new(&*session);
+                self.module_final_typing_aliases = Some(collect_module_typing_aliases_with_resolver(
+                    ast,
+                    StaticTarget::of(session.sync_odoo),
+                    Some(file_path),
+                    Some(&resolver),
+                ));
+                None
+            } else {
+                let f = self.sym_stack[0].unwrap_function_key();
+                // Methods rebuilt alone recover the lexical scopes of the functions enclosing their class.
+                self.module_final_typing_aliases = standalone_module_aliases.clone();
+                self.typing_scopes = enclosing_typing_scopes(session.st(), f);
+                self.type_checking_depth = usize::from(is_in_type_checking_only_scope(session.st(), SymbolKey::Function(f)));
+                let table = session.st();
+                let parameters: Vec<String> = table[f]
+                    .args
+                    .iter()
+                    .filter_map(|arg| arg.symbol.upgrade(table))
+                    .map(|variable| table[variable].name.to_string())
+                    .collect();
+                self.push_typing_scope_for_function(session, f, parameters, ast);
+                Some(f)
+            };
             self.visit_node(session, ast);
+            if let Some(f) = function_for_typing_scope {
+                self.pop_typing_scope_for_function(session, f);
+                // Building a function alone must not change the module aliases stored for the file.
+                if let Some(aliases) = standalone_module_aliases {
+                    session.st_mut().set_typing_aliases(self.file, aliases);
+                }
+            }
             session.current_noqa = old_noqa;
             session.noqas_stack = old_stack_noqa;
             self._resolve_all_symbols(session);
@@ -439,6 +513,26 @@ impl PythonArchBuilder {
                         happen for example in a .pyi that is importing the .pyd file with the same name. As both exists, odools will try to import the pyi a second time in the same file,
                         and so create a borrow error here
                         */
+                        let from_typing_star = level == 0
+                            && from_stmt.is_some_and(|module| matches!(module.as_str(), "typing" | "typing_extensions"));
+                        let source_typing_aliases = if from_typing_star {
+                            None
+                        } else {
+                            let source_file = session.st().get_file(import_symbol);
+                            if let Some(source_file) = source_file {
+                                // What a star import binds as a typing alias depends on the source module's final
+                                // aliases: rebuild this file's ARCH when they can change. Not while the source is
+                                // being built by this import (`a` and `b` importing each other with `*`): an ARCH
+                                // dependency would form a cycle and change the import order of the rebuild.
+                                let source_building = SymbolKey::from(source_file)
+                                    .as_buildable_symbol_key()
+                                    .is_some_and(|buildable| session.st().build_status(buildable, BuildSteps::ARCH) == BuildStatus::IN_PROGRESS);
+                                if !source_building {
+                                    session.st_mut().add_dependency(self.file, source_file, BuildSteps::ARCH, BuildSteps::ARCH);
+                                }
+                            }
+                            source_file.and_then(|file| session.st().typing_aliases(file).cloned())
+                        };
                         let mut import_variables_to_create = vec![];
                         for (name, loc_syms) in session.st().iter_symbols(import_symbol) {
                             // the type parameters of a `type` statement are no names of the module
@@ -476,10 +570,20 @@ impl PythonArchBuilder {
                                     }
                                 }
                             }
-                            let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name, import_result.range);
+                            let scope = *self.sym_stack.last().unwrap();
+                            let variable_key = session.st_mut().add_new_variable(scope, &name, import_result.range);
                             let variable = &mut session.st_mut()[variable_key];
                             variable.is_import_variable = true;
                             variable.evaluations = evaluations;
+                            let typing_kind = if from_typing_star {
+                                (name.as_str() == "TYPE_CHECKING").then_some(TypingAliasKind::TypeChecking)
+                            } else if let Some(aliases) = source_typing_aliases.as_ref() {
+                                aliases.imported_kind(name.as_str())
+                            } else {
+                                ((from_stmt.is_some() || level > 0) && name.as_str() == "TYPE_CHECKING")
+                                    .then_some(TypingAliasKind::TypeChecking)
+                            };
+                            self.on_binding(session, scope, &name, typing_kind);
                         }
                     }
                 }
@@ -489,8 +593,11 @@ impl PythonArchBuilder {
                 } else {
                     import_name.name.split(".").next().unwrap()
                 };
-                let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), var_name, import_name.range);
+                let scope = *self.sym_stack.last().unwrap();
+                let variable_key = session.st_mut().add_new_variable(scope, var_name, import_name.range);
                 session.st_mut()[variable_key].is_import_variable = true;
+                let typing_kind = typing_import_kind_for_alias(session, self.file, from_stmt, level, import_name);
+                self.on_binding(session, scope, var_name, typing_kind);
             }
         }
     }
@@ -582,28 +689,51 @@ impl PythonArchBuilder {
                     self.visit_expr(session, &aug_assign_stmt.value);
                     self.extend_all(session, aug_assign_stmt);
                     self.declare_augmented(session, aug_assign_stmt);
+                    if let Expr::Name(name) = aug_assign_stmt.target.as_ref() {
+                        let scope = *self.sym_stack.last().unwrap();
+                        // An augmented assignment reads the binding before replacing it: it shadows a typing alias
+                        // but does not define a runtime declaration for a `global`/`nonlocal` name.
+                        self.bind_typing_name(session, scope, &name.id, None);
+                    }
                 }
                 Stmt::Delete(stmt_delete) => {
-                    stmt_delete.targets.iter().for_each(|del_target_expr| self.visit_expr(session, del_target_expr));
+                    let scope = *self.sym_stack.last().unwrap();
+                    for del_target_expr in stmt_delete.targets.iter() {
+                        self.visit_expr(session, del_target_expr);
+                        let mut names = vec![];
+                        python_utils::target_names(del_target_expr, &mut names);
+                        for name in names {
+                            self.bind_typing_name(session, scope, &name.id, None);
+                        }
+                    }
                 },
                 Stmt::TypeAlias(stmt_type_alias) => {
+                    // both the bounds and the value of a type alias are evaluated lazily (PEP 695)
+                    session.st_mut().add_lazy_type_range(self.file, stmt_type_alias.value.range());
+                    if let Some(type_params) = stmt_type_alias.type_params.as_deref() {
+                        session.st_mut().add_lazy_type_range(self.file, type_params.range());
+                    }
                     // its type parameters are names of the statement only (`type Pair[T] = tuple[T, T]`)
                     if let Some(type_params) = stmt_type_alias.type_params.as_deref() {
                         let scope = *self.sym_stack.last().unwrap();
                         for name in crate::features::ast_utils::AstUtils::type_param_identifiers(type_params) {
                             let variable = session.st_mut().add_new_variable(scope, name.as_str(), name.range);
                             session.st_mut()[variable].is_type_param = true;
-                            session.st_mut()[variable].visibility_mut().until = Some(stmt_type_alias.range.end());
+                            let visibility = session.st_mut()[variable].visibility_mut();
+                            visibility.from = Some(stmt_type_alias.range.start());
+                            visibility.until = Some(stmt_type_alias.range.end());
                         }
                     }
                     self.visit_expr(session, &stmt_type_alias.value);
                     // `type Name = value` binds the name, as `Name = value` would
                     if let Expr::Name(name) = stmt_type_alias.name.as_ref() {
+                        let scope = *self.sym_stack.last().unwrap();
                         let variable =
                             session
                                 .st_mut()
-                                .add_new_variable(*self.sym_stack.last().unwrap(), &name.id, name.range);
+                                .add_new_variable(scope, &name.id, name.range);
                         session.st_mut()[variable].bound_at = Some(stmt_type_alias.range.end());
+                        self.on_binding(session, scope, &name.id, None);
                     }
                 },
                 Stmt::Raise(stmt_raise) => {
@@ -611,8 +741,24 @@ impl PythonArchBuilder {
                     if let Some(stmt_cause) = stmt_raise.cause.as_ref() { self.visit_expr(session, stmt_cause) }
                     self.leave_try(session, |leaving| &mut leaving.raises);
                 },
-                Stmt::Global(_stmt_global) => {},
-                Stmt::Nonlocal(_stmt_nonlocal) => {},
+                Stmt::Global(stmt_global) => {
+                    let scope = *self.sym_stack.last().unwrap();
+                    let names = self.declared_globals.entry(scope).or_default();
+                    for name in stmt_global.names.iter() {
+                        names.insert(name.id.to_string());
+                    }
+                    let declared: Vec<String> = stmt_global.names.iter().map(|name| name.id.to_string()).collect();
+                    self.declare_in_typing_scope(scope, &declared, true);
+                },
+                Stmt::Nonlocal(stmt_nonlocal) => {
+                    let scope = *self.sym_stack.last().unwrap();
+                    let names = self.declared_nonlocals.entry(scope).or_default();
+                    for name in stmt_nonlocal.names.iter() {
+                        names.insert(name.id.to_string());
+                    }
+                    let declared: Vec<String> = stmt_nonlocal.names.iter().map(|name| name.id.to_string()).collect();
+                    self.declare_in_typing_scope(scope, &declared, false);
+                },
                 Stmt::Break(_) => {
                     // A `break` in a nested scope is invalid Python, and its sections would not
                     // be the loop's to merge
@@ -728,6 +874,7 @@ impl PythonArchBuilder {
         let mut prev_section = session.st().as_symbol_mgr(scope).get_last_index();
         let mut prev_operand: Option<&Expr> = None;
         let mut last_operand_section = None;
+        let mut operand_typing_states: Vec<TypingState> = vec![];
         let operand_negated = matches!(bool_op_expr.op, BoolOp::Or);
         let cond_sections = bool_op_expr.values.iter().map(|expr|{
             // B is only reached once A's outcome is known, so what A implies applies to B
@@ -742,6 +889,7 @@ impl PythonArchBuilder {
                 self.end_narrowings_of_tests(session, &[prev], operand_negated, expr.range().start());
             }
             self.visit_expr(session, expr);
+            operand_typing_states.push(self.snapshot_typing_state(session));
             prev_section = session.st().as_symbol_mgr(scope).get_last_index();
             prev_operand = Some(expr);
             let section = SectionIndex::INDEX(prev_section);
@@ -752,6 +900,10 @@ impl PythonArchBuilder {
             bool_op_expr.range().end() + TextSize::new(1),
             Some(SectionIndex::OR(cond_sections))
         );
+        if operand_typing_states.len() > 1 {
+            let after = merge_typing_states(&operand_typing_states);
+            self.restore_typing_state(session, &after);
+        }
         if matches!(bool_op_expr.op, BoolOp::And) { last_operand_section } else { None }
     }
 
@@ -761,14 +913,21 @@ impl PythonArchBuilder {
         let scope = *self.sym_stack.last().unwrap();
         let prefix_index = session.st().as_symbol_mgr(scope).get_last_index();
         let prefix_section = SectionIndex::INDEX(prefix_index);
+        let typing_before = self.snapshot_typing_state(session);
+        // The test runs before either branch at run time, though its source comes after the body.
+        let mut body_typing_start = typing_before.clone();
+        self.shadow_expression_bindings_in_state(session, &if_expr.test, &mut body_typing_start);
+        self.restore_typing_state(session, &body_typing_start);
 
         let narrow_body = self.declare_narrowing_at(session, scope, &if_expr.test, if_expr.body.range().start(), Some(prefix_section.clone()), false);
         session.st_mut().as_mut_symbol_mgr(scope).add_section(if_expr.body.range().start(), narrow_body);
         self.end_narrowings_of_tests(session, &[&if_expr.test], false, if_expr.body.range().start());
         self.visit_expr(session, &if_expr.body);
         let body_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+        let body_typing = self.snapshot_typing_state(session);
 
         session.st_mut().as_mut_symbol_mgr(scope).add_section(if_expr.test.range().start(), Some(prefix_section));
+        self.restore_typing_state(session, &typing_before);
         let visited = self.named_exprs;
         let condition_section = self.visit_condition(session, &if_expr.test);
         // what a `:=` of the test binds is bound in the body
@@ -797,6 +956,9 @@ impl PythonArchBuilder {
         self.end_narrowings_of_tests(session, &[&if_expr.test], true, if_expr.orelse.range().start());
         self.visit_expr(session, &if_expr.orelse);
         let orelse_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+        let orelse_typing = self.snapshot_typing_state(session);
+        let after_typing = merge_typing_states(&[body_typing, orelse_typing]);
+        self.restore_typing_state(session, &after_typing);
 
         session.st_mut().as_mut_symbol_mgr(scope).add_section(
             if_expr.range().end() + TextSize::new(1),
@@ -932,9 +1094,16 @@ impl PythonArchBuilder {
                 if let Some(parameters) = &lambda_expr.parameters {
                     PythonArchBuilder::handle_func_args(function_key, session, parameters);
                 }
+                let mut parameters = lambda_expr.parameters.as_deref().map(parameter_names).unwrap_or_default();
+                let mut locals = HashSet::default();
+                collect_named_expr_bindings(&lambda_expr.body, &mut locals);
+                parameters.extend(locals);
+                let scope = self.new_typing_scope(session, TypingScopeKind::Function, SymbolKey::Function(function_key), parameters, HashSet::default(), HashSet::default());
                 self.sym_stack.push(function_key.into());
+                self.typing_scopes.push(scope);
                 self.visit_expr(session, &lambda_expr.body);
                 self.end_narrowings(session, || type_narrowing::expr_endings(&lambda_expr.body));
+                self.typing_scopes.pop();
                 self.sym_stack.pop();
             },
             Expr::Generator(generator_expr) => {
@@ -1011,6 +1180,7 @@ impl PythonArchBuilder {
     }
 
     fn _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &StmtAnnAssign) {
+        session.st_mut().add_annotation_range(self.file, ann_assign_stmt.annotation.range());
         let assigns = match ann_assign_stmt.value.as_ref() {
             Some(value) => python_utils::unpack_assign(&[*ann_assign_stmt.target.clone()], Some(&ann_assign_stmt.annotation), Some(value)),
             None => python_utils::unpack_assign(&[*ann_assign_stmt.target.clone()], Some(&ann_assign_stmt.annotation), None)
@@ -1039,12 +1209,17 @@ impl PythonArchBuilder {
                             self.replace_narrowings(session, &name_expr.id, value.range(), ann_assign_stmt.range.end());
                         }
                     }
+                    let scope = *self.sym_stack.last().unwrap();
                     let variable_key = session.sync_odoo.symbol_table.add_new_variable(
-                        *self.sym_stack.last().unwrap(),
+                        scope,
                         &name_expr.id,
                         name_expr.range,
                     );
                     session.st_mut()[variable_key].bound_at = Some(ann_assign_stmt.range.end());
+                    session.st_mut()[variable_key].annotation_only = ann_assign_stmt.value.is_none();
+                    if ann_assign_stmt.value.is_some() {
+                        self.on_binding(session, scope, &name_expr.id, None);
+                    }
                 },
                 AssignTargetType::Attribute(ref _attr_expr) => {
                 }
@@ -1087,7 +1262,8 @@ impl PythonArchBuilder {
                     if narrows {
                         self.replace_narrowings(session, &name_expr.id, assign_stmt.value.range(), assign_stmt.range.end());
                     }
-                    let variable_key = session.st_mut().add_new_variable(*self.sym_stack.last().unwrap(), &name_expr.id, name_expr.range);
+                    let scope = *self.sym_stack.last().unwrap();
+                    let variable_key = session.st_mut().add_new_variable(scope, &name_expr.id, name_expr.range);
                     // the value is evaluated before the name is bound (`d = Bar() if d is None else d`)
                     session.st_mut()[variable_key].bound_at = Some(assign_stmt.range.end());
                     let variable = &session.st()[variable_key];
@@ -1114,6 +1290,7 @@ impl PythonArchBuilder {
                                 }
                             }
                     }
+                    self.on_binding(session, scope, &name_expr.id, None);
                 },
                 AssignTargetType::Attribute(ref _attr_expr) => {
                 }
@@ -1172,6 +1349,7 @@ impl PythonArchBuilder {
             // its value sees the previous binding, what follows in the same statement sees this one
             session.st_mut()[variable].bound_at = Some(named_expr.range.end());
             session.st_mut()[variable].is_named_expr = true;
+            self.on_binding(session, scope, &name_expr.id, None);
         }
     }
 
@@ -1201,6 +1379,7 @@ impl PythonArchBuilder {
             python_utils::target_names(&generator.target, &mut names);
         }
         let elements_end = generators.first().map(|generator| generator.target.range().start());
+        let target_names: Vec<String> = names.iter().map(|name| name.id.to_string()).collect();
         for name in names {
             let target = session
                 .st_mut()
@@ -1213,7 +1392,9 @@ impl PythonArchBuilder {
             }
         }
         session.st_mut()[comprehension].enclosing_range = generators.first().map(|generator| generator.iter.range());
+        let typing_scope = self.new_typing_scope(session, TypingScopeKind::Function, SymbolKey::Function(comprehension), target_names.clone(), HashSet::default(), HashSet::default());
         self.sym_stack.push(comprehension.into());
+        self.typing_scopes.push(typing_scope);
         for element in elements {
             self.visit_expr(session, element);
             self.end_narrowings(session, || type_narrowing::expr_endings(element));
@@ -1222,8 +1403,11 @@ impl PythonArchBuilder {
             if index == 0 {
                 // evaluated in the enclosing scope
                 self.sym_stack.pop();
+                self.typing_scopes.pop();
                 self.visit_expr(session, &generator.iter);
                 self.sym_stack.push(comprehension.into());
+                let typing_scope = self.new_typing_scope(session, TypingScopeKind::Function, SymbolKey::Function(comprehension), target_names.clone(), HashSet::default(), HashSet::default());
+                self.typing_scopes.push(typing_scope);
             } else {
                 self.visit_expr(session, &generator.iter);
             }
@@ -1231,6 +1415,7 @@ impl PythonArchBuilder {
                 self.visit_expr(session, condition);
             }
         }
+        self.typing_scopes.pop();
         self.sym_stack.pop();
     }
 
@@ -1315,8 +1500,23 @@ impl PythonArchBuilder {
         if func_def.body.is_empty() {
             return; //if body is empty, it usually means that the ast of the class is invalid. Skip it
         }
+        if let Some(type_params) = func_def.type_params.as_deref() {
+            session.st_mut().add_lazy_type_range(self.file, type_params.range());
+        }
+        for annotation in func_def.parameters.posonlyargs.iter()
+            .chain(func_def.parameters.args.iter())
+            .chain(func_def.parameters.kwonlyargs.iter())
+            .filter_map(|arg| arg.parameter.annotation.as_deref())
+            .chain(func_def.parameters.vararg.iter().filter_map(|arg| arg.annotation.as_deref()))
+            .chain(func_def.parameters.kwarg.iter().filter_map(|arg| arg.annotation.as_deref()))
+            .chain(func_def.returns.iter().map(|returns| returns.as_ref()))
+        {
+            session.st_mut().add_annotation_range(self.file, annotation.range());
+        }
         python_utils::expressions_of_def(func_def).for_each(|expression| self.visit_expr(session, expression));
-        let function_key = session.st_mut().add_new_function(*self.sym_stack.last().unwrap(),
+        let enclosing_scope = *self.sym_stack.last().unwrap();
+        self.on_binding(session, enclosing_scope, &func_def.name.id, None);
+        let function_key = session.st_mut().add_new_function(enclosing_scope,
             &func_def.name.id, func_def.range, func_def.body.first().unwrap().range().start());
         let func_sym = &mut session.st_mut()[function_key];
         func_sym.node_index.set(func_def.node_index.load());
@@ -1383,10 +1583,21 @@ impl PythonArchBuilder {
         session.current_noqa = noqa;
         //visit body
         if !self.file_mode || session.st().get_in_parents(function_key.into(), &[SymType::CLASS], true).is_none() {
+            let outer_typing_scopes = self.typing_scopes.clone();
+            let outer_module_aliases = session.st().typing_aliases(self.file).cloned();
             session.st_mut()[function_key].set_build_status(BuildSteps::ARCH, BuildStatus::IN_PROGRESS);
             self.sym_stack.push(function_key.into());
+            let parameter_names = parameter_names(&func_def.parameters);
+            self.push_typing_scope_for_function(session, function_key, parameter_names, &func_def.body);
             self.visit_node(session, &func_def.body);
+            self.pop_typing_scope_for_function(session, function_key);
             self.sym_stack.pop();
+            // bindings of a deferred nested function (`nonlocal`, a class body `global`) do not change the outer
+            // scope or the module while the outer code is visited
+            self.typing_scopes = outer_typing_scopes;
+            if let Some(aliases) = outer_module_aliases {
+                session.st_mut().set_typing_aliases(self.file, aliases);
+            }
             session.st_mut().set_build_status(function_key.into(), BuildSteps::ARCH, BuildStatus::DONE);
         }
         if add_noqa {
@@ -1398,8 +1609,12 @@ impl PythonArchBuilder {
         if class_def.body.is_empty() {
             return; //if body is empty, it usually means that the ast of the class is invalid. Skip it
         }
+        if let Some(type_params) = class_def.type_params.as_deref() {
+            session.st_mut().add_lazy_type_range(self.file, type_params.range());
+        }
         python_utils::expressions_of_class(class_def).for_each(|expression| self.visit_expr(session, expression));
         let parent = *self.sym_stack.last().unwrap();
+        self.on_binding(session, parent, &class_def.name.id, None);
         let class_key = session.st_mut().add_new_class(
             parent, class_def.name.id.as_str(), class_def.range, class_def.body.first().unwrap().range().start());
         PythonArchBuilder::add_type_params(session, class_key.into(), class_def.type_params.as_deref());
@@ -1426,7 +1641,9 @@ impl PythonArchBuilder {
         session.sync_odoo.symbol_table[class_key].noqas = noqas.clone();
         session.current_noqa = noqas;
         self.sym_stack.push(class_key.into());
+        self.typing_scopes.push(TypingScope::new(TypingScopeKind::Class, Some(class_key.into())));
         self.visit_node(session, &class_def.body);
+        self.typing_scopes.pop();
         self.sym_stack.pop();
         if add_noqa {
             session.noqas_stack.pop();
@@ -1750,9 +1967,274 @@ impl PythonArchBuilder {
         }
     }
 
+    /// Declarations made directly in `scope` by the type-checking branch `body`, and the range of that body.
+    fn mark_type_checking_body(&mut self, session: &mut SessionInfo, scope: SymbolKey, body: &[Stmt]) {
+        let (Some(first), Some(last)) = (body.first(), body.last()) else { return };
+        let body_range = TextRange::new(first.range().start(), last.range().end());
+        session.st_mut().add_type_checking_range(self.file, body_range);
+        let symbols: Vec<SymbolKey> = session
+            .st()
+            .iter_symbols(scope)
+            .flat_map(|(_, sections)| sections.values().flatten().copied())
+            .filter(|&key| {
+                let st = session.st();
+                if st.is_type_checking_only(key) {
+                    return false;
+                }
+                match key {
+                    SymbolKey::Variable(v) => {
+                        let variable = &st[v];
+                        let synthetic = variable.narrowing_check_range.is_some()
+                            || variable.narrowing_reset
+                            || variable.noop_narrowing
+                            || variable.is_type_param;
+                        !synthetic && body_range.contains_range(variable.range)
+                    }
+                    SymbolKey::Class(c) => body_range.contains_range(st[c].range),
+                    SymbolKey::Function(f) => body_range.contains_range(st[f].range),
+                    _ => false,
+                }
+            })
+            .collect();
+        for key in symbols {
+            session.st_mut().set_type_checking_only(key);
+        }
+    }
+
+    fn is_typing_name_relevant(&self, session: &SessionInfo, name: &str) -> bool {
+        if matches!(name, "typing" | "typing_extensions" | "TYPE_CHECKING") {
+            return true;
+        }
+        if self.typing_scopes.iter().any(|scope| scope.is_tracked_name(name)) {
+            return true;
+        }
+        if session.st().typing_aliases(self.file).is_some_and(|aliases| aliases.is_tracked_name(name)) {
+            return true;
+        }
+        self.module_final_typing_aliases.as_ref().is_some_and(|aliases| aliases.is_tracked_name(name))
+    }
+
+    fn new_typing_scope(
+        &self,
+        _session: &SessionInfo,
+        kind: TypingScopeKind,
+        symbol: SymbolKey,
+        local_names: Vec<String>,
+        globals: HashSet<String>,
+        nonlocals: HashSet<String>,
+    ) -> TypingScope {
+        let mut scope = TypingScope::new(kind, Some(symbol));
+        // Every local name shadows outer aliases from the start of the scope, whether or not it is a typing name
+        // today: it may become one (`import typing as local` later) and a scope is not revisited.
+        for name in local_names {
+            if !globals.contains(&name) && !nonlocals.contains(&name) {
+                scope.shadowed.insert(name);
+            }
+        }
+        scope.globals = globals;
+        scope.nonlocals = nonlocals;
+        scope
+    }
+
+    fn declare_in_typing_scope(&mut self, scope: SymbolKey, names: &[String], is_global: bool) {
+        if let Some(typing_scope) = self.typing_scopes.iter_mut().rev().find(|typing_scope| typing_scope.symbol == Some(scope)) {
+            for name in names {
+                typing_scope.set_local_binding(name, TypingLocalBinding::Unbound);
+                if is_global {
+                    typing_scope.globals.insert(name.clone());
+                    typing_scope.nonlocals.remove(name);
+                } else {
+                    typing_scope.nonlocals.insert(name.clone());
+                    typing_scope.globals.remove(name);
+                }
+            }
+        }
+    }
+
+    fn bind_typing_name(&mut self, session: &mut SessionInfo, target_scope: SymbolKey, name: &str, kind: Option<TypingAliasKind>) {
+        if matches!(target_scope, SymbolKey::File(_) | SymbolKey::Module(_) | SymbolKey::PythonPackage(_)) {
+            session.st_mut().set_typing_alias(self.file, name, kind);
+            return;
+        }
+        let Some(index) = self.typing_scopes.iter().rposition(|scope| scope.symbol == Some(target_scope)) else {
+            if self.typing_scopes.is_empty() {
+                session.st_mut().set_typing_alias(self.file, name, kind);
+            }
+            return;
+        };
+        let relevant = self.is_typing_name_relevant(session, name);
+        let is_global = self.typing_scopes[index].globals.contains(name);
+        let is_nonlocal = self.typing_scopes[index].nonlocals.contains(name);
+        let scope_kind = self.typing_scopes[index].kind;
+        if is_global {
+            // A class body runs while the module is loaded and writes the module namespace; inside a function it
+            // changes the module alias for the enclosing function's analysis (nearest function scope). A function
+            // body runs later, so its assignment only overrides the module's alias for itself.
+            if scope_kind == TypingScopeKind::Class {
+                self.typing_scopes[index].bind(name, kind, relevant);
+                if let Some(function_index) = self.typing_scopes[..index]
+                    .iter()
+                    .rposition(|scope| scope.kind == TypingScopeKind::Function)
+                {
+                    if self.typing_scopes[function_index].local_binding(name) == TypingLocalBinding::Unbound
+                        && !self.typing_scopes[function_index].nonlocals.contains(name)
+                    {
+                        self.typing_scopes[function_index].bind(name, kind, relevant);
+                    }
+                } else {
+                    session.st_mut().set_typing_alias(self.file, name, kind);
+                }
+            } else {
+                self.typing_scopes[index].bind(name, kind, relevant);
+            }
+            return;
+        }
+        if is_nonlocal {
+            if let Some(outer_index) = self.typing_scopes[..index].iter().rposition(|scope| scope.kind == TypingScopeKind::Function) {
+                self.typing_scopes[outer_index].bind(name, kind, relevant);
+            }
+            return;
+        }
+        self.typing_scopes[index].bind(name, kind, relevant);
+    }
+
+    fn note_runtime_binding(&mut self, session: &mut SessionInfo, scope: SymbolKey, name: &str) {
+        if self.type_checking_depth > 0 {
+            return;
+        }
+        let is_global = self.declared_globals.get(&scope).is_some_and(|names| names.contains(name));
+        let is_nonlocal = self.declared_nonlocals.get(&scope).is_some_and(|names| names.contains(name));
+        let target_scope = if is_global {
+            Some(SymbolKey::from(self.file))
+        } else if is_nonlocal {
+            let mut parent = session.st().parent(scope);
+            let mut target = None;
+            while let Some(current) = parent {
+                match current {
+                    SymbolKey::Function(_) => {
+                        target = Some(current);
+                        break;
+                    },
+                    SymbolKey::Class(_) => parent = session.st().parent(current),
+                    _ => break,
+                }
+            }
+            target
+        } else {
+            None
+        };
+        if let Some(target_scope) = target_scope {
+            session.st_mut().add_runtime_declared_name(self.file, target_scope, name);
+        }
+    }
+
+    /// A runtime binding of `name` in `scope`: it shadows a typing alias and may fulfill a `global`/`nonlocal`
+    /// declaration.
+    fn on_binding(&mut self, session: &mut SessionInfo, scope: SymbolKey, name: &str, kind: Option<TypingAliasKind>) {
+        self.bind_typing_name(session, scope, name, kind);
+        self.note_runtime_binding(session, scope, name);
+    }
+
+    fn resolve_module_typing_alias(&self, session: &SessionInfo, name: &str, inside_function: bool) -> Option<TypingAliasKind> {
+        if inside_function
+            && let Some(aliases) = self.module_final_typing_aliases.as_ref()
+        {
+            return aliases.resolve(name);
+        }
+        session.st().typing_aliases(self.file).and_then(|aliases| aliases.resolve(name))
+    }
+
+    fn resolve_typing_alias(&self, session: &SessionInfo, name: &str) -> Option<TypingAliasKind> {
+        let inside_function = self.typing_scopes.iter().any(|scope| scope.kind == TypingScopeKind::Function);
+        let len = self.typing_scopes.len();
+        for (index, scope) in self.typing_scopes.iter().enumerate().rev() {
+            // A class namespace is only visible to its own immediate body, not to nested classes or methods.
+            if scope.kind == TypingScopeKind::Class && index + 1 != len {
+                continue;
+            }
+            if scope.nonlocals.contains(name) {
+                continue;
+            }
+            match scope.local_binding(name) {
+                TypingLocalBinding::Module => return Some(TypingAliasKind::Module),
+                TypingLocalBinding::TypeChecking => return Some(TypingAliasKind::TypeChecking),
+                TypingLocalBinding::Shadowed => return None,
+                TypingLocalBinding::Unbound => {
+                    if scope.globals.contains(name) {
+                        return self.resolve_module_typing_alias(session, name, inside_function);
+                    }
+                },
+            }
+        }
+        self.resolve_module_typing_alias(session, name, inside_function)
+    }
+
+    fn type_checking_branch(&self, session: &SessionInfo, test: &Expr) -> Option<bool> {
+        type_checking_branch_resolved(test, &|name| self.resolve_typing_alias(session, name))
+    }
+
+    fn push_typing_scope_for_function(&mut self, session: &SessionInfo, function: FunctionKey, parameters: Vec<String>, body: &[Stmt]) {
+        let bindings = collect_scope_bindings(body);
+        let mut locals: Vec<String> = parameters;
+        locals.extend(bindings.locals.iter().cloned());
+        let scope = self.new_typing_scope(
+            session,
+            TypingScopeKind::Function,
+            SymbolKey::Function(function),
+            locals,
+            bindings.globals.clone(),
+            bindings.nonlocals.clone(),
+        );
+        self.declared_globals.insert(SymbolKey::Function(function), bindings.globals);
+        self.declared_nonlocals.insert(SymbolKey::Function(function), bindings.nonlocals);
+        self.typing_scopes.push(scope);
+    }
+
+    fn pop_typing_scope_for_function(&mut self, session: &mut SessionInfo, function: FunctionKey) {
+        let scope = self.typing_scopes.pop();
+        session.st_mut()[function].typing_scope = scope.filter(|scope| !scope.is_empty()).map(Box::new);
+        self.declared_globals.remove(&SymbolKey::Function(function));
+        self.declared_nonlocals.remove(&SymbolKey::Function(function));
+    }
+
+    fn snapshot_typing_state(&self, session: &SessionInfo) -> TypingState {
+        TypingState {
+            aliases: session.st().typing_aliases(self.file).cloned().unwrap_or_default(),
+            scopes: self.typing_scopes.clone(),
+        }
+    }
+
+    fn restore_typing_state(&mut self, session: &mut SessionInfo, state: &TypingState) {
+        session.st_mut().set_typing_aliases(self.file, state.aliases.clone());
+        self.typing_scopes = state.scopes.clone();
+    }
+
+    /// The typing-alias state after the `:=` bindings of `expr` are evaluated, without building its symbols.
+    fn shadow_expression_bindings_in_state(&self, session: &SessionInfo, expr: &Expr, state: &mut TypingState) {
+        let mut names = HashSet::default();
+        collect_named_expr_bindings(expr, &mut names);
+        if names.is_empty() {
+            return;
+        }
+        let target_scope = comprehension_free_scope(session, &self.sym_stack);
+        if matches!(target_scope, SymbolKey::File(_) | SymbolKey::Module(_) | SymbolKey::PythonPackage(_)) {
+            for name in names {
+                state.aliases.set(&name, None);
+            }
+        } else if let Some(frame) = state.scopes.iter_mut().rev().find(|scope| scope.symbol == Some(target_scope)) {
+            for name in names {
+                frame.bind(&name, None, true);
+            }
+        }
+    }
+
     fn visit_if(&mut self, session: &mut SessionInfo, if_stmt: &StmtIf) {
         // a branch the version or the platform of the interpreter rules out is not built
         let reachable = crate::core::static_condition::reachable_bodies(if_stmt, StaticTarget::of(session.sync_odoo));
+        let if_test_type_checking = self.type_checking_branch(session, &if_stmt.test);
+        let mut runtime_reaches_test = true;
+        let mut typecheck_reaches_test = true;
+        let mut runtime_typing_states: Vec<TypingState> = vec![];
         let scope = *self.sym_stack.last().unwrap();
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let prefix_section = scope_as_sym_mgr.get_last_index();
@@ -1765,7 +2247,16 @@ impl PythonArchBuilder {
 
         let body_prev = self.visit_condition(session, if_stmt.test.as_ref());
         self.end_narrowings(session, || type_narrowing::expr_endings(&if_stmt.test));
+        let typing_after_initial_test = self.snapshot_typing_state(session);
+        let mut tests_chain_typing = typing_after_initial_test.clone();
         let mut tests: Vec<&Expr> = vec![&if_stmt.test];
+
+        let runtime_body = runtime_reaches_test && test_can_be_true_in_runtime(if_test_type_checking);
+        let typecheck_body = typecheck_reaches_test && test_can_be_true_in_typecheck(if_test_type_checking);
+        let body_is_type_checking = typecheck_body && !runtime_body;
+        runtime_reaches_test = runtime_reaches_test && test_can_be_false_in_runtime(if_test_type_checking);
+        typecheck_reaches_test = typecheck_reaches_test && test_can_be_false_in_typecheck(if_test_type_checking);
+
         let mut stmt_sections = if if_stmt.body.is_empty() {
             vec![]
         } else {
@@ -1776,8 +2267,19 @@ impl PythonArchBuilder {
             );
             self.end_narrowings_of_tests(session, &tests, false, if_stmt.body[0].range().start());
             if reachable[0] {
+                if body_is_type_checking {
+                    self.type_checking_depth += 1;
+                }
                 self.visit_node(session, &if_stmt.body);
-                if self.body_always_exits(session, &if_stmt.body) {
+                if body_is_type_checking {
+                    self.type_checking_depth -= 1;
+                    self.mark_type_checking_body(session, scope, &if_stmt.body);
+                }
+                let exits = self.body_always_exits(session, &if_stmt.body);
+                if runtime_body && !exits {
+                    runtime_typing_states.push(self.snapshot_typing_state(session));
+                }
+                if exits {
                     vec![]
                 } else {
                     vec![ SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index())]
@@ -1791,10 +2293,17 @@ impl PythonArchBuilder {
         let mut else_clause_exists = false;
 
         for (clause_index, elif_else_clause) in if_stmt.elif_else_clauses.iter().enumerate() {
+            // Typing aliases of a branch body do not leak into the tests or bodies of the other branches.
+            self.restore_typing_state(session, &tests_chain_typing);
             // An `and`-chain's last operand section, so the body sees what earlier ones bound
             let mut test_prev = None;
-            match elif_else_clause.test {
+            let (is_type_checking_body, runtime_body) = match elif_else_clause.test {
                 Some(ref test_clause) => {
+                    let clause_branch = self.type_checking_branch(session, test_clause);
+                    let runtime_body = runtime_reaches_test && test_can_be_true_in_runtime(clause_branch);
+                    let typecheck_body = typecheck_reaches_test && test_can_be_true_in_typecheck(clause_branch);
+                    runtime_reaches_test = runtime_reaches_test && test_can_be_false_in_runtime(clause_branch);
+                    typecheck_reaches_test = typecheck_reaches_test && test_can_be_false_in_typecheck(clause_branch);
                     // Reaching this test means the previous one was false; narrowing it here
                     // rather than at the fallthrough propagates it to everything after
                     let prev_section = SectionIndex::INDEX(last_test_section);
@@ -1808,10 +2317,21 @@ impl PythonArchBuilder {
                     self.end_narrowings(session, || type_narrowing::expr_endings(test_clause));
                     tests.push(test_clause);
                     last_test = test_clause;
+                    tests_chain_typing = self.snapshot_typing_state(session);
+                    (typecheck_body && !runtime_body, runtime_body)
                 },
-                None => else_clause_exists = true
-            }
+                None => {
+                    else_clause_exists = true;
+                    // `if not TYPE_CHECKING: ... else:` and everything after an `if not TYPE_CHECKING:` test are
+                    // type-checking branches.
+                    let is_type_checking_body = typecheck_reaches_test && !runtime_reaches_test;
+                    (is_type_checking_body, runtime_reaches_test)
+                }
+            };
             if elif_else_clause.body.is_empty() {
+                if runtime_body && reachable[clause_index + 1] {
+                    runtime_typing_states.push(tests_chain_typing.clone());
+                }
                 continue;
             }
             let clause_body_prev = test_prev.unwrap_or(SectionIndex::INDEX(last_test_section));
@@ -1829,11 +2349,42 @@ impl PythonArchBuilder {
             if !reachable[clause_index + 1] {
                 continue;
             }
+            if is_type_checking_body {
+                self.type_checking_depth += 1;
+            }
             self.visit_node(session, &elif_else_clause.body);
-            if !self.body_always_exits(session, &elif_else_clause.body) {
+            if is_type_checking_body {
+                self.type_checking_depth -= 1;
+                self.mark_type_checking_body(session, scope, &elif_else_clause.body);
+            }
+            let exits = self.body_always_exits(session, &elif_else_clause.body);
+            if runtime_body && !exits {
+                runtime_typing_states.push(self.snapshot_typing_state(session));
+            }
+            if !exits {
                 stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
             }
         }
+
+        // The implicit `else` of an `if` without one: when no test can be statically true, the runtime path skips
+        // every body.
+        if !else_clause_exists && runtime_reaches_test {
+            let static_target = StaticTarget::of(session.sync_odoo);
+            let static_taken = std::iter::once(&*if_stmt.test)
+                .chain(if_stmt.elif_else_clauses.iter().filter_map(|clause| clause.test.as_ref()))
+                .any(|test| crate::core::static_condition::evaluate(test, static_target) == Some(true));
+            if !static_taken {
+                runtime_typing_states.push(tests_chain_typing.clone());
+            }
+        }
+        let typing_after = if runtime_typing_states.is_empty() {
+            typing_after_initial_test
+        } else if runtime_typing_states.len() == 1 {
+            runtime_typing_states.pop().unwrap()
+        } else {
+            merge_typing_states(&runtime_typing_states)
+        };
+        self.restore_typing_state(session, &typing_after);
 
         // The implicit-else narrowing shares this position: the merge is added last so it wins
         // position lookups, and the narrowing is reached through its `OR`.
@@ -1847,7 +2398,7 @@ impl PythonArchBuilder {
         // the names it imports are always defined (`Item | None` keeps `Item`). With an `else`, both branches stay:
         // the code runs the other one (`super()` of a base of the `else` is not checked against the checked one).
         if if_stmt.elif_else_clauses.is_empty()
-            && crate::core::static_condition::type_checking_branch(&if_stmt.test) == Some(true)
+            && if_test_type_checking == Some(true)
             && body_sections > 0
         {
             stmt_sections.truncate(body_sections);
@@ -1877,6 +2428,7 @@ impl PythonArchBuilder {
         self.end_narrowings_at(session, for_stmt.iter.range().end(), || {
             type_narrowing::for_endings(for_stmt)
         });
+        let typing_after_iter = self.snapshot_typing_state(session);
         // every name of the target, nested and starred ones too (`for i, (k, *x) in ...`)
         let mut names = vec![];
         python_utils::target_names(&for_stmt.target, &mut names);
@@ -1885,6 +2437,7 @@ impl PythonArchBuilder {
                 self.replace_named_exprs(session, &name.id, for_stmt.iter.range(), for_stmt.iter.range().end());
             }
             session.st_mut().add_new_variable(scope, &name.id, name.range);
+            self.on_binding(session, scope, &name.id, None);
         }
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let previous_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
@@ -1896,6 +2449,7 @@ impl PythonArchBuilder {
         }
 
         let (breaks, continues) = self.visit_loop_body(session, &for_stmt.body);
+        let body_typing = self.snapshot_typing_state(session);
         let body_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
         // `break` leaves the loop early and skips `else`; every other exit is normal completion (no items left),
         // after the last iteration or a `continue` of it
@@ -1903,19 +2457,26 @@ impl PythonArchBuilder {
         let mut normal_exit = vec![previous_section.clone(), body_section];
         normal_exit.extend(continues);
 
+        let loop_normal_typing = merge_typing_states(&[typing_after_iter, body_typing.clone()]);
         if !for_stmt.orelse.is_empty(){
             // `else` runs on normal completion: empty iterable (zero iterations) or after the last iteration, as in `while`
             session.st_mut().as_mut_symbol_mgr(scope).add_section(
                 for_stmt.orelse[0].range().start(),
                 Some(SectionIndex::OR(normal_exit))
             );
+            self.restore_typing_state(session, &loop_normal_typing);
             self.visit_node(session, &for_stmt.orelse);
+            let orelse_typing = self.snapshot_typing_state(session);
+            let orelse_exits = self.body_always_exits(session, &for_stmt.orelse);
             // an `else` that leaves: only a `break` reaches the code after the loop
-            if !self.body_always_exits(session, &for_stmt.orelse) || stmt_sections.is_empty() {
+            if !orelse_exits || stmt_sections.is_empty() {
                 stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
             }
+            let after_typing = if orelse_exits { body_typing } else { orelse_typing };
+            self.restore_typing_state(session, &after_typing);
         } else {
             stmt_sections.push(SectionIndex::OR(normal_exit));
+            self.restore_typing_state(session, &loop_normal_typing);
         }
 
         session.st_mut().as_mut_symbol_mgr(scope).add_section(
@@ -1955,6 +2516,7 @@ impl PythonArchBuilder {
         // try block is always executed, so it has the same section as the one preceding it.
         // Finally is always executed if it exists, so it belongs to the lower section
         let scope = *self.sym_stack.last().unwrap();
+        let typing_before_try = self.snapshot_typing_state(session);
         let leaving = [&self.break_sections, &self.continue_sections]
             .map(|sections| sections.last().map_or(0, |(_, sections)| sections.len()));
         let LeaveSections {
@@ -1962,12 +2524,17 @@ impl PythonArchBuilder {
         } = self.visit_leaving(session, scope, |builder, session| {
             builder.visit_node(session, &try_stmt.body)
         });
+        let typing_after_try_body = self.snapshot_typing_state(session);
+        let mut typing_after_try = typing_after_try_body.clone();
         // the ways that leave the statement, through its `finally`
         let mut left_raises = vec![];
         let mut after_finally = None;
         if try_stmt.handlers.is_empty() {
             left_raises = raises.clone();
         } else {
+            let mut handler_typing_states: Vec<TypingState> = vec![];
+            let mut try_chain_typing = typing_after_try_body.clone();
+            let mut orelse_exits = false;
             // Branching around except _T, except, and else act similar to if-elif-else
             // The direct link (eq. to empty section) to previous scope is always there
             // Unless both catch-all except and else clauses exist.
@@ -2000,6 +2567,8 @@ impl PythonArchBuilder {
                         if h.body.is_empty() {
                             continue;
                         }
+                        // Each handler is its own path: its bindings/aliases don't leak to the other branches.
+                        self.restore_typing_state(session, &typing_before_try);
                         if let Some(type_) = h.type_.as_ref() {
                             self.visit_expr(session, type_);
                         }
@@ -2012,6 +2581,7 @@ impl PythonArchBuilder {
                         );
                         if let Some(name) = h.name.as_ref() {
                             session.st_mut().add_new_variable(scope, &name.id, name.range);
+                            self.on_binding(session, scope, &name.id, None);
                         }
                         // the body may have left anywhere, before what it checks
                         self.end_narrowings(session, || type_narrowing::any_ending(h.body[0].range().start()));
@@ -2020,7 +2590,9 @@ impl PythonArchBuilder {
                         left_raises.append(&mut leaving.raises);
                         returns.append(&mut leaving.returns);
                         let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
-                        if !self.body_always_exits(session, &h.body) {
+                        let exits = self.body_always_exits(session, &h.body);
+                        if !exits {
+                            handler_typing_states.push(self.snapshot_typing_state(session));
                             after_sections.push(section.clone());
                         }
                         stmt_sections.push(section);
@@ -2031,6 +2603,7 @@ impl PythonArchBuilder {
                 if catch_all_except_exists{
                     stmt_sections.remove(0);
                 }
+                self.restore_typing_state(session, &typing_after_try_body);
                 session.st_mut().as_mut_symbol_mgr(scope).add_section(
                     try_stmt.orelse[0].range().start(),
                     Some(previous_section.clone())
@@ -2040,12 +2613,24 @@ impl PythonArchBuilder {
                 });
                 left_raises.append(&mut leaving.raises);
                 returns.append(&mut leaving.returns);
+                try_chain_typing = self.snapshot_typing_state(session);
+                orelse_exits = self.body_always_exits(session, &try_stmt.orelse);
                 let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
-                if !body_exits && !self.body_always_exits(session, &try_stmt.orelse) {
+                if !body_exits && !orelse_exits {
                     after_sections.push(section.clone());
                 }
                 stmt_sections.push(section);
             }
+            let normal_reaches_after = !body_exits && (try_stmt.orelse.is_empty() || !orelse_exits);
+            typing_after_try = if normal_reaches_after {
+                merge_try_typing_states(&try_chain_typing, &handler_typing_states)
+            } else if handler_typing_states.len() == 1 {
+                handler_typing_states.pop().unwrap()
+            } else if !handler_typing_states.is_empty() {
+                merge_typing_states(&handler_typing_states)
+            } else {
+                typing_before_try.clone()
+            };
             // nothing reaches the code after it
             if after_sections.is_empty() {
                 after_sections = stmt_sections.clone();
@@ -2074,6 +2659,7 @@ impl PythonArchBuilder {
                 outer.raises.extend(raises.iter().cloned());
             }
         }
+        self.restore_typing_state(session, &typing_after_try);
         let Some(first) = try_stmt.finalbody.first() else {
             return;
         };
@@ -2163,6 +2749,7 @@ impl PythonArchBuilder {
                         .sync_odoo
                         .symbol_table
                         .add_new_variable(parent, &name.id, name.range());
+                    self.on_binding(session, parent, &name.id, None);
                 }
             }
         }
@@ -2177,48 +2764,51 @@ impl PythonArchBuilder {
 
     fn visit_match(&mut self, session: &mut SessionInfo, match_stmt: &StmtMatch) {
         // the names a pattern binds, at the names (`*rest`, `**rest`, `... as name`, `A(x=name)`)
-        fn traverse_match(pattern: &Pattern, symbol_table: &mut SymbolTable, scope: SymbolKey){
+        fn traverse_match(pattern: &Pattern, names: &mut Vec<(String, TextRange)>) {
             match pattern {
                 Pattern::MatchValue(_) => {},
                 Pattern::MatchSingleton(_) => {},
                 Pattern::MatchSequence(match_sequence) => {
-                    match_sequence.patterns.iter().for_each(|sequence_pattern| traverse_match(sequence_pattern, symbol_table, scope));
+                    match_sequence.patterns.iter().for_each(|sequence_pattern| traverse_match(sequence_pattern, names));
                 },
                 Pattern::MatchMapping(match_mapping) => {
-                    match_mapping.patterns.iter().for_each(|mapping_value_pattern| traverse_match(mapping_value_pattern, symbol_table, scope));
+                    match_mapping.patterns.iter().for_each(|mapping_value_pattern| traverse_match(mapping_value_pattern, names));
                     if let Some(rest) = &match_mapping.rest {
-                        symbol_table.add_new_variable(scope, rest, rest.range);
+                        names.push((rest.id.to_string(), rest.range));
                     }
                 },
                 Pattern::MatchClass(match_class) => {
-                    match_class.arguments.patterns.iter().for_each(|class_arg_pattern| traverse_match(class_arg_pattern, symbol_table, scope));
+                    match_class.arguments.patterns.iter().for_each(|class_arg_pattern| traverse_match(class_arg_pattern, names));
                     match_class
                         .arguments
                         .keywords
                         .iter()
-                        .for_each(|keyword| traverse_match(&keyword.pattern, symbol_table, scope));
+                        .for_each(|keyword| traverse_match(&keyword.pattern, names));
                 },
                 Pattern::MatchStar(pattern_match_star) => {
                     if let Some(name) = &pattern_match_star.name { //if name is None, this is a wildcard pattern (*_)
-                        symbol_table.add_new_variable(scope, name, name.range);
+                        names.push((name.id.to_string(), name.range));
                     }
                 },
                 Pattern::MatchAs(pattern_match_as) => {
                     if let Some(pattern) = &pattern_match_as.pattern {
-                        traverse_match(pattern, symbol_table, scope);
+                        traverse_match(pattern, names);
                     }
                     if let Some(name) = &pattern_match_as.name { //if name is None, this is a wildcard pattern (_)
-                        symbol_table.add_new_variable(scope, name, name.range);
+                        names.push((name.id.to_string(), name.range));
                     }
                 },
                 Pattern::MatchOr(match_or) => {
-                    match_or.patterns.iter().for_each(|pattern| traverse_match(pattern, symbol_table, scope));
+                    match_or.patterns.iter().for_each(|pattern| traverse_match(pattern, names));
                 },
             }
         }
 
         let scope = *self.sym_stack.last().unwrap();
         self.visit_expr(session, &match_stmt.subject);
+        let typing_base = self.snapshot_typing_state(session);
+        let mut runtime_typing_states: Vec<TypingState> = vec![];
+        let mut irrefutable_case = false;
         let previous_section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
         let mut stmt_sections = vec![previous_section.clone()];
         let mut previous_remains = true;
@@ -2235,6 +2825,10 @@ impl PythonArchBuilder {
                 .collect()
         });
         for case in match_stmt.cases.iter() {
+            self.restore_typing_state(session, &typing_base);
+            if Self::matches_anything(case) {
+                irrefutable_case = true;
+            }
             if Self::matches_anything(case) && previous_remains {
                 stmt_sections.remove(0); // When we have a wildcard pattern, previous section is shadowed
                 previous_remains = false;
@@ -2243,15 +2837,35 @@ impl PythonArchBuilder {
                 case.range().start(),
                 Some(previous_section.clone())
             );
-            traverse_match(&case.pattern, session.st_mut(), scope);
+            let mut pattern_names = vec![];
+            traverse_match(&case.pattern, &mut pattern_names);
+            for (name, range) in pattern_names {
+                session.st_mut().add_new_variable(scope, &name, range);
+                self.on_binding(session, scope, &name, None);
+            }
             self.end_narrowings(session, || type_narrowing::pattern_endings(&case.pattern));
             if let Some(test_clause) = case.guard.as_ref() { self.visit_expr(session, test_clause) }
             self.visit_node(session, &case.body);
             let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
-            if !self.body_always_exits(session, &case.body) {
+            let exits = self.body_always_exits(session, &case.body);
+            if !exits {
+                runtime_typing_states.push(self.snapshot_typing_state(session));
                 stmt_sections.push(section.clone());
             }
             ends.push(section);
+        }
+        if !irrefutable_case {
+            runtime_typing_states.push(typing_base.clone());
+        }
+        if runtime_typing_states.is_empty() {
+            // every case leaves; keep the state at the match
+            self.restore_typing_state(session, &typing_base);
+        } else if runtime_typing_states.len() == 1 {
+            let state = runtime_typing_states.pop().unwrap();
+            self.restore_typing_state(session, &state);
+        } else {
+            let state = merge_typing_states(&runtime_typing_states);
+            self.restore_typing_state(session, &state);
         }
         // nothing reaches the code after it
         if stmt_sections.is_empty() {
@@ -2274,6 +2888,7 @@ impl PythonArchBuilder {
         // The test runs before the body and its sections start earlier, so visit it first
         self.visit_expr(session, &while_stmt.test);
         self.end_narrowings(session, || type_narrowing::expr_endings(&while_stmt.test));
+        let typing_after_test = self.snapshot_typing_state(session);
         if let Some(first_body_stmt) = while_stmt.body.first() {
             let narrow_section = self.declare_narrowing_at(session, scope, &while_stmt.test, first_body_stmt.range().start(), None, false);
             session.st_mut().as_mut_symbol_mgr(scope).add_section(
@@ -2283,6 +2898,7 @@ impl PythonArchBuilder {
             self.end_narrowings_of_tests(session, &[&while_stmt.test], false, first_body_stmt.range().start());
         }
         let (breaks, continues) = self.visit_loop_body(session, &while_stmt.body);
+        let body_typing = self.snapshot_typing_state(session);
         let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
         let body_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
         // `while True:` ends only with a `break`: the code after it continues from them alone
@@ -2308,19 +2924,26 @@ impl PythonArchBuilder {
         let narrow_section = self.declare_narrowing_at(session, scope, &while_stmt.test, false_branch_start, Some(exit_prev.clone()), true);
         let false_branch_section = narrow_section.unwrap_or(exit_prev);
 
+        let loop_normal_typing = merge_typing_states(&[typing_after_test, body_typing.clone()]);
         if !while_stmt.orelse.is_empty(){
             session.st_mut().as_mut_symbol_mgr(scope).add_section(
                 while_stmt.orelse[0].range().start(),
                 Some(false_branch_section)
             );
             self.end_narrowings_of_tests(session, &[&while_stmt.test], true, while_stmt.orelse[0].range().start());
+            self.restore_typing_state(session, &loop_normal_typing);
             self.visit_node(session, &while_stmt.orelse);
+            let orelse_typing = self.snapshot_typing_state(session);
+            let orelse_exits = self.body_always_exits(session, &while_stmt.orelse);
             // an `else` that leaves: only a `break` reaches the code after the loop
-            if !self.body_always_exits(session, &while_stmt.orelse) || stmt_sections.is_empty() {
+            if !orelse_exits || stmt_sections.is_empty() {
                 stmt_sections.push(SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index()));
             }
+            let after_typing = if orelse_exits { body_typing } else { orelse_typing };
+            self.restore_typing_state(session, &after_typing);
         } else {
             stmt_sections.push(false_branch_section);
+            self.restore_typing_state(session, &loop_normal_typing);
         }
 
         let after_while = narrowing_anchor_after(while_stmt.range().end());
@@ -2532,9 +3155,1230 @@ pub(crate) fn clean_doc(doc: &str) -> String {
     cleaned.trim_matches(['\n', '\r']).to_string()
 }
 
+fn typing_import_kind(from_stmt: Option<&Identifier>, level: u32, alias: &Alias) -> Option<TypingAliasKind> {
+    if from_stmt.is_none() && level == 0 {
+        let module = alias.name.as_str();
+        let first = module.split('.').next().unwrap_or("");
+        let is_typing = if alias.asname.is_some() {
+            matches!(module, "typing" | "typing_extensions")
+        } else {
+            matches!(first, "typing" | "typing_extensions")
+        };
+        is_typing.then_some(TypingAliasKind::Module)
+    } else {
+        // `from compat import TYPE_CHECKING` (or `from . import TYPE_CHECKING`) re-exports the typing constant;
+        // this optimistic convention is only the fallback when the source module cannot be read statically.
+        (alias.name.as_str() == "TYPE_CHECKING").then_some(TypingAliasKind::TypeChecking)
+    }
+}
+
+/// Resolves imported typing aliases from the source AST, without resolving imports through the symbol table or
+/// triggering a build: an import read while a file is being built must not build another file.
+trait TypingImportResolver {
+    fn imported_module_aliases(
+        &self,
+        current_path: &str,
+        from_stmt: Option<&Identifier>,
+        level: u32,
+    ) -> Option<TypingAliases>;
+}
+
+fn static_file_text(session: &SessionInfo, path: &str) -> Option<String> {
+    if let Some(file_info) = session.file_mgr().get_file_info(path)
+        && let Some(document) = session.file_mgr()[file_info].text_document()
+    {
+        return Some(document.contents().to_string());
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn push_module_file_candidates(candidates: &mut Vec<String>, target: &std::path::Path) {
+    for file in [
+        target.join("__init__.py"),
+        target.join("__init__.pyi"),
+        target.with_extension("py"),
+        target.with_extension("pyi"),
+    ] {
+        if file.is_file() {
+            let path = file.to_string_lossy().into_owned();
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+}
+
+/// The source files an import may name, found on disk without building or mutating any symbol. Packages come
+/// before modules, as in Python's import system.
+fn static_import_module_paths(
+    session: &SessionInfo,
+    current_path: &str,
+    from_stmt: Option<&Identifier>,
+    level: u32,
+) -> Vec<String> {
+    let mut candidates = vec![];
+    if level > 0 {
+        let Some(mut directory) = std::path::Path::new(current_path).parent().map(std::path::Path::to_path_buf) else {
+            return candidates;
+        };
+        for _ in 1..level {
+            let Some(parent) = directory.parent().map(std::path::Path::to_path_buf) else {
+                return candidates;
+            };
+            if parent == directory {
+                return candidates;
+            }
+            directory = parent;
+        }
+        if let Some(module) = from_stmt {
+            let mut target = directory;
+            for part in module.as_str().split('.') {
+                if part.is_empty() {
+                    return candidates;
+                }
+                target.push(part);
+            }
+            push_module_file_candidates(&mut candidates, &target);
+        } else {
+            // `from . import name`: the name comes from the package's `__init__`.
+            push_module_file_candidates(&mut candidates, &directory);
+        }
+        return candidates;
+    }
+    let Some(module) = from_stmt else {
+        return candidates;
+    };
+    if module.as_str().is_empty() || module.as_str() == "typing" || module.as_str() == "typing_extensions" {
+        return candidates;
+    }
+    let parts: Vec<&str> = module.as_str().split('.').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return candidates;
+    }
+    // `odoo.addons.<addon>...` maps to the addon entry point's directory.
+    for &entry in session.ep_mgr().addons_entry_points() {
+        let Some(prefix) = session.ep_mgr()[entry].addon_to_odoo_tree() else {
+            continue;
+        };
+        if prefix.len() <= parts.len()
+            && prefix.iter().map(|part| part.as_str()).eq(parts[..prefix.len()].iter().copied())
+        {
+            let mut target = std::path::PathBuf::from(session.ep_mgr()[entry].path());
+            for part in &parts[prefix.len()..] {
+                target.push(part);
+            }
+            push_module_file_candidates(&mut candidates, &target);
+        }
+    }
+    let mut roots: Vec<std::path::PathBuf> = vec![];
+    if let Some(parent) = std::path::Path::new(current_path).parent() {
+        roots.push(parent.to_path_buf());
+    }
+    if let Some(entry) = session.ep_mgr().main_entry_point() {
+        roots.push(std::path::PathBuf::from(session.ep_mgr()[entry].path()));
+    }
+    if let Some(odoo_path) = session.sync_odoo.config.odoo_path() {
+        roots.push(std::path::PathBuf::from(odoo_path));
+    }
+    for addons_path in session.sync_odoo.config.addons_paths() {
+        roots.push(std::path::PathBuf::from(addons_path));
+    }
+    for &entry in session
+        .ep_mgr()
+        .builtins_entry_points()
+        .iter()
+        .chain(session.ep_mgr().public_entry_points().iter())
+    {
+        roots.push(std::path::PathBuf::from(session.ep_mgr()[entry].path()));
+    }
+    for &entry in session.ep_mgr().custom_entry_points() {
+        let path = std::path::Path::new(session.ep_mgr()[entry].path());
+        if path.is_dir() {
+            roots.push(path.to_path_buf());
+        } else if let Some(parent) = path.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    let mut seen_roots = HashSet::default();
+    for root in roots {
+        if !seen_roots.insert(root.clone()) {
+            continue;
+        }
+        let mut target = root;
+        for part in &parts {
+            target.push(part);
+        }
+        push_module_file_candidates(&mut candidates, &target);
+    }
+    candidates
+}
+
+const MAX_STATIC_IMPORT_DEPTH: usize = 64;
+
+struct StaticTypingResolver<'s, 'a> {
+    session: &'s SessionInfo<'a>,
+    target: StaticTarget<'s>,
+    cache: std::cell::RefCell<HashMap<String, Option<TypingAliases>>>,
+    visiting: std::cell::RefCell<HashSet<String>>,
+}
+
+impl<'s, 'a> StaticTypingResolver<'s, 'a> {
+    fn new(session: &'s SessionInfo<'a>) -> Self {
+        Self {
+            session,
+            target: StaticTarget::of(session.sync_odoo),
+            cache: std::cell::RefCell::new(HashMap::default()),
+            visiting: std::cell::RefCell::new(HashSet::default()),
+        }
+    }
+
+    fn module_aliases_for_path(&self, path: &str) -> Option<TypingAliases> {
+        if let Some(cached) = self.cache.borrow().get(path) {
+            return cached.clone();
+        }
+        if self.visiting.borrow().len() >= MAX_STATIC_IMPORT_DEPTH
+            || !self.visiting.borrow_mut().insert(path.to_string())
+        {
+            return None;
+        }
+        let result = static_file_text(self.session, path).map(|text| {
+            let parsed = ruff_python_parser::parse_unchecked_source(
+                &text,
+                ruff_python_ast::PySourceType::Python,
+            );
+            let suite = parsed.into_suite();
+            collect_module_typing_aliases_with_resolver(
+                suite.as_slice(),
+                self.target,
+                Some(path.to_string()),
+                Some(self),
+            )
+        });
+        self.visiting.borrow_mut().remove(path);
+        self.cache.borrow_mut().insert(path.to_string(), result.clone());
+        result
+    }
+
+    fn resolve_import_module(
+        &self,
+        current_path: &str,
+        from_stmt: Option<&Identifier>,
+        level: u32,
+    ) -> Option<(String, TypingAliases)> {
+        for path in static_import_module_paths(self.session, current_path, from_stmt, level) {
+            if let Some(aliases) = self.module_aliases_for_path(&path) {
+                return Some((path, aliases));
+            }
+        }
+        None
+    }
+}
+
+impl<'s, 'a> TypingImportResolver for StaticTypingResolver<'s, 'a> {
+    fn imported_module_aliases(
+        &self,
+        current_path: &str,
+        from_stmt: Option<&Identifier>,
+        level: u32,
+    ) -> Option<TypingAliases> {
+        self.resolve_import_module(current_path, from_stmt, level)
+            .map(|(_, aliases)| aliases)
+    }
+}
+
+/// What a `from module import name` binds as a typing alias, reading the source module's final aliases from its
+/// AST for a `TYPE_CHECKING` re-export. `None` when the source module cannot be resolved statically, so the
+/// optimistic convention applies; `Some(None)` when the source shadows or does not bind the name.
+fn static_import_typing_kind(
+    session: &SessionInfo,
+    source_file: SourceFileKey,
+    from_stmt: Option<&Identifier>,
+    level: u32,
+    alias: &Alias,
+) -> Option<Option<TypingAliasKind>> {
+    let is_typing_from = level == 0
+        && from_stmt.is_some_and(|module| matches!(module.as_str(), "typing" | "typing_extensions"));
+    if is_typing_from || (from_stmt.is_none() && level == 0) || alias.name.as_str() != "TYPE_CHECKING" {
+        return None;
+    }
+    let current_path = session.st().file_path(source_file);
+    let resolver = StaticTypingResolver::new(session);
+    let (_, aliases) = resolver.resolve_import_module(current_path, from_stmt, level)?;
+    Some(aliases.imported_kind(alias.name.as_str()))
+}
+
+/// What an import binds as a typing alias, inspecting the source module's static aliases for a re-exported
+/// `TYPE_CHECKING` (`from .compat import TYPE_CHECKING`), and falling back to the optimistic convention when
+/// the source cannot be read.
+fn typing_import_kind_for_alias(
+    session: &SessionInfo,
+    source_file: SourceFileKey,
+    from_stmt: Option<&Identifier>,
+    level: u32,
+    alias: &Alias,
+) -> Option<TypingAliasKind> {
+    if let Some(kind) = static_import_typing_kind(session, source_file, from_stmt, level, alias) {
+        return kind;
+    }
+    typing_import_kind(from_stmt, level, alias)
+}
+
+fn parameter_names(parameters: &Parameters) -> Vec<String> {
+    let mut names = vec![];
+    for parameter in parameters.posonlyargs.iter().chain(parameters.args.iter()).chain(parameters.kwonlyargs.iter()) {
+        names.push(parameter.parameter.name.id.to_string());
+    }
+    if let Some(argument) = parameters.vararg.as_deref() {
+        names.push(argument.name.id.to_string());
+    }
+    if let Some(argument) = parameters.kwarg.as_deref() {
+        names.push(argument.name.id.to_string());
+    }
+    names
+}
+
+#[derive(Debug, Default)]
+struct ScopeBindings {
+    locals: HashSet<String>,
+    globals: HashSet<String>,
+    nonlocals: HashSet<String>,
+}
+
+fn collect_target_names_into(target: &Expr, names: &mut HashSet<String>) {
+    match target {
+        Expr::Name(name) => {
+            names.insert(name.id.to_string());
+        },
+        Expr::Tuple(tuple) => tuple.elts.iter().for_each(|element| collect_target_names_into(element, names)),
+        Expr::List(list) => list.elts.iter().for_each(|element| collect_target_names_into(element, names)),
+        Expr::Starred(starred) => collect_target_names_into(&starred.value, names),
+        _ => {},
+    }
+}
+
+fn collect_pattern_bindings(pattern: &Pattern, names: &mut HashSet<String>) {
+    match pattern {
+        Pattern::MatchValue(_) | Pattern::MatchSingleton(_) => {},
+        Pattern::MatchSequence(sequence) => sequence.patterns.iter().for_each(|pattern| collect_pattern_bindings(pattern, names)),
+        Pattern::MatchMapping(mapping) => {
+            mapping.patterns.iter().for_each(|pattern| collect_pattern_bindings(pattern, names));
+            if let Some(rest) = mapping.rest.as_ref() {
+                names.insert(rest.id.to_string());
+            }
+        },
+        Pattern::MatchClass(class) => {
+            class.arguments.patterns.iter().for_each(|pattern| collect_pattern_bindings(pattern, names));
+            class.arguments.keywords.iter().for_each(|keyword| collect_pattern_bindings(&keyword.pattern, names));
+        },
+        Pattern::MatchStar(star) => {
+            if let Some(name) = star.name.as_ref() {
+                names.insert(name.id.to_string());
+            }
+        },
+        Pattern::MatchAs(as_pattern) => {
+            if let Some(pattern) = as_pattern.pattern.as_ref() {
+                collect_pattern_bindings(pattern, names);
+            }
+            if let Some(name) = as_pattern.name.as_ref() {
+                names.insert(name.id.to_string());
+            }
+        },
+        Pattern::MatchOr(or_pattern) => or_pattern.patterns.iter().for_each(|pattern| collect_pattern_bindings(pattern, names)),
+    }
+}
+
+/// Names bound by `:=` in `expr` that belong to the scope of `expr` (PEP 572: a walrus in a comprehension binds
+/// in the enclosing non-comprehension scope; a lambda's body is its own scope, its defaults belong to the enclosing
+/// one).
+fn collect_named_expr_bindings(expr: &Expr, names: &mut HashSet<String>) {
+    use ruff_python_ast::visitor::{self, Visitor};
+    struct Collector<'n> {
+        names: &'n mut HashSet<String>,
+    }
+    impl<'a> Visitor<'a> for Collector<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Named(named) => {
+                    collect_target_names_into(&named.target, self.names);
+                    self.visit_expr(&named.value);
+                },
+                Expr::Lambda(lambda) => {
+                    if let Some(parameters) = lambda.parameters.as_deref() {
+                        for parameter in parameters.iter() {
+                            if let Some(default) = parameter.default() {
+                                self.visit_expr(default);
+                            }
+                        }
+                    }
+                },
+                _ => visitor::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut collector = Collector { names };
+    collector.visit_expr(expr);
+}
+
+fn parameter_annotations(parameters: &Parameters) -> impl Iterator<Item = &Expr> {
+    parameters
+        .posonlyargs
+        .iter()
+        .chain(parameters.args.iter())
+        .chain(parameters.kwonlyargs.iter())
+        .filter_map(|arg| arg.parameter.annotation.as_deref())
+        .chain(parameters.vararg.iter().filter_map(|arg| arg.annotation.as_deref()))
+        .chain(parameters.kwarg.iter().filter_map(|arg| arg.annotation.as_deref()))
+}
+
+fn collect_scope_bindings(stmts: &[Stmt]) -> ScopeBindings {
+    fn bind_expr(expr: &Expr, bindings: &mut ScopeBindings) {
+        collect_named_expr_bindings(expr, &mut bindings.locals);
+    }
+    fn collect_stmt(stmt: &Stmt, bindings: &mut ScopeBindings) {
+        match stmt {
+            Stmt::FunctionDef(function) => {
+                bindings.locals.insert(function.name.id.to_string());
+                // decorators and defaults are evaluated in the enclosing scope
+                for expression in python_utils::expressions_of_def(function) {
+                    bind_expr(expression, bindings);
+                }
+                for annotation in parameter_annotations(&function.parameters).chain(function.returns.as_deref()) {
+                    bind_expr(annotation, bindings);
+                }
+            },
+            Stmt::ClassDef(class) => {
+                bindings.locals.insert(class.name.id.to_string());
+                for expression in python_utils::expressions_of_class(class) {
+                    bind_expr(expression, bindings);
+                }
+            },
+            Stmt::Assign(assign) => {
+                for target in assign.targets.iter() {
+                    collect_target_names_into(target, &mut bindings.locals);
+                    bind_expr(target, bindings);
+                }
+                bind_expr(&assign.value, bindings);
+            },
+            Stmt::AnnAssign(assign) => {
+                collect_target_names_into(&assign.target, &mut bindings.locals);
+                bind_expr(&assign.target, bindings);
+                bind_expr(&assign.annotation, bindings);
+                if let Some(value) = assign.value.as_ref() {
+                    bind_expr(value, bindings);
+                }
+            },
+            Stmt::AugAssign(assign) => {
+                collect_target_names_into(&assign.target, &mut bindings.locals);
+                bind_expr(&assign.target, bindings);
+                bind_expr(&assign.value, bindings);
+            },
+            Stmt::Delete(delete) => {
+                for target in delete.targets.iter() {
+                    collect_target_names_into(target, &mut bindings.locals);
+                    bind_expr(target, bindings);
+                }
+            },
+            Stmt::Expr(expr) => bind_expr(&expr.value, bindings),
+            Stmt::Return(stmt) => {
+                if let Some(value) = stmt.value.as_ref() {
+                    bind_expr(value, bindings);
+                }
+            },
+            Stmt::Raise(stmt) => {
+                if let Some(exc) = stmt.exc.as_ref() {
+                    bind_expr(exc, bindings);
+                }
+                if let Some(cause) = stmt.cause.as_ref() {
+                    bind_expr(cause, bindings);
+                }
+            },
+            Stmt::Assert(stmt) => {
+                bind_expr(&stmt.test, bindings);
+                if let Some(msg) = stmt.msg.as_ref() {
+                    bind_expr(msg, bindings);
+                }
+            },
+            Stmt::For(for_stmt) => {
+                collect_target_names_into(&for_stmt.target, &mut bindings.locals);
+                bind_expr(&for_stmt.target, bindings);
+                bind_expr(&for_stmt.iter, bindings);
+                for stmt in for_stmt.body.iter().chain(for_stmt.orelse.iter()) {
+                    collect_stmt(stmt, bindings);
+                }
+            },
+            Stmt::While(while_stmt) => {
+                bind_expr(&while_stmt.test, bindings);
+                for stmt in while_stmt.body.iter().chain(while_stmt.orelse.iter()) {
+                    collect_stmt(stmt, bindings);
+                }
+            },
+            Stmt::If(if_stmt) => {
+                bind_expr(&if_stmt.test, bindings);
+                for stmt in if_stmt.body.iter() {
+                    collect_stmt(stmt, bindings);
+                }
+                for clause in if_stmt.elif_else_clauses.iter() {
+                    if let Some(test) = clause.test.as_ref() {
+                        bind_expr(test, bindings);
+                    }
+                    for stmt in clause.body.iter() {
+                        collect_stmt(stmt, bindings);
+                    }
+                }
+            },
+            Stmt::With(with_stmt) => {
+                for item in with_stmt.items.iter() {
+                    bind_expr(&item.context_expr, bindings);
+                    if let Some(vars) = item.optional_vars.as_ref() {
+                        collect_target_names_into(vars, &mut bindings.locals);
+                        bind_expr(vars, bindings);
+                    }
+                }
+                for stmt in with_stmt.body.iter() {
+                    collect_stmt(stmt, bindings);
+                }
+            },
+            Stmt::Try(try_stmt) => {
+                for stmt in try_stmt.body.iter().chain(try_stmt.orelse.iter()).chain(try_stmt.finalbody.iter()) {
+                    collect_stmt(stmt, bindings);
+                }
+                for handler in try_stmt.handlers.iter() {
+                    let ruff_python_ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    if let Some(type_) = handler.type_.as_ref() {
+                        bind_expr(type_, bindings);
+                    }
+                    if let Some(name) = handler.name.as_ref() {
+                        bindings.locals.insert(name.id.to_string());
+                    }
+                    for stmt in handler.body.iter() {
+                        collect_stmt(stmt, bindings);
+                    }
+                }
+            },
+            Stmt::Match(match_stmt) => {
+                bind_expr(&match_stmt.subject, bindings);
+                for case in match_stmt.cases.iter() {
+                    collect_pattern_bindings(&case.pattern, &mut bindings.locals);
+                    if let Some(guard) = case.guard.as_ref() {
+                        bind_expr(guard, bindings);
+                    }
+                    for stmt in case.body.iter() {
+                        collect_stmt(stmt, bindings);
+                    }
+                }
+            },
+            Stmt::Import(import_stmt) => {
+                for alias in import_stmt.names.iter() {
+                    let bound = alias.asname.as_ref().map(|name| name.id.as_str()).unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                    bindings.locals.insert(bound.to_string());
+                }
+            },
+            Stmt::ImportFrom(import_stmt) => {
+                for alias in import_stmt.names.iter() {
+                    if alias.name.as_str() == "*" {
+                        continue;
+                    }
+                    let bound = alias.asname.as_ref().map(|name| name.id.as_str()).unwrap_or_else(|| alias.name.as_str());
+                    bindings.locals.insert(bound.to_string());
+                }
+            },
+            Stmt::TypeAlias(alias) => {
+                if let Expr::Name(name) = alias.name.as_ref() {
+                    bindings.locals.insert(name.id.to_string());
+                }
+                bind_expr(&alias.value, bindings);
+            },
+            Stmt::Global(global) => {
+                for name in global.names.iter() {
+                    bindings.globals.insert(name.id.to_string());
+                }
+            },
+            Stmt::Nonlocal(nonlocal) => {
+                for name in nonlocal.names.iter() {
+                    bindings.nonlocals.insert(name.id.to_string());
+                }
+            },
+            _ => {},
+        }
+    }
+    let mut bindings = ScopeBindings::default();
+    for stmt in stmts.iter() {
+        collect_stmt(stmt, &mut bindings);
+    }
+    for name in bindings.globals.iter().chain(bindings.nonlocals.iter()) {
+        bindings.locals.remove(name);
+    }
+    bindings
+}
+
+fn enclosing_typing_scopes(table: &SymbolTable, function: FunctionKey) -> Vec<TypingScope> {
+    let mut functions = vec![];
+    let mut current = table.parent(SymbolKey::Function(function));
+    while let Some(parent) = current {
+        match parent {
+            SymbolKey::Function(f) => {
+                functions.push(f);
+                current = table.parent(parent);
+            },
+            // Methods do not see the namespaces of enclosing classes.
+            SymbolKey::Class(_) => current = table.parent(parent),
+            _ => break,
+        }
+    }
+    functions
+        .into_iter()
+        .rev()
+        .map(|f| {
+            table[f]
+                .typing_scope
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| TypingScope::new(TypingScopeKind::Function, Some(SymbolKey::Function(f))))
+        })
+        .collect()
+}
+
+fn is_in_type_checking_only_scope(table: &SymbolTable, symbol: SymbolKey) -> bool {
+    let mut current = Some(symbol);
+    while let Some(key) = current {
+        if table.is_type_checking_only(key) {
+            return true;
+        }
+        if matches!(key, SymbolKey::File(_) | SymbolKey::Module(_) | SymbolKey::PythonPackage(_)) {
+            break;
+        }
+        current = table.parent(key);
+    }
+    false
+}
+
+/// Whether a test whose typing-branch resolution is `branch` can be true at run time (`TYPE_CHECKING` is false).
+fn test_can_be_true_in_runtime(branch: Option<bool>) -> bool {
+    branch != Some(true)
+}
+
+/// Whether a test whose typing-branch resolution is `branch` can be false at run time.
+fn test_can_be_false_in_runtime(branch: Option<bool>) -> bool {
+    branch != Some(false)
+}
+
+fn test_can_be_true_in_typecheck(branch: Option<bool>) -> bool {
+    branch != Some(false)
+}
+
+fn test_can_be_false_in_typecheck(branch: Option<bool>) -> bool {
+    branch != Some(true)
+}
+
+fn merge_typing_aliases(states: &[&TypingAliases]) -> TypingAliases {
+    if states.is_empty() {
+        return TypingAliases::default();
+    }
+    if states.len() == 1 {
+        return states[0].clone();
+    }
+    let mut names: HashSet<String> = HashSet::default();
+    for state in states {
+        names.extend(state.typing_modules.iter().cloned());
+        names.extend(state.type_checking_names.iter().cloned());
+        names.extend(state.shadowed_names.iter().cloned());
+    }
+    let mut result = TypingAliases::default();
+    for name in names {
+        let mut resolved = states.iter().map(|state| state.resolve(&name));
+        let first = resolved.next().unwrap();
+        if resolved.all(|kind| kind == first) {
+            match first {
+                Some(kind) => result.set(&name, Some(kind)),
+                None => result.shadow(&name),
+            }
+        } else {
+            // One branch may bind something else: conservatively shadow it.
+            result.shadow(&name);
+        }
+    }
+    result
+}
+
+fn merge_typing_scopes(states: &[&[TypingScope]]) -> Vec<TypingScope> {
+    if states.is_empty() {
+        return vec![];
+    }
+    let len = states[0].len();
+    if states.iter().any(|state| state.len() != len) {
+        return states[0].to_vec();
+    }
+    let mut result = Vec::with_capacity(len);
+    for (index, first_frame) in states[0].iter().enumerate() {
+        let mut scope = first_frame.clone();
+        scope.modules.clear();
+        scope.checks.clear();
+        scope.shadowed.clear();
+        for state in states.iter().skip(1) {
+            scope.globals.extend(state[index].globals.iter().cloned());
+            scope.nonlocals.extend(state[index].nonlocals.iter().cloned());
+        }
+        let mut names: HashSet<String> = HashSet::default();
+        for state in states {
+            let frame = &state[index];
+            names.extend(frame.modules.iter().cloned());
+            names.extend(frame.checks.iter().cloned());
+            names.extend(frame.shadowed.iter().cloned());
+        }
+        for name in names {
+            let bindings: Vec<TypingLocalBinding> = states.iter().map(|state| state[index].local_binding(&name)).collect();
+            let binding = if bindings.iter().all(|binding| *binding == bindings[0]) {
+                bindings[0]
+            } else {
+                TypingLocalBinding::Shadowed
+            };
+            scope.set_local_binding(&name, binding);
+        }
+        result.push(scope);
+    }
+    result
+}
+
+fn merge_typing_states(states: &[TypingState]) -> TypingState {
+    if states.is_empty() {
+        return TypingState { aliases: TypingAliases::default(), scopes: vec![] };
+    }
+    if states.len() == 1 {
+        return states[0].clone();
+    }
+    let alias_states: Vec<&TypingAliases> = states.iter().map(|state| &state.aliases).collect();
+    let aliases = merge_typing_aliases(&alias_states);
+    let scope_states: Vec<&[TypingScope]> = states.iter().map(|state| state.scopes.as_slice()).collect();
+    let scopes = merge_typing_scopes(&scope_states);
+    TypingState { aliases, scopes }
+}
+
+fn merge_try_typing_aliases(priority: &TypingAliases, alternatives: &[TypingAliases]) -> TypingAliases {
+    if alternatives.is_empty() {
+        return priority.clone();
+    }
+    let mut refs: Vec<&TypingAliases> = vec![priority];
+    refs.extend(alternatives.iter());
+    let mut merged = merge_typing_aliases(&refs);
+    let mut names: HashSet<String> = HashSet::default();
+    for state in refs {
+        names.extend(state.typing_modules.iter().cloned());
+        names.extend(state.type_checking_names.iter().cloned());
+        names.extend(state.shadowed_names.iter().cloned());
+    }
+    names.extend(["typing", "typing_extensions", "TYPE_CHECKING"].into_iter().map(|name| name.to_string()));
+    for name in names {
+        if let Some(kind) = priority.resolve(&name) {
+            // The normal path of a `try` keeps its typing alias over an `except` fallback assignment.
+            merged.set(&name, Some(kind));
+        }
+    }
+    merged
+}
+
+fn merge_try_typing_states(priority: &TypingState, alternatives: &[TypingState]) -> TypingState {
+    if alternatives.is_empty() {
+        return priority.clone();
+    }
+    let mut states: Vec<&TypingState> = vec![priority];
+    states.extend(alternatives.iter());
+    let alternative_aliases: Vec<TypingAliases> = alternatives.iter().map(|state| &state.aliases).cloned().collect();
+    let scope_states: Vec<&[TypingScope]> = states.iter().map(|state| state.scopes.as_slice()).collect();
+    let mut merged = TypingState {
+        aliases: merge_try_typing_aliases(&priority.aliases, &alternative_aliases),
+        scopes: merge_typing_scopes(&scope_states),
+    };
+    if priority.scopes.len() == merged.scopes.len() {
+        for (priority_scope, merged_scope) in priority.scopes.iter().zip(merged.scopes.iter_mut()) {
+            let mut names: HashSet<String> = HashSet::default();
+            names.extend(priority_scope.modules.iter().cloned());
+            names.extend(priority_scope.checks.iter().cloned());
+            for name in names {
+                let binding = priority_scope.local_binding(&name);
+                if matches!(binding, TypingLocalBinding::Module | TypingLocalBinding::TypeChecking) {
+                    merged_scope.set_local_binding(&name, binding);
+                }
+            }
+        }
+    }
+    merged
+}
+
+fn apply_expression_shadowing(expr: &Expr, aliases: &mut TypingAliases) {
+    let mut names = HashSet::default();
+    collect_named_expr_bindings(expr, &mut names);
+    for name in names {
+        aliases.set(&name, None);
+    }
+}
+
+fn merge_owned_aliases(states: Vec<TypingAliases>) -> TypingAliases {
+    match states.len() {
+        0 => TypingAliases::default(),
+        1 => states.into_iter().next().unwrap(),
+        _ => {
+            let refs: Vec<&TypingAliases> = states.iter().collect();
+            merge_typing_aliases(&refs)
+        },
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ModuleSimulationMode {
+    /// Top-level module code: every binding and expression belongs to the module namespace.
+    Module,
+    /// A class body: only names declared `global` write to the module namespace; its own namespace is local.
+    Class { globals: HashSet<String> },
+}
+
+impl ModuleSimulationMode {
+    fn updates_module(&self, name: &str) -> bool {
+        match self {
+            Self::Module => true,
+            Self::Class { globals } => globals.contains(name),
+        }
+    }
+
+    fn expressions_affect_module(&self) -> bool {
+        matches!(self, Self::Module)
+    }
+}
+
+struct ModuleTypingSimulator<'t, 'r> {
+    target: StaticTarget<'t>,
+    file_path: Option<String>,
+    resolver: Option<&'r dyn TypingImportResolver>,
+}
+
+impl<'t, 'r> ModuleTypingSimulator<'t, 'r> {
+    fn import_kind(&mut self, from_stmt: Option<&Identifier>, level: u32, alias: &Alias) -> Option<TypingAliasKind> {
+        let is_typing_from = level == 0
+            && from_stmt.is_some_and(|module| matches!(module.as_str(), "typing" | "typing_extensions"));
+        if !is_typing_from
+            && alias.name.as_str() == "TYPE_CHECKING"
+            && let (Some(path), Some(resolver)) = (self.file_path.as_deref(), self.resolver)
+            && let Some(aliases) = resolver.imported_module_aliases(path, from_stmt, level)
+        {
+            return aliases.imported_kind(alias.name.as_str());
+        }
+        typing_import_kind(from_stmt, level, alias)
+    }
+
+    fn star_import_bindings(
+        &mut self,
+        from_stmt: Option<&Identifier>,
+        level: u32,
+        _alias: &Alias,
+    ) -> Vec<(String, Option<TypingAliasKind>)> {
+        if level == 0 && from_stmt.is_some_and(|module| matches!(module.as_str(), "typing" | "typing_extensions")) {
+            return vec![(String::from("TYPE_CHECKING"), Some(TypingAliasKind::TypeChecking))];
+        }
+        if let (Some(path), Some(resolver)) = (self.file_path.as_deref(), self.resolver)
+            && let Some(aliases) = resolver.imported_module_aliases(path, from_stmt, level)
+        {
+            return aliases.explicit_bindings();
+        }
+        vec![]
+    }
+
+    fn shadow_expr(&self, expr: &Expr, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) {
+        if mode.expressions_affect_module() {
+            apply_expression_shadowing(expr, aliases);
+        }
+    }
+
+    fn shadow_target(&self, target: &Expr, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) {
+        self.shadow_expr(target, aliases, mode);
+        let mut names = HashSet::default();
+        collect_target_names_into(target, &mut names);
+        for name in names {
+            if mode.updates_module(&name) {
+                aliases.set(&name, None);
+            }
+        }
+    }
+
+    fn simulate_stmts(&mut self, stmts: &[Stmt], aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        let mut reaches = true;
+        for stmt in stmts {
+            if !reaches {
+                break;
+            }
+            reaches = self.simulate_stmt(stmt, aliases, mode);
+        }
+        reaches
+    }
+
+    fn simulate_stmt(&mut self, stmt: &Stmt, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        match stmt {
+            Stmt::Import(import_stmt) => {
+                for alias in import_stmt.names.iter() {
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|name| name.id.as_str())
+                        .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                    if mode.updates_module(bound) {
+                        let kind = self.import_kind(None, 0, alias);
+                        aliases.set(bound, kind);
+                    }
+                }
+            },
+            Stmt::ImportFrom(import_from_stmt) => {
+                if import_from_stmt.module.is_none() && import_from_stmt.level == 0 {
+                    return true;
+                }
+                for alias in import_from_stmt.names.iter() {
+                    if alias.name.as_str() == "*" {
+                        let bindings = self.star_import_bindings(
+                            import_from_stmt.module.as_ref(),
+                            import_from_stmt.level,
+                            alias,
+                        );
+                        for (name, kind) in bindings {
+                            if mode.updates_module(&name) {
+                                aliases.set(&name, kind);
+                            }
+                        }
+                        continue;
+                    }
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|name| name.id.as_str())
+                        .unwrap_or_else(|| alias.name.as_str());
+                    if mode.updates_module(bound) {
+                        let kind = self.import_kind(import_from_stmt.module.as_ref(), import_from_stmt.level, alias);
+                        aliases.set(bound, kind);
+                    }
+                }
+            },
+            Stmt::Assign(assign) => {
+                for target_expr in assign.targets.iter() {
+                    self.shadow_target(target_expr, aliases, mode);
+                }
+                self.shadow_expr(&assign.value, aliases, mode);
+            },
+            Stmt::AnnAssign(assign) => {
+                self.shadow_expr(&assign.target, aliases, mode);
+                if let Some(value) = assign.value.as_ref() {
+                    self.shadow_expr(value, aliases, mode);
+                    let mut names = HashSet::default();
+                    collect_target_names_into(&assign.target, &mut names);
+                    for name in names {
+                        if mode.updates_module(&name) {
+                            aliases.set(&name, None);
+                        }
+                    }
+                }
+            },
+            Stmt::AugAssign(assign) => {
+                self.shadow_target(&assign.target, aliases, mode);
+                self.shadow_expr(&assign.value, aliases, mode);
+            },
+            Stmt::Delete(delete) => {
+                for target in delete.targets.iter() {
+                    self.shadow_target(target, aliases, mode);
+                }
+            },
+            Stmt::Expr(expr) => self.shadow_expr(&expr.value, aliases, mode),
+            Stmt::Return(stmt) => {
+                if let Some(value) = stmt.value.as_ref() {
+                    self.shadow_expr(value, aliases, mode);
+                }
+                return false;
+            },
+            Stmt::Raise(stmt) => {
+                if let Some(exc) = stmt.exc.as_ref() {
+                    self.shadow_expr(exc, aliases, mode);
+                }
+                if let Some(cause) = stmt.cause.as_ref() {
+                    self.shadow_expr(cause, aliases, mode);
+                }
+                return false;
+            },
+            Stmt::Assert(stmt) => {
+                self.shadow_expr(&stmt.test, aliases, mode);
+                if let Some(msg) = stmt.msg.as_ref() {
+                    self.shadow_expr(msg, aliases, mode);
+                }
+            },
+            Stmt::FunctionDef(function) => {
+                if mode.expressions_affect_module() {
+                    for expression in python_utils::expressions_of_def(function) {
+                        apply_expression_shadowing(expression, aliases);
+                    }
+                }
+                if mode.updates_module(function.name.id.as_str()) {
+                    aliases.set(function.name.id.as_str(), None);
+                }
+            },
+            Stmt::ClassDef(class) => return self.simulate_class_def(class, aliases, mode),
+            Stmt::TypeAlias(alias) => {
+                self.shadow_expr(&alias.value, aliases, mode);
+                if let Expr::Name(name) = alias.name.as_ref()
+                    && mode.updates_module(name.id.as_str())
+                {
+                    aliases.set(name.id.as_str(), None);
+                }
+            },
+            Stmt::If(if_stmt) => return self.simulate_if(if_stmt, aliases, mode),
+            Stmt::Try(try_stmt) => return self.simulate_try(try_stmt, aliases, mode),
+            Stmt::For(for_stmt) => return self.simulate_for(for_stmt, aliases, mode),
+            Stmt::While(while_stmt) => return self.simulate_while(while_stmt, aliases, mode),
+            Stmt::With(with_stmt) => {
+                for item in with_stmt.items.iter() {
+                    self.shadow_expr(&item.context_expr, aliases, mode);
+                    if let Some(vars) = item.optional_vars.as_ref() {
+                        self.shadow_target(vars, aliases, mode);
+                    }
+                }
+                return self.simulate_stmts(&with_stmt.body, aliases, mode);
+            },
+            Stmt::Match(match_stmt) => return self.simulate_match(match_stmt, aliases, mode),
+            Stmt::Break(_) | Stmt::Continue(_) => return false,
+            Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) | Stmt::IpyEscapeCommand(_) => {},
+        }
+        true
+    }
+
+    fn simulate_class_def(&mut self, class: &StmtClassDef, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        if mode.expressions_affect_module() {
+            for expression in python_utils::expressions_of_class(class) {
+                apply_expression_shadowing(expression, aliases);
+            }
+        }
+        let globals = collect_scope_bindings(&class.body).globals;
+        let class_mode = ModuleSimulationMode::Class { globals };
+        let body_reaches = self.simulate_stmts(&class.body, aliases, &class_mode);
+        if body_reaches && mode.updates_module(class.name.id.as_str()) {
+            aliases.set(class.name.id.as_str(), None);
+        }
+        body_reaches
+    }
+
+    fn simulate_if(&mut self, if_stmt: &StmtIf, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        let reachable = crate::core::static_condition::reachable_bodies(if_stmt, self.target);
+        let initial_state = aliases.clone();
+        let initial_branch = type_checking_branch_resolved(&if_stmt.test, &|name| initial_state.resolve(name));
+        let mut runtime_reaches_test = true;
+        let runtime_body = runtime_reaches_test && test_can_be_true_in_runtime(initial_branch);
+        runtime_reaches_test = runtime_reaches_test && test_can_be_false_in_runtime(initial_branch);
+        let mut after_initial_test = initial_state.clone();
+        self.shadow_expr(&if_stmt.test, &mut after_initial_test, mode);
+        let typing_after_initial_test = after_initial_test.clone();
+        let mut tests_chain_state = after_initial_test;
+        let mut states = vec![];
+        if reachable.first() == Some(&true) && runtime_body {
+            let mut state = tests_chain_state.clone();
+            if self.simulate_stmts(&if_stmt.body, &mut state, mode) {
+                states.push(state);
+            }
+        }
+        for (clause_index, clause) in if_stmt.elif_else_clauses.iter().enumerate() {
+            if let Some(test) = clause.test.as_ref() {
+                let branch = type_checking_branch_resolved(test, &|name| tests_chain_state.resolve(name));
+                let runtime_body = runtime_reaches_test && test_can_be_true_in_runtime(branch);
+                runtime_reaches_test = runtime_reaches_test && test_can_be_false_in_runtime(branch);
+                self.shadow_expr(test, &mut tests_chain_state, mode);
+                if reachable.get(clause_index + 1) == Some(&true) && runtime_body {
+                    let mut state = tests_chain_state.clone();
+                    if self.simulate_stmts(&clause.body, &mut state, mode) {
+                        states.push(state);
+                    }
+                }
+            } else if reachable.get(clause_index + 1) == Some(&true) && runtime_reaches_test {
+                let mut state = tests_chain_state.clone();
+                if self.simulate_stmts(&clause.body, &mut state, mode) {
+                    states.push(state);
+                }
+            }
+        }
+        let has_else = if_stmt.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none());
+        if !has_else && runtime_reaches_test {
+            let static_taken = std::iter::once(&*if_stmt.test)
+                .chain(if_stmt.elif_else_clauses.iter().filter_map(|clause| clause.test.as_ref()))
+                .any(|test| crate::core::static_condition::evaluate(test, self.target) == Some(true));
+            if !static_taken {
+                states.push(tests_chain_state);
+            }
+        }
+        if states.is_empty() {
+            *aliases = typing_after_initial_test;
+            return false;
+        }
+        *aliases = merge_owned_aliases(states);
+        true
+    }
+
+    fn simulate_try(&mut self, try_stmt: &StmtTry, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        let before = aliases.clone();
+        let mut try_state = before.clone();
+        let body_reaches = self.simulate_stmts(&try_stmt.body, &mut try_state, mode);
+        let has_orelse = !try_stmt.orelse.is_empty();
+        let mut chain_state = try_state.clone();
+        let mut orelse_reaches = true;
+        if has_orelse {
+            if body_reaches {
+                orelse_reaches = self.simulate_stmts(&try_stmt.orelse, &mut chain_state, mode);
+            } else {
+                orelse_reaches = false;
+            }
+        }
+        let normal_reaches = body_reaches && (!has_orelse || orelse_reaches);
+        let mut handler_states = vec![];
+        for handler in try_stmt.handlers.iter() {
+            let ruff_python_ast::ExceptHandler::ExceptHandler(handler) = handler;
+            let mut state = before.clone();
+            if let Some(type_) = handler.type_.as_ref() {
+                self.shadow_expr(type_, &mut state, mode);
+            }
+            if let Some(name) = handler.name.as_ref()
+                && mode.updates_module(name.id.as_str())
+            {
+                state.set(name.id.as_str(), None);
+            }
+            if self.simulate_stmts(&handler.body, &mut state, mode) {
+                handler_states.push(state);
+            }
+        }
+        if !normal_reaches && handler_states.is_empty() {
+            return false;
+        }
+        let mut merged = if normal_reaches {
+            merge_try_typing_aliases(&chain_state, &handler_states)
+        } else {
+            merge_owned_aliases(handler_states)
+        };
+        if !try_stmt.finalbody.is_empty() && !self.simulate_stmts(&try_stmt.finalbody, &mut merged, mode) {
+            return false;
+        }
+        *aliases = merged;
+        true
+    }
+
+    fn simulate_for(&mut self, for_stmt: &StmtFor, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        self.shadow_expr(&for_stmt.iter, aliases, mode);
+        let after_iter = aliases.clone();
+        let mut body_state = after_iter.clone();
+        self.shadow_target(&for_stmt.target, &mut body_state, mode);
+        let body_reaches = self.simulate_stmts(&for_stmt.body, &mut body_state, mode);
+        let body_breaks = PythonArchBuilder::breaks_out(&for_stmt.body);
+        let mut normal_states: Vec<&TypingAliases> = vec![&after_iter];
+        if body_reaches {
+            normal_states.push(&body_state);
+        }
+        let normal_state = merge_typing_aliases(&normal_states);
+        if for_stmt.orelse.is_empty() {
+            *aliases = if body_breaks { merge_typing_aliases(&[&normal_state, &body_state]) } else { normal_state };
+            return true;
+        }
+        let mut orelse_state = normal_state;
+        let orelse_reaches = self.simulate_stmts(&for_stmt.orelse, &mut orelse_state, mode);
+        if orelse_reaches {
+            *aliases = if body_breaks { merge_typing_aliases(&[&orelse_state, &body_state]) } else { orelse_state };
+            true
+        } else if body_breaks {
+            *aliases = body_state;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn simulate_while(&mut self, while_stmt: &StmtWhile, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        self.shadow_expr(&while_stmt.test, aliases, mode);
+        let after_test = aliases.clone();
+        let mut body_state = after_test.clone();
+        let body_reaches = self.simulate_stmts(&while_stmt.body, &mut body_state, mode);
+        let body_breaks = PythonArchBuilder::breaks_out(&while_stmt.body);
+        if PythonArchBuilder::is_always_true(&while_stmt.test) {
+            if !body_breaks {
+                return false;
+            }
+            *aliases = body_state;
+            return true;
+        }
+        let mut normal_states: Vec<&TypingAliases> = vec![&after_test];
+        if body_reaches {
+            normal_states.push(&body_state);
+        }
+        let normal_state = merge_typing_aliases(&normal_states);
+        if while_stmt.orelse.is_empty() {
+            *aliases = if body_breaks { merge_typing_aliases(&[&normal_state, &body_state]) } else { normal_state };
+            return true;
+        }
+        let mut orelse_state = normal_state;
+        let orelse_reaches = self.simulate_stmts(&while_stmt.orelse, &mut orelse_state, mode);
+        if orelse_reaches {
+            *aliases = if body_breaks { merge_typing_aliases(&[&orelse_state, &body_state]) } else { orelse_state };
+            true
+        } else if body_breaks {
+            *aliases = body_state;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn simulate_match(&mut self, match_stmt: &StmtMatch, aliases: &mut TypingAliases, mode: &ModuleSimulationMode) -> bool {
+        self.shadow_expr(&match_stmt.subject, aliases, mode);
+        let base = aliases.clone();
+        let mut states = vec![];
+        let mut irrefutable_case = false;
+        for case in match_stmt.cases.iter() {
+            if PythonArchBuilder::matches_anything(case) {
+                irrefutable_case = true;
+            }
+            let mut state = base.clone();
+            let mut names = HashSet::default();
+            collect_pattern_bindings(&case.pattern, &mut names);
+            for name in names {
+                if mode.updates_module(&name) {
+                    state.set(&name, None);
+                }
+            }
+            if let Some(guard) = case.guard.as_ref() {
+                self.shadow_expr(guard, &mut state, mode);
+            }
+            if self.simulate_stmts(&case.body, &mut state, mode) {
+                states.push(state);
+            }
+        }
+        if !irrefutable_case {
+            states.push(base);
+        }
+        if states.is_empty() {
+            return false;
+        }
+        *aliases = merge_owned_aliases(states);
+        true
+    }
+}
+
+fn collect_module_typing_aliases_with_resolver<'t, 'r>(
+    stmts: &[Stmt],
+    target: StaticTarget<'t>,
+    file_path: Option<String>,
+    resolver: Option<&'r dyn TypingImportResolver>,
+) -> TypingAliases {
+    let mut simulator = ModuleTypingSimulator { target, file_path, resolver };
+    let mut aliases = TypingAliases::default();
+    simulator.simulate_stmts(stmts, &mut aliases, &ModuleSimulationMode::Module);
+    aliases
+}
+
+#[cfg(test)]
+fn collect_module_typing_aliases(stmts: &[Stmt], target: StaticTarget) -> TypingAliases {
+    collect_module_typing_aliases_with_resolver(stmts, target, None, None)
+}
+
+
 #[cfg(test)]
 mod tests {
-    use super::clean_doc;
+    use super::*;
+    use ruff_python_ast::Stmt;
+    use ruff_python_parser::parse_module;
 
     #[test]
     fn clean_doc_matches_cleandoc() {
@@ -2575,5 +4419,91 @@ mod tests {
         ] {
             assert_eq!(clean_doc(raw), clean, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn collect_scope_bindings_includes_walrus_and_delete_but_not_nested_scopes() {
+        let source = r#"
+def outer():
+    nl = 0
+    def f(x):
+        if (a := 1):
+            pass
+        b = (c := 2)
+        del d
+        def inner(y=(p := 3)):
+            pass
+        g = lambda z=(e := 4): (hidden := 5)
+        h = [w := v for v in range(3)]
+        global gl
+        nonlocal nl
+        gl = 1
+        nl = 2
+    return f
+"#;
+        let suite = parse_module(source).unwrap().into_suite();
+        let stmts = suite.as_slice();
+        let Stmt::FunctionDef(outer) = &stmts[0] else { panic!("expected outer function") };
+        let Stmt::FunctionDef(f) = &outer.body[1] else { panic!("expected nested function") };
+        let bindings = collect_scope_bindings(&f.body);
+        for name in ["a", "b", "c", "d", "p", "e", "g", "h", "w"] {
+            assert!(bindings.locals.contains(name), "missing binding {name}");
+        }
+        for name in ["hidden", "v", "gl", "nl"] {
+            assert!(!bindings.locals.contains(name), "unexpected binding {name}");
+        }
+        assert!(bindings.globals.contains("gl"));
+        assert!(bindings.nonlocals.contains("nl"));
+    }
+
+    #[test]
+    fn module_final_typing_aliases() {
+        let final_aliases = |source: &str| {
+            let suite = parse_module(source).unwrap().into_suite();
+            let stmts = suite.as_slice();
+            let version = [3, 12, 0];
+            collect_module_typing_aliases(stmts, StaticTarget { version: Some(&version), platform: Some("linux") })
+        };
+        assert_eq!(
+            final_aliases("TYPE_CHECKING = True\n").resolve("TYPE_CHECKING"),
+            None
+        );
+        assert_eq!(
+            final_aliases("from typing import TYPE_CHECKING\n").resolve("TYPE_CHECKING"),
+            Some(TypingAliasKind::TypeChecking)
+        );
+        let alias = final_aliases("from typing import TYPE_CHECKING as TC\n");
+        assert_eq!(alias.resolve("TC"), Some(TypingAliasKind::TypeChecking));
+        assert_eq!(
+            final_aliases("from .compat import TYPE_CHECKING\n").resolve("TYPE_CHECKING"),
+            Some(TypingAliasKind::TypeChecking)
+        );
+        // The normal path of try/except keeps the typing import over the fallback assignment.
+        let fallback = final_aliases(
+            "try:\n    from typing import TYPE_CHECKING\nexcept ImportError:\n    TYPE_CHECKING = False\n",
+        );
+        assert_eq!(fallback.resolve("TYPE_CHECKING"), Some(TypingAliasKind::TypeChecking));
+
+        // Type-checking-only branches do not change the runtime module state.
+        let type_checking_only = final_aliases(
+            "if TYPE_CHECKING:\n    from typing import TYPE_CHECKING as TC\n",
+        );
+        assert_eq!(type_checking_only.resolve("TC"), None);
+        let runtime_branch = final_aliases(
+            "if not TYPE_CHECKING:\n    from typing import TYPE_CHECKING as TC\n",
+        );
+        assert_eq!(runtime_branch.resolve("TC"), Some(TypingAliasKind::TypeChecking));
+
+        // Conflicting runtime branches are merged conservatively.
+        let conflicting = final_aliases(
+            "if cond:\n    from typing import TYPE_CHECKING as TC\nelse:\n    TC = False\n",
+        );
+        assert_eq!(conflicting.resolve("TC"), None);
+        let agreeing = final_aliases(
+            "if cond:\n    from typing import TYPE_CHECKING as TC\nelse:\n    from typing import TYPE_CHECKING as TC\n",
+        );
+        assert_eq!(agreeing.resolve("TC"), Some(TypingAliasKind::TypeChecking));
+        let unknown_name = final_aliases("from other import cast\n");
+        assert!(!unknown_name.shadowed_names.contains("cast"));
     }
 }

@@ -201,7 +201,7 @@ impl HierarchyFeature {
             sections.into_iter().flat_map(|sections| sections.values().flatten().copied()).filter(|&declaration| match declaration {
                 SymbolKey::Variable(variable) => {
                     let variable = &st[variable];
-                    !variable.is_import_variable && !variable.noop_narrowing && !variable.narrowing_reset && variable.narrowing_check_range.is_none()
+                    !variable.is_import_variable && !variable.is_type_param && !variable.noop_narrowing && !variable.narrowing_reset && variable.narrowing_check_range.is_none()
                 },
                 _ => true,
             }).collect()

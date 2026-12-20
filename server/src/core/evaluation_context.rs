@@ -85,6 +85,24 @@ pub enum ContextKey {
     LiteralItem,
     /// `*Ts`, `Unpack[Ts]`: a TypeVarTuple unpacked in a type (`tuple[*Ts]`, `*args: *Ts`).
     Unpacked,
+    /// The scope of a lazy annotation (`from __future__ import annotations`, Python 3.14+, PEP 695 bounds and
+    /// `type` alias values): its names are looked up in the module at the end of the file, and its PEP 695 type
+    /// parameters.
+    LazyAnnotationScope,
+    /// Which lazy annotation semantics apply to `LazyAnnotationScope` (`ContextValue::STRING`): PEP 563
+    /// (`from __future__ import annotations`, `.pyi` stubs), PEP 649/749 (Python 3.14+ without the future import),
+    /// or a PEP 695 / `type` alias annotation scope. They differ in whether enclosing class namespaces and function
+    /// closure locals are visible.
+    LazyAnnotationMode,
+    /// Whether the start scope of a lazy annotation is the annotated function itself: its own body locals
+    /// are not visible to its signature (PEP 563/649), only its type parameters and the outer scopes.
+    LazyAnnotationSkipStart,
+    /// The enclosing class namespace visible to an eager function annotation whose PEP 695 type parameters make
+    /// the function itself the annotation scope (`class C: x = int; def f[T](a: x): ...` evaluates `x` in C's body).
+    EnclosingAnnotationClass,
+    /// Type arguments evaluated as a runtime expression (`Optional[Item]`, `list[Item]` outside an annotation):
+    /// type arguments are types, but the subscript itself runs at run time and OLS01012 applies.
+    RuntimeTypeArgs,
     // placeholder after removal (tombstone) - should not be used as key
     EMPTY,
 }
@@ -128,6 +146,11 @@ impl ContextKey {
             | ContextKey::TypeBindings
             | ContextKey::ReceiverTypeArgs
             | ContextKey::Signature
+            | ContextKey::LazyAnnotationScope
+            | ContextKey::LazyAnnotationMode
+            | ContextKey::LazyAnnotationSkipStart
+            | ContextKey::EnclosingAnnotationClass
+            | ContextKey::RuntimeTypeArgs
             | ContextKey::Unpacked => true,
             ContextKey::Range
             | ContextKey::ComodelNameArgRange

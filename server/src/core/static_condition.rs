@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 use ruff_python_ast::{BoolOp, CmpOp, Expr, StmtIf, UnaryOp};
 
 use crate::core::odoo::SyncOdoo;
+use crate::core::symbols::symbol_keys::SymbolKey;
+use crate::utils::HashSet;
 
 /// What the conditions are evaluated against. A part that is not known (no interpreter could
 /// be run) leaves the conditions on it unknown.
@@ -102,13 +104,278 @@ pub fn reachable_bodies(if_stmt: &StmtIf, target: StaticTarget) -> Vec<bool> {
 /// Which branch of `if <test>:` a type checker takes: `Some(true)` for `TYPE_CHECKING` (a name or an attribute,
 /// `typing.TYPE_CHECKING`), `Some(false)` for `not TYPE_CHECKING`, `None` for any other test. Both branches are still
 /// built: the code runs the other one.
-pub fn type_checking_branch(test: &Expr) -> Option<bool> {
+///
+/// This variant assumes any `.TYPE_CHECKING` attribute and any bare `TYPE_CHECKING` is the typing constant. The
+/// builder uses [`type_checking_branch_resolved`] with the file's imports instead, so a runtime `TYPE_CHECKING` or
+/// another object's attribute is not mistaken for it.
+#[cfg(test)]
+fn type_checking_branch(test: &Expr) -> Option<bool> {
     match test {
         Expr::Name(name) if name.id.as_str() == "TYPE_CHECKING" => Some(true),
         Expr::Attribute(attribute) if attribute.attr.as_str() == "TYPE_CHECKING" => Some(true),
         Expr::UnaryOp(unary) if unary.op == ruff_python_ast::UnaryOp::Not => type_checking_branch(&unary.operand).map(|branch| !branch),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypingAliasKind {
+    /// `import typing [as name]` / `import typing_extensions [as name]`
+    Module,
+    /// `from typing import TYPE_CHECKING as name` (or `typing_extensions`)
+    TypeChecking,
+}
+
+/// Names of the imports of `typing`/`typing_extensions` and of `TYPE_CHECKING` in a module, and the names that shadow
+/// them at run time (`TYPE_CHECKING = True`, `from other import TYPE_CHECKING`, ...).
+#[derive(Clone, Debug, Default)]
+pub struct TypingAliases {
+    pub typing_modules: HashSet<String>,
+    pub type_checking_names: HashSet<String>,
+    pub shadowed_names: HashSet<String>,
+}
+
+impl TypingAliases {
+    fn is_intrinsic_name(name: &str) -> bool {
+        matches!(name, "typing" | "typing_extensions" | "TYPE_CHECKING")
+    }
+
+    /// Whether a binding of `name` can change how a typing alias resolves.
+    pub fn is_tracked_name(&self, name: &str) -> bool {
+        Self::is_intrinsic_name(name)
+            || self.typing_modules.contains(name)
+            || self.type_checking_names.contains(name)
+            || self.shadowed_names.contains(name)
+    }
+
+    pub fn set(&mut self, name: &str, kind: Option<TypingAliasKind>) {
+        // Only remember shadows of names that may be typing aliases (or the conventional names):
+        // a module has many bindings and star imports, and recording all of them would grow without bound.
+        let track_shadow = Self::is_intrinsic_name(name)
+            || self.typing_modules.contains(name)
+            || self.type_checking_names.contains(name);
+        self.typing_modules.remove(name);
+        self.type_checking_names.remove(name);
+        match kind {
+            Some(TypingAliasKind::Module) => {
+                self.shadowed_names.remove(name);
+                self.typing_modules.insert(name.to_string());
+            },
+            Some(TypingAliasKind::TypeChecking) => {
+                self.shadowed_names.remove(name);
+                self.type_checking_names.insert(name.to_string());
+            },
+            None => {
+                if track_shadow || self.shadowed_names.contains(name) {
+                    self.shadowed_names.insert(name.to_string());
+                }
+            },
+        }
+    }
+
+    /// Record `name` as shadowed, even when it was not an alias in this state yet: used when merging
+    /// states, where another branch may have had the alias.
+    pub fn shadow(&mut self, name: &str) {
+        self.typing_modules.remove(name);
+        self.type_checking_names.remove(name);
+        self.shadowed_names.insert(name.to_string());
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.typing_modules.shrink_to_fit();
+        self.type_checking_names.shrink_to_fit();
+        self.shadowed_names.shrink_to_fit();
+    }
+
+    /// Whether the state has no explicit binding or shadow (the intrinsic names still resolve).
+    pub fn is_empty(&self) -> bool {
+        self.typing_modules.is_empty() && self.type_checking_names.is_empty() && self.shadowed_names.is_empty()
+    }
+
+    /// What `name` is in the module: a typing module, `TYPE_CHECKING`, or something else. A bare `TYPE_CHECKING` or
+    /// `typing.TYPE_CHECKING` that the file binds nowhere is still taken as the typing constant (as a type checker
+    /// does); a name the file binds to something else is not.
+    pub fn resolve(&self, name: &str) -> Option<TypingAliasKind> {
+        if self.typing_modules.contains(name) {
+            Some(TypingAliasKind::Module)
+        } else if self.type_checking_names.contains(name) {
+            Some(TypingAliasKind::TypeChecking)
+        } else if self.shadowed_names.contains(name) {
+            None
+        } else {
+            match name {
+                "typing" | "typing_extensions" => Some(TypingAliasKind::Module),
+                "TYPE_CHECKING" => Some(TypingAliasKind::TypeChecking),
+                _ => None,
+            }
+        }
+    }
+
+    /// The typing alias this module explicitly binds to `name`, for a `from module import name`: unlike
+    /// [`Self::resolve`], an unbound `TYPE_CHECKING` is not implicitly the typing constant when another module
+    /// imports it (that module would have to bind it to re-export it).
+    pub fn imported_kind(&self, name: &str) -> Option<TypingAliasKind> {
+        if self.typing_modules.contains(name) {
+            Some(TypingAliasKind::Module)
+        } else if self.type_checking_names.contains(name) {
+            Some(TypingAliasKind::TypeChecking)
+        } else {
+            None
+        }
+    }
+
+    /// The explicit typing bindings and non-typing shadows of the module, for a `from module import *`.
+    pub fn explicit_bindings(&self) -> Vec<(String, Option<TypingAliasKind>)> {
+        let mut bindings = Vec::with_capacity(
+            self.typing_modules.len() + self.type_checking_names.len() + self.shadowed_names.len(),
+        );
+        for name in self.typing_modules.iter() {
+            bindings.push((name.clone(), Some(TypingAliasKind::Module)));
+        }
+        for name in self.type_checking_names.iter() {
+            bindings.push((name.clone(), Some(TypingAliasKind::TypeChecking)));
+        }
+        for name in self.shadowed_names.iter() {
+            bindings.push((name.clone(), None));
+        }
+        bindings
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypingScopeKind {
+    Module,
+    Class,
+    Function,
+}
+
+/// What a name is in one lexical scope. The module scope of a file lives on its symbol (`TypingAliases`);
+/// nested function/class scopes are kept on the builder's stack (and the final scope of a function on its symbol,
+/// for the later build of the methods of the classes it contains).
+#[derive(Clone, Debug)]
+pub struct TypingScope {
+    pub kind: TypingScopeKind,
+    pub symbol: Option<SymbolKey>,
+    pub modules: HashSet<String>,
+    pub checks: HashSet<String>,
+    pub shadowed: HashSet<String>,
+    pub globals: HashSet<String>,
+    pub nonlocals: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypingLocalBinding {
+    Module,
+    TypeChecking,
+    Shadowed,
+    Unbound,
+}
+
+impl TypingScope {
+    pub fn new(kind: TypingScopeKind, symbol: Option<SymbolKey>) -> Self {
+        Self {
+            kind,
+            symbol,
+            modules: HashSet::default(),
+            checks: HashSet::default(),
+            shadowed: HashSet::default(),
+            globals: HashSet::default(),
+            nonlocals: HashSet::default(),
+        }
+    }
+
+    pub fn local_binding(&self, name: &str) -> TypingLocalBinding {
+        if self.modules.contains(name) {
+            TypingLocalBinding::Module
+        } else if self.checks.contains(name) {
+            TypingLocalBinding::TypeChecking
+        } else if self.shadowed.contains(name) {
+            TypingLocalBinding::Shadowed
+        } else {
+            TypingLocalBinding::Unbound
+        }
+    }
+
+    pub fn set_local_binding(&mut self, name: &str, binding: TypingLocalBinding) {
+        self.modules.remove(name);
+        self.checks.remove(name);
+        self.shadowed.remove(name);
+        match binding {
+            TypingLocalBinding::Module => {
+                self.modules.insert(name.to_string());
+            },
+            TypingLocalBinding::TypeChecking => {
+                self.checks.insert(name.to_string());
+            },
+            TypingLocalBinding::Shadowed => {
+                self.shadowed.insert(name.to_string());
+            },
+            TypingLocalBinding::Unbound => {},
+        }
+    }
+
+    pub fn bind(&mut self, name: &str, kind: Option<TypingAliasKind>, track_shadow: bool) {
+        let had_alias = self.modules.contains(name) || self.checks.contains(name);
+        self.modules.remove(name);
+        self.checks.remove(name);
+        match kind {
+            Some(TypingAliasKind::Module) => {
+                self.shadowed.remove(name);
+                self.modules.insert(name.to_string());
+            },
+            Some(TypingAliasKind::TypeChecking) => {
+                self.shadowed.remove(name);
+                self.checks.insert(name.to_string());
+            },
+            None => {
+                if track_shadow || had_alias || self.shadowed.contains(name) {
+                    self.shadowed.insert(name.to_string());
+                }
+            },
+        }
+    }
+
+    pub fn is_tracked_name(&self, name: &str) -> bool {
+        self.modules.contains(name)
+            || self.checks.contains(name)
+            || self.shadowed.contains(name)
+    }
+
+    /// Whether this scope has no binding, shadow or `global`/`nonlocal` declaration to remember.
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+            && self.checks.is_empty()
+            && self.shadowed.is_empty()
+            && self.globals.is_empty()
+            && self.nonlocals.is_empty()
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.modules.shrink_to_fit();
+        self.checks.shrink_to_fit();
+        self.shadowed.shrink_to_fit();
+        self.globals.shrink_to_fit();
+        self.nonlocals.shrink_to_fit();
+    }
+}
+
+/// `type_checking_branch`, resolving names through `resolve` (which knows aliases and shadowing).
+pub fn type_checking_branch_resolved<R: Fn(&str) -> Option<TypingAliasKind>>(test: &Expr, resolve: &R) -> Option<bool> {
+    match test {
+        Expr::Name(name) => matches!(resolve(name.id.as_str()), Some(TypingAliasKind::TypeChecking)).then_some(true),
+        Expr::Attribute(attribute) if attribute.attr.as_str() == "TYPE_CHECKING" => match attribute.value.as_ref() {
+            Expr::Name(module) if matches!(resolve(module.id.as_str()), Some(TypingAliasKind::Module)) => Some(true),
+            _ => None,
+        },
+        Expr::UnaryOp(unary) if unary.op == ruff_python_ast::UnaryOp::Not => {
+            type_checking_branch_resolved(&unary.operand, resolve).map(|branch| !branch)
+        },
+        _ => None,
+    }
+}
+
+pub fn type_checking_branch_with_aliases(test: &Expr, aliases: &TypingAliases) -> Option<bool> {
+    type_checking_branch_resolved(test, &|name| aliases.resolve(name))
 }
 
 fn is_name(expr: &Expr, name: &str) -> bool {
@@ -289,5 +556,67 @@ mod tests {
         assert_eq!(branch("TYPE_CHECKING and x"), None);
         let unknown = StaticTarget { version: None, platform: None };
         assert_eq!(evaluate(parse_expression("sys.platform == 'win32'").unwrap().expr(), unknown), None);
+    }
+
+    #[test]
+    fn type_checking_aliases_and_shadowing() {
+        let branch = |source: &str, aliases: &TypingAliases| {
+            type_checking_branch_with_aliases(&parse_expression(source).unwrap().into_expr(), aliases)
+        };
+        let mut aliases = TypingAliases::default();
+        aliases.set("TC", Some(TypingAliasKind::TypeChecking));
+        aliases.set("t", Some(TypingAliasKind::Module));
+        assert_eq!(branch("TC", &aliases), Some(true));
+        assert_eq!(branch("not TC", &aliases), Some(false));
+        assert_eq!(branch("t.TYPE_CHECKING", &aliases), Some(true));
+        assert_eq!(branch("other.TYPE_CHECKING", &aliases), None);
+        assert_eq!(branch("TC and x", &aliases), None);
+
+        // The file's runtime `TYPE_CHECKING = True` shadows the typing constant.
+        aliases.set("TYPE_CHECKING", None);
+        assert_eq!(branch("TYPE_CHECKING", &aliases), None);
+        // A local alias shadows the imported module.
+        aliases.set("t", None);
+        assert_eq!(branch("t.TYPE_CHECKING", &aliases), None);
+        // Without any binding, the conventional names are the typing ones.
+        let default = TypingAliases::default();
+        assert_eq!(branch("TYPE_CHECKING", &default), Some(true));
+        assert_eq!(branch("typing.TYPE_CHECKING", &default), Some(true));
+        assert_eq!(branch("other.TYPE_CHECKING", &default), None);
+    }
+
+    #[test]
+    fn typing_alias_shadows_only_track_typing_names() {
+        let mut aliases = TypingAliases::default();
+        aliases.set("cast", None);
+        assert!(!aliases.shadowed_names.contains("cast"));
+        assert!(!aliases.is_tracked_name("cast"));
+
+        aliases.set("TC", Some(TypingAliasKind::TypeChecking));
+        assert_eq!(aliases.resolve("TC"), Some(TypingAliasKind::TypeChecking));
+        assert!(aliases.is_tracked_name("TC"));
+        aliases.set("TC", None);
+        assert_eq!(aliases.resolve("TC"), None);
+        assert!(aliases.shadowed_names.contains("TC"));
+        aliases.set("TC", Some(TypingAliasKind::Module));
+        assert!(!aliases.shadowed_names.contains("TC"));
+        assert_eq!(aliases.resolve("TC"), Some(TypingAliasKind::Module));
+
+        // A merge may need to shadow a name that was only an alias in another branch.
+        aliases.shadow("TC");
+        assert_eq!(aliases.resolve("TC"), None);
+        // The conventional names stay tracked even without a binding.
+        aliases.set("TYPE_CHECKING", None);
+        assert_eq!(aliases.resolve("TYPE_CHECKING"), None);
+
+        let mut scope = TypingScope::new(TypingScopeKind::Function, None);
+        scope.bind("TC", Some(TypingAliasKind::TypeChecking), false);
+        assert_eq!(scope.local_binding("TC"), TypingLocalBinding::TypeChecking);
+        scope.bind("TC", None, true);
+        assert_eq!(scope.local_binding("TC"), TypingLocalBinding::Shadowed);
+        scope.bind("typing", Some(TypingAliasKind::Module), false);
+        assert_eq!(scope.local_binding("typing"), TypingLocalBinding::Module);
+        let module_scope = TypingScope::new(TypingScopeKind::Module, None);
+        assert_eq!(module_scope.local_binding("TC"), TypingLocalBinding::Unbound);
     }
 }

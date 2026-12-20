@@ -44,6 +44,7 @@ pub mod ols01009;
 pub mod ols01010;
 pub mod reference_values;
 pub mod ols01011;
+pub mod ols01012;
 pub mod ols02001;
 pub mod ols02002;
 pub mod ols03000_1_to_23;
@@ -98,6 +99,11 @@ use crate::{
     ols01009::test_ols01009,
     ols01010::test_ols01010,
     ols01011::{test_ols01011, test_ols01011_two_candidates_give_one_diagnostic},
+    ols01012::{
+        test_ols01012_future_annotations, test_ols01012_runtime_positions_and_scopes, test_ols01012_scopes,
+        test_ols01012_shadowed_type_checking, test_ols01012_try_import_fallback, test_ols01012_type_checking_only,
+        test_ols01012_typing_imports,
+    },
     ols02001::test_ols02001,
     ols02002::test_ols02002,
     ols03000_1_to_23::test_ols03001_23,
@@ -179,6 +185,13 @@ fn test_diagnostics_no_odoo() {
         &test_ols01010,
         &test_ols01011,
         &test_ols01011_two_candidates_give_one_diagnostic,
+        &test_ols01012_type_checking_only,
+        &test_ols01012_scopes,
+        &test_ols01012_shadowed_type_checking,
+        &test_ols01012_runtime_positions_and_scopes,
+        &test_ols01012_try_import_fallback,
+        &test_ols01012_typing_imports,
+        &test_ols01012_future_annotations,
         &test_ols02001,
         &test_ols02002,
         &implicit_class_method_no_ols_01007,
@@ -186,6 +199,67 @@ fn test_diagnostics_no_odoo() {
         &test_super_first_arg_none_does_not_panic,
         &test_super_first_arg_unbound_does_not_panic,
     ]);
+}
+
+/// `get_diagnostics_for_path` and `get_diagnostics_for_paths` keep the last `publishDiagnostics` of a file:
+/// each notification carries the whole file, so an earlier one must not be concatenated with it.
+#[test]
+fn test_diagnostic_helpers_last_publish_wins() {
+    use lsp_types::notification::{Notification as _, PublishDiagnostics};
+    use lsp_types::{Position, PublishDiagnosticsParams, Range};
+
+    let (mut odoo, _) = setup_server(false);
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    let mut session = SessionInfo::new_from_custom_channel(sender.clone(), receiver, None, &mut odoo);
+    let path = "/tmp/opencode/diagnostics-last-wins.py".to_string();
+    let uri = odoo_ls_server::core::file_mgr::FileMgr::pathname2uri(&path);
+    let diagnostic = |line: u32, code: &str| Diagnostic {
+        range: Range::new(Position::new(line, 0), Position::new(line, 1)),
+        severity: Some(lsp_types::DiagnosticSeverity::WARNING),
+        code: Some(NumberOrString::String(code.to_string())),
+        message: code.to_string(),
+        ..Default::default()
+    };
+    let publish = |diagnostic: Diagnostic| {
+        let params = PublishDiagnosticsParams { uri: uri.clone(), diagnostics: vec![diagnostic], version: Some(1) };
+        lsp_server::Message::Notification(lsp_server::Notification {
+            method: PublishDiagnostics::METHOD.to_string(),
+            params: serde_json::to_value(params).unwrap(),
+        })
+    };
+
+    let first = diagnostic(0, "OLS01000");
+    let second = diagnostic(5, "OLS01001");
+    sender.send(publish(first)).unwrap();
+    sender.send(publish(second.clone())).unwrap();
+    assert_eq!(get_diagnostics_for_path(&mut session, &path), vec![second]);
+
+    let third = diagnostic(2, "OLS01002");
+    let fourth = diagnostic(7, "OLS01003");
+    sender.send(publish(third)).unwrap();
+    sender.send(publish(fourth.clone())).unwrap();
+    let by_path = common::get_diagnostics_for_paths(&mut session, std::slice::from_ref(&path));
+    assert_eq!(by_path.get(&path), Some(&vec![fourth]));
+}
+
+/// `diag_on_line` matches the start line of the diagnostic only: an XML range spanning several lines does not
+/// put diagnostics on every line it crosses (XML helpers check overlap separately).
+#[test]
+fn test_diag_on_line_requires_the_start_line() {
+    use lsp_types::{Position, Range};
+
+    let diagnostic = Diagnostic {
+        range: Range::new(Position::new(1, 2), Position::new(4, 5)),
+        severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+        code: Some(NumberOrString::String("OLS01000".to_string())),
+        message: "spanning".to_string(),
+        ..Default::default()
+    };
+    let diagnostics = vec![diagnostic];
+    assert!(diag_on_line(&diagnostics, 0).is_empty());
+    assert_eq!(diag_on_line(&diagnostics, 1).len(), 1);
+    assert!(diag_on_line(&diagnostics, 2).is_empty());
+    assert!(diag_on_line(&diagnostics, 4).is_empty());
 }
 
 /// Returns the failures of `cases` in `file` of `module_for_diagnostics/models`.

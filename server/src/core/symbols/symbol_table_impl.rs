@@ -18,6 +18,7 @@ use crate::{
         file_mgr::{FileInfo, FileMgr, NoqaInfo},
         model::{Model, ModelClassesWalker, ModelKey},
         odoo::SyncOdoo,
+        static_condition::{TypingAliases, TypingAliasKind},
         python_arch_eval_hooks::{get_base_model_symbol, PythonArchEvalHooks},
         symbols::{
             Buildable, Dependencies, ModuleSymbol,
@@ -39,6 +40,21 @@ use crate::{
 
 mod pending_invalidations;
 pub(crate) use pending_invalidations::PendingInvalidations;
+
+/// Ranges are kept sorted by `(start, end)` so lookups can binary search them; a range is stored once.
+fn insert_sorted_range(ranges: &mut Vec<TextRange>, range: TextRange) {
+    let key = (range.start(), range.end());
+    match ranges.binary_search_by_key(&key, |stored| (stored.start(), stored.end())) {
+        Ok(_) => {},
+        Err(index) => ranges.insert(index, range),
+    }
+}
+
+/// Whether one of `ranges` (sorted by `(start, end)`) contains `range`.
+fn sorted_ranges_contain(ranges: &[TextRange], range: TextRange) -> bool {
+    let candidates = ranges.partition_point(|stored| stored.start() <= range.start());
+    ranges[..candidates].iter().rev().any(|stored| stored.contains_range(range))
+}
 
 #[derive(Debug)]
 pub enum CreateError {
@@ -1473,6 +1489,170 @@ impl SymbolTable {
         self.has_in_parents(symbol, to_test, false)
     }
 
+    pub fn set_future_annotations(&mut self, target: SourceFileKey, future_annotations: bool) {
+        match target {
+            SourceFileKey::File(f) => self[f].future_annotations = future_annotations,
+            SourceFileKey::Module(m) => self[m].future_annotations = future_annotations,
+            SourceFileKey::PythonPackage(p) => self[p].future_annotations = future_annotations,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => {}
+        }
+    }
+
+    pub fn future_annotations(&self, target: SourceFileKey) -> bool {
+        match target {
+            SourceFileKey::File(f) => self[f].future_annotations,
+            SourceFileKey::Module(m) => self[m].future_annotations,
+            SourceFileKey::PythonPackage(p) => self[p].future_annotations,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => false,
+        }
+    }
+
+    pub fn annotation_ranges(&self, target: SourceFileKey) -> &[TextRange] {
+        match target {
+            SourceFileKey::File(f) => &self[f].annotation_ranges,
+            SourceFileKey::Module(m) => &self[m].annotation_ranges,
+            SourceFileKey::PythonPackage(p) => &self[p].annotation_ranges,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => &[],
+        }
+    }
+
+    pub fn add_annotation_range(&mut self, target: SourceFileKey, range: TextRange) {
+        let ranges = match target {
+            SourceFileKey::File(f) => &mut self[f].annotation_ranges,
+            SourceFileKey::Module(m) => &mut self[m].annotation_ranges,
+            SourceFileKey::PythonPackage(p) => &mut self[p].annotation_ranges,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => return,
+        };
+        insert_sorted_range(ranges, range);
+    }
+
+    pub fn type_checking_ranges(&self, target: SourceFileKey) -> &[TextRange] {
+        match target {
+            SourceFileKey::File(f) => &self[f].type_checking_ranges,
+            SourceFileKey::Module(m) => &self[m].type_checking_ranges,
+            SourceFileKey::PythonPackage(p) => &self[p].type_checking_ranges,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => &[],
+        }
+    }
+
+    pub fn lazy_type_ranges(&self, target: SourceFileKey) -> &[TextRange] {
+        match target {
+            SourceFileKey::File(f) => &self[f].lazy_type_ranges,
+            SourceFileKey::Module(m) => &self[m].lazy_type_ranges,
+            SourceFileKey::PythonPackage(p) => &self[p].lazy_type_ranges,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => &[],
+        }
+    }
+
+    pub fn add_type_checking_range(&mut self, target: SourceFileKey, range: TextRange) {
+        let ranges = match target {
+            SourceFileKey::File(f) => &mut self[f].type_checking_ranges,
+            SourceFileKey::Module(m) => &mut self[m].type_checking_ranges,
+            SourceFileKey::PythonPackage(p) => &mut self[p].type_checking_ranges,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => return,
+        };
+        insert_sorted_range(ranges, range);
+    }
+
+    pub fn add_lazy_type_range(&mut self, target: SourceFileKey, range: TextRange) {
+        let ranges = match target {
+            SourceFileKey::File(f) => &mut self[f].lazy_type_ranges,
+            SourceFileKey::Module(m) => &mut self[m].lazy_type_ranges,
+            SourceFileKey::PythonPackage(p) => &mut self[p].lazy_type_ranges,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => return,
+        };
+        insert_sorted_range(ranges, range);
+    }
+
+    pub fn contains_annotation_range(&self, target: SourceFileKey, range: TextRange) -> bool {
+        sorted_ranges_contain(self.annotation_ranges(target), range)
+    }
+
+    pub fn contains_type_checking_range(&self, target: SourceFileKey, range: TextRange) -> bool {
+        sorted_ranges_contain(self.type_checking_ranges(target), range)
+    }
+
+    pub fn contains_lazy_type_range(&self, target: SourceFileKey, range: TextRange) -> bool {
+        sorted_ranges_contain(self.lazy_type_ranges(target), range)
+    }
+
+    pub fn has_type_checking_ranges(&self, target: SourceFileKey) -> bool {
+        !self.type_checking_ranges(target).is_empty()
+    }
+
+    pub fn typing_aliases(&self, target: SourceFileKey) -> Option<&TypingAliases> {
+        match target {
+            SourceFileKey::File(f) => Some(&self[f].typing_aliases),
+            SourceFileKey::Module(m) => Some(&self[m].typing_aliases),
+            SourceFileKey::PythonPackage(p) => Some(&self[p].typing_aliases),
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => None,
+        }
+    }
+
+    pub fn set_typing_alias(&mut self, target: SourceFileKey, name: &str, kind: Option<TypingAliasKind>) {
+        let aliases = match target {
+            SourceFileKey::File(f) => &mut self[f].typing_aliases,
+            SourceFileKey::Module(m) => &mut self[m].typing_aliases,
+            SourceFileKey::PythonPackage(p) => &mut self[p].typing_aliases,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => return,
+        };
+        aliases.set(name, kind);
+    }
+
+    pub fn set_typing_aliases(&mut self, target: SourceFileKey, aliases: TypingAliases) {
+        match target {
+            SourceFileKey::File(f) => self[f].typing_aliases = aliases,
+            SourceFileKey::Module(m) => self[m].typing_aliases = aliases,
+            SourceFileKey::PythonPackage(p) => self[p].typing_aliases = aliases,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => {},
+        }
+    }
+
+    pub fn runtime_declared_names(&self, target: SourceFileKey) -> Option<&HashMap<SymbolKey, HashSet<OYarn>>> {
+        match target {
+            SourceFileKey::File(f) => Some(&self[f].runtime_declared_names),
+            SourceFileKey::Module(m) => Some(&self[m].runtime_declared_names),
+            SourceFileKey::PythonPackage(p) => Some(&self[p].runtime_declared_names),
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => None,
+        }
+    }
+
+    /// Whether `name` is assigned at run time through `global`/`nonlocal` in `scope` (the module/file scope for
+    /// `global`, the nearest enclosing function for `nonlocal`).
+    pub fn has_runtime_declared_name(&self, target: SourceFileKey, scope: SymbolKey, name: &str) -> bool {
+        self.runtime_declared_names(target)
+            .and_then(|scopes| scopes.get(&scope))
+            .is_some_and(|names| names.contains(name))
+    }
+
+    pub fn add_runtime_declared_name(&mut self, target: SourceFileKey, scope: SymbolKey, name: &str) {
+        let scopes = match target {
+            SourceFileKey::File(f) => &mut self[f].runtime_declared_names,
+            SourceFileKey::Module(m) => &mut self[m].runtime_declared_names,
+            SourceFileKey::PythonPackage(p) => &mut self[p].runtime_declared_names,
+            SourceFileKey::XmlFile(_) | SourceFileKey::CsvFile(_) | SourceFileKey::JsFile(_) => return,
+        };
+        scopes.entry(scope).or_default().insert(oyarn!("{}", name));
+    }
+
+    pub fn is_type_checking_only(&self, target: SymbolKey) -> bool {
+        match target {
+            SymbolKey::Variable(v) => self[v].type_checking_only,
+            SymbolKey::Class(c) => self[c].type_checking_only,
+            SymbolKey::Function(f) => self[f].type_checking_only,
+            _ => false,
+        }
+    }
+
+    pub fn set_type_checking_only(&mut self, target: SymbolKey) {
+        match target {
+            SymbolKey::Variable(v) => self[v].type_checking_only = true,
+            SymbolKey::Class(c) => self[c].type_checking_only = true,
+            SymbolKey::Function(f) => self[f].type_checking_only = true,
+            _ => {}
+        }
+    }
+
     pub fn set_processed_text_hash(&mut self, target: SourceFileKey, hash: u64) {
         match target {
             SourceFileKey::File(f) => self[f].processed_text_hash = hash,
@@ -2011,15 +2191,27 @@ impl SymbolTable {
                             BuildScheduler::build_now(session, file_symbol, BuildSteps::ARCH_EVAL);
                         }
                     }
-                    // A value of type `T` (an annotation, so an instance): what the bound or the
-                    // constraints of the type variable say it is
-                    if next_ref_weak_instance == Some(true) && crate::core::generics::is_type_var(session, sym_key)
-                        && let SymbolKey::Variable(type_var) = crate::core::generics::resolve_imports(session, sym_key)
-                        && !session.st()[type_var].type_var_bound.is_empty() {
-                            let bound = session.st()[type_var].type_var_bound.clone();
-                            work_queue.extend(Self::propagate_instance(bound, Some(true)));
+                    // A type variable, ParamSpec or TypeVarTuple stays the pointer to itself, unless it is an
+                    // instance (a value of type `T`) and has a bound or constraints to follow instead.
+                    if crate::core::generics::is_type_var(session, sym_key)
+                        || crate::core::generics::is_param_spec(session, sym_key)
+                    {
+                        let type_var = crate::core::generics::resolve_imports(session, sym_key);
+                        if let SymbolKey::Variable(type_var) = type_var {
+                            let bound = if next_ref_weak_instance == Some(true) {
+                                let bound = session.st()[type_var].type_var_bound.clone();
+                                (!bound.is_empty()).then_some(bound)
+                            } else {
+                                None
+                            };
+                            if let Some(bound) = bound {
+                                work_queue.extend(Self::propagate_instance(bound, Some(true)));
+                            } else {
+                                results.push(current_eval);
+                            }
                             continue;
                         }
+                    }
                     let next_sym_refs = Self::next_refs_variable(session, v, context, &next_ref_weak.context);
                     if next_sym_refs.is_empty() {
                         // keep current evaluation
@@ -2396,6 +2588,10 @@ impl SymbolTable {
             let is_lambda = matches!(on_symbol, SymbolKey::Function(f) if symbol_table[f].name == LAMBDA_NAME && symbol_table[f].in_target);
             let position = match on_symbol {
                 SymbolKey::Function(f) if is_lambda || symbol_table[f].name == crate::constants::COMPREHENSION_NAME => Some(symbol_table[f].range.start().to_u32()),
+                // A PEP 695 type parameter bound or header annotation is evaluated where the function stands.
+                SymbolKey::Function(f) if position.is_some_and(|position| position < symbol_table[f].body_range.start().to_u32()) => position,
+                // A class body annotation is evaluated where the class stands: outer names are those visible there.
+                SymbolKey::Class(_) => position,
                 _ => None,
             };
             let mut outer = Self::infer_name(odoo, parent, name, position);
@@ -3057,6 +3253,25 @@ impl SymbolTable {
     pub fn get_xml_defined_model(session: &SessionInfo, xml_record_key: XmlRecordKey) -> Option<ModelKey> {
         let model_name = session.st().get_declared_model(xml_record_key)?;
         session.model_mgr().get_model_key(model_name)
+    }
+}
+
+#[cfg(test)]
+mod sorted_range_tests {
+    use super::insert_sorted_range;
+    use ruff_text_size::{TextRange, TextSize};
+
+    #[test]
+    fn ranges_are_sorted_and_deduplicated() {
+        let mut ranges = vec![];
+        for (start, end) in [(5, 10), (1, 2), (5, 10), (3, 4), (5, 6)] {
+            insert_sorted_range(&mut ranges, TextRange::new(TextSize::new(start), TextSize::new(end)));
+        }
+        let keys: Vec<(u32, u32)> = ranges
+            .iter()
+            .map(|range| (range.start().to_u32(), range.end().to_u32()))
+            .collect();
+        assert_eq!(keys, vec![(1, 2), (3, 4), (5, 6), (5, 10)]);
     }
 }
 

@@ -2,6 +2,7 @@
 //! class, variable, field, model name) renamed with all its references, in Python, XML and CSV.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use lsp_types::{
     Location, MessageType, PrepareRenameResponse, Range, RenameParams, TextDocumentPositionParams, TextEdit, Uri,
@@ -23,14 +24,16 @@ use crate::features::ast_utils::AstUtils;
 use crate::features::goto_utils::GotoSourceType;
 use crate::features::hierarchy::HierarchyFeature;
 use crate::features::lsp_requests::opened_file;
-use crate::features::python_scopes::{NameKind, PythonScopes, ScopeKind};
+use crate::features::python_scopes::{NameKind, Occurrence, PythonScopes, ScopeKind};
 use crate::features::references::ReferenceFeature;
 use crate::features::xml_ast_utils::XmlAstUtils;
 use crate::oyarn;
 use crate::threads::SessionInfo;
 use crate::utils::{csv_model_name, is_name_char, word_around, word_indices};
+use ruff_python_ast::str_prefix::StringLiteralPrefix;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, Pattern, Stmt};
+use ruff_python_ast::{Expr, ExprStringLiteral, ModModule, Pattern, Stmt};
+use ruff_python_parser::Parsed;
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_python_stdlib::keyword::is_keyword;
 use ruff_source_file::{LineIndex, PositionEncoding};
@@ -185,10 +188,355 @@ impl IndexedText {
     }
 }
 
+/// One part of an implicitly concatenated string literal, with the range of its content (no prefix or quotes).
+#[derive(Clone)]
+struct StringPart {
+    /// the literal part, with its prefix and quotes
+    range: TextRange,
+    content: TextRange,
+}
+
+/// A string literal expression of a Python file, decoded and mapped back to the text: for each byte of
+/// `value`, `starts`/`ends` hold the span in the file it is written at (an escape maps its whole span).
+#[derive(Clone)]
+struct DecodedString {
+    range: TextRange,
+    literal: ExprStringLiteral,
+    value: String,
+    parts: Vec<StringPart>,
+    starts: Vec<u32>,
+    ends: Vec<u32>,
+}
+
+impl DecodedString {
+    fn new(literal: &ExprStringLiteral, text: &str) -> Self {
+        let value = literal.value.to_str().to_string();
+        let mut parts = Vec::with_capacity(literal.value.as_slice().len());
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        let mut mapped = true;
+        for part in literal.value.as_slice() {
+            let range = part.range;
+            let content = part.content_range();
+            parts.push(StringPart { range, content });
+            if !mapped {
+                continue;
+            }
+            let Some(raw) = text.get(content.start().to_usize()..content.end().to_usize()) else {
+                mapped = false;
+                continue;
+            };
+            let decoded = part.as_str();
+            if raw == decoded {
+                for index in 0..decoded.len() {
+                    let at = content.start().to_u32() + index as u32;
+                    starts.push(at);
+                    ends.push(at + 1);
+                }
+                continue;
+            }
+            let raw_string = matches!(part.flags.prefix(), StringLiteralPrefix::Raw { .. });
+            let Some(pieces) = decode_string_content(raw, decoded, raw_string) else {
+                mapped = false;
+                continue;
+            };
+            for (ch, raw_start, raw_end) in pieces {
+                let start = content.start().to_u32() + raw_start as u32;
+                let end = content.start().to_u32() + raw_end as u32;
+                for _ in 0..ch.len_utf8() {
+                    starts.push(start);
+                    ends.push(end.max(start));
+                }
+            }
+        }
+        if mapped && (starts.len() != value.len() || ends.len() != value.len()) {
+            mapped = false;
+        }
+        if !mapped {
+            starts.clear();
+            ends.clear();
+        }
+        Self {
+            range: literal.range(),
+            literal: literal.clone(),
+            value,
+            parts,
+            starts,
+            ends,
+        }
+    }
+
+    fn mapped(&self) -> bool {
+        self.starts.len() == self.value.len() && !self.starts.is_empty()
+    }
+
+    /// The decoded byte range whose source spans lie in `raw`, when no decoded byte is only partly inside it.
+    fn decoded_range_for_raw(&self, raw: TextRange) -> Option<(usize, usize)> {
+        if !self.mapped() {
+            return None;
+        }
+        let mut first = None;
+        let mut last = 0usize;
+        for index in 0..self.starts.len() {
+            let start = TextSize::new(self.starts[index]);
+            let end = TextSize::new(self.ends[index]);
+            let overlaps = raw.start() < end && start < raw.end();
+            let within = start >= raw.start() && end <= raw.end();
+            if overlaps && !within {
+                return None;
+            }
+            if within && start < end {
+                if first.is_none() {
+                    first = Some(index);
+                }
+                last = index;
+            }
+        }
+        first.map(|first| (first, last + 1))
+    }
+
+    /// The range in the file of the decoded bytes `start..end`: from the first to the last, also across parts.
+    fn raw_span(&self, start: usize, end: usize) -> Option<TextRange> {
+        if !self.mapped() || start >= end || end > self.starts.len() {
+            return None;
+        }
+        Some(TextRange::new(
+            TextSize::new(self.starts[start]),
+            TextSize::new(self.ends[end - 1]),
+        ))
+    }
+
+    /// Whether the cursor offset is on the decoded bytes `start..end` or at the end of the name, and not on a
+    /// separator, quote or comment between implicit string parts.
+    fn decoded_cursor_valid(&self, start: usize, end: usize, raw: TextRange, offset: usize) -> bool {
+        if !self.mapped() {
+            return offset >= raw.start().to_usize() && offset <= raw.end().to_usize();
+        }
+        if offset == raw.end().to_usize() {
+            return true;
+        }
+        for index in start..end.min(self.starts.len()) {
+            let span_start = self.starts[index] as usize;
+            let span_end = self.ends[index] as usize;
+            if offset >= span_start && offset < span_end {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the cursor is on a content byte of the literal (or at the end of its last part, before the closing
+    /// quote), and not on a quote, prefix, comment or separator between its parts.
+    fn content_cursor_allowed(&self, offset: usize) -> bool {
+        if self.parts.last().is_some_and(|part| offset == part.content.end().to_usize()) {
+            return true;
+        }
+        self.parts.iter().any(|part| {
+            offset >= part.content.start().to_usize() && offset < part.content.end().to_usize()
+        })
+    }
+}
+
+fn contains_query_range(range: TextRange, query: TextRange) -> bool {
+    range.start() <= query.start() && query.end() <= range.end()
+}
+
+struct StringIndex {
+    strings: Vec<DecodedString>,
+}
+
+impl StringIndex {
+    fn build(stmts: &[Stmt], text: &str) -> Self {
+        struct Collect<'a> {
+            text: &'a str,
+            strings: Vec<DecodedString>,
+        }
+        impl<'a> Visitor<'a> for Collect<'_> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::StringLiteral(string) = expr {
+                    self.strings.push(DecodedString::new(string, self.text));
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut collect = Collect { text, strings: vec![] };
+        for stmt in stmts {
+            collect.visit_stmt(stmt);
+        }
+        Self { strings: collect.strings }
+    }
+
+    /// Decodes only the innermost string literal whose range contains `query` (its boundaries included). Used
+    /// by `target` where only the literal under the cursor matters, without decoding every string of the file.
+    fn at<'s>(stmts: &'s [Stmt], text: &str, query: TextRange) -> Option<Self> {
+        struct Find<'a> {
+            query: TextRange,
+            found: Option<&'a ExprStringLiteral>,
+        }
+        impl<'a> Visitor<'a> for Find<'a> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                if contains_query_range(stmt.range(), self.query) {
+                    visitor::walk_stmt(self, stmt);
+                }
+            }
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if !contains_query_range(expr.range(), self.query) {
+                    return;
+                }
+                if let Expr::StringLiteral(string) = expr
+                    && self
+                        .found
+                        .is_none_or(|found| string.range().len() < found.range().len())
+                {
+                    self.found = Some(string);
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut find: Find<'s> = Find { query, found: None };
+        for stmt in stmts {
+            find.visit_stmt(stmt);
+        }
+        let string = find.found?;
+        Some(Self { strings: vec![DecodedString::new(string, text)] })
+    }
+
+    fn containing_range(&self, range: TextRange) -> Option<&DecodedString> {
+        self.strings
+            .iter()
+            .filter(|string| string.range.start() <= range.start() && range.end() <= string.range.end())
+            .min_by_key(|string| string.range.len().to_usize())
+    }
+
+}
+
+fn read_hex(bytes: &[u8], at: &mut usize, count: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..count {
+        let byte = *bytes.get(*at)?;
+        let digit = (byte as char).to_digit(16)?;
+        value = value.checked_mul(16)?.checked_add(digit)?;
+        *at += 1;
+    }
+    Some(value)
+}
+
+fn unicode_char(value: u32) -> Option<char> {
+    match value {
+        // the parser replaces surrogates with the replacement character
+        0xD800..=0xDFFF => Some('\u{FFFD}'),
+        _ => char::from_u32(value),
+    }
+}
+
+fn push_mapped(
+    pieces: &mut Vec<(char, usize, usize)>,
+    decoded: &str,
+    at: &mut usize,
+    character: char,
+    start: usize,
+    end: usize,
+) -> Option<()> {
+    let actual = decoded.get(*at..)?.chars().next()?;
+    if actual != character {
+        return None;
+    }
+    *at += actual.len_utf8();
+    pieces.push((character, start, end));
+    Some(())
+}
+
+/// The characters of the raw content of a string literal part and their spans in it, checked against its decoded
+/// value. `None` when escapes do not align with `decoded` or are malformed.
+fn decode_string_content(raw: &str, decoded: &str, raw_string: bool) -> Option<Vec<(char, usize, usize)>> {
+    let mut pieces = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    let mut decoded_at = 0;
+    while index < raw.len() {
+        let ch = raw[index..].chars().next()?;
+        let start = index;
+        if ch != '\\' || raw_string {
+            index += ch.len_utf8();
+            push_mapped(&mut pieces, decoded, &mut decoded_at, ch, start, index)?;
+            continue;
+        }
+        index += 1;
+        if index >= raw.len() {
+            return None;
+        }
+        let escaped = raw[index..].chars().next()?;
+        if escaped == '\n' {
+            index += 1;
+            continue;
+        }
+        if escaped == '\r' {
+            index += 1;
+            if bytes.get(index) == Some(&b'\n') {
+                index += 1;
+            }
+            continue;
+        }
+        index += escaped.len_utf8();
+        let character = match escaped {
+            '\\' => '\\',
+            '\'' => '\'',
+            '"' => '"',
+            'a' => '\x07',
+            'b' => '\x08',
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\x0b',
+            '0'..='7' => {
+                let mut value = escaped.to_digit(8)?;
+                let mut count = 1;
+                while count < 3 {
+                    let Some(byte) = bytes.get(index).copied() else { break };
+                    if !(b'0'..=b'7').contains(&byte) {
+                        break;
+                    }
+                    value = value * 8 + (byte - b'0') as u32;
+                    index += 1;
+                    count += 1;
+                }
+                char::from_u32(value)?
+            }
+            'x' => unicode_char(read_hex(bytes, &mut index, 2)?)?,
+            'u' => unicode_char(read_hex(bytes, &mut index, 4)?)?,
+            'U' => unicode_char(read_hex(bytes, &mut index, 8)?)?,
+            'N' => {
+                if bytes.get(index) != Some(&b'{') {
+                    return None;
+                }
+                let close = raw[index..].find('}')?;
+                if close <= 1 {
+                    return None;
+                }
+                index += close + 1;
+                let character = decoded.get(decoded_at..)?.chars().next()?;
+                decoded_at += character.len_utf8();
+                pieces.push((character, start, index));
+                continue;
+            }
+            other => {
+                push_mapped(&mut pieces, decoded, &mut decoded_at, '\\', start, start + 1)?;
+                push_mapped(&mut pieces, decoded, &mut decoded_at, other, start + 1, index)?;
+                continue;
+            }
+        };
+        push_mapped(&mut pieces, decoded, &mut decoded_at, character, start, index)?;
+    }
+    (decoded_at == decoded.len()).then_some(pieces)
+}
+
 /// A Python file a rename edits.
 struct EditedFile {
     content: IndexedText,
     scopes: PythonScopes,
+    parsed: Parsed<ModModule>,
+    strings: OnceLock<StringIndex>,
     /// the scopes whose name is the renamed one
     roots: HashSet<usize>,
     /// the imports (`from m import name`) of what is renamed
@@ -197,13 +545,81 @@ struct EditedFile {
 
 impl EditedFile {
     fn of(text: String) -> Self {
-        let scopes = PythonScopes::of_text(&text);
+        let content = IndexedText::of(text);
+        let parsed = ruff_python_parser::parse_unchecked_source(
+            &content.text,
+            ruff_python_ast::PySourceType::Python,
+        );
+        let scopes = PythonScopes::new(&parsed.syntax().body, &content.text);
         Self {
-            content: IndexedText::of(text),
+            content,
             scopes,
+            parsed,
+            strings: OnceLock::new(),
             roots: HashSet::new(),
             imports: HashSet::new(),
         }
+    }
+
+    fn strings(&self) -> &StringIndex {
+        let parsed = &self.parsed;
+        let text = self.content.text.as_str();
+        self.strings
+            .get_or_init(|| StringIndex::build(&parsed.syntax().body, text))
+    }
+
+    /// The written annotations and type parameter bounds/defaults of the file, where the names are evaluated
+    /// lazily (`from __future__ import annotations`, PEP 649/695) and not where they are written. An occurrence
+    /// there is edited only when the references of the target have it: a name bound by the enclosing scope
+    /// statically may be another one when the annotation is evaluated.
+    fn annotation_ranges(&self) -> Vec<TextRange> {
+        struct Collect(Vec<TextRange>);
+        impl Collect {
+            fn type_params(&mut self, params: Option<&ruff_python_ast::TypeParams>) {
+                for param in params.into_iter().flat_map(|params| params.type_params.iter()) {
+                    let exprs: [Option<&Expr>; 2] = match param {
+                        ruff_python_ast::TypeParam::TypeVar(param) => {
+                            [param.bound.as_deref(), param.default.as_deref()]
+                        }
+                        ruff_python_ast::TypeParam::ParamSpec(param) => [None, param.default.as_deref()],
+                        ruff_python_ast::TypeParam::TypeVarTuple(param) => [None, param.default.as_deref()],
+                    };
+                    for expr in exprs.into_iter().flatten() {
+                        self.0.push(expr.range());
+                    }
+                }
+            }
+        }
+        impl<'a> Visitor<'a> for Collect {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                match stmt {
+                    Stmt::FunctionDef(def) => {
+                        for parameter in def.parameters.iter() {
+                            if let Some(annotation) = parameter.annotation() {
+                                self.0.push(annotation.range());
+                            }
+                        }
+                        if let Some(returns) = def.returns.as_ref() {
+                            self.0.push(returns.range());
+                        }
+                        self.type_params(def.type_params.as_deref());
+                    }
+                    Stmt::ClassDef(def) => self.type_params(def.type_params.as_deref()),
+                    Stmt::AnnAssign(assign) => self.0.push(assign.annotation.range()),
+                    Stmt::TypeAlias(alias) => {
+                        self.type_params(alias.type_params.as_deref());
+                        self.0.push(alias.value.range());
+                    }
+                    _ => {},
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+        }
+        let mut collect = Collect(vec![]);
+        for stmt in self.parsed.syntax().body.iter() {
+            collect.visit_stmt(stmt);
+        }
+        collect.0
     }
 }
 
@@ -215,12 +631,47 @@ impl std::ops::Deref for EditedFile {
     }
 }
 
+/// A text that edits of data files and model strings are read from, with the AST and string literals of a Python
+/// file parsed once when a string is first decoded.
+struct CachedText {
+    indexed: IndexedText,
+    parsed: OnceLock<Parsed<ModModule>>,
+    strings: OnceLock<StringIndex>,
+}
+
+impl CachedText {
+    fn of(text: String) -> Self {
+        Self { indexed: IndexedText::of(text), parsed: OnceLock::new(), strings: OnceLock::new() }
+    }
+
+    fn parsed(&self) -> &Parsed<ModModule> {
+        let text = self.indexed.text.as_str();
+        self.parsed
+            .get_or_init(|| ruff_python_parser::parse_unchecked_source(text, ruff_python_ast::PySourceType::Python))
+    }
+
+    fn strings(&self) -> &StringIndex {
+        let parsed = self.parsed();
+        let text = self.indexed.text.as_str();
+        self.strings
+            .get_or_init(|| StringIndex::build(&parsed.syntax().body, text))
+    }
+}
+
+impl std::ops::Deref for CachedText {
+    type Target = IndexedText;
+
+    fn deref(&self) -> &IndexedText {
+        &self.indexed
+    }
+}
+
 /// The edits of a rename, per file.
 #[derive(Default)]
 struct Edits {
     changes: HashMap<Uri, Vec<TextEdit>>,
     /// the texts of the files that references are replaced in, `None` for one that cannot be read
-    texts: HashMap<Uri, Option<IndexedText>>,
+    texts: HashMap<Uri, Option<CachedText>>,
     /// an edit cannot be made: nothing is renamed
     refused: bool,
 }
@@ -533,6 +984,16 @@ impl RenameFeature {
                 }
             }
         }
+        let mut location_ranges: HashMap<Uri, Vec<TextRange>> = HashMap::new();
+        for location in locations.iter() {
+            if let Some(file) = python.get(&location.uri) {
+                let range = TextRange::new(
+                    file.offset(location.range.start, encoding),
+                    file.offset(location.range.end, encoding),
+                );
+                location_ranges.entry(location.uri.clone()).or_default().push(range);
+            }
+        }
         for location in locations.iter() {
             match python.get(&location.uri) {
                 Some(file) => Self::edit_python(
@@ -565,6 +1026,7 @@ impl RenameFeature {
                 file,
                 &position.text_document.uri,
                 &params.new_name,
+                location_ranges.get(uri).map(|ranges| ranges.as_slice()).unwrap_or(&[]),
             );
         }
         // the XML id `model_<name>` Odoo gives the `ir.model` record of a model, in each module
@@ -748,14 +1210,12 @@ impl RenameFeature {
             }
             let file = &files[&uri];
             for occurrence in file.scopes.bound_to(scope, &target.name) {
-                let range = file.range(occurrence.range, encoding);
-                match occurrence.kind {
-                    NameKind::ImportFrom | NameKind::Import => {
-                        edits.add(&uri, range, format!("{} as {}", target.name, new_name))
-                    }
+                let value = match occurrence.kind {
+                    NameKind::ImportFrom | NameKind::Import => format!("{} as {}", target.name, new_name),
                     NameKind::ImportDotted => return None,
-                    _ => edits.add(&uri, range, new_name.to_string()),
-                }
+                    _ => new_name.to_string(),
+                };
+                Self::add_span_edits(&mut edits, &uri, file, occurrence.range, &value, encoding);
             }
         }
         let kinds = KeywordKinds {
@@ -880,25 +1340,33 @@ impl RenameFeature {
             Receiver(Expr),
             Import(TextRange, String),
         }
-        /// The name `.2` at `.0..=.1`: the location may be of the whole alias (`name as other`). `.4`: the text, for
-        /// the annotations written as strings (`"module.name"`).
-        struct Find<'a>(TextSize, TextSize, &'a str, Option<At>, &'a str);
+        /// The name at `start..end`: the location may be of the whole alias (`name as other`). `text`: the file,
+        /// for the annotations written as strings (`"module.name"`).
+        struct Find<'a> {
+            start: TextSize,
+            end: TextSize,
+            name: &'a str,
+            found: Option<At>,
+            text: &'a str,
+            parsed: HashMap<TextRange, Expr>,
+            depth: usize,
+        }
         impl<'a> Visitor<'a> for Find<'_> {
             fn visit_stmt(&mut self, stmt: &'a Stmt) {
-                if !stmt.range().contains_range(TextRange::new(self.0, self.1)) {
+                if !stmt.range().contains_range(TextRange::new(self.start, self.end)) {
                     return;
                 }
                 if let Stmt::ImportFrom(import) = stmt {
                     for alias in import.names.iter() {
                         let at = |identifier: &ruff_python_ast::Identifier| {
-                            identifier.as_str() == self.2
-                                && (identifier.range.start() == self.0 || identifier.range.end() == self.1)
+                            identifier.as_str() == self.name
+                                && (identifier.range.start() == self.start || identifier.range.end() == self.end)
                         };
                         let at_name = at(&alias.name);
                         let at_asname = alias.asname.as_ref().is_some_and(at);
                         if at_name || at_asname {
                             let bound = alias.asname.as_ref().unwrap_or(&alias.name).to_string();
-                            self.3 = Some(At::Import(alias.range, bound));
+                            self.found = Some(At::Import(alias.range, bound));
                         }
                     }
                 }
@@ -906,17 +1374,40 @@ impl RenameFeature {
             }
             fn visit_expr(&mut self, expr: &'a Expr) {
                 if let Expr::Attribute(attribute) = expr
-                    && attribute.attr.range.end() == self.1
-                    && attribute.attr.as_str() == self.2
+                    && attribute.attr.range.end() == self.end
+                    && attribute.attr.as_str() == self.name
                 {
-                    self.3 = Some(At::Receiver(attribute.value.as_ref().clone()));
+                    self.found = Some(At::Receiver(attribute.value.as_ref().clone()));
                 }
-                if let Expr::StringLiteral(string) = expr
-                    && string.range.contains_range(TextRange::new(self.0, self.1))
-                    && let [literal] = string.value.as_slice()
-                    && let Ok(parsed) = ruff_python_parser::parse_string_annotation(self.4, literal)
-                {
-                    self.visit_expr(&parsed.into_expr());
+                if let Expr::StringLiteral(string) = expr {
+                    let in_range = string.range.contains_range(TextRange::new(self.start, self.end));
+                    if self.depth > 0 {
+                        if let Some(parsed) = self.parsed.remove(&string.range) {
+                            self.depth += 1;
+                            self.visit_expr(&parsed);
+                            self.depth -= 1;
+                        }
+                        return;
+                    }
+                    if in_range
+                        && let Some(parsed) = crate::features::ast_utils::parse_annotation_string(string, self.text)
+                    {
+                        let mut flat = vec![];
+                        parsed.flatten(&mut flat);
+                        let mut expr = None;
+                        for (range, inner) in flat {
+                            if range == string.range {
+                                expr = Some(inner);
+                            } else {
+                                self.parsed.insert(range, inner);
+                            }
+                        }
+                        if let Some(parsed) = expr {
+                            self.depth += 1;
+                            self.visit_expr(&parsed);
+                            self.depth -= 1;
+                        }
+                    }
                 }
                 visitor::walk_expr(self, expr);
             }
@@ -925,9 +1416,9 @@ impl RenameFeature {
             let text = session.file_mgr()[info]
                 .text_document()
                 .map_or("", |text| text.contents());
-            let mut find = Find(start, end, name, None, text);
+            let mut find = Find { start, end, name, found: None, text, parsed: HashMap::default(), depth: 0 };
             find.visit_body(ast.get_stmts());
-            find.3
+            find.found
         };
         match found {
             Some(At::Receiver(receiver)) => {
@@ -1395,6 +1886,268 @@ impl RenameFeature {
         path.ends_with(".py") || path.ends_with(".pyi") || FileMgr::is_untitled(path)
     }
 
+    fn part_quote<'a>(text: &'a str, part: &StringPart) -> Option<&'a str> {
+        let closer = text.get(part.content.end().to_usize()..part.range.end().to_usize())?;
+        if closer.is_empty() || !closer.bytes().all(|byte| byte == b'\'' || byte == b'"') {
+            return None;
+        }
+        let opener = text.get(part.range.start().to_usize()..part.content.start().to_usize())?;
+        opener.ends_with(closer).then_some(closer)
+    }
+
+    /// The edits replacing the source span `raw` of a string literal with `new_text`. Across implicit string parts
+    /// mixed quote delimiters or comments between parts are split into one edit per part (the first gets the name,
+    /// the others are cleared), so the result stays valid and keeps its comments and newlines; same-delimiter parts
+    /// without comments keep one edit over the raw span.
+    fn string_span_edits(
+        text: &str,
+        strings: &StringIndex,
+        raw: TextRange,
+        new_text: &str,
+    ) -> Vec<(TextRange, String)> {
+        let Some(string) = strings.containing_range(raw) else {
+            return vec![(raw, new_text.to_string())];
+        };
+        let mut parts: Vec<&StringPart> = string
+            .parts
+            .iter()
+            .filter(|part| part.range.end() > raw.start() && part.range.start() < raw.end())
+            .collect();
+        parts.sort_by_key(|part| part.range.start());
+        if parts.is_empty() {
+            return vec![(raw, new_text.to_string())];
+        }
+        let first_quote = parts.first().and_then(|part| Self::part_quote(text, part));
+        let same_delimiters = first_quote.is_some()
+            && parts.iter().all(|part| Self::part_quote(text, part) == first_quote);
+        let comment_between_parts = parts.windows(2).any(|pair| {
+            let from = pair[0].range.end().to_usize();
+            let to = pair[1].range.start().to_usize();
+            text.get(from..to).is_some_and(|gap| gap.contains('#'))
+        });
+        if same_delimiters && !comment_between_parts {
+            return vec![(raw, new_text.to_string())];
+        }
+        let mut edits = vec![];
+        let mut first = true;
+        for part in parts {
+            let start = raw.start().max(part.content.start());
+            let end = raw.end().min(part.content.end());
+            if start < end {
+                if first {
+                    edits.push((TextRange::new(start, end), new_text.to_string()));
+                    first = false;
+                } else {
+                    edits.push((TextRange::new(start, end), String::new()));
+                }
+            }
+        }
+        if edits.is_empty() {
+            vec![(raw, new_text.to_string())]
+        } else {
+            edits
+        }
+    }
+
+    fn span_edits_for_file(
+        file: &EditedFile,
+        raw: TextRange,
+        new_text: &str,
+    ) -> Vec<(TextRange, String)> {
+        let raw_text = file
+            .text
+            .get(raw.start().to_usize()..raw.end().to_usize())
+            .unwrap_or_default();
+        if raw_text.contains(['\'', '"', '#']) {
+            Self::string_span_edits(&file.text, file.strings(), raw, new_text)
+        } else {
+            vec![(raw, new_text.to_string())]
+        }
+    }
+
+    fn add_span_edits(
+        edits: &mut Edits,
+        uri: &Uri,
+        file: &EditedFile,
+        raw: TextRange,
+        new_text: &str,
+        encoding: PositionEncoding,
+    ) {
+        for (span, text) in Self::span_edits_for_file(file, raw, new_text) {
+            edits.add(uri, file.range(span, encoding), text);
+        }
+    }
+
+    fn occurrence_cursor_valid(strings: &StringIndex, occurrence: &Occurrence, offset: usize) -> bool {
+        let range = occurrence.range;
+        if offset == range.end().to_usize() {
+            return true;
+        }
+        if let Some(string) = strings.containing_range(range) {
+            if string.mapped() {
+                for index in 0..string.starts.len() {
+                    let start = string.starts[index] as usize;
+                    let end = string.ends[index] as usize;
+                    let span = TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32));
+                    if range.start() <= span.start()
+                        && span.end() <= range.end()
+                        && offset >= start
+                        && offset < end
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return string.parts.iter().any(|part| {
+                let start = range.start().max(part.content.start()).to_usize();
+                let end = range.end().min(part.content.end()).to_usize();
+                start < end && offset >= start && offset < end
+            });
+        }
+        offset >= range.start().to_usize() && offset <= range.end().to_usize()
+    }
+
+    /// Replaces `name` in a Python string literal at `range` by decoding it (also across implicit parts and
+    /// escapes). `None` when the range is not in a string literal that names `name`.
+    fn python_string_edits(
+        file: &IndexedText,
+        strings: &StringIndex,
+        range: Range,
+        name: &str,
+        model: bool,
+        encoding: PositionEncoding,
+        new_text: &str,
+    ) -> Option<Vec<(Range, String)>> {
+        let from = file.offset(range.start, encoding).to_usize();
+        let to = file.offset(range.end, encoding).to_usize();
+        let raw = TextRange::new(TextSize::new(from as u32), TextSize::new(to as u32));
+        let string = strings.containing_range(raw)?;
+        let raw_slice = file.text.get(from..to)?;
+        if raw_slice == name {
+            return Some(vec![(file.range(raw, encoding), new_text.to_string())]);
+        }
+        let mut target: Option<(usize, usize)> = None;
+        if model {
+            if string.value.as_str() == name {
+                target = Some((0, string.value.len()));
+            }
+        } else {
+            let decoded_slice = if string.range == raw {
+                Some((0usize, string.value.len(), string.value.as_str()))
+            } else if let Some((start, end)) = string.decoded_range_for_raw(raw) {
+                string.value.get(start..end).map(|slice| (start, end, slice))
+            } else {
+                None
+            };
+            if let Some((start, end, slice)) = decoded_slice {
+                if slice == name {
+                    target = Some((start, end));
+                } else if let Some(index) = word_indices(slice, name).last() {
+                    target = Some((start + index, start + index + name.len()));
+                }
+            }
+        }
+        let (start, end) = target?;
+        let raw_span = string.raw_span(start, end)?;
+        let edits = Self::string_span_edits(&file.text, strings, raw_span, new_text);
+        Some(
+            edits
+                .into_iter()
+                .map(|(span, text)| (file.range(span, encoding), text))
+                .collect(),
+        )
+    }
+
+    /// The raw range of `name` in the annotation string literal at `raw`, also when the occurrence has no
+    /// `PythonScopes` occurrence (e.g. the type argument of a cast through an unresolved alias).
+    fn annotation_fallback_range(
+        text: &str,
+        strings: &StringIndex,
+        raw: TextRange,
+        name: &str,
+    ) -> Option<TextRange> {
+        let string = strings.containing_range(raw)?;
+        if let Some((start, end)) = string.decoded_range_for_raw(raw)
+            && string.value.get(start..end) == Some(name)
+        {
+            return string.raw_span(start, end);
+        }
+        let parsed = crate::features::ast_utils::parse_annotation_string(&string.literal, text)?;
+        let mut flat = vec![];
+        parsed.flatten(&mut flat);
+        struct Names<'a> {
+            name: &'a str,
+            ranges: &'a mut Vec<TextRange>,
+        }
+        impl<'a> Visitor<'a> for Names<'_> {
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::Name(node) if node.id.as_str() == self.name => self.ranges.push(node.range()),
+                    Expr::Attribute(attribute) if attribute.attr.as_str() == self.name => {
+                        self.ranges.push(attribute.attr.range())
+                    }
+                    _ => {},
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut candidates = vec![];
+        for (_, expr) in flat.iter() {
+            let mut names = Names { name, ranges: &mut candidates };
+            names.visit_expr(expr);
+        }
+        candidates.sort_by_key(|range| range.start());
+        candidates.dedup();
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 && string.range.contains_range(raw) {
+            return Some(candidates[0]);
+        }
+        if let Some(exact) = candidates.iter().copied().find(|range| *range == raw) {
+            return Some(exact);
+        }
+        let overlapping: Vec<TextRange> = candidates
+            .iter()
+            .copied()
+            .filter(|range| range.start() < raw.end() && raw.start() < range.end())
+            .collect();
+        (overlapping.len() == 1).then_some(overlapping[0])
+    }
+
+    /// Whether the reference of a class named `name` at `raw` is another name of it: its model in a string.
+    /// A string literal is a model string only when its decoded whole content is one of `models`.
+    fn names_model_range(
+        text: &str,
+        strings: Option<&StringIndex>,
+        raw: TextRange,
+        name: &str,
+        models: &[String],
+    ) -> bool {
+        if models.is_empty() {
+            return false;
+        }
+        if let Some(strings) = strings
+            && let Some(string) = strings.containing_range(raw)
+        {
+            return models.iter().any(|model| model == &string.value);
+        }
+        let Some(slice) = text.get(raw.start().to_usize()..raw.end().to_usize()) else {
+            return false;
+        };
+        let is_quote = |c: char| c == '\'' || c == '"';
+        let quoted = slice.starts_with(is_quote)
+            || (text.get(..raw.start().to_usize()).is_some_and(|before| before.ends_with(is_quote))
+                && text
+                    .get(raw.end().to_usize()..)
+                    .is_some_and(|after| after.starts_with(is_quote)));
+        if quoted {
+            return slice.trim_matches(['\'', '"']) != name || models.iter().any(|model| model == name);
+        }
+        slice != name && !slice.strip_suffix(name).is_some_and(|before| before.ends_with('.'))
+    }
+
     /// Replaces `name` in the reference at `location` (a data file, a string).
     #[allow(clippy::too_many_arguments)]
     fn edit_at(
@@ -1408,28 +2161,68 @@ impl RenameFeature {
         from: &Uri,
     ) {
         let path = FileMgr::uri2pathname(location.uri.as_str());
+        let is_python = Self::is_python_source(&path);
+        let encoding = session.sync_odoo.encoding;
         let text = edits
             .texts
             .entry(location.uri.clone())
-            .or_insert_with(|| HierarchyFeature::text_of(session, &path).map(IndexedText::of));
+            .or_insert_with(|| HierarchyFeature::text_of(session, &path).map(CachedText::of));
         let Some(text) = text.as_ref() else {
             return;
         };
         if !model
             && let Some(models) = &target.class_models
-            && Self::names_model(text, location.range, name, models, &path, session.sync_odoo.encoding)
+            && !models.is_empty()
         {
+            let strings = is_python.then(|| text.strings());
+            if Self::names_model(&text.indexed, strings, location.range, name, models, &path, encoding) {
+                return;
+            }
+        }
+        let mut site_edits: Vec<(Range, String)> = vec![];
+        let raw_from = text.offset(location.range.start, encoding).to_usize();
+        let raw_to = text.offset(location.range.end, encoding).to_usize();
+        let raw_slice = text.text.get(raw_from..raw_to).unwrap_or_default();
+        if is_python {
+            if raw_slice == name {
+                site_edits.push((location.range, new_name.to_string()));
+            } else {
+                let maybe_string = raw_slice.contains(['\'', '"', '\\'])
+                    || raw_slice.contains('\n')
+                    || raw_slice.contains('\r');
+                if maybe_string
+                    && let Some(found) = Self::python_string_edits(
+                        &text.indexed,
+                        text.strings(),
+                        location.range,
+                        name,
+                        model,
+                        encoding,
+                        new_name,
+                    )
+                {
+                    site_edits = found;
+                }
+                if site_edits.is_empty()
+                    && let Some(range) = Self::name_range(&text.indexed, location.range, name, model, encoding)
+                {
+                    site_edits.push((range, new_name.to_string()));
+                }
+            }
+        } else if let Some(range) = Self::name_range(&text.indexed, location.range, name, model, encoding) {
+            site_edits.push((range, new_name.to_string()));
+        }
+        if site_edits.is_empty() {
             return;
         }
-        let Some(range) = Self::name_range(text, location.range, name, model, session.sync_odoo.encoding) else {
-            return;
-        };
         // no edit of a file that is not the user's, whatever leads to it
         if !Self::is_editable_file(session, &location.uri, from) {
             edits.refused = true;
             return;
         }
-        edits.add(&location.uri, range, new_name.to_string());
+        for (range, value) in site_edits {
+            edits.add(&location.uri, range, value);
+        }
     }
 
     /// Replaces the name of `target` in the reference at `location` of a Python file: a name of one of the scopes that
@@ -1463,10 +2256,59 @@ impl RenameFeature {
                 return;
             }
             if bound.is_none() && occurrence.range == range {
-                Self::edit_at(session, edits, target, location, &target.name, new_name, false, from);
+                // the range of the occurrence is the span of the name itself, also when it is written across
+                // string parts or escapes in an annotation written as a string (`"It" "em"`, `"\u0049tem"`)
+                if let Some(models) = target.class_models.as_deref()
+                    && !models.is_empty()
+                    && Self::names_model_range(
+                        &file.text,
+                        Some(file.strings()),
+                        occurrence.range,
+                        &target.name,
+                        models,
+                    )
+                {
+                    return;
+                }
+                if !Self::is_editable_file(session, &location.uri, from) {
+                    edits.refused = true;
+                    return;
+                }
+                Self::add_span_edits(edits, &location.uri, file, occurrence.range, new_name, encoding);
+                return;
             }
             // those of the scopes follow all together
             if occurrence.range == range || bound.is_some() {
+                let handled = bound.is_some_and(|scope| file.roots.contains(&scope));
+                if handled {
+                    return;
+                }
+                if (occurrence.range == range || range.contains_range(occurrence.range))
+                    && !matches!(
+                        occurrence.kind,
+                        NameKind::ImportFrom | NameKind::Import | NameKind::ImportDotted | NameKind::ImportAlias
+                    )
+                {
+                    // a reference whose scope is not one of the roots (e.g. a method annotation resolved lazily)
+                    if let Some(models) = target.class_models.as_deref()
+                        && !models.is_empty()
+                        && Self::names_model_range(
+                            &file.text,
+                            Some(file.strings()),
+                            occurrence.range,
+                            &target.name,
+                            models,
+                        )
+                    {
+                        return;
+                    }
+                    if !Self::is_editable_file(session, &location.uri, from) {
+                        edits.refused = true;
+                        return;
+                    }
+                    Self::add_span_edits(edits, &location.uri, file, occurrence.range, new_name, encoding);
+                    return;
+                }
                 return;
             }
         }
@@ -1490,6 +2332,18 @@ impl RenameFeature {
             || slice.starts_with(|c: char| "bBrRuUfF".contains(c)) && slice.ends_with(is_quote)
         {
             Self::edit_at(session, edits, target, location, &target.name, new_name, false, from);
+        } else if let Some(raw_span) = Self::annotation_fallback_range(&file.text, file.strings(), range, &target.name) {
+            if let Some(models) = target.class_models.as_deref()
+                && !models.is_empty()
+                && Self::names_model_range(&file.text, Some(file.strings()), raw_span, &target.name, models)
+            {
+                return;
+            }
+            if !Self::is_editable_file(session, &location.uri, from) {
+                edits.refused = true;
+                return;
+            }
+            Self::add_span_edits(edits, &location.uri, file, raw_span, new_name, encoding);
         }
     }
 
@@ -1502,6 +2356,7 @@ impl RenameFeature {
         file: &EditedFile,
         from: &Uri,
         new_name: &str,
+        locations: &[TextRange],
     ) {
         if file.roots.is_empty() {
             return;
@@ -1511,19 +2366,29 @@ impl RenameFeature {
             return;
         }
         let encoding = session.sync_odoo.encoding;
+        let annotations = file.annotation_ranges();
         for &scope in file.roots.iter() {
             for occurrence in file
                 .scopes
                 .bound_to(scope, &target.name)
                 .filter(|occurrence| !file.scopes.is_read_in_class(occurrence))
             {
-                let range = file.range(occurrence.range, encoding);
+                if annotations.iter().any(|range| range.contains_range(occurrence.range))
+                    && !locations.iter().any(|range| {
+                        *range == occurrence.range
+                            || range.contains_range(occurrence.range)
+                            || occurrence.range.contains_range(*range)
+                    })
+                {
+                    continue;
+                }
                 match occurrence.kind {
                     NameKind::ImportFrom | NameKind::Import if !file.imports.contains(&occurrence.range.start()) => {
-                        edits.add(uri, range, format!("{} as {}", target.name, new_name))
+                        let value = format!("{} as {}", target.name, new_name);
+                        Self::add_span_edits(edits, uri, file, occurrence.range, &value, encoding);
                     }
                     NameKind::ImportDotted => edits.refused = true,
-                    _ => edits.add(uri, range, new_name.to_string()),
+                    _ => Self::add_span_edits(edits, uri, file, occurrence.range, new_name, encoding),
                 }
             }
         }
@@ -1655,21 +2520,15 @@ impl RenameFeature {
             params.position.character,
             session.sync_odoo.encoding,
         );
-        let (start, end) = word_around(&text, offset, is_name_char);
-        let identifier = text.get(start..end)?.to_string();
-        let is_python = session.file_mgr()[file.info].file_info_ast.ast.as_py_ast().is_some();
-        // the cursor at the end of the name is on it
+        let (mut start, mut end) = word_around(&text, offset, is_name_char);
+        let mut identifier = text.get(start..end)?.to_string();
+        let py_ast = session.file_mgr()[file.info].file_info_ast.ast.as_py_ast().cloned();
+        let is_python = py_ast.is_some();
         let mut position = params.clone();
-        if offset == end && start < end {
-            position.position =
-                session.file_mgr()[file.info].offset_to_position(start as u32, session.sync_odoo.encoding);
-        }
-        // a name of a function is known by its scope alone
-        let mut declared_at = None;
-        let mut local = None;
+        // a keyword argument is the parameter of what is called, whatever else has its name here. Checked before
+        // building the scopes, which the recursive target builds only for the parameter it reaches.
         if is_python && !identifier.is_empty() {
             let name_range = TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32));
-            // a keyword argument is the parameter of what is called, whatever else has its name here
             if let Some(named) = Self::named_by_keyword(session, file_symbol, file.info, &identifier, name_range) {
                 let named = named?;
                 let target = Self::target(session, &named)?;
@@ -1679,10 +2538,74 @@ impl RenameFeature {
                     ..target
                 });
             }
-            let scopes = PythonScopes::of_text(&text);
+        }
+        let scopes = py_ast.as_ref().map(|ast| PythonScopes::new(ast.get_stmts(), &text));
+        // inside an annotation written as a string (`"It" "em"`, `"\u0049tem"`), the word of the file is not the
+        // name: take the name and the range the parsed annotation has. A normal identifier is found with `at`,
+        // without walking the occurrences.
+        if let Some(scopes) = scopes.as_ref() {
+            let offset_size = TextSize::new(offset as u32);
+            let raw_range = TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32));
+            let mut occurrence = scopes.at(raw_range.start()).filter(|occ| occ.range == raw_range);
+            if occurrence.is_none() {
+                occurrence = scopes.at(offset_size).filter(|occ| {
+                    occ.range == raw_range || (raw_range.is_empty() && occ.range.start() == offset_size)
+                });
+            }
+            if occurrence.is_none() {
+                occurrence = scopes.occurrence_containing(offset_size);
+            }
+            // a cursor after the last character of an escaped or concatenated name is still at the end of the name
+            if occurrence.is_none() && raw_range.end() > raw_range.start() && raw_range.end() == TextSize::new(offset as u32) {
+                let previous = text
+                    .get(..offset)
+                    .and_then(|before| before.char_indices().next_back())
+                    .map(|(index, _)| index);
+                if let Some(previous) = previous
+                    && previous < offset
+                    && text.get(previous..offset).is_some_and(|c| c.chars().all(is_name_char))
+                {
+                    occurrence = scopes.occurrence_containing(TextSize::new(previous as u32));
+                }
+            }
+            if let Some(occurrence) = occurrence {
+                if occurrence.range == raw_range {
+                    identifier = occurrence.name.clone();
+                } else {
+                    let raw_text = text.get(occurrence.range.start().to_usize()..occurrence.range.end().to_usize());
+                    let valid = if raw_text == Some(occurrence.name.as_str()) {
+                        offset >= occurrence.range.start().to_usize() && offset <= occurrence.range.end().to_usize()
+                    } else if let Some(ast) = py_ast.as_ref() {
+                        StringIndex::at(ast.get_stmts(), &text, occurrence.range)
+                            .is_some_and(|strings| Self::occurrence_cursor_valid(&strings, occurrence, offset))
+                    } else {
+                        false
+                    };
+                    if valid {
+                        identifier = occurrence.name.clone();
+                        start = occurrence.range.start().to_usize();
+                        end = occurrence.range.end().to_usize();
+                    } else {
+                        // a quote, separator, comment or newline between implicit string parts is no name
+                        return None;
+                    }
+                }
+            }
+        }
+        // the cursor at the end of the name is on it
+        if offset == end && start < end {
+            position.position =
+                session.file_mgr()[file.info].offset_to_position(start as u32, session.sync_odoo.encoding);
+        }
+        // a name of a function is known by its scope alone
+        let mut declared_at = None;
+        let mut local = None;
+        if is_python && !identifier.is_empty() {
+            let name_range = TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32));
+            let scopes = scopes.as_ref().unwrap();
             let occurrence = scopes
                 .at(TextSize::new(start as u32))
-                .filter(|occurrence| occurrence.name == identifier);
+                .filter(|occurrence| occurrence.name == identifier && occurrence.range == name_range);
             declared_at = occurrence
                 .and_then(|occurrence| scopes.declaration_of_global(occurrence))
                 .map(|range| {
@@ -1770,14 +2693,35 @@ impl RenameFeature {
                 _ => None,
             })
             .collect();
-        let model_range = Self::quoted_around(&text, offset)
-            .into_iter()
-            .chain((!is_python).then(|| word_around(&text, offset, |c| is_name_char(c) || c == '.')))
-            .find(|&(from, to)| {
-                model_names
-                    .iter()
-                    .any(|model| text.get(from..to) == Some(model.as_str()))
-            });
+        let model_range: Option<(String, usize, usize)> = if is_python && !model_names.is_empty() {
+            let position = TextSize::new(offset as u32);
+            py_ast
+                .as_ref()
+                .and_then(|ast| {
+                    let strings = StringIndex::at(ast.get_stmts(), &text, TextRange::new(position, position))?;
+                    Self::decoded_model_range_at(&strings, offset, &model_names)
+                })
+                .or_else(|| Self::quoted_model_range(&text, offset, is_python, &model_names))
+        } else {
+            Self::quoted_model_range(&text, offset, is_python, &model_names)
+        };
+        if is_python
+            && ((model_range.is_none() && !model_names.is_empty())
+                || (model_range.is_some()
+                    && text
+                        .get(offset..)
+                        .is_some_and(|rest| rest.starts_with('\'') || rest.starts_with('"'))))
+            && let Some(ast) = py_ast.as_ref()
+        {
+            let position = TextSize::new(offset as u32);
+            if let Some(strings) =
+                StringIndex::at(ast.get_stmts(), &text, TextRange::new(position, position))
+                && let Some(string) = strings.strings.first()
+                && !string.content_cursor_allowed(offset)
+            {
+                return None;
+            }
+        }
         let is_xml_id = symbols.iter().any(|symbol| symbol.as_xml_data_key().is_some());
         let names = ReferenceFeature::spelled_names_of(session, &symbols);
         // an XML id may have dashes
@@ -1790,7 +2734,7 @@ impl RenameFeature {
                     .map(|from| (from, from + name.len()))
             });
         let (name, start, end, model) = match model_range {
-            Some((from, to)) => (text[from..to].to_string(), from, to, true),
+            Some((name, from, to)) => (name, from, to, true),
             None if dashed.is_some() => {
                 let (from, to) = dashed.unwrap_or_default();
                 (text[from..to].to_string(), from, to, false)
@@ -1865,6 +2809,34 @@ impl RenameFeature {
         })
     }
 
+    /// The model name whose decoded string literal (also escaped or across implicit parts) contains the cursor,
+    /// with the raw span it maps to.
+    fn decoded_model_range_at(
+        strings: &StringIndex,
+        offset: usize,
+        models: &[String],
+    ) -> Option<(String, usize, usize)> {
+        let offset_size = TextSize::new(offset as u32);
+        for string in strings.strings.iter() {
+            if !(string.range.start() <= offset_size && offset_size <= string.range.end()) {
+                continue;
+            }
+            let Some(model) = models.iter().find(|model| model.as_str() == string.value.as_str()) else {
+                continue;
+            };
+            if string.value.is_empty() {
+                continue;
+            }
+            let Some(raw_span) = string.raw_span(0, string.value.len()) else {
+                continue;
+            };
+            if string.decoded_cursor_valid(0, string.value.len(), raw_span, offset) {
+                return Some((model.clone(), raw_span.start().to_usize(), raw_span.end().to_usize()));
+            }
+        }
+        None
+    }
+
     /// A CSV file in the data or the demo data of a loaded module that loads records of `model`.
     fn csv_of_model(session: &SessionInfo, model: &str) -> Option<String> {
         let st = session.st();
@@ -1924,9 +2896,11 @@ impl RenameFeature {
     }
 
     /// Whether the reference of a class named `name` at `range` is another name of it: its model in a string, an XML or
-    /// a CSV value, also inside an expression (`self.env['note.note']`).
+    /// a CSV value, also inside an expression (`self.env['note.note']`). For Python strings the decoded literal value
+    /// is compared to the model names.
     fn names_model(
         file: &IndexedText,
+        strings: Option<&StringIndex>,
         range: Range,
         name: &str,
         models: &[String],
@@ -1939,18 +2913,29 @@ impl RenameFeature {
         if !Self::is_python_source(path) {
             return true;
         }
-        let text = file.text.as_str();
         let offset = |position| file.offset(position, encoding).to_usize();
         let (from, to) = (offset(range.start), offset(range.end));
-        let Some(slice) = text.get(from..to) else { return false };
-        let is_quote = |c: char| c == '\'' || c == '"';
-        let quoted =
-            slice.starts_with(is_quote) || (text[..from].ends_with(is_quote) && text[to..].starts_with(is_quote));
-        if quoted {
-            return slice.trim_matches(['\'', '"']) != name || models.iter().any(|model| model == name);
-        }
-        // the name itself, or the last of a dotted one
-        slice != name && !slice.strip_suffix(name).is_some_and(|before| before.ends_with('.'))
+        let raw = TextRange::new(TextSize::new(from as u32), TextSize::new(to as u32));
+        Self::names_model_range(&file.text, strings, raw, name, models)
+    }
+
+    /// The model name spelled at `offset` in a string on its line, or the dotted name around it in a data file.
+    fn quoted_model_range(
+        text: &str,
+        offset: usize,
+        is_python: bool,
+        models: &[String],
+    ) -> Option<(String, usize, usize)> {
+        Self::quoted_around(text, offset)
+            .into_iter()
+            .chain((!is_python).then(|| word_around(text, offset, |c| is_name_char(c) || c == '.')))
+            .find_map(|(from, to)| {
+                let slice = text.get(from..to)?;
+                models
+                    .iter()
+                    .find(|model| model.as_str() == slice)
+                    .map(|model| (model.clone(), from, to))
+            })
     }
 
     /// The content of the string literal around `offset`, on its line.

@@ -605,6 +605,39 @@ impl SymbolTable {
     /// Remove the variables, functions and classes of `symbol`, before its arch is walked again.
     pub fn unload_content(session: &mut SessionInfo, symbol: SymbolKey) {
         let Ok(symbol) = FileContentParent::try_from(symbol) else { return };
+        match symbol {
+            FileContentParent::File(f) => {
+                let file = &mut session.st_mut()[f];
+                file.future_annotations = false;
+                file.annotation_ranges.clear();
+                file.type_checking_ranges.clear();
+                file.lazy_type_ranges.clear();
+                file.typing_aliases = Default::default();
+                file.runtime_declared_names.clear();
+            },
+            FileContentParent::PythonPackage(p) => {
+                let package = &mut session.st_mut()[p];
+                package.future_annotations = false;
+                package.annotation_ranges.clear();
+                package.type_checking_ranges.clear();
+                package.lazy_type_ranges.clear();
+                package.typing_aliases = Default::default();
+                package.runtime_declared_names.clear();
+            },
+            FileContentParent::Module(m) => {
+                let module = &mut session.st_mut()[m];
+                module.future_annotations = false;
+                module.annotation_ranges.clear();
+                module.type_checking_ranges.clear();
+                module.lazy_type_ranges.clear();
+                module.typing_aliases = Default::default();
+                module.runtime_declared_names.clear();
+            },
+            FileContentParent::Class(_) => {},
+            FileContentParent::Function(f) => {
+                session.st_mut()[f].typing_scope = None;
+            },
+        }
         MemberCache::clear(session);
         if !matches!(SymbolKey::from(symbol), SymbolKey::Function(_) | SymbolKey::Class(_)) {
             session.st_mut().hand_over_ext_symbols(symbol);

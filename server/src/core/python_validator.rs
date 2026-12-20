@@ -1,4 +1,4 @@
-use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, Identifier, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
+use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use tracing::{trace, warn};
 use std::path::Path;
@@ -213,6 +213,15 @@ impl PythonValidator {
         for stmt in vec_ast.iter() {
             match stmt {
                 Stmt::FunctionDef(f) => {
+                    // Decorators and default values are evaluated where the `def` stands.
+                    for decorator in f.decorator_list.iter() {
+                        self.validate_type_checking_only_expr(session, &decorator.expression, &decorator.expression.start());
+                    }
+                    for parameter in f.parameters.iter_non_variadic_params() {
+                        if let Some(default) = parameter.default() {
+                            self.validate_type_checking_only_expr(session, default, &default.start());
+                        }
+                    }
                     let sym = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &f.name, &f.range);
                     if let Some(sym) = sym {
                         // Normally already done by the function queues of the BuildScheduler (see
@@ -290,7 +299,8 @@ impl PythonValidator {
                     }
                 },
                 Stmt::For(f) => {
-                    self.validate_expr(session, &f.target, &f.target.start());
+                    self.validate_target(session, &f.target);
+                    self.validate_type_checking_only_expr(session, &f.iter, &f.iter.start());
                     self.validate_body(session, &f.body);
                     self.validate_body(session, &f.orelse);
                 },
@@ -315,6 +325,18 @@ impl PythonValidator {
     }
 
     fn visit_class_def(&mut self, session: &mut SessionInfo, c: &StmtClassDef) {
+        // Decorators, bases and keywords are evaluated where the `class` stands.
+        for decorator in c.decorator_list.iter() {
+            self.validate_type_checking_only_expr(session, &decorator.expression, &decorator.expression.start());
+        }
+        if let Some(arguments) = c.arguments.as_ref() {
+            for base in arguments.args.iter() {
+                self.validate_type_checking_only_expr(session, base, &base.start());
+            }
+            for keyword in arguments.keywords.iter() {
+                self.validate_type_checking_only_expr(session, &keyword.value, &keyword.value.start());
+            }
+        }
         let sym = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &c.name, &c.range);
         if let Some(sym) = sym {
             let old_noqa = session.current_noqa.clone();
@@ -410,7 +432,11 @@ impl PythonValidator {
     }
 
     fn visit_aug_assign(&mut self, session: &mut SessionInfo, assign: &StmtAugAssign) {
-        self.validate_target(session, &assign.target);
+        match assign.target.as_ref() {
+            // `Item += 1` reads `Item`: only OLS01012 is reported for the target.
+            Expr::Name(_) => self.validate_type_checking_only_expr(session, &assign.target, &assign.target.start()),
+            target => self.validate_target(session, target),
+        }
         self.validate_expr(session, &assign.value, &assign.range.start());
     }
 
@@ -910,6 +936,20 @@ impl PythonValidator {
         self.diagnostics.extend(format_strings::check_format_strings(session, expr));
     }
 
+    /// Expressions evaluated where a `def`/`class` stands, in a `for` iterable or in a match pattern: only
+    /// OLS01012 is reported for them, so that extending the walk to these positions does not change other checks.
+    fn validate_type_checking_only_expr(&mut self, session: &mut SessionInfo, expr: &Expr, max_infer: &TextSize) {
+        // Without a TYPE_CHECKING-only declaration in this file none of these extra evaluations can report
+        // OLS01012. The augmented-assignment target still goes through here (and remains validated) when it can.
+        if !session.st().has_type_checking_ranges(self.file) {
+            return;
+        }
+        let mut deps = vec![vec![], vec![], vec![]];
+        let (_, diags) = Evaluation::eval_from_ast(session, expr, *self.sym_stack.last().unwrap(), max_infer, false, &mut deps);
+        session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, BuildSteps::VALIDATION);
+        self.diagnostics.extend(diags.into_iter().filter(|diag| diag.code() == "OLS01012"));
+    }
+
     fn visit_type_alias(&mut self, session: &mut SessionInfo<'_>, stmt_type_alias: &StmtTypeAlias) {
         self.validate_expr(session, &stmt_type_alias.value, &stmt_type_alias.range.start());
     }
@@ -924,6 +964,7 @@ impl PythonValidator {
     fn visit_match(&mut self, session: &mut SessionInfo<'_>, stmt_match: &StmtMatch) {
         self.validate_expr(session, &stmt_match.subject, &stmt_match.range.start());
         for case in stmt_match.cases.iter() {
+            self.validate_pattern(session, &case.pattern);
             if let Some(guard) = case.guard.as_ref() {
                 self.validate_expr(session, guard, &case.pattern.start());
             }
@@ -931,9 +972,53 @@ impl PythonValidator {
         }
     }
 
+    /// Expressions written in a pattern (`case Item():`, `case Status.OK:`, mapping keys) are evaluated at run time;
+    /// capture names are bindings, not uses.
+    fn validate_pattern(&mut self, session: &mut SessionInfo<'_>, pattern: &Pattern) {
+        match pattern {
+            Pattern::MatchValue(value) => self.validate_type_checking_only_expr(session, &value.value, &value.range.start()),
+            Pattern::MatchSingleton(_) | Pattern::MatchStar(_) => {},
+            Pattern::MatchSequence(sequence) => {
+                for pattern in sequence.patterns.iter() {
+                    self.validate_pattern(session, pattern);
+                }
+            },
+            Pattern::MatchMapping(mapping) => {
+                for key in mapping.keys.iter() {
+                    self.validate_type_checking_only_expr(session, key, &key.start());
+                }
+                for pattern in mapping.patterns.iter() {
+                    self.validate_pattern(session, pattern);
+                }
+            },
+            Pattern::MatchClass(class) => {
+                self.validate_type_checking_only_expr(session, &class.cls, &class.cls.start());
+                for pattern in class.arguments.patterns.iter() {
+                    self.validate_pattern(session, pattern);
+                }
+                for keyword in class.arguments.keywords.iter() {
+                    self.validate_pattern(session, &keyword.pattern);
+                }
+            },
+            Pattern::MatchAs(as_pattern) => {
+                if let Some(pattern) = as_pattern.pattern.as_ref() {
+                    self.validate_pattern(session, pattern);
+                }
+            },
+            Pattern::MatchOr(or_pattern) => {
+                for pattern in or_pattern.patterns.iter() {
+                    self.validate_pattern(session, pattern);
+                }
+            },
+        }
+    }
+
     fn visit_raise(&mut self, session: &mut SessionInfo<'_>, stmt_raise: &StmtRaise) {
         if let Some(exc) = stmt_raise.exc.as_ref() {
             self.validate_expr(session, exc, &stmt_raise.range.start());
+        }
+        if let Some(cause) = stmt_raise.cause.as_ref() {
+            self.validate_type_checking_only_expr(session, cause, &stmt_raise.range.start());
         }
     }
 

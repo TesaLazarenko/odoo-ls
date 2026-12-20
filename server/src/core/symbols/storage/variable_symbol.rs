@@ -23,6 +23,9 @@ pub struct Visibility {
     /// Where another binding of the name replaces it: the end of the statement whose value has the `:=`
     /// (`v = a if (v := b) else c`).
     pub until: Option<ruff_text_size::TextSize>,
+    /// The start of a statement whose own names (`type Pair[T] = tuple[T, T]` type parameters) are visible in full,
+    /// though the name is bound further in its text.
+    pub from: Option<ruff_text_size::TextSize>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +73,10 @@ pub struct VariableSymbol {
     pub is_enum_member: bool,
     /// A parameter known by its default only (`def f(rec=None)`): what it is given may be of any type.
     pub is_default_only: bool,
+    /// Declared only under `if TYPE_CHECKING:`: the type checker sees it, Python does not at run time.
+    pub type_checking_only: bool,
+    /// An annotation without a value (`x: T`): it does not bind the name at run time (PEP 526).
+    pub annotation_only: bool,
     /// A narrowing that changes nothing (`else` of `isinstance(x, Dog)` on an `Animal`): skipped by the name lookup,
     /// which finds the declarations before it.
     pub noop_narrowing: bool,
@@ -112,6 +119,8 @@ impl VariableSymbol {
             noop_narrowing: false,
             narrowing_reset: false,
             is_default_only: false,
+            type_checking_only: false,
+            annotation_only: false,
             attribute_narrowing: None,
         }
     }

@@ -17,7 +17,8 @@ use crate::features::goto_utils::{GotoRequest, GotoSource, GotoSourceType, GotoU
 use crate::features::js_references;
 use crate::features::registry_keys;
 use crate::features::node_index_ast::IndexedModule;
-use crate::features::python_scopes::{NameKind, PythonScopes};
+use crate::features::ast_utils::ParsedStringAnnotation;
+use crate::features::python_scopes::{NameKind, PythonScopes, TypingSpecialForm};
 use crate::features::references_csv::CsvAstReferenceVisitor;
 use crate::features::references_xml::XmlAstReferenceVisitor;
 use crate::{
@@ -29,13 +30,14 @@ use crate::{
 use lsp_types::Location;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{
-    Alias, Decorator, ExceptHandler, Expr, Identifier, Parameters, Pattern, Stmt, StmtAnnAssign,
-    StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtFunctionDef, StmtIf, StmtMatch,
-    StmtRaise, StmtReturn, StmtTry, StmtTypeAlias, StmtWith, TypeParam, TypeParams,
+    Alias, Decorator, ExceptHandler, Expr, ExprCall, ExprStringLiteral, ExprSubscript, Identifier, Parameters,
+    Pattern, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtFunctionDef, StmtIf,
+    StmtMatch, StmtRaise, StmtReturn, StmtTry, StmtTypeAlias, StmtWith, TypeParam, TypeParams,
 };
+use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use tracing::error;
-use crate::utils::HashSet;
+use crate::utils::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -183,6 +185,8 @@ struct Members<'a> {
     accepts: &'a dyn Fn(&SessionInfo, SymbolKey) -> bool,
     found: Vec<SymbolKey>,
 }
+
+type ScopesWithText = Option<(PythonScopes, Arc<str>)>;
 
 pub struct ReferenceFeature {
 
@@ -1233,7 +1237,7 @@ impl ReferenceFeature {
         let mut member_strings: Option<Vec<Location>> = None;
         let (file_info, scopes, mut hits) = if indexed {
             let ReferenceTarget::Symbols(targets) = reference_target else { unreachable!() };
-            let index = ReferenceFeature::file_index(session, file_symbol, &py_ast);
+            let (index, built_scopes) = ReferenceFeature::file_index_with_scopes(session, file_symbol, &py_ast);
             let models: HashSet<OYarn> = targets.iter().filter_map(|target| match target {
                 SymbolKey::Class(class) => session.st()[*class]._model.as_ref().map(|model| model.name.clone()),
                 _ => None,
@@ -1261,11 +1265,13 @@ impl ReferenceFeature {
                 Some(info) if info == file_info => file_info,
                 _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
             };
-            let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
+            let scopes = built_scopes.or_else(|| {
+                ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target)
+            });
             (file_info, scopes, hits)
         } else if let (Some(key), ReferenceTarget::Symbols(targets)) = (member_key.as_ref(), reference_target) {
-            let (index, file_info) = match member_index {
-                Some(index) => (index, file_info),
+            let (index, file_info, built_scopes) = match member_index {
+                Some(index) => (index, file_info, None),
                 None => ReferenceFeature::member_file_index(session, file_symbol, file_info, &py_ast, key, spelled),
             };
             let uri = FileMgr::pathname2uri(session.st().file_path(file_symbol));
@@ -1278,12 +1284,21 @@ impl ReferenceFeature {
                 .filter(|string| string.sources.iter().any(|source| targets.contains(source)))
                 .map(|string| Location { uri: uri.clone(), range: string.range })
                 .collect());
-            let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
+            let scopes = built_scopes.or_else(|| {
+                ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target)
+            });
             (file_info, scopes, hits)
         } else {
+            let text = ReferenceFeature::text_of_file(session, file_symbol, file_info);
+            let scopes = text.as_deref().map(|text| PythonScopes::new(py_ast.get_stmts(), text));
             let mut visitor = ReferenceVisitor {
                 sym_stack: vec![],
                 spelled,
+                scopes,
+                text: text.clone(),
+                resolved_cast_calls: HashMap::default(),
+                potential_cast_names: HashSet::default(),
+                potential_cast_modules: HashSet::default(),
             };
             session.sync_odoo.evaluation_locations = vec![];
             session.sync_odoo.evaluation_search = Some(reference_target.clone());
@@ -1294,13 +1309,10 @@ impl ReferenceFeature {
                 Some(info) if info == file_info => file_info,
                 _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
             };
-            let scopes = ReferenceFeature::scopes_of(session, file_info, py_ast.get_stmts(), reference_target);
-            if let Some((scopes, text)) = scopes.as_ref() {
-                for expr in scopes.string_annotations(text) {
-                    let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
-                    Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
-                }
-            }
+            let scopes = visitor
+                .scopes
+                .take()
+                .zip(text);
             session.sync_odoo.evaluation_search = None;
             (file_info, scopes, std::mem::take(&mut session.sync_odoo.evaluation_locations))
         };
@@ -1343,6 +1355,40 @@ impl ReferenceFeature {
             );
         }
         ReferenceFeature::retain_model_names(session, file_info, py_ast.get_stmts(), reference_target, &mut locations);
+        if !locations.is_empty() {
+            let retain_text = scopes
+                .as_ref()
+                .map(|(_, text)| text.clone())
+                .or_else(|| ReferenceFeature::text_of_file(session, file_symbol, file_info))
+                .unwrap_or_else(|| Arc::from(""));
+            let owned_scopes;
+            let retain_scopes = match scopes.as_ref() {
+                Some((scopes, _)) => Some(scopes),
+                None => {
+                    let has_annotations_or_cast_syntax = retain_text.contains('\'')
+                        || retain_text.contains('"')
+                        || retain_text.contains("cast");
+                    if has_annotations_or_cast_syntax && !retain_text.is_empty() {
+                        owned_scopes = PythonScopes::new(py_ast.get_stmts(), &retain_text);
+                        Some(&owned_scopes)
+                    } else {
+                        None
+                    }
+                },
+            };
+            if let Some(retain_scopes) = retain_scopes {
+                ReferenceFeature::retain_annotation_ranges(
+                    session,
+                    file_symbol,
+                    file_info,
+                    &py_ast,
+                    retain_scopes,
+                    &retain_text,
+                    reference_target,
+                    &mut locations,
+                );
+            }
+        }
         match member_strings {
             Some(strings) => locations.extend(strings),
             None => locations.extend(ReferenceFeature::references_in_strings(
@@ -1361,7 +1407,8 @@ impl ReferenceFeature {
     }
 
     /// The index of the file for the members named as `key` says (see [`MemberFileIndex`]), made by the visit a
-    /// search for them makes, with every symbol of the name for target. With the FileInfo of the file after it.
+    /// search for them makes, with every symbol of the name for target. With the FileInfo of the file after it and
+    /// the scopes built for the visit, reused by the caller.
     fn member_file_index(
         session: &mut SessionInfo,
         file_symbol: SourceFileKey,
@@ -1369,10 +1416,23 @@ impl ReferenceFeature {
         py_ast: &Arc<IndexedModule>,
         key: &MemberIndexKey,
         spelled: Option<(Vec<String>, String)>,
-    ) -> (Arc<MemberFileIndex>, FileInfoKey) {
+    ) -> (Arc<MemberFileIndex>, FileInfoKey, ScopesWithText) {
         // symbols may change while the index is made (a build the evaluation needs): it is then not kept
         let built = session.st().member_index_drops;
-        let mut visitor = ReferenceVisitor { sym_stack: vec![], spelled };
+        let text: Option<Arc<str>> = spelled
+            .as_ref()
+            .map(|(_, text)| Arc::from(text.as_str()))
+            .or_else(|| ReferenceFeature::text_of_file(session, file_symbol, file_info));
+        let scopes = text.as_deref().map(|text| PythonScopes::new(py_ast.get_stmts(), text));
+        let mut visitor = ReferenceVisitor {
+            sym_stack: vec![],
+            spelled,
+            scopes,
+            text: text.clone(),
+            resolved_cast_calls: HashMap::default(),
+            potential_cast_names: HashSet::default(),
+            potential_cast_modules: HashSet::default(),
+        };
         let outer = std::mem::take(&mut session.sync_odoo.evaluation_members);
         let outer_file = session.sync_odoo.evaluation_index_file.replace(file_symbol);
         session.sync_odoo.evaluation_search = Some(ReferenceTarget::Named(key.name.clone()));
@@ -1382,14 +1442,10 @@ impl ReferenceFeature {
             Some(info) if info == file_info => file_info,
             _ => crate::core::file_mgr::FileMgr::get_or_recreate_file_info(session, file_symbol).0,
         };
-        let text = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string());
-        if let Some(text) = text.filter(|text| text.contains(key.name.as_str())) {
-            let scopes = PythonScopes::new(py_ast.get_stmts(), &text);
-            for expr in scopes.string_annotations(&text) {
-                let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
-                Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
-            }
-        }
+        let scopes = visitor
+            .scopes
+            .take()
+            .zip(text);
         session.sync_odoo.evaluation_search = None;
         session.sync_odoo.evaluation_index_file = outer_file;
         let mut hits = std::mem::replace(&mut session.sync_odoo.evaluation_members, outer);
@@ -1402,7 +1458,7 @@ impl ReferenceFeature {
         strings.shrink_to_fit();
         let index = Arc::new(MemberFileIndex { hits, strings, built });
         session.st_mut().keep_member_index(key, file_symbol, index.clone());
-        (index, file_info)
+        (index, file_info, scopes)
     }
 
     /// The places of a Python file that reference a model, of every model (see [`ReferenceIndexHit`]): read from
@@ -1412,51 +1468,80 @@ impl ReferenceFeature {
         file_symbol: SourceFileKey,
         py_ast: &Arc<IndexedModule>,
     ) -> Arc<Vec<ReferenceIndexHit>> {
+        ReferenceFeature::file_index_with_scopes(session, file_symbol, py_ast).0
+    }
+
+    /// As [`Self::file_index`], with the scopes and text built by the visit when the index is made here.
+    fn file_index_with_scopes(
+        session: &mut SessionInfo,
+        file_symbol: SourceFileKey,
+        py_ast: &Arc<IndexedModule>,
+    ) -> (Arc<Vec<ReferenceIndexHit>>, ScopesWithText) {
         if let Some(index) = session.st().reference_index.get(&file_symbol) {
-            return index.clone();
+            return (index.clone(), None);
         }
         // the file may be reset while its index is made (a build the evaluation needs): it is then not kept
         let resets = session.st().reference_index_resets;
-        let mut visitor = ReferenceVisitor { sym_stack: vec![], spelled: None };
+        let file_info = session.file_mgr().get_file_info(session.st().file_path(file_symbol));
+        let text = file_info.and_then(|info| ReferenceFeature::text_of_file(session, file_symbol, info));
+        let scopes = text.as_deref().map(|text| PythonScopes::new(py_ast.get_stmts(), text));
+        let mut visitor = ReferenceVisitor {
+            sym_stack: vec![],
+            spelled: None,
+            scopes,
+            text: text.clone(),
+            resolved_cast_calls: HashMap::default(),
+            potential_cast_names: HashSet::default(),
+            potential_cast_modules: HashSet::default(),
+        };
         let outer = std::mem::take(&mut session.sync_odoo.evaluation_index);
         let outer_file = session.sync_odoo.evaluation_index_file.replace(file_symbol);
         session.sync_odoo.evaluation_search = Some(ReferenceTarget::Models);
         visitor.browse_file(session, file_symbol, py_ast.get_stmts());
-        let text = session
-            .file_mgr()
-            .get_file_info(session.st().file_path(file_symbol))
-            .and_then(|info| session.file_mgr()[info].text_document().map(|text| text.contents().to_string()));
-        if let Some(text) = text {
-            let scopes = PythonScopes::new(py_ast.get_stmts(), &text);
-            for expr in scopes.string_annotations(&text) {
-                let scope = session.st().get_scope_symbol(file_symbol, expr.start().to_u32(), false);
-                Evaluation::eval_from_ast(session, &expr, scope, &TextSize::new(u32::MAX), false, &mut vec![]);
-            }
-        }
+        let scopes = visitor
+            .scopes
+            .take()
+            .zip(text);
         session.sync_odoo.evaluation_search = None;
         session.sync_odoo.evaluation_index_file = outer_file;
         let mut index = std::mem::replace(&mut session.sync_odoo.evaluation_index, outer);
         index.shrink_to_fit();
         let index = Arc::new(index);
         session.st_mut().keep_reference_index(file_symbol, index.clone(), resets);
-        index
+        (index, scopes)
     }
 
-    /// The scopes of a file, and its text, if it spells the name of a target.
+    /// The text of a file, preferring its `FileInfo`.
+    fn text_of_file(session: &SessionInfo, file_symbol: SourceFileKey, file_info: FileInfoKey) -> Option<Arc<str>> {
+        if let Some(text) = session.file_mgr()[file_info].text_document() {
+            return Some(Arc::from(text.contents()));
+        }
+        let info = session.file_mgr().get_file_info(session.st().file_path(file_symbol))?;
+        session.file_mgr()[info]
+            .text_document()
+            .map(|text| Arc::from(text.contents()))
+    }
+
+    /// The scopes of a file, and its text, when the file has a string literal or spells the name of a target. A
+    /// string annotation may name a target through escapes or implicit concatenation without spelling it, and a
+    /// name may be imported by `*`, so a quote is enough to need the scopes.
     fn scopes_of(
         session: &SessionInfo,
         file_info: FileInfoKey,
         stmts: &[Stmt],
         reference_target: &ReferenceTarget,
-    ) -> Option<(PythonScopes, String)> {
+    ) -> ScopesWithText {
         let ReferenceTarget::Symbols(targets) = reference_target else {
             return None;
         };
         let text = session.file_mgr()[file_info].text_document()?.contents();
-        let spells = targets
-            .iter()
-            .any(|&target| text.contains(session.st().name(target).as_str()));
-        spells.then(|| (PythonScopes::new(stmts, text), text.to_string()))
+        let spells = text.contains('\'')
+            || text.contains('"')
+            || targets.iter().any(|&target| {
+                let name = session.st().name(target);
+                !name.is_empty() && text.contains(name.as_str())
+            });
+        spells.then(|| (PythonScopes::new(stmts, text), Arc::from(text)))
     }
 
     /// Leaves out the names of another scope: `total = 0` in a function is no reference of the `total` of the file.
@@ -1515,6 +1600,398 @@ impl ReferenceFeature {
                 || scopes
                     .bound_to(scope, &occurrence.name)
                     .any(|other| other.kind.is_unaliased_import() || other.kind == NameKind::ImportAlias)
+        });
+    }
+
+    /// Leaves out what the evaluation of a string annotation placed over the whole string literal (a nested string
+    /// relocation): only the names and attributes parsed in the annotation are references there. String constants of
+    /// a model or an XML id (`x: "res.partner"`, `typing.cast("res.partner", rec)`) stay references, and only
+    /// expressions of annotations (`Annotated["Item", ...]`, `typing.cast(...)`), not arbitrary expressions that
+    /// enclose one, are dropped when they hold a literal. Strings of a shadowed `cast` call are no annotation either.
+    fn retain_annotation_ranges(
+        session: &mut SessionInfo,
+        file_symbol: SourceFileKey,
+        file_info: FileInfoKey,
+        py_ast: &Arc<IndexedModule>,
+        scopes: &PythonScopes,
+        text: &str,
+        reference_target: &ReferenceTarget,
+        locations: &mut Vec<Location>,
+    ) {
+        if locations.is_empty() {
+            return;
+        }
+        let uri = FileMgr::pathname2uri(&session.file_mgr()[file_info].uri);
+        let target_models: HashSet<String> = match reference_target {
+            ReferenceTarget::Symbols(targets) => targets
+                .iter()
+                .filter_map(|target| match target {
+                    SymbolKey::Class(class) => session.st()[*class]
+                        ._model
+                        .as_ref()
+                        .map(|model| model.name.to_string()),
+                    _ => None,
+                })
+                .collect(),
+            ReferenceTarget::String(_) | ReferenceTarget::Models | ReferenceTarget::Named(_) => HashSet::default(),
+        };
+        let target_string = match reference_target {
+            ReferenceTarget::String(string) => Some(string.as_str()),
+            _ => None,
+        };
+        let mut literals: Vec<TextRange> = vec![];
+        let mut known_literals: HashSet<TextRange> = HashSet::default();
+        let mut allowed: HashSet<TextRange> = HashSet::default();
+        for (literal_range, expr) in scopes.string_annotation_exprs(text) {
+            if known_literals.insert(literal_range) {
+                literals.push(literal_range);
+            }
+            let (chains, value_chains, _) = collect_source_annotation_parts(Some(scopes), expr);
+            for chain in chains.iter().chain(value_chains.iter()) {
+                collect_allowed_from_chain(chain, &mut allowed, 0);
+            }
+        }
+        // Cheap guard before walking the file for cast aliases: without a string annotation, a known cast or any
+        // call syntax, no annotation-expression range or cast call/string to filter exists.
+        if literals.is_empty() && scopes.cast_calls().is_empty() && !text.contains('(') {
+            return;
+        }
+        let (potential_cast_names, potential_cast_modules, cast_like_names) = cast_alias_candidates(py_ast.get_stmts());
+        let line_index = LineIndex::from_source_text(text);
+        let encoding = session.sync_odoo.encoding;
+        let local_ranges: Vec<Option<TextRange>> = locations
+            .iter()
+            .map(|location| {
+                if location.uri != uri {
+                    return None;
+                }
+                let start = crate::core::file_mgr::position_to_offset_with_line_index(
+                    &line_index,
+                    text,
+                    location.range.start.line,
+                    location.range.start.character,
+                    encoding,
+                );
+                let end = crate::core::file_mgr::position_to_offset_with_line_index(
+                    &line_index,
+                    text,
+                    location.range.end.line,
+                    location.range.end.character,
+                    encoding,
+                );
+                Some(TextRange::new(TextSize::new(start as u32), TextSize::new(end as u32)))
+            })
+            .collect();
+        let local_range_set: HashSet<TextRange> = local_ranges.iter().flatten().copied().collect();
+        // The expressions of annotations (`Annotated["Item", ...]`, `list["Item"]`, `typing.cast(...)`), including
+        // their type subexpressions: the evaluation of such an expression records a hit over the whole expression,
+        // which encloses the literal. A declaration (`class Item`) also encloses its annotations but is not an
+        // expression and is kept, as is an unrelated expression (`make(typing.cast("str", 1))`).
+        fn add_annotation_ranges(
+            expr: &Expr,
+            scopes: &PythonScopes,
+            ranges: &mut HashSet<TextRange>,
+            depth: usize,
+        ) {
+            if depth >= MAX_ANNOTATION_DEPTH {
+                return;
+            }
+            ranges.insert(expr.range());
+            match expr {
+                Expr::Subscript(subscript) => {
+                    // resolved through the aliases and shadows of the file (`L[...]` of `Literal as L`)
+                    let form = typing_subscript_form(subscript, Some(scopes));
+                    match (form, subscript.slice.as_ref()) {
+                        // the values of `Literal[...]` are not annotations
+                        (Some(TypingSpecialForm::Literal), _) => {},
+                        // only the first argument of `Annotated[T, metadata]` is an annotation; metadata may contain
+                        // unrelated calls (`Annotated["Item", make(typing.cast("str", 1))]`)
+                        (Some(TypingSpecialForm::Annotated), Expr::Tuple(tuple)) => {
+                            if let Some(first) = tuple.elts.first() {
+                                add_annotation_ranges(first, scopes, ranges, depth + 1);
+                            }
+                        },
+                        _ => {
+                            add_annotation_ranges(&subscript.value, scopes, ranges, depth + 1);
+                            add_annotation_ranges(&subscript.slice, scopes, ranges, depth + 1);
+                        },
+                    }
+                },
+                Expr::BinOp(operation) => {
+                    add_annotation_ranges(&operation.left, scopes, ranges, depth + 1);
+                    add_annotation_ranges(&operation.right, scopes, ranges, depth + 1);
+                },
+                Expr::Tuple(tuple) => {
+                    for elt in tuple.elts.iter() {
+                        add_annotation_ranges(elt, scopes, ranges, depth + 1);
+                    }
+                },
+                Expr::List(list) => {
+                    for elt in list.elts.iter() {
+                        add_annotation_ranges(elt, scopes, ranges, depth + 1);
+                    }
+                },
+                _ => {},
+            }
+        }
+        fn add_type_params_ranges(
+            type_params: Option<&TypeParams>,
+            scopes: &PythonScopes,
+            ranges: &mut HashSet<TextRange>,
+        ) {
+            let Some(type_params) = type_params else { return };
+            for type_param in type_params.type_params.iter() {
+                let exprs = match type_param {
+                    TypeParam::TypeVar(t) => [t.bound.as_deref(), t.default.as_deref()],
+                    TypeParam::ParamSpec(t) => [None, t.default.as_deref()],
+                    TypeParam::TypeVarTuple(t) => [None, t.default.as_deref()],
+                };
+                for expr in exprs.into_iter().flatten() {
+                    add_annotation_ranges(expr, scopes, ranges, 0);
+                }
+            }
+        }
+        fn add_parsed_annotation_string(
+            scopes: &PythonScopes,
+            string: &ExprStringLiteral,
+            text: &str,
+            known_literals: &mut HashSet<TextRange>,
+            literals: &mut Vec<TextRange>,
+            allowed: &mut HashSet<TextRange>,
+        ) {
+            if known_literals.contains(&string.range) {
+                return;
+            }
+            let Some(parsed) = crate::features::ast_utils::parse_annotation_string(string, text) else { return };
+            let mut stack = vec![(parsed, 0usize)];
+            while let Some((node, depth)) = stack.pop() {
+                if depth >= MAX_ANNOTATION_DEPTH {
+                    continue;
+                }
+                let parts = take_parsed_node_parts(Some(scopes), node);
+                if known_literals.insert(parts.literal_range) {
+                    literals.push(parts.literal_range);
+                }
+                for chain in parts.chains.iter().chain(parts.value_chains.iter()) {
+                    collect_allowed_from_chain(chain, allowed, 0);
+                }
+                for child in parts.children {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        struct Annotations<'a, 's, 'i> {
+            session: &'s mut SessionInfo<'i>,
+            file_symbol: SourceFileKey,
+            scopes: &'a PythonScopes,
+            text: &'a str,
+            potential_cast_names: &'a HashSet<String>,
+            potential_cast_modules: &'a HashSet<String>,
+            cast_like_names: &'a HashSet<String>,
+            local_range_set: &'a HashSet<TextRange>,
+            known_literals: &'a mut HashSet<TextRange>,
+            literals: &'a mut Vec<TextRange>,
+            allowed: &'a mut HashSet<TextRange>,
+            ranges: &'a mut HashSet<TextRange>,
+            cast_call_ranges: &'a mut HashSet<TextRange>,
+            string_literals: Option<&'a mut HashMap<TextRange, String>>,
+            shadowed_cast_strings: &'a mut Vec<TextRange>,
+            resolved_cast_calls: &'a mut HashMap<TextRange, bool>,
+        }
+        impl<'a, 's, 'i> Visitor<'a> for Annotations<'a, 's, 'i> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                match stmt {
+                    Stmt::FunctionDef(def) => {
+                        add_type_params_ranges(def.type_params.as_deref(), self.scopes, &mut *self.ranges);
+                        for parameter in def.parameters.iter() {
+                            if let Some(annotation) = parameter.annotation() {
+                                add_annotation_ranges(annotation, self.scopes, &mut *self.ranges, 0);
+                            }
+                        }
+                        if let Some(returns) = def.returns.as_deref() {
+                            add_annotation_ranges(returns, self.scopes, &mut *self.ranges, 0);
+                        }
+                    },
+                    Stmt::ClassDef(def) => {
+                        add_type_params_ranges(def.type_params.as_deref(), self.scopes, &mut *self.ranges);
+                        if let Some(arguments) = def.arguments.as_ref() {
+                            // a subscript base (`Base["Thing"]`) names types; a call base is an ordinary expression
+                            for base in arguments.args.iter().filter(|base| base.is_subscript_expr()) {
+                                add_annotation_ranges(base, self.scopes, &mut *self.ranges, 0);
+                            }
+                        }
+                    },
+                    Stmt::AnnAssign(assign) => {
+                        add_annotation_ranges(&assign.annotation, self.scopes, &mut *self.ranges, 0);
+                        let is_type_alias = match assign.annotation.as_ref() {
+                            Expr::Name(name) => name.id == "TypeAlias",
+                            Expr::Attribute(attribute) => attribute.attr.as_str() == "TypeAlias",
+                            _ => false,
+                        };
+                        if is_type_alias && let Some(value) = assign.value.as_deref() {
+                            add_annotation_ranges(value, self.scopes, &mut *self.ranges, 0);
+                        }
+                    },
+                    Stmt::TypeAlias(alias) => {
+                        add_type_params_ranges(alias.type_params.as_deref(), self.scopes, &mut *self.ranges);
+                        add_annotation_ranges(&alias.value, self.scopes, &mut *self.ranges, 0);
+                    },
+                    _ => {},
+                }
+                ruff_python_ast::visitor::walk_stmt(self, stmt);
+            }
+
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::StringLiteral(string) = expr
+                    && let Some(values) = self.string_literals.as_deref_mut()
+                {
+                    values.insert(string.range, string.value.to_str().to_string());
+                }
+                if let Expr::Call(call) = expr {
+                    let known = self.scopes.cast_calls().get(&call.range()).copied();
+                    let (is_cast, shadowed) = match known {
+                        Some(true) => (true, false),
+                        Some(false) => (false, true),
+                        None => {
+                            let needed = callee_name_candidate(call, self.potential_cast_names, self.potential_cast_modules)
+                                && (self.local_range_set.contains(&call.range())
+                                    || cast_candidate_expressions(call)
+                                        .iter()
+                                        .any(|expr| expression_has_string_literal(expr))
+                                    || cast_type_expression(call).is_some_and(expression_has_string_literal));
+                            if needed {
+                                let is_cast = resolve_cast_call(
+                                    &mut *self.session,
+                                    self.file_symbol,
+                                    call,
+                                    self.resolved_cast_calls,
+                                );
+                                if is_cast {
+                                    (true, false)
+                                } else {
+                                    (false, callee_is_explicit_cast_alias(call, self.cast_like_names))
+                                }
+                            } else {
+                                (false, false)
+                            }
+                        },
+                    };
+                    if is_cast {
+                        self.ranges.insert(call.range());
+                        self.cast_call_ranges.insert(call.range());
+                        if let Some(annotation) = cast_type_expression(call) {
+                            add_annotation_ranges(annotation, self.scopes, &mut *self.ranges, 0);
+                            let strings = collect_source_annotation_strings(Some(self.scopes), annotation);
+                            for string in strings.iter() {
+                                add_parsed_annotation_string(
+                                    self.scopes,
+                                    string,
+                                    self.text,
+                                    self.known_literals,
+                                    self.literals,
+                                    self.allowed,
+                                );
+                            }
+                        }
+                    } else if shadowed {
+                        for candidate in cast_candidate_expressions(call) {
+                            self.shadowed_cast_strings.extend(collect_all_string_ranges(candidate));
+                        }
+                    }
+                    if matches!(AstUtils::callee_name(call), "TypeVar" | "NewType") {
+                        for type_expr in call.arguments.args.iter().skip(1) {
+                            add_annotation_ranges(type_expr, self.scopes, &mut *self.ranges, 0);
+                        }
+                        for keyword in call.arguments.keywords.iter() {
+                            if keyword
+                                .arg
+                                .as_ref()
+                                .is_some_and(|arg| matches!(arg.as_str(), "bound" | "default" | "tp"))
+                            {
+                                add_annotation_ranges(&keyword.value, self.scopes, &mut *self.ranges, 0);
+                            }
+                        }
+                    }
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let collect_string_values = !target_models.is_empty() || target_string.is_some();
+        let mut annotation_ranges: HashSet<TextRange> = HashSet::default();
+        let mut cast_call_ranges: HashSet<TextRange> = HashSet::default();
+        let mut string_literals: Option<HashMap<TextRange, String>> =
+            collect_string_values.then(HashMap::default);
+        let mut shadowed_cast_strings: Vec<TextRange> = vec![];
+        let mut resolved_cast_calls: HashMap<TextRange, bool> = HashMap::default();
+        {
+            let mut annotations = Annotations {
+                session: &mut *session,
+                file_symbol,
+                scopes,
+                text,
+                potential_cast_names: &potential_cast_names,
+                potential_cast_modules: &potential_cast_modules,
+                cast_like_names: &cast_like_names,
+                local_range_set: &local_range_set,
+                known_literals: &mut known_literals,
+                literals: &mut literals,
+                allowed: &mut allowed,
+                ranges: &mut annotation_ranges,
+                cast_call_ranges: &mut cast_call_ranges,
+                string_literals: string_literals.as_mut(),
+                shadowed_cast_strings: &mut shadowed_cast_strings,
+                resolved_cast_calls: &mut resolved_cast_calls,
+            };
+            annotations.visit_body(py_ast.get_stmts());
+        }
+        if literals.is_empty() && shadowed_cast_strings.is_empty() && cast_call_ranges.is_empty() {
+            return;
+        }
+        let string_literals = string_literals.unwrap_or_default();
+        let mut location_index = 0;
+        locations.retain(|_| {
+            let current = location_index;
+            location_index += 1;
+            let Some(range) = local_ranges[current] else {
+                return true;
+            };
+            // A string of a shadowed cast is no annotation, before a model/XML id match would keep it.
+            if shadowed_cast_strings
+                .iter()
+                .any(|literal| literal.contains_inclusive(range.start()))
+            {
+                return false;
+            }
+            let start = range.start().to_usize();
+            let end = range.end().to_usize();
+            let literal_value = string_literals.get(&range).map(String::as_str);
+            let target_model_hit = literal_value.is_some_and(|value| target_models.contains(value));
+            let target_string_hit = target_string.is_some_and(|target| match literal_value {
+                Some(value) => value == target || AstUtils::groups_of(value).iter().any(|entry| entry.0 == target),
+                None => {
+                    text.get(start..end).is_some_and(|slice| {
+                        slice == target || slice.trim_matches(['\'', '"']) == target
+                    }) || string_literals.iter().any(|(literal, value)| {
+                        literal.contains_inclusive(range.start())
+                            && (value == target
+                                || AstUtils::groups_of(value).iter().any(|entry| entry.0 == target))
+                    })
+                },
+            });
+            if target_model_hit || target_string_hit {
+                return true;
+            }
+            // The whole call expression around a `cast` type argument is not a reference: its type argument is.
+            if cast_call_ranges.contains(&range) {
+                return false;
+            }
+            let inside_literal = literals.iter().any(|literal| literal.contains_inclusive(range.start()));
+            let enclosing_expression = annotation_ranges.contains(&range)
+                && literals.iter().any(|literal| range.contains_range(*literal));
+            if !inside_literal && !enclosing_expression {
+                return true;
+            }
+            allowed.contains(&range)
         });
     }
 
@@ -2399,17 +2876,713 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for ModelNames {
 /// `type` statement), the end of what declares them, their names.
 type TypeParamScope = (SymbolKey, TextSize, Vec<String>);
 
+/// Guards the recursive walks over parsed annotation expressions and nested annotation strings.
+const MAX_ANNOTATION_DEPTH: usize = 128;
+
+enum CastArgScan<'a> {
+    Found(&'a Expr),
+    Exhausted,
+    Unknown,
+}
+
+/// The first runtime positional argument of a call once literal tuple/list stars are expanded (`cast(*(), Item, x)`).
+fn scan_cast_positional<'a>(exprs: &'a [Expr]) -> CastArgScan<'a> {
+    for expr in exprs {
+        match expr {
+            Expr::Starred(starred) => {
+                let expanded = match starred.value.as_ref() {
+                    Expr::Tuple(tuple) => &tuple.elts,
+                    Expr::List(list) => &list.elts,
+                    _ => return CastArgScan::Unknown,
+                };
+                match scan_cast_positional(expanded) {
+                    CastArgScan::Found(found) => return CastArgScan::Found(found),
+                    CastArgScan::Exhausted => continue,
+                    CastArgScan::Unknown => return CastArgScan::Unknown,
+                }
+            },
+            other => return CastArgScan::Found(other),
+        }
+    }
+    CastArgScan::Exhausted
+}
+
+/// The type argument `typing.cast` evaluates: the first runtime positional argument (expanding literal tuple/list
+/// stars, `cast(*(T, None))`), else the `typ` keyword. A dynamic spread has no static type. Positional wins a
+/// duplicate `typ=`.
+fn cast_type_expression(call: &ExprCall) -> Option<&Expr> {
+    let positional = match scan_cast_positional(&call.arguments.args[..]) {
+        CastArgScan::Found(annotation) => Some(annotation),
+        CastArgScan::Exhausted | CastArgScan::Unknown => None,
+    };
+    positional.or_else(|| {
+        call.arguments
+            .keywords
+            .iter()
+            .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg.id == "typ"))
+            .map(|keyword| &keyword.value)
+    })
+}
+
+/// The positions of a shadowed `cast` that may name a type (`typ=` included): none is an annotation, all their
+/// strings are dropped.
+fn cast_candidate_expressions(call: &ExprCall) -> Vec<&Expr> {
+    let mut expressions = Vec::new();
+    if let Some(first) = call.arguments.args.first() {
+        expressions.push(first);
+    }
+    for keyword in call.arguments.keywords.iter() {
+        if keyword.arg.as_ref().is_some_and(|arg| arg.id == "typ") {
+            expressions.push(&keyword.value);
+        }
+    }
+    expressions
+}
+
+struct HasStringLiteral {
+    found: bool,
+    depth: usize,
+}
+
+impl<'a> Visitor<'a> for HasStringLiteral {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.found || self.depth >= MAX_ANNOTATION_DEPTH {
+            return;
+        }
+        if matches!(expr, Expr::StringLiteral(_)) {
+            self.found = true;
+            return;
+        }
+        self.depth += 1;
+        walk_expr(self, expr);
+        self.depth -= 1;
+    }
+}
+
+fn expression_has_string_literal(expr: &Expr) -> bool {
+    if matches!(expr, Expr::StringLiteral(_)) {
+        return true;
+    }
+    let mut visitor = HasStringLiteral { found: false, depth: 0 };
+    visitor.visit_expr(expr);
+    visitor.found
+}
+
+/// Names a call may use to reach a cast that `PythonScopes` leaves unresolved: local names imported from another
+/// module (which may re-export typing.cast under any name) and their single-value assignment aliases, plus names
+/// explicitly imported or assigned as `cast`, and imported modules whose attributes may re-export it. Evaluation
+/// decides whether a call to one is really a cast; this is only the cheap guard before resolving its callee.
+fn cast_alias_candidates(stmts: &[Stmt]) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+    struct Assignment {
+        target: String,
+        source: String,
+        from_attribute: bool,
+    }
+    fn source_of(value: &Expr) -> Option<(String, bool)> {
+        match value {
+            Expr::Name(name) => Some((name.id.to_string(), false)),
+            Expr::Attribute(attribute) => {
+                if attribute.attr.as_str() == "cast" {
+                    Some(("cast".to_string(), false))
+                } else {
+                    AstUtils::root_name(&ExprOrIdent::Expr(&attribute.value))
+                        .map(|root| (root.to_string(), true))
+                }
+            },
+            value if AstUtils::last_name(value) == Some("cast") => Some(("cast".to_string(), false)),
+            _ => None,
+        }
+    }
+    struct Aliases<'a> {
+        potential: &'a mut HashSet<String>,
+        modules: &'a mut HashSet<String>,
+        cast_like: &'a mut HashSet<String>,
+        assignments: &'a mut Vec<Assignment>,
+    }
+    impl<'a> Visitor<'a> for Aliases<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Import(import) => {
+                    for alias in import.names.iter() {
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|asname| asname.id.as_str())
+                            .unwrap_or_else(|| alias.name.id.split('.').next().unwrap_or_default());
+                        if !bound.is_empty() {
+                            self.potential.insert(bound.to_string());
+                            self.modules.insert(bound.to_string());
+                        }
+                    }
+                },
+                Stmt::ImportFrom(import) => {
+                    for alias in import.names.iter() {
+                        if alias.name.id == "*" {
+                            continue;
+                        }
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|asname| asname.id.as_str())
+                            .unwrap_or(alias.name.id.as_str());
+                        self.potential.insert(bound.to_string());
+                        if import.module.is_none() {
+                            // `from . import compat`: the name may be a module of the package
+                            self.modules.insert(bound.to_string());
+                        }
+                        if alias.name.id == "cast" {
+                            self.cast_like.insert(bound.to_string());
+                        }
+                    }
+                },
+                Stmt::Assign(assign) => {
+                    if let Some((source, from_attribute)) = source_of(assign.value.as_ref()) {
+                        for target in assign.targets.iter() {
+                            if let Expr::Name(name) = target {
+                                self.assignments.push(Assignment {
+                                    target: name.id.to_string(),
+                                    source: source.clone(),
+                                    from_attribute,
+                                });
+                            }
+                        }
+                    }
+                },
+                Stmt::AnnAssign(assign) => {
+                    if let (Expr::Name(target), Some(value)) = (assign.target.as_ref(), assign.value.as_deref())
+                        && let Some((source, from_attribute)) = source_of(value)
+                    {
+                        self.assignments.push(Assignment {
+                            target: target.id.to_string(),
+                            source,
+                            from_attribute,
+                        });
+                    }
+                },
+                _ => {},
+            }
+            ruff_python_ast::visitor::walk_stmt(self, stmt);
+        }
+    }
+    let mut potential = HashSet::default();
+    let mut modules = HashSet::default();
+    let mut cast_like = HashSet::default();
+    let mut assignments = vec![];
+    {
+        let mut aliases = Aliases {
+            potential: &mut potential,
+            modules: &mut modules,
+            cast_like: &mut cast_like,
+            assignments: &mut assignments,
+        };
+        for stmt in stmts {
+            aliases.visit_stmt(stmt);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for assignment in assignments.iter() {
+            let source = assignment.source.as_str();
+            let target = &assignment.target;
+            let from_potential = source == "cast" || potential.contains(source);
+            if from_potential && potential.insert(target.clone()) {
+                changed = true;
+            }
+            if !assignment.from_attribute
+                && source != "cast"
+                && modules.contains(source)
+                && modules.insert(target.clone())
+            {
+                changed = true;
+            }
+            let from_cast_like = source == "cast" || cast_like.contains(source);
+            if from_cast_like && cast_like.insert(target.clone()) {
+                changed = true;
+            }
+        }
+    }
+    (potential, modules, cast_like)
+}
+
+/// Whether `call` may resolve to a cast by a name that only evaluation knows: `cast`, an imported/re-exported
+/// name, an assignment alias, or an attribute of an imported module (which may re-export it under any name).
+fn callee_name_candidate(call: &ExprCall, potential: &HashSet<String>, modules: &HashSet<String>) -> bool {
+    match call.func.as_ref() {
+        Expr::Name(name) => name.id == "cast" || potential.contains(name.id.as_str()),
+        Expr::Attribute(attribute) => {
+            if attribute.attr.as_str() == "cast" {
+                return true;
+            }
+            AstUtils::root_name(&ExprOrIdent::Expr(&attribute.value))
+                .is_some_and(|root| modules.contains(root))
+        },
+        _ => false,
+    }
+}
+
+/// Whether `call` uses a name that syntactically names `cast` (an import/re-export/assignment alias), so a call
+/// resolved to a non-cast function is a shadowing definition and its type-position strings are no annotations.
+fn callee_is_explicit_cast_alias(call: &ExprCall, cast_like: &HashSet<String>) -> bool {
+    match call.func.as_ref() {
+        Expr::Name(name) => name.id == "cast" || cast_like.contains(name.id.as_str()),
+        Expr::Attribute(attribute) => {
+            attribute.attr.as_str() == "cast" || cast_like.contains(attribute.attr.as_str())
+        },
+        _ => false,
+    }
+}
+
+/// Resolves a call `PythonScopes` could not classify through `Evaluation`/`Generics` (an import or assignment
+/// alias, a re-export, a module attribute), cached by the call range.
+fn resolve_cast_call(
+    session: &mut SessionInfo,
+    file_symbol: SourceFileKey,
+    call: &ExprCall,
+    cache: &mut HashMap<TextRange, bool>,
+) -> bool {
+    if let Some(&resolved) = cache.get(&call.range()) {
+        return resolved;
+    }
+    let scope = session
+        .st()
+        .get_scope_symbol(file_symbol, call.range().start().to_u32(), false);
+    let (evaluations, _) =
+        Evaluation::eval_from_ast(session, &call.func, scope, &call.range().start(), false, &mut vec![]);
+    let is_cast = evaluations.iter().any(|evaluation| {
+        evaluation
+            .symbol
+            .get_symbol_ptr()
+            .upgrade_weak(session.st())
+            .is_some_and(|symbol| crate::core::generics::is_cast(session, symbol))
+    });
+    cache.insert(call.range(), is_cast);
+    is_cast
+}
+
+fn typing_subscript_form(subscript: &ExprSubscript, scopes: Option<&PythonScopes>) -> Option<TypingSpecialForm> {
+    if let Some(form) = scopes.and_then(|scopes| scopes.typing_subscript(subscript.range())) {
+        return Some(form);
+    }
+    match subscript.value.as_ref() {
+        // An unresolved re-export (`compat.Literal`, `compat.Annotated`): no false references to values/metadata.
+        // A resolved ordinary attribute has an occurrence and is no special form.
+        Expr::Attribute(attribute) => {
+            let form = match attribute.attr.as_str() {
+                "Literal" => TypingSpecialForm::Literal,
+                "Annotated" => TypingSpecialForm::Annotated,
+                _ => return None,
+            };
+            scopes
+                .is_none_or(|scopes| scopes.occurrence_containing(attribute.attr.range.start()).is_none())
+                .then_some(form)
+        },
+        // A bare name inside an annotation string PythonScopes did not read (an unresolved cast alias): no
+        // occurrence was recorded for the parsed expression, so fall back conservatively. A shadowed `Literal` at
+        // its source position has an occurrence and is an ordinary subscript there.
+        Expr::Name(name) => {
+            let form = match name.id.as_str() {
+                "Literal" => TypingSpecialForm::Literal,
+                "Annotated" => TypingSpecialForm::Annotated,
+                _ => return None,
+            };
+            scopes
+                .is_none_or(|scopes| scopes.occurrence_containing(name.range.start()).is_none())
+                .then_some(form)
+        },
+        _ => None,
+    }
+}
+
+/// Collects the names/attributes of an ordinary expression inside an annotation (a metadata expression or a value of
+/// `Literal[...]`): strings are values, not annotation names, but names and calls are references.
+struct OrdinaryValueChains<'p> {
+    chains: &'p mut Vec<Expr>,
+    depth: usize,
+}
+
+impl<'a> Visitor<'a> for OrdinaryValueChains<'_> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth >= MAX_ANNOTATION_DEPTH {
+            return;
+        }
+        match expr {
+            Expr::Name(_) => {
+                self.chains.push(expr.clone());
+                return;
+            },
+            Expr::StringLiteral(_) => return,
+            Expr::Attribute(attribute)
+                if AstUtils::root_name(&ExprOrIdent::Expr(&attribute.value)).is_some()
+                    && !matches!(attribute.value.as_ref(), Expr::Subscript(_)) =>
+            {
+                self.chains.push(expr.clone());
+                return;
+            },
+            _ => {},
+        }
+        self.depth += 1;
+        walk_expr(self, expr);
+        self.depth -= 1;
+    }
+}
+
+fn collect_ordinary_value_chains(expr: &Expr, chains: &mut Vec<Expr>, depth: usize) {
+    if depth >= MAX_ANNOTATION_DEPTH {
+        return;
+    }
+    let mut collector = OrdinaryValueChains { chains, depth: depth + 1 };
+    collector.visit_expr(expr);
+}
+
+/// Collects the names/attributes (chains), the ordinary value expressions of `Literal[...]` values and
+/// `Annotated[...]` metadata, and the string literals of annotation positions of a parsed annotation expression.
+struct AnnotationPartsCollector<'s, 'p> {
+    scopes: Option<&'s PythonScopes>,
+    chains: &'p mut Vec<Expr>,
+    value_chains: &'p mut Vec<Expr>,
+    strings: &'p mut Vec<ExprStringLiteral>,
+    depth: usize,
+}
+
+impl<'a> Visitor<'a> for AnnotationPartsCollector<'_, '_> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth >= MAX_ANNOTATION_DEPTH {
+            return;
+        }
+        match expr {
+            Expr::Name(_) => {
+                self.chains.push(expr.clone());
+                return;
+            },
+            Expr::StringLiteral(string) => {
+                self.strings.push(string.clone());
+                return;
+            },
+            Expr::Attribute(attribute)
+                if AstUtils::root_name(&ExprOrIdent::Expr(&attribute.value)).is_some()
+                    && !matches!(attribute.value.as_ref(), Expr::Subscript(_)) =>
+            {
+                self.chains.push(expr.clone());
+                return;
+            },
+            Expr::Subscript(subscript) => {
+                let form = typing_subscript_form(subscript, self.scopes);
+                self.depth += 1;
+                self.visit_expr(&subscript.value);
+                match (form, subscript.slice.as_ref()) {
+                    // the values of `Literal[...]` are runtime expressions, not annotations: names are references,
+                    // strings are values
+                    (Some(TypingSpecialForm::Literal), slice) => {
+                        collect_ordinary_value_chains(slice, &mut *self.value_chains, self.depth);
+                    },
+                    // only the first argument of `Annotated[T, metadata]` is an annotation; metadata expressions
+                    // are ordinary values (their strings are values, not forward references)
+                    (Some(TypingSpecialForm::Annotated), Expr::Tuple(tuple)) => {
+                        if let Some(first) = tuple.elts.first() {
+                            self.visit_expr(first);
+                        }
+                        for metadata in tuple.elts.iter().skip(1) {
+                            collect_ordinary_value_chains(metadata, &mut *self.value_chains, self.depth);
+                        }
+                    },
+                    (_, slice) => self.visit_expr(slice),
+                }
+                self.depth -= 1;
+                return;
+            },
+            _ => {},
+        }
+        self.depth += 1;
+        walk_expr(self, expr);
+        self.depth -= 1;
+    }
+}
+
+fn collect_source_annotation_parts(
+    scopes: Option<&PythonScopes>,
+    expr: &Expr,
+) -> (Vec<Expr>, Vec<Expr>, Vec<ExprStringLiteral>) {
+    let mut chains = Vec::new();
+    let mut value_chains = Vec::new();
+    let mut strings = Vec::new();
+    let mut collector = AnnotationPartsCollector {
+        scopes,
+        chains: &mut chains,
+        value_chains: &mut value_chains,
+        strings: &mut strings,
+        depth: 0,
+    };
+    collector.visit_expr(expr);
+    (chains, value_chains, strings)
+}
+
+fn collect_source_annotation_strings(scopes: Option<&PythonScopes>, expr: &Expr) -> Vec<ExprStringLiteral> {
+    collect_source_annotation_parts(scopes, expr).2
+}
+
+struct ParsedNodeParts {
+    literal_range: TextRange,
+    chains: Vec<Expr>,
+    value_chains: Vec<Expr>,
+    children: Vec<ParsedStringAnnotation>,
+}
+
+/// The chains of a parsed string annotation, the expressions of `Literal[...]` values and `Annotated[...]` metadata,
+/// and the nested annotation strings in its annotation positions.
+fn take_parsed_node_parts(scopes: Option<&PythonScopes>, node: ParsedStringAnnotation) -> ParsedNodeParts {
+    let ParsedStringAnnotation { literal_range, expr, nested } = node;
+    let (chains, value_chains, strings) = collect_source_annotation_parts(scopes, &expr);
+    let mut children: HashMap<TextRange, ParsedStringAnnotation> =
+        nested.into_iter().map(|child| (child.literal_range, child)).collect();
+    let mut active = Vec::new();
+    for string in strings.iter() {
+        if let Some(child) = children.remove(&string.range) {
+            active.push(child);
+        }
+    }
+    ParsedNodeParts { literal_range, chains, value_chains, children: active }
+}
+
+fn collect_allowed_from_chain(chain: &Expr, allowed: &mut HashSet<TextRange>, depth: usize) {
+    if depth >= MAX_ANNOTATION_DEPTH {
+        return;
+    }
+    match chain {
+        Expr::Name(name) => {
+            allowed.insert(name.range());
+        },
+        Expr::Attribute(attribute) => {
+            allowed.insert(attribute.attr.range());
+            collect_allowed_from_chain(&attribute.value, allowed, depth + 1);
+        },
+        _ => {},
+    }
+}
+
+struct AllStrings {
+    ranges: Vec<TextRange>,
+    depth: usize,
+}
+
+impl<'a> Visitor<'a> for AllStrings {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.depth >= MAX_ANNOTATION_DEPTH {
+            return;
+        }
+        if let Expr::StringLiteral(string) = expr {
+            self.ranges.push(string.range);
+        }
+        self.depth += 1;
+        walk_expr(self, expr);
+        self.depth -= 1;
+    }
+}
+
+fn collect_all_string_ranges(expr: &Expr) -> Vec<TextRange> {
+    let mut collector = AllStrings { ranges: Vec::new(), depth: 0 };
+    collector.visit_expr(expr);
+    collector.ranges
+}
+
+/// How a written or string annotation is evaluated for Find References: the APIs of `Evaluation` give the lazy
+/// scope (PEP 563 `from __future__ import annotations`, PEP 649 on Python 3.14+, PEP 695 bounds and `type` values)
+/// instead of looking names up at the `def`/`class` position with the enclosing class scope.
+#[derive(Clone, Copy)]
+enum AnnotationEval {
+    /// A parameter or return annotation of `function`; `eval_scope` is the function itself with PEP 695 type
+    /// parameters, else the enclosing scope, and `position` the end of the type parameters or the `def` position.
+    Function { function: SymbolKey, eval_scope: SymbolKey, position: TextSize },
+    /// A written annotation of a variable (class body, module, local) or a class base: `Evaluation::eval_annotation`.
+    Written { scope: SymbolKey, position: TextSize },
+    /// A PEP 695 type parameter bound/default or a type alias value: always lazy.
+    Lazy { scope: SymbolKey, position: TextSize, skip_start: bool },
+    /// A runtime annotation expression (`cast(...)` type argument, `TypeVar` bound) read where it stands.
+    Eager { scope: SymbolKey, position: TextSize },
+}
+
+impl AnnotationEval {
+    fn hit_scope(self) -> SymbolKey {
+        match self {
+            AnnotationEval::Function { eval_scope, .. } => eval_scope,
+            AnnotationEval::Written { scope, .. }
+            | AnnotationEval::Lazy { scope, .. }
+            | AnnotationEval::Eager { scope, .. } => scope,
+        }
+    }
+
+    fn position(self) -> TextSize {
+        match self {
+            AnnotationEval::Function { position, .. }
+            | AnnotationEval::Written { position, .. }
+            | AnnotationEval::Lazy { position, .. }
+            | AnnotationEval::Eager { position, .. } => position,
+        }
+    }
+}
+
 struct ReferenceVisitor {
     sym_stack: Vec<SymbolKey>,
     /// The names searched and the text of the file, to pass over the statements that spell none of them.
     spelled: Option<(Vec<String>, String)>,
+    /// The scopes of the file, built once by the caller and reused for the annotation/cast information and by the
+    /// reference filters afterwards. The maps are read in place, not cloned.
+    scopes: Option<PythonScopes>,
+    /// The text the scopes and the parsed annotation strings refer to.
+    text: Option<Arc<str>>,
+    /// Cast calls whose callee `PythonScopes` could not classify (an unresolved re-export or module attribute):
+    /// resolved through `Evaluation`/`Generics` once per call.
+    resolved_cast_calls: HashMap<TextRange, bool>,
+    /// Names that may call an unresolved/re-exported cast directly, for the cheap guard before resolving a call's
+    /// callee.
+    potential_cast_names: HashSet<String>,
+    /// Names of imported modules (and aliases of them) whose attribute may re-export a cast under any name.
+    potential_cast_modules: HashSet<String>,
 }
 
 impl ReferenceVisitor {
 
     pub fn browse_file(&mut self, session: &mut SessionInfo, file_symbol: SourceFileKey, stmts: &[Stmt]) {
         self.sym_stack.push(file_symbol.into());
+        if self.text.as_deref().is_some_and(|text| text.contains('(')) {
+            let (potential, modules, _) = cast_alias_candidates(stmts);
+            self.potential_cast_names = potential;
+            self.potential_cast_modules = modules;
+        }
         self.visit_vec_stmt(session, stmts);
+    }
+
+    fn cast_call_status(&self, call: &ExprCall) -> Option<bool> {
+        self.scopes
+            .as_ref()
+            .and_then(|scopes| scopes.cast_calls().get(&call.range()).copied())
+            .or_else(|| self.resolved_cast_calls.get(&call.range()).copied())
+    }
+
+    fn eval_annotation_chain(&mut self, session: &mut SessionInfo, chain: &Expr, context: AnnotationEval, in_string: bool) {
+        let position = if in_string { TextSize::new(u32::MAX) } else { context.position() };
+        let mut dependencies = vec![];
+        match context {
+            AnnotationEval::Function { function, eval_scope, .. } => {
+                if let SymbolKey::Function(function_key) = function {
+                    Evaluation::eval_annotation_of_function(
+                        session,
+                        chain,
+                        function_key,
+                        eval_scope,
+                        &position,
+                        &mut dependencies,
+                    );
+                } else {
+                    Evaluation::eval_annotation(session, chain, eval_scope, &position, &mut dependencies);
+                }
+            },
+            AnnotationEval::Written { scope, .. } => {
+                Evaluation::eval_annotation(session, chain, scope, &position, &mut dependencies);
+            },
+            AnnotationEval::Lazy { scope, skip_start, .. } => {
+                Evaluation::eval_lazy_annotation_in_scope(
+                    session,
+                    chain,
+                    scope,
+                    &position,
+                    &mut dependencies,
+                    skip_start,
+                );
+            },
+            AnnotationEval::Eager { scope, .. } => {
+                Evaluation::eval_from_ast(session, chain, scope, &position, false, &mut dependencies);
+            },
+        }
+    }
+
+    /// Evaluates a written annotation's names, attributes and (nested) forward-reference strings with the lazy
+    /// annotation APIs.
+    fn visit_annotation_eval(&mut self, session: &mut SessionInfo, expr: &Expr, context: AnnotationEval) {
+        let (chains, value_chains, strings) = collect_source_annotation_parts(self.scopes.as_ref(), expr);
+        for chain in chains.iter() {
+            self.eval_annotation_chain(session, chain, context, false);
+        }
+        for chain in value_chains.iter() {
+            self.eval_annotation_chain(session, chain, context, false);
+        }
+        for string in strings.iter() {
+            // A string annotation itself can name a model or an XML id (`x: "res.partner"`): keep that constant
+            // reference too; its forward-reference expression is evaluated from the parsed mapped AST below.
+            let constant = Expr::StringLiteral(string.clone());
+            Evaluation::eval_from_ast(session, &constant, context.hit_scope(), &context.position(), false, &mut vec![]);
+            self.visit_source_string_annotation(session, string, context);
+        }
+        let has_call = self.text.as_deref().is_none_or(|text| {
+            text.get(expr.range().start().to_usize()..expr.range().end().to_usize())
+                .is_some_and(|code| code.contains('('))
+        });
+        if has_call {
+            self.visit_cast_calls(session, expr, context);
+        }
+    }
+
+    /// Evaluates an annotation written as a string with the already parsed expressions of the scopes when they
+    /// have it (all its annotation expressions, outer and nested active ones), else parsing it once when it is an
+    /// annotation string of an unresolved alias that the scopes did not know.
+    fn visit_source_string_annotation(&mut self, session: &mut SessionInfo, string: &ExprStringLiteral, context: AnnotationEval) {
+        let mut chains = Vec::new();
+        let mut found = false;
+        if let Some(scopes) = self.scopes.as_ref() {
+            let outer = string.range;
+            for (literal_range, parsed) in scopes.string_annotation_exprs("") {
+                if literal_range == outer {
+                    found = true;
+                }
+                if outer.contains_range(literal_range) {
+                    let (annotation_chains, value_chains, _) = collect_source_annotation_parts(Some(scopes), parsed);
+                    chains.extend(annotation_chains);
+                    chains.extend(value_chains);
+                }
+            }
+        }
+        if found {
+            for chain in chains.iter() {
+                self.eval_annotation_chain(session, chain, context, true);
+            }
+            return;
+        }
+        let Some(parsed) = self
+            .text
+            .as_deref()
+            .and_then(|text| crate::features::ast_utils::parse_annotation_string(string, text))
+        else {
+            return;
+        };
+        self.visit_parsed_annotation(session, parsed, context);
+    }
+
+    /// Evaluates every expression of a parsed annotation string, outer and nested actual annotations and the
+    /// ordinary expressions of `Literal[...]` values and `Annotated[...]` metadata (whose strings are values).
+    fn visit_parsed_annotation(&mut self, session: &mut SessionInfo, parsed: ParsedStringAnnotation, context: AnnotationEval) {
+        let mut stack = vec![(parsed, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth >= MAX_ANNOTATION_DEPTH {
+                continue;
+            }
+            let parts = take_parsed_node_parts(self.scopes.as_ref(), node);
+            for chain in parts.chains.iter().chain(parts.value_chains.iter()) {
+                self.eval_annotation_chain(session, chain, context, true);
+            }
+            for child in parts.children {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+
+    /// Evaluates the strings of an annotation (`x: "b.Thing | None"`), outer and nested actual annotations. The
+    /// caller chooses the evaluation scope/laziness: written annotations use their lazy scope, runtime annotations
+    /// (`cast`, `TypeVar`) the current one.
+    fn visit_forward_references(&mut self, session: &mut SessionInfo, expr: &Expr, context: AnnotationEval) {
+        let strings = collect_source_annotation_strings(self.scopes.as_ref(), expr);
+        for string in strings {
+            self.visit_source_string_annotation(session, &string, context);
+        }
     }
 
     pub fn visit_vec_stmt(&mut self, session: &mut SessionInfo, vec_ast: &[Stmt]) {
@@ -2559,18 +3732,17 @@ impl ReferenceVisitor {
         }
     }
 
-    /// Defaults and annotations are evaluated where the `def` is, not inside it; the annotations see its
-    /// PEP 695 type parameters (`def f[T](x: T)`), in `annotations`.
+    /// Defaults are evaluated where the `def` is, not inside it; annotations with `context` (written/lazy APIs).
     fn visit_parameters(
         &mut self,
         session: &mut SessionInfo,
         parameters: &Parameters,
         max_infer: &TextSize,
-        annotations: Option<&TypeParamScope>,
+        context: AnnotationEval,
     ) {
         for parameter in parameters.iter() {
             if let Some(annotation) = parameter.annotation() {
-                self.visit_annotation(session, annotation, max_infer, annotations);
+                self.visit_annotation_eval(session, annotation, context);
             }
             if let Some(default) = parameter.default() {
                 self.visit_expr(session, default, max_infer);
@@ -2578,7 +3750,54 @@ impl ReferenceVisitor {
         }
     }
 
-    /// An annotation or a base: where the `def` or `class` is, but a name of its type parameters in their scope.
+    fn eval_legacy_chain(
+        &mut self,
+        session: &mut SessionInfo,
+        chain: &Expr,
+        scope: SymbolKey,
+        end: TextSize,
+        names: &[String],
+        max_infer: &TextSize,
+    ) {
+        let in_scope = AstUtils::root_name(&ExprOrIdent::Expr(chain)).is_some_and(|root| names.iter().any(|name| name == root));
+        if in_scope {
+            Evaluation::eval_from_ast(session, chain, scope, &end, false, &mut vec![]);
+        } else {
+            self.visit_expr(session, chain, max_infer);
+        }
+    }
+
+    fn visit_legacy_parsed_string(
+        &mut self,
+        session: &mut SessionInfo,
+        parsed: ParsedStringAnnotation,
+        scope: SymbolKey,
+        end: TextSize,
+        names: &[String],
+        _max_infer: &TextSize,
+    ) {
+        let enclosing = *self.sym_stack.last().unwrap();
+        let mut stack = vec![(parsed, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth >= MAX_ANNOTATION_DEPTH {
+                continue;
+            }
+            let parts = take_parsed_node_parts(self.scopes.as_ref(), node);
+            for chain in parts.chains.iter().chain(parts.value_chains.iter()) {
+                let in_scope = AstUtils::root_name(&ExprOrIdent::Expr(chain))
+                    .is_some_and(|root| names.iter().any(|name| name == root));
+                let chain_scope = if in_scope { scope } else { enclosing };
+                let position = if in_scope { end } else { TextSize::new(u32::MAX) };
+                Evaluation::eval_from_ast(session, chain, chain_scope, &position, false, &mut vec![]);
+            }
+            for child in parts.children {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+
+    /// A class base or keyword, where the names of its PEP 695 type parameters are read in their scope and the
+    /// other names where the `class` is, with forward-reference strings read as the expressions they hold.
     fn visit_annotation(
         &mut self,
         session: &mut SessionInfo,
@@ -2586,138 +3805,27 @@ impl ReferenceVisitor {
         max_infer: &TextSize,
         annotations: Option<&TypeParamScope>,
     ) {
-        /// The names and attributes of names of an expression (`a.b` of `a.b[c]`, and `c`), and its strings (forward
-        /// references, `dict["Model", T]`).
-        struct Chains<'a>(Vec<&'a Expr>);
-        impl<'a> Visitor<'a> for Chains<'a> {
-            fn visit_expr(&mut self, expr: &'a Expr) {
-                match expr {
-                    Expr::Name(_) | Expr::StringLiteral(_) => self.0.push(expr),
-                    Expr::Attribute(attribute)
-                        if AstUtils::root_name(&ExprOrIdent::Expr(&attribute.value)).is_some()
-                            && !matches!(attribute.value.as_ref(), Expr::Subscript(_)) =>
-                    {
-                        self.0.push(expr)
-                    }
-                    Expr::Subscript(subscript) => ReferenceVisitor::walk_typing_subscript(self, subscript),
-                    _ => walk_expr(self, expr),
-                }
-            }
-        }
         let Some((scope, end, names)) = annotations else {
             self.visit_expr(session, expr, max_infer);
-            return self.visit_forward_references(session, expr);
+            let context = AnnotationEval::Eager {
+                scope: *self.sym_stack.last().unwrap(),
+                position: TextSize::new(u32::MAX),
+            };
+            return self.visit_forward_references(session, expr, context);
         };
-        let mut chains = Chains(vec![]);
-        chains.visit_expr(expr);
-        let mut chains: Vec<Expr> = chains.0.into_iter().cloned().collect();
-        // a forward reference is read as the expression it holds, at its place in the file
-        if chains.iter().any(|chain| chain.is_string_literal_expr())
-            && let Some(text) = self.file_text(session)
-        {
-            for _ in 0..4 {
-                let (strings, others): (Vec<Expr>, Vec<Expr>) =
-                    chains.into_iter().partition(|chain| chain.is_string_literal_expr());
-                chains = others;
-                if strings.is_empty() {
-                    break;
-                }
-                for string in strings {
-                    let parsed = match string.as_string_literal_expr().map(|literal| literal.value.as_slice()) {
-                        Some([literal]) => ruff_python_parser::parse_string_annotation(&text, literal).ok(),
-                        _ => None,
-                    };
-                    match parsed {
-                        Some(parsed) => {
-                            let parsed = parsed.into_expr();
-                            let mut inner = Chains(vec![]);
-                            inner.visit_expr(&parsed);
-                            chains.extend(inner.0.into_iter().cloned());
-                        }
-                        None => chains.push(string),
-                    }
-                }
+        let (chains, value_chains, strings) = collect_source_annotation_parts(self.scopes.as_ref(), expr);
+        for chain in chains.iter().chain(value_chains.iter()) {
+            self.eval_legacy_chain(session, chain, *scope, *end, names, max_infer);
+        }
+        for string in strings.iter() {
+            let parsed = self
+                .text
+                .as_deref()
+                .and_then(|text| crate::features::ast_utils::parse_annotation_string(string, text));
+            if let Some(parsed) = parsed {
+                self.visit_legacy_parsed_string(session, parsed, *scope, *end, names, max_infer);
             }
         }
-        let in_scope = |chain: &Expr| {
-            AstUtils::root_name(&ExprOrIdent::Expr(chain)).is_some_and(|root| names.iter().any(|name| name == root))
-        };
-        if !chains.iter().any(in_scope) {
-            self.visit_expr(session, expr, max_infer);
-            return self.visit_forward_references(session, expr);
-        }
-        for chain in chains.iter() {
-            match in_scope(chain) {
-                true => {
-                    Evaluation::eval_from_ast(session, chain, *scope, end, false, &mut vec![]);
-                }
-                false => self.visit_expr(session, chain, max_infer),
-            }
-        }
-    }
-
-    /// The strings of an annotation (`x: "b.Thing | None"`): read late, as the names of the whole scope, also in a file
-    /// that does not spell the name searched (`b.Alias` of `Thing`).
-    fn visit_forward_references(&mut self, session: &mut SessionInfo, expr: &Expr) {
-        struct Strings<'a>(Vec<&'a ruff_python_ast::StringLiteral>);
-        impl<'a> Visitor<'a> for Strings<'a> {
-            fn visit_expr(&mut self, expr: &'a Expr) {
-                match expr {
-                    Expr::StringLiteral(string) => {
-                        if let [literal] = string.value.as_slice() {
-                            self.0.push(literal);
-                        }
-                    }
-                    Expr::Subscript(subscript) => ReferenceVisitor::walk_typing_subscript(self, subscript),
-                    _ => walk_expr(self, expr),
-                }
-            }
-        }
-        let mut strings = Strings(vec![]);
-        strings.visit_expr(expr);
-        if strings.0.is_empty() {
-            return;
-        }
-        let Some(text) = self.file_text(session) else { return };
-        let scope = *self.sym_stack.last().unwrap();
-        for literal in strings.0 {
-            if let Ok(parsed) = ruff_python_parser::parse_string_annotation(&text, literal) {
-                Evaluation::eval_from_ast(
-                    session,
-                    &parsed.into_expr(),
-                    scope,
-                    &TextSize::new(u32::MAX),
-                    false,
-                    &mut vec![],
-                );
-            }
-        }
-    }
-
-    /// Walks a subscript of an annotation: the strings of `Literal[...]` and the metadata of `Annotated[...]` are
-    /// values, not forward references (as `python_scopes` reads them).
-    fn walk_typing_subscript<'a, V: Visitor<'a>>(visitor: &mut V, subscript: &'a ruff_python_ast::ExprSubscript) {
-        let name = AstUtils::last_name(&subscript.value).unwrap_or_default();
-        visitor.visit_expr(&subscript.value);
-        match (name, subscript.slice.as_ref()) {
-            ("Literal", _) => {}
-            ("Annotated", Expr::Tuple(tuple)) => {
-                if let Some(annotation) = tuple.elts.first() {
-                    visitor.visit_expr(annotation);
-                }
-            }
-            (_, slice) => visitor.visit_expr(slice),
-        }
-    }
-
-    /// The text of the file browsed.
-    fn file_text(&self, session: &SessionInfo) -> Option<String> {
-        let file = self.sym_stack.first().copied()?;
-        let path = session.st().paths(file).into_iter().next()?;
-        let info = session.file_mgr().get_file_info(&path)?;
-        session.file_mgr()[info]
-            .text_document()
-            .map(|text| text.contents().to_string())
     }
 
     /// The scope of the PEP 695 type parameters of `symbol`, if any, and their bounds visited.
@@ -2730,22 +3838,29 @@ impl ReferenceVisitor {
     ) -> Option<TypeParamScope> {
         let type_params = type_params?;
         let symbol = symbol?;
-        Some(self.type_param_scope(session, (symbol, type_params.range.end()), type_params, max_infer))
+        Some(self.type_param_scope(session, (symbol, type_params.range.end()), type_params, max_infer, true))
     }
 
-    /// The scope of `type_params`, evaluated in `at.0` up to `at.1`, and their bounds and defaults visited.
+    /// The scope of `type_params`, evaluated in `at.0` up to `at.1`, and their bounds and defaults visited lazily
+    /// (PEP 695 bounds and defaults are always lazy, even without `from __future__ import annotations`).
     fn type_param_scope(
         &mut self,
         session: &mut SessionInfo,
         at: (SymbolKey, TextSize),
         type_params: &TypeParams,
-        max_infer: &TextSize,
+        _max_infer: &TextSize,
+        skip_start: bool,
     ) -> TypeParamScope {
         let names = AstUtils::type_param_names(type_params)
             .into_iter()
             .map(str::to_string)
             .collect();
         let scope = (at.0, at.1, names);
+        let context = AnnotationEval::Lazy {
+            scope: at.0,
+            position: TextSize::new(u32::MAX),
+            skip_start,
+        };
         for type_param in type_params.type_params.iter() {
             let exprs = match type_param {
                 TypeParam::TypeVar(t) => [t.bound.as_deref(), t.default.as_deref()],
@@ -2753,7 +3868,7 @@ impl ReferenceVisitor {
                 TypeParam::TypeVarTuple(t) => [None, t.default.as_deref()],
             };
             for expr in exprs.into_iter().flatten() {
-                self.visit_annotation(session, expr, max_infer, Some(&scope));
+                self.visit_annotation_eval(session, expr, context);
             }
         }
         scope
@@ -2761,13 +3876,27 @@ impl ReferenceVisitor {
 
     fn visit_func_def(&mut self, session: &mut SessionInfo, f: &StmtFunctionDef) {
         self.visit_decorators(session, &f.decorator_list);
+        let enclosing = *self.sym_stack.last().unwrap();
         let sym = session
             .st()
-            .get_positioned_symbol(*self.sym_stack.last().unwrap(), &f.name, &f.range);
-        let annotations = self.visit_type_params(session, sym, f.type_params.as_deref(), &f.range.start());
-        self.visit_parameters(session, &f.parameters, &f.range.start(), annotations.as_ref());
+            .get_positioned_symbol(enclosing, &f.name, &f.range);
+        if sym.is_some() {
+            let _ = self.visit_type_params(session, sym, f.type_params.as_deref(), &f.range.start());
+        }
+        let (eval_scope, parameter_position, return_position) = match (&sym, f.type_params.as_deref()) {
+            (Some(sym), Some(type_params)) => {
+                let position = type_params.range.end();
+                (*sym, position, position)
+            },
+            _ => (enclosing, f.range.start(), f.range.end()),
+        };
+        let annotation_context = |position: TextSize| match sym {
+            Some(function @ SymbolKey::Function(_)) => AnnotationEval::Function { function, eval_scope, position },
+            _ => AnnotationEval::Written { scope: eval_scope, position },
+        };
+        self.visit_parameters(session, &f.parameters, &f.range.start(), annotation_context(parameter_position));
         if let Some(returns) = f.returns.as_ref() {
-            self.visit_annotation(session, returns, &f.range.start(), annotations.as_ref());
+            self.visit_annotation_eval(session, returns, annotation_context(return_position));
         }
         if let Some(sym) = sym {
             self.sym_stack.push(sym);
@@ -2799,39 +3928,104 @@ impl ReferenceVisitor {
 
     fn visit_expr(&mut self, session: &mut SessionInfo, expr: &Expr, max_infer: &TextSize) {
         Evaluation::eval_from_ast(session, expr, *self.sym_stack.last().unwrap(), max_infer, false, &mut vec![]);
-        // the types written as strings in `cast('T', x)`, `TypeVar('T', bound='B')`, `NewType('N', 'A')`
-        struct Types<'a>(Vec<&'a Expr>);
-        impl<'a> Visitor<'a> for Types<'a> {
+        let context = AnnotationEval::Eager {
+            scope: *self.sym_stack.last().unwrap(),
+            position: TextSize::new(u32::MAX),
+        };
+        self.visit_cast_calls(session, expr, context);
+    }
+
+    /// Evaluates the types written as strings in `cast('T', x)`, `TypeVar('T', bound='B')`, `NewType('N', 'A')`
+    /// found in `expr`, with `context`'s lazy/annotation scope.
+    fn visit_cast_calls(&mut self, session: &mut SessionInfo, expr: &Expr, context: AnnotationEval) {
+        struct Calls<'a> {
+            calls: Vec<&'a ExprCall>,
+            depth: usize,
+        }
+        impl<'a> Visitor<'a> for Calls<'a> {
             fn visit_expr(&mut self, expr: &'a Expr) {
-                if let Expr::Call(call) = expr {
-                    match AstUtils::callee_name(call) {
-                        "cast" => self.0.extend(call.arguments.args.first()),
-                        "TypeVar" | "NewType" => {
-                            self.0.extend(call.arguments.args.iter().skip(1));
-                            self.0.extend(
-                                call.arguments
-                                    .keywords
-                                    .iter()
-                                    .filter(|keyword| {
-                                        keyword
-                                            .arg
-                                            .as_ref()
-                                            .is_some_and(|arg| matches!(arg.as_str(), "bound" | "default" | "tp"))
-                                    })
-                                    .map(|keyword| &keyword.value),
-                            );
-                        }
-                        _ => {}
-                    }
+                if self.depth >= MAX_ANNOTATION_DEPTH {
+                    return;
                 }
+                if let Expr::Call(call) = expr {
+                    self.calls.push(call);
+                }
+                self.depth += 1;
                 walk_expr(self, expr);
+                self.depth -= 1;
             }
         }
-        let mut types = Types(vec![]);
-        types.visit_expr(expr);
-        for type_expr in types.0 {
-            self.visit_forward_references(session, type_expr);
+        let mut calls = Calls { calls: vec![], depth: 0 };
+        calls.visit_expr(expr);
+        for call in calls.calls {
+            let callee = AstUtils::callee_name(call);
+            let is_declaration = matches!(callee, "TypeVar" | "NewType");
+            let is_cast = match self.cast_call_status(call) {
+                Some(is_cast) => is_cast,
+                None => {
+                    if callee_name_candidate(call, &self.potential_cast_names, &self.potential_cast_modules)
+                        && cast_type_expression(call).is_some_and(expression_has_string_literal)
+                    {
+                        self.is_cast_call(session, call)
+                    } else {
+                        false
+                    }
+                },
+            };
+            if !is_cast && !is_declaration {
+                continue;
+            }
+            if is_cast {
+                if let Some(annotation) = cast_type_expression(call)
+                    && expression_has_string_literal(annotation)
+                {
+                    self.visit_forward_references(session, annotation, context);
+                }
+            } else {
+                let mut type_exprs: Vec<&Expr> = vec![];
+                type_exprs.extend(call.arguments.args.iter().skip(1));
+                type_exprs.extend(
+                    call.arguments
+                        .keywords
+                        .iter()
+                        .filter(|keyword| {
+                            keyword
+                                .arg
+                                .as_ref()
+                                .is_some_and(|arg| matches!(arg.as_str(), "bound" | "default" | "tp"))
+                        })
+                        .map(|keyword| &keyword.value),
+                );
+                for type_expr in type_exprs {
+                    if expression_has_string_literal(type_expr) {
+                        self.visit_forward_references(session, type_expr, context);
+                    }
+                }
+            }
         }
+    }
+
+    /// Whether `call` calls `typing.cast` / `typing_extensions.cast` (or an import/assignment alias of it); the
+    /// scopes of the file know the aliases and shadows, otherwise the resolution of its callee says.
+    fn is_cast_call(&mut self, session: &mut SessionInfo, call: &ExprCall) -> bool {
+        if let Some(is_cast) = self.cast_call_status(call) {
+            return is_cast;
+        }
+        if !callee_name_candidate(call, &self.potential_cast_names, &self.potential_cast_modules) {
+            return false;
+        }
+        let Some(&scope) = self.sym_stack.last() else { return false };
+        let (evaluations, _) =
+            Evaluation::eval_from_ast(session, &call.func, scope, &call.range().start(), false, &mut vec![]);
+        let is_cast = evaluations.iter().any(|evaluation| {
+            evaluation
+                .symbol
+                .get_symbol_ptr()
+                .upgrade_weak(session.st())
+                .is_some_and(|symbol| crate::core::generics::is_cast(session, symbol))
+        });
+        self.resolved_cast_calls.insert(call.range(), is_cast);
+        is_cast
     }
 
     fn visit_assert(&mut self, session: &mut SessionInfo, stmt_assert: &StmtAssert) {
@@ -2903,15 +4097,25 @@ impl ReferenceVisitor {
     }
 
     fn visit_type_alias(&mut self, session: &mut SessionInfo, stmt_type_alias: &StmtTypeAlias) {
-        // its value is evaluated when it is used: it sees the names of the whole scope, its own too, and its type
+        // its value is evaluated lazily, when it is used: it sees the names of the whole scope, its own type
         // parameters, names of the statement only
+        let scope_symbol = *self.sym_stack.last().unwrap();
         let late = TextSize::new(u32::MAX);
-        let Some(type_params) = stmt_type_alias.type_params.as_deref() else {
-            return self.visit_annotation(session, &stmt_type_alias.value, &late, None);
+        if let Some(type_params) = stmt_type_alias.type_params.as_deref() {
+            let _ = self.type_param_scope(
+                session,
+                (scope_symbol, stmt_type_alias.range.end()),
+                type_params,
+                &late,
+                matches!(scope_symbol, SymbolKey::Class(_)),
+            );
+        }
+        let context = AnnotationEval::Lazy {
+            scope: scope_symbol,
+            position: stmt_type_alias.range.start(),
+            skip_start: matches!(scope_symbol, SymbolKey::Class(_)),
         };
-        let at = (*self.sym_stack.last().unwrap(), stmt_type_alias.range.end());
-        let scope = self.type_param_scope(session, at, type_params, &late);
-        self.visit_annotation(session, &stmt_type_alias.value, &late, Some(&scope));
+        self.visit_annotation_eval(session, &stmt_type_alias.value, context);
     }
 
     fn visit_aug_assign(&mut self, session: &mut SessionInfo, assign: &StmtAugAssign) {
@@ -2955,10 +4159,25 @@ impl ReferenceVisitor {
 
     fn visit_ann_assign(&mut self, session: &mut SessionInfo, assign: &StmtAnnAssign) {
         self.visit_expr(session, &assign.target, &assign.range.start());
-        self.visit_expr(session, &assign.annotation, &assign.range.start());
-        self.visit_forward_references(session, &assign.annotation);
-        if let Some(value) = assign.value.as_ref() {
-            self.visit_expr(session, value, &assign.range.start());
+        let is_type_alias = matches!(assign.annotation.as_ref(), Expr::Name(name) if name.id == "TypeAlias")
+            || matches!(assign.annotation.as_ref(), Expr::Attribute(attribute) if attribute.attr.as_str() == "TypeAlias");
+        let scope = *self.sym_stack.last().unwrap();
+        if is_type_alias {
+            self.visit_expr(session, &assign.annotation, &assign.range.start());
+            if let Some(value) = assign.value.as_deref() {
+                let context = AnnotationEval::Lazy {
+                    scope,
+                    position: assign.range.end(),
+                    skip_start: false,
+                };
+                self.visit_annotation_eval(session, value, context);
+            }
+        } else {
+            let context = AnnotationEval::Written { scope, position: assign.range.start() };
+            self.visit_annotation_eval(session, &assign.annotation, context);
+            if let Some(value) = assign.value.as_ref() {
+                self.visit_expr(session, value, &assign.range.start());
+            }
         }
     }
 

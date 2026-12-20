@@ -1,9 +1,11 @@
 //! LSP semantic tokens
 
+use std::rc::Rc;
+
 use lsp_types::{Range, SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokens, SemanticTokensLegend};
 use ruff_python_ast::visitor::{walk_expr, walk_parameter, walk_stmt, Visitor};
 use ruff_python_ast::{Decorator, Expr, ExprStringLiteral, Parameter, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, ExprOrIdent};
 use crate::core::file_mgr::FileInfoKey;
@@ -13,8 +15,9 @@ use crate::features::ast_utils::{AstUtils, StringContext};
 use crate::features::features_utils;
 use crate::features::features_utils::{SegmentPick, StringResolution};
 use crate::features::owl_component_utils::template_reference_resolves;
+use crate::features::python_scopes::{PythonScopes, TypingSpecialForm};
 use crate::threads::SessionInfo;
-use crate::utils::HashSet;
+use crate::utils::{HashMap, HashSet};
 
 /// Single source of truth for token *type* indices. The order here MUST match the
 /// order of `legend().token_types` so the `u32` we send to the client lines up.
@@ -79,6 +82,8 @@ impl TokMod {
 enum TokenOrigin {
     Name,
     Attr,
+    /// A name in an annotation written as a string: an ordinary variable is a type there.
+    AnnotationName,
 }
 
 pub struct SemanticTokensFeature {}
@@ -124,6 +129,7 @@ impl SemanticTokensFeature {
         let mut raw: Vec<(Range, u32, u32)> = vec![];
 
         if let Some(py_ast) = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned() {
+            let stmts = py_ast.get_stmts();
             let uri = session.file_mgr()[file_info].uri.clone();
             let mut visitor = SemanticTokenVisitor {
                 session,
@@ -133,8 +139,10 @@ impl SemanticTokensFeature {
                 in_manifest: uri.ends_with("__manifest__.py"),
                 file_path: uri,
                 string_ctx: None,
+                annotation_context: None,
+                annotation_scopes_checked: false,
+                stmts,
             };
-            let stmts = py_ast.get_stmts();
             for stmt in stmts.iter() {
                 visitor.visit_stmt(stmt);
             }
@@ -262,6 +270,107 @@ fn is_grammar_owned_self(name: &str) -> bool {
     matches!(name, "self" | "cls")
 }
 
+/// The expressions PythonScopes resolved for the string annotations of a file (`"Item"`, `list["Item"]`), indexed
+/// once by the range of their string literal. PythonScopes resolves the spelling of `Literal`, `Annotated`, ... and
+/// their aliases/shadows, so only the strings it decides are annotations are in the index.
+struct AnnotationContext {
+    exprs: HashMap<TextRange, Rc<Expr>>,
+    /// The typing special forms of the file's subscripts, by range (aliases and shadows resolved by PythonScopes).
+    typing_subscripts: HashMap<TextRange, TypingSpecialForm>,
+}
+
+/// Split the file text of `range` into the pieces that are written as name content: quotes, whitespace, comments
+/// (`# ...` to the end of the line) and line continuations separate pieces; escapes (including `\N{...}` with spaces
+/// in its name) stay inside one piece. `None` when `range` cannot be sliced at character boundaries of `text`, so
+/// callers never emit an unclipped range.
+fn split_token_range(text: &str, range: TextRange) -> Option<Vec<TextRange>> {
+    let mut start = range.start().to_usize();
+    let mut end = range.end().to_usize();
+    if start > end {
+        return None;
+    }
+    start = start.min(text.len());
+    end = end.min(text.len());
+    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return None;
+    }
+    let source = text.get(start..end)?;
+    let mut pieces: Vec<TextRange> = vec![];
+    let mut piece_start: Option<usize> = None;
+    let mut chars = source.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().map(|(_, next)| *next) {
+                // A line continuation is not part of the name.
+                Some('\n' | '\r') => {
+                    if let Some(begin) = piece_start.take() {
+                        pieces.push(TextRange::new(
+                            TextSize::new((start + begin) as u32),
+                            TextSize::new((start + index) as u32),
+                        ));
+                    }
+                }
+                Some(_) => {
+                    if piece_start.is_none() {
+                        piece_start = Some(index);
+                    }
+                    if let Some((_, next_ch)) = chars.next()
+                        && next_ch == 'N'
+                        && chars.peek().is_some_and(|(_, next)| *next == '{')
+                    {
+                        // A Unicode character name (`\N{LATIN SMALL LETTER A}`) may contain spaces.
+                        for (_, escaped) in chars.by_ref() {
+                            if escaped == '}' {
+                                break;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if piece_start.is_none() {
+                        piece_start = Some(index);
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '#' {
+            if let Some(begin) = piece_start.take() {
+                pieces.push(TextRange::new(
+                    TextSize::new((start + begin) as u32),
+                    TextSize::new((start + index) as u32),
+                ));
+            }
+            // A comment between implicitly concatenated parts is not part of the token.
+            for (_, skipped) in chars.by_ref() {
+                if skipped == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(ch, '\'' | '"') || ch.is_whitespace() {
+            if let Some(begin) = piece_start.take() {
+                pieces.push(TextRange::new(
+                    TextSize::new((start + begin) as u32),
+                    TextSize::new((start + index) as u32),
+                ));
+            }
+        } else if piece_start.is_none() {
+            piece_start = Some(index);
+        }
+    }
+    if let Some(begin) = piece_start
+        && begin < source.len()
+    {
+        pieces.push(TextRange::new(
+            TextSize::new((start + begin) as u32),
+            TextSize::new((start + source.len()) as u32),
+        ));
+    }
+    Some(pieces)
+}
+
 /// Source-order traversal that resolves each usage site through the engine and
 /// pushes one raw token per coloured site. Holds `&mut SessionInfo` directly; the
 /// AST nodes are borrowed with lifetime `'a` from the file's `file_info_ast`.
@@ -274,6 +383,13 @@ struct SemanticTokenVisitor<'a, 'b, 's> {
     in_manifest: bool,
     /// Narrowest context around the visited node, so strings resolve to fields/methods.
     string_ctx: Option<StringContext<'a>>,
+    /// The file's scopes, built when the first string literal is visited; a file without any
+    /// string literal never needs them.
+    annotation_context: Option<AnnotationContext>,
+    /// Whether building `annotation_context` was already attempted.
+    annotation_scopes_checked: bool,
+    /// The statements of the file, for the type parameters of a `def` or `class` around an annotation.
+    stmts: &'a [Stmt],
 }
 
 impl<'a, 'b, 's> SemanticTokenVisitor<'a, 'b, 's> {
@@ -281,21 +397,110 @@ impl<'a, 'b, 's> SemanticTokenVisitor<'a, 'b, 's> {
     /// Resolve `expr` at `offset` through the engine and, if it resolves to exactly
     /// one live symbol, push a token at `segment_range` classified per `origin`.
     fn resolve_and_push(&mut self, expr: &ExprOrIdent, offset: u32, segment_range: ruff_text_size::TextRange, origin: TokenOrigin) {
-        let (analyze_result, _range) = AstUtils::get_symbol_from_expr(self.session, self.file_symbol, expr, offset);
+        self.resolve_and_push_with(expr, offset, segment_range, origin, false);
+    }
+
+    /// Resolve `expr` at `offset` and push a token for `segment_range`; `late` for an annotation written as a
+    /// string, a forward reference that may name what is declared below.
+    fn resolve_and_push_with(&mut self, expr: &ExprOrIdent, offset: u32, segment_range: ruff_text_size::TextRange, origin: TokenOrigin, late: bool) {
+        let (analyze_result, _range) = if late {
+            AstUtils::get_symbol_from_annotation(self.session, self.stmts, self.file_symbol, expr, offset)
+        } else if let Some(result) =
+            AstUtils::get_symbol_from_written_annotation(self.session, self.stmts, self.file_symbol, expr, offset)
+        {
+            result
+        } else {
+            AstUtils::get_symbol_from_expr(self.session, self.file_symbol, expr, offset)
+        };
         let Some(key) = Self::unambiguous_key(self.session, &analyze_result.evaluations) else {
             return;
         };
         let Some((token_type, modifiers)) = classify(self.session, key, origin) else {
             return;
         };
-        let range = self.session.file_mgr()[*self.file_info].text_range_to_range(segment_range, self.session.sync_odoo.encoding);
-        self.raw.push((range, token_type, modifiers));
+        if late {
+            self.push_annotation_range(segment_range, token_type, modifiers);
+        } else {
+            self.push_raw(segment_range, token_type, modifiers);
+        }
     }
 
     /// Convert `range` to LSP and push one raw token.
     fn push_raw(&mut self, range: TextRange, token_type: u32, modifiers: u32) {
         let lsp_range = self.session.file_mgr()[*self.file_info].text_range_to_range(range, self.session.sync_odoo.encoding);
         self.raw.push((lsp_range, token_type, modifiers));
+    }
+
+    /// Push the token(s) for a name or attribute parsed from an annotation written as a string.
+    /// An implicitly concatenated annotation (`"It" "em"`) or a multi-line one makes the mapped
+    /// range cover the quotes, whitespace and comments between its parts: split on those separators and
+    /// emit one single-line token per piece (`\u0049tem` and `\N{...}` escapes stay in one piece). A range that
+    /// cannot be sliced/clipped to the file is skipped, never emitted unclipped.
+    fn push_annotation_range(&mut self, range: TextRange, token_type: u32, modifiers: u32) {
+        let pieces = self.session.file_mgr()[*self.file_info]
+            .text_document()
+            .map(|text_document| split_token_range(text_document.contents(), range));
+        let Some(Some(pieces)) = pieces else { return; };
+        for piece in pieces {
+            self.push_raw(piece, token_type, modifiers);
+        }
+    }
+
+    /// Push the fallback token(s) of a model/module/XML-id string literal. A plain single-line literal keeps the
+    /// whole literal range; concatenated or multi-line literals are split per part into single-line pieces, so no
+    /// token covers the quotes/whitespace between parts and no multi-line token is dropped when encoding.
+    fn push_fallback_literal_token(&mut self, string_literal: &ExprStringLiteral, token_type: u32, modifiers: u32) {
+        let ranges: Vec<TextRange> = {
+            let Some(text_document) = self.session.file_mgr()[*self.file_info].text_document() else { return; };
+            let text = text_document.contents();
+            let range = string_literal.range;
+            let start = range.start().to_usize();
+            let end = range.end().to_usize();
+            let valid = start <= end
+                && end <= text.len()
+                && text.is_char_boundary(start)
+                && text.is_char_boundary(end);
+            if string_literal.value.as_slice().len() == 1 && valid && !text[start..end].contains(['\n', '\r']) {
+                vec![range]
+            } else {
+                let mut pieces = vec![];
+                for part in string_literal.value.iter() {
+                    if let Some(part_pieces) = split_token_range(text, part.content_range()) {
+                        pieces.extend(part_pieces);
+                    }
+                }
+                pieces
+            }
+        };
+        for range in ranges {
+            self.push_raw(range, token_type, modifiers);
+        }
+    }
+
+    /// The expression of the annotation string literal at `range`, if PythonScopes resolved it as an
+    /// annotation string. The file's scopes and range index are built on first use: a file without any
+    /// string literal never needs them, and each lookup is a map access.
+    fn annotation_expr(&mut self, range: TextRange) -> Option<Rc<Expr>> {
+        if !self.annotation_scopes_checked {
+            self.annotation_scopes_checked = true;
+            let stmts = self.stmts;
+            let scopes = self.session.file_mgr()[*self.file_info]
+                .text_document()
+                .map(|text_document| PythonScopes::new(stmts, text_document.contents()));
+            if let Some(scopes) = scopes {
+                let exprs: HashMap<TextRange, Rc<Expr>> = scopes
+                    .string_annotation_exprs("")
+                    .map(|(literal_range, expr)| (literal_range, Rc::new(expr.clone())))
+                    .collect();
+                let typing_subscripts = scopes.typing_subscripts().clone();
+                self.annotation_context = Some(AnnotationContext { exprs, typing_subscripts });
+            }
+        }
+        self.annotation_context.as_ref()?.exprs.get(&range).cloned()
+    }
+
+    fn typing_subscript(&self, range: TextRange) -> Option<TypingSpecialForm> {
+        self.annotation_context.as_ref()?.typing_subscripts.get(&range).copied()
     }
 
     /// Apply the strict ambiguity rule: drop `UNBOUND` sentinels, follow import
@@ -330,10 +535,17 @@ impl<'a, 'b, 's> SemanticTokenVisitor<'a, 'b, 's> {
     }
 
     /// Tokenize a model-meaning string by what it resolves to:
-    /// - model/module names as class/namespace over the whole string
+    /// - model/module names as class/namespace over the string pieces
     /// - field/method paths as property/method per dotted segment
     fn tokenize_string(&mut self, string_literal: &ExprStringLiteral) {
-        let range = string_literal.range;
+        // An annotation written as a string (not a `Literal[...]` value or metadata of `Annotated`, as resolved by
+        // PythonScopes): tokenize the names and attributes of the expression it holds instead of resolving the whole
+        // string. If it yields no token (a model name like `partner: "res.partner"` parses as an unresolved
+        // attribute), fall back to resolving the whole string.
+        let before = self.raw.len();
+        if let Some(parsed) = self.annotation_expr(string_literal.range) {
+            self.tokenize_annotation_expr(parsed.as_ref());
+        }
         let Some(resolved) = features_utils::resolve_string_symbols(
             self.session,
             self.file_symbol,
@@ -346,6 +558,10 @@ impl<'a, 'b, 's> SemanticTokenVisitor<'a, 'b, 's> {
         };
         match resolved {
             StringResolution::Members(members) => {
+                // Annotation tokens already colored the names of the expression instead of the string segments.
+                if self.raw.len() != before {
+                    return;
+                }
                 // A field defined in several classes gives several symbols: one token per range
                 let mut tokenized = HashSet::default();
                 for (sym, segment_range) in members {
@@ -356,15 +572,90 @@ impl<'a, 'b, 's> SemanticTokenVisitor<'a, 'b, 's> {
                     }
                 }
             },
-            StringResolution::Model(_) => self.push_raw(range, TokType::Class as u32, 0),
-            StringResolution::Module(_) => self.push_raw(range, TokType::Namespace as u32, 0),
+            StringResolution::Model(_) => {
+                // The whole string means a model: drop partial annotation tokens (`res` of `res.partner` may have
+                // resolved a module or attribute on its own) and color the model string instead.
+                self.raw.truncate(before);
+                self.push_fallback_literal_token(string_literal, TokType::Class as u32, 0);
+            }
+            StringResolution::Module(_) => {
+                self.raw.truncate(before);
+                self.push_fallback_literal_token(string_literal, TokType::Namespace as u32, 0);
+            }
             StringResolution::XmlId(records) => {
-                // Color as class only where definition can also jump (record has a file).
+                // Roll back any partial annotation tokens: this string is an XML id, not an annotation. Color as
+                // class only where definition can also jump (record has a file).
+                self.raw.truncate(before);
                 if records.iter().any(|&record| self.session.st().get_file(record.into()).is_some()) {
-                    self.push_raw(range, TokType::Class as u32, 0);
+                    self.push_fallback_literal_token(string_literal, TokType::Class as u32, 0);
                 }
             }
         }
+    }
+
+    /// Tokenize the names and attributes of an annotation expression parsed from a string literal. The ranges of
+    /// the parsed expression are positions in the file (inside the quotes), so each token covers its name only.
+    fn tokenize_annotation_expr(&mut self, expr: &Expr) {
+        struct AnnotationTokenVisitor<'v, 'a, 'b, 's> {
+            visitor: &'v mut SemanticTokenVisitor<'a, 'b, 's>,
+        }
+        impl<'v, 'a, 'b, 's, 'e> Visitor<'e> for AnnotationTokenVisitor<'v, 'a, 'b, 's> {
+            fn visit_expr(&mut self, expr: &'e Expr) {
+                match expr {
+                    Expr::Name(name) => {
+                        if !is_grammar_owned_self(name.id.as_str()) {
+                            let offset = name.range().start().to_u32();
+                            self.visitor.resolve_and_push_with(
+                                &ExprOrIdent::Expr(expr),
+                                offset,
+                                name.range(),
+                                TokenOrigin::AnnotationName,
+                                true,
+                            );
+                        }
+                    }
+                    Expr::Attribute(attribute) => {
+                        let offset = attribute.range().start().to_u32();
+                        self.visitor.resolve_and_push_with(
+                            &ExprOrIdent::Expr(expr),
+                            offset,
+                            attribute.attr.range(),
+                            TokenOrigin::Attr,
+                            true,
+                        );
+                    }
+                    Expr::StringLiteral(string_literal) => {
+                        // A nested string annotation (`"list['Item']"`); a string of `Literal[...]` or metadata is
+                        // not an annotation string, as PythonScopes resolves the special form, and is left to the
+                        // client grammar.
+                        if let Some(parsed) = self.visitor.annotation_expr(string_literal.range) {
+                            self.visitor.tokenize_annotation_expr(parsed.as_ref());
+                        }
+                        return;
+                    }
+                    Expr::Subscript(subscript) => {
+                        // The values of `Literal[...]` and the metadata of `Annotated[...]` are not annotations,
+                        // also through an alias or when the name is shadowed (as PythonScopes resolved them).
+                        let form = self.visitor.typing_subscript(subscript.range());
+                        self.visit_expr(&subscript.value);
+                        match (form, subscript.slice.as_ref()) {
+                            (Some(TypingSpecialForm::Literal), _) => {}
+                            (Some(TypingSpecialForm::Annotated), Expr::Tuple(tuple)) => {
+                                if let Some(first) = tuple.elts.first() {
+                                    self.visit_expr(first);
+                                }
+                            }
+                            (_, slice) => self.visit_expr(slice),
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut visitor = AnnotationTokenVisitor { visitor: self };
+        visitor.visit_expr(expr);
     }
 }
 
@@ -467,7 +758,7 @@ fn classify(session: &mut SessionInfo, key: SymbolKey, origin: TokenOrigin) -> O
             let is_property = func.is_property;
             let is_class_method = func.is_class_method;
             match origin {
-                TokenOrigin::Name => {
+                TokenOrigin::Name | TokenOrigin::AnnotationName => {
                     // Bare function reference.
                     let mut modifiers = external_mod(is_external);
                     if is_static {
@@ -493,13 +784,19 @@ fn classify(session: &mut SessionInfo, key: SymbolKey, origin: TokenOrigin) -> O
             let var = &session.st()[variable_key];
             let is_external = var.is_external;
             let is_parameter = var.is_parameter;
-            if is_parameter {
+            let is_type_param = var.is_type_param;
+            if is_type_param {
+                // A PEP 695 type parameter (`def f[T](x: T)`), also named in an annotation written as a string.
+                Some((TokType::TypeParameter as u32, external_mod(is_external)))
+            } else if is_parameter {
                 // Parameters are `parameter` regardless of origin.
                 Some((TokType::Parameter as u32, external_mod(is_external)))
             } else {
                 match origin {
                     // A variable accessed as a member reads as a property.
                     TokenOrigin::Attr => Some((TokType::Property as u32, external_mod(is_external))),
+                    // A name in an annotation written as a string names a type, even when bound by a variable.
+                    TokenOrigin::AnnotationName => Some((TokType::Variable as u32, external_mod(is_external))),
                     // Leave to the grammar, it has more complete info (e.g. constants, class vars...)
                     TokenOrigin::Name => None,
                 }

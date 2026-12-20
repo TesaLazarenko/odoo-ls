@@ -332,10 +332,29 @@ impl SymbolTable {
         for v in self.variables.values_mut() {
             v.evaluations.shrink_to_fit();
         }
+        fn shrink_typing_metadata(
+            annotation_ranges: &mut Vec<ruff_text_size::TextRange>,
+            type_checking_ranges: &mut Vec<ruff_text_size::TextRange>,
+            lazy_type_ranges: &mut Vec<ruff_text_size::TextRange>,
+            typing_aliases: &mut crate::core::static_condition::TypingAliases,
+            runtime_declared_names: &mut crate::utils::HashMap<crate::core::symbols::symbol_keys::SymbolKey, crate::utils::HashSet<OYarn>>,
+        ) {
+            annotation_ranges.shrink_to_fit();
+            type_checking_ranges.shrink_to_fit();
+            lazy_type_ranges.shrink_to_fit();
+            typing_aliases.shrink_to_fit();
+            for names in runtime_declared_names.values_mut() {
+                names.shrink_to_fit();
+            }
+            runtime_declared_names.shrink_to_fit();
+        }
         for f in self.functions.values_mut() {
             f.evaluations.shrink_to_fit();
             f.args.shrink_to_fit();
             f.diagnostics.shrink_to_fit();
+            if let Some(scope) = f.typing_scope.as_deref_mut() {
+                scope.shrink_to_fit();
+            }
             shrink_sections(&mut f.sections);
             shrink_symbols(&mut f.symbols);
         }
@@ -345,14 +364,35 @@ impl SymbolTable {
             shrink_symbols(&mut c.symbols);
         }
         for f in self.files.values_mut() {
+            shrink_typing_metadata(
+                &mut f.annotation_ranges,
+                &mut f.type_checking_ranges,
+                &mut f.lazy_type_ranges,
+                &mut f.typing_aliases,
+                &mut f.runtime_declared_names,
+            );
             shrink_sections(&mut f.sections);
             shrink_symbols(&mut f.symbols);
         }
         for m in self.modules.values_mut() {
+            shrink_typing_metadata(
+                &mut m.annotation_ranges,
+                &mut m.type_checking_ranges,
+                &mut m.lazy_type_ranges,
+                &mut m.typing_aliases,
+                &mut m.runtime_declared_names,
+            );
             shrink_sections(&mut m.sections);
             shrink_symbols(&mut m.symbols);
         }
         for p in self.python_packages.values_mut() {
+            shrink_typing_metadata(
+                &mut p.annotation_ranges,
+                &mut p.type_checking_ranges,
+                &mut p.lazy_type_ranges,
+                &mut p.typing_aliases,
+                &mut p.runtime_declared_names,
+            );
             shrink_sections(&mut p.sections);
             shrink_symbols(&mut p.symbols);
         }
