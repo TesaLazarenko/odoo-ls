@@ -206,6 +206,10 @@ impl Hash for ContextValue {
                 match &signature.params {
                     crate::core::generics::CallableParams::Positional(params) => params.iter().map(Vec::len).for_each(|l| l.hash(state)),
                     crate::core::generics::CallableParams::ParamSpec(var) | crate::core::generics::CallableParams::Of(var) => var.hash(state),
+                    crate::core::generics::CallableParams::Concatenate(prefix, var) => {
+                        prefix.iter().map(Vec::len).for_each(|l| l.hash(state));
+                        var.hash(state);
+                    },
                     crate::core::generics::CallableParams::Any => 0.hash(state),
                 }
                 signature.returns.len().hash(state);

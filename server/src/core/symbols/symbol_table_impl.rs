@@ -2126,6 +2126,9 @@ impl SymbolTable {
                     }
                 }
             }
+        if w.instance == Some(true) && crate::core::generics::is_maybe_none_symbol(session, symbol_key) {
+            return vec![EvaluationSymbolPtr::NONE];
+        }
         let can_eval_external = !session.st().is_external(symbol_key);
         //return a list of all possible evaluation: a weak ptr to the final symbol, and a bool indicating if this is an instance or not
         let mut work_queue: VecDeque<_> = Self::next_refs(session, symbol_key, context, &w.context, stop_on_type).into_iter().collect();
@@ -2173,6 +2176,12 @@ impl SymbolTable {
                     // let sym = sym_key.borrow();
                     // let var = sym.as_variable();
                     let var = &session.st()[v];
+                    // typeshed's `MaybeNone` (an alias of `Any` for a value that may be None): a union member is
+                    // the same as `None`, so `X | MaybeNone` is checked as `X`, not as the open `Any`.
+                    if next_ref_weak.instance == Some(true) && crate::core::generics::is_maybe_none_symbol(session, sym_key) {
+                        results.push(EvaluationSymbolPtr::NONE);
+                        continue;
+                    }
                     if (stop_on_type && matches!(next_ref_weak.is_instance(), Some(false)) && !var.is_import_variable) ||
                         (stop_on_value && var.evaluations.len() == 1 && var.evaluations[0].value.is_some()) ||
                         (max_scope.is_some() && !session.st().has_in_parents(sym_key, max_scope.unwrap(), true)) {

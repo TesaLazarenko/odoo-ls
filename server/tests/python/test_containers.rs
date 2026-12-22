@@ -152,5 +152,5 @@ pub fn test_literal_items_leave_functions_only_in_a_direct_literal(mut session: 
 /// A returned union from an annotation (`re.Match.groups()`, `str | MaybeNone`) is not a literal: it leaves the
 /// function as it is.
 pub fn test_annotated_returns_are_not_literal_items(mut session: SessionInfo) {
-    check(&mut session, &[("match_groups_out", "tuple[str | MaybeNone, ...]")]);
+    check(&mut session, &[("match_groups_out", "tuple[str | None, ...]")]);
 }

@@ -177,9 +177,9 @@ pub fn test_generic_bases_have_no_diagnostics(mut session: SessionInfo) {
     assert!(diagnostics.is_empty(), "unexpected diagnostics: {:?}", diagnostics.iter().map(|d| (d.range.start.line, &d.code, &d.message)).collect::<Vec<_>>());
 }
 
-/// What the server cannot know is unknown, not a wrong type: a tuple of different types
-/// indexed or iterated, a forward reference naming nothing; several types (an annotation, the overloads of a
-/// substituted call) are a union; keyword arguments select the right overload.
+/// What the server cannot know is unknown, not a wrong type: a forward reference naming nothing; several types
+/// (an annotation, the overloads of a substituted call, a tuple of different types iterated) are a union; keyword
+/// arguments select the right overload.
 pub fn test_negative_probes(mut session: SessionInfo) {
     let fixture = load(&mut session);
     let mut failures = vec![];
@@ -192,10 +192,10 @@ pub fn test_negative_probes(mut session: SessionInfo) {
             failures.push(format!("`{probe}` should be `{expected}`: {shown}"));
         }
     }
-    for probe in ["het", "fw_typo"] {
+    for (probe, expected) in [("het", "(int | Item)"), ("fw_typo", "fw_typo: Any")] {
         let shown = hover(&mut session, &fixture, probe);
-        if !shown.contains(&format!("{probe}: Any")) {
-            failures.push(format!("`{probe}`: {shown}"));
+        if !shown.contains(expected) {
+            failures.push(format!("`{probe}` should be `{expected}`: {shown}"));
         }
     }
     for (probe, expected) in [("best", "dict"), ("low", "dict"), ("second", "dict"), ("first_of_two", "list"), ("last_of_two", "dict"), ("zn", "int")] {
@@ -278,4 +278,63 @@ pub fn test_type_var_tuples(mut session: SessionInfo) {
         failures.push(format!("`first_of_pack`: {first:?}"));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An overloaded function gives the result of the overloads matching the call (not of the implementation);
+/// a call that fits none is reported; a `Literal[...]` parameter selects the overload by the literal argument.
+pub fn test_overloads(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/overloads.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+/// `_typeshed.MaybeNone` is `None` in a union (`re.Match.group()` is `str | None`), while `Any` stays open.
+pub fn test_maybe_none(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/maybe_none.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+/// A mixed tuple iterated or indexed by a non-literal gives the union of its element types, and a starred
+/// fixed-length tuple expands to the positional arguments of a generic call.
+pub fn test_tuple_unions_and_starred_calls(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/tuple_unions.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+/// `NewType("N", B)` is its base type `B`.
+pub fn test_new_type(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/new_type.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+/// Calling an `async def` gives a `Coroutine`; `await` gives its result (`Awaitable[T]`, `Task[T]`, `Coroutine`),
+/// and `async for` gives the awaited items of an `AsyncIterator`.
+pub fn test_async_await(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/async_await.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+
+/// `Callable[Concatenate[X, P], R]`: `P` is the parameters of the wrapped function after the injected leading ones,
+/// and `Callable[Concatenate[X, P], R]` as a result prepends them.
+pub fn test_concatenate_param_spec(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/paramspec.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
 }

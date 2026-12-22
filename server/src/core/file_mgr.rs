@@ -2,7 +2,7 @@ use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, sema
 use oxc_linter::{ContextSubHost, ContextSubHostOptions, Message, ModuleRecord};
 use crate::core::js_lint::{JsLint, JsLintSetup};
 use oxc::syntax::module_record::{ExportExportName, ExportImportName, ImportImportName, ModuleRecord as JsModuleRecord};
-use ruff_python_ast::{ModModule, PySourceType, token::{Token, TokenKind}};
+use ruff_python_ast::{Expr, ModModule, PySourceType, token::{Token, TokenKind}};
 use ruff_python_parser::Parsed;
 use lsp_types::{DiagnosticSeverity, MessageType, NumberOrString, Position, PublishDiagnosticsParams, Range, TextDocumentContentChangeEvent, Uri};
 use lsp_types::notification::{Notification, PublishDiagnostics};
@@ -16,7 +16,7 @@ use crate::core::js_arch_builder::ComponentDescriptor;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Arc, OnceLock};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use crate::utils::{HashMap, HashSet};
 use crate::core::{config::{DiagnosticFilter, DiagnosticFilterPathType}, js_arch_builder, js_registry, js_utils};
 use crate::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
@@ -475,6 +475,9 @@ pub struct FileInfo {
     pub diag_test_comments: Vec<(u32, Vec<String>)>, //for tests: line and list of codes
     /// Logical time of the last access, for the LRU eviction of cached ASTs/texts.
     last_used: Cell<u64>,
+    /// Values of the type aliases of the current text looked up so far, by the range of their name
+    /// (see [`Self::alias_value`]).
+    alias_values: RefCell<HashMap<TextRange, Option<Expr>>>,
 }
 
 /// Monotonic clock for [`FileInfo::touch`].
@@ -506,6 +509,7 @@ impl FileInfo {
             diagnostic_filters: Vec::new(),
             diag_test_comments: vec![],
             last_used: Cell::new(0),
+            alias_values: RefCell::default(),
         }
     }
 
@@ -577,6 +581,17 @@ impl FileInfo {
         let text_document = self.file_info_ast.text_document.get_or_init(|| TextDocument::new(content, self.version.unwrap_or(-1)));
         self.record_loaded_text();
         Some(text_document)
+    }
+
+    /// The value assigned to the type alias whose name is at `range`: `find` looks it up once for each text, as it
+    /// parses the whole file when the AST is evicted.
+    pub fn alias_value(&self, range: TextRange, find: impl FnOnce(&Self) -> Option<Expr>) -> Option<Expr> {
+        if let Some(value) = self.alias_values.borrow().get(&range) {
+            return value.clone();
+        }
+        let value = find(self);
+        self.alias_values.borrow_mut().insert(range, value.clone());
+        value
     }
 
     /// Whether the text is present, after reloading it from disk if it was evicted (see [`Self::text_document`]).
@@ -693,6 +708,7 @@ impl FileInfo {
         }
         session.file_mgr_mut()[key].file_info_ast.text_hash = new_hash;
         session.file_mgr_mut()[key].file_info_ast.indexed_hash = new_hash;
+        session.file_mgr_mut()[key].alias_values.get_mut().clear();
         // The reports of an XML file all come from its rebuild (syntax, arch, validation), which replaces
         // each of them: kept until then, they do not vanish and come back on each edit
         if !session.file_mgr()[key].uri.ends_with(".xml") {
@@ -769,6 +785,7 @@ impl FileInfo {
                 {
                     let file = &mut session.file_mgr_mut()[key];
                     file.valid = valid;
+                    file.alias_values.get_mut().clear();
                     file.noqas_blocs = parsed.noqas_blocs;
                     file.noqas_lines = parsed.noqas_lines;
                     file.diag_test_comments = parsed.diag_test_comments;

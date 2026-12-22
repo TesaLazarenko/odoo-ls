@@ -426,17 +426,18 @@ pub fn call_callable(session: &mut SessionInfo, callee: &EvaluationSymbolPtr, po
 }
 
 /// The results of the method `name` of the object `object` called without argument, with the
-/// type variables of its class (`__enter__`).
+/// type variables of its class (`__enter__`). The receiver of the result (`-> Self`) is replaced by the
+/// object itself, also for a method of a stub without type arguments (`with open(...) as fh`).
 pub fn member_results(session: &mut SessionInfo, object: &EvaluationSymbolPtr, name: &str) -> Vec<EvaluationSymbolPtr> {
     let Some(class) = object.upgrade_weak(session.st()) else { return vec![] };
     let (members, _) = SymbolTable::get_member_symbol(session, class, name, None, true, false, true, false, false);
     let Some(&SymbolKey::Function(method)) = members.first() else { return vec![] };
-    // As for calls (`SyncOdoo::readable_without_bindings`): a method of a stub or a library
-    // says something only on an object with type arguments.
-    if generics::type_args(object).is_none() && !SyncOdoo::readable_without_bindings(session, method) {
-        return vec![];
-    }
-    method_results(session, object, class, method, &[])
+    let results = method_results(session, object, class, method, &[]);
+    let receiver = generics::weak(class, Some(true));
+    results.into_iter().map(|result| match result {
+        EvaluationSymbolPtr::SELF(_) => object.clone(),
+        other => generics::replace_self_args(other, &receiver),
+    }).collect()
 }
 
 /// The results of `method` called on `object` of class `class` with `positional`.

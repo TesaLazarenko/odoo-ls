@@ -102,11 +102,11 @@ pub fn test_hover_shows_decorated_value(mut session: SessionInfo) {
     assert!(shown.contains("decorated: `Callable[[int], str]`"), "hover: {shown}");
 }
 
-/// `with` on an object of a stub without type arguments says nothing, as its other methods.
-pub fn test_with_on_stub_object_is_unknown(mut session: SessionInfo) {
+/// `with` on an object of a stub without type arguments takes the receiver of `__enter__` (`-> Self`).
+pub fn test_with_on_stub_object_is_known(mut session: SessionInfo) {
     let fixture = load(&mut session);
     let shown = hover(&mut session, &fixture, "opened");
-    assert!(shown.contains("opened: Any"), "hover: {shown}");
+    assert!(shown.contains("opened: TextIOWrapper"), "hover: {shown}");
 }
 
 /// A forward reference in a callable type is the type it names, not the type `str`.

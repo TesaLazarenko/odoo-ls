@@ -39,7 +39,7 @@ mod test_untitled;
 use crate::{
     common::{build_once_run_isolated, setup_server},
     test_ast_cache::{
-        test_change_on_disk_during_eviction_is_seen, test_did_open_of_evicted_file_is_not_a_change,
+        test_alias_value_follows_the_edit, test_change_on_disk_during_eviction_is_seen, test_did_open_of_evicted_file_is_not_a_change,
         test_watcher_event_of_unchanged_evicted_file_is_not_a_change,
     },
     test_basics::{
@@ -52,7 +52,7 @@ use crate::{
         test_queue_is_noop_once_step_is_done, test_set_build_status_on_previous_step_to_done_is_noop,
     },
     test_cached_property::test_cached_and_lazy_property_are_properties,
-    test_decorators::{test_callable_forward_reference, test_decorated_call_results, test_decorators_have_no_diagnostics, test_hover_shows_callable_type, test_hover_shows_decorated_value, test_with_on_stub_object_is_unknown},
+    test_decorators::{test_callable_forward_reference, test_decorated_call_results, test_decorators_have_no_diagnostics, test_hover_shows_callable_type, test_hover_shows_decorated_value, test_with_on_stub_object_is_known},
     test_completion_trigger_kind::{
         test_comma_position_invoked_still_completes, test_comma_trigger_char_returns_nothing,
         test_dot_trigger_char_still_completes, test_missing_context_behaves_like_invoked,
@@ -153,6 +153,12 @@ fn test_generics() {
         &test_generics::test_bounds_literals_and_unions,
         &test_generics::test_bindings_through_callables,
         &test_generics::test_type_var_tuples,
+        &test_generics::test_overloads,
+        &test_generics::test_maybe_none,
+        &test_generics::test_tuple_unions_and_starred_calls,
+        &test_generics::test_new_type,
+        &test_generics::test_async_await,
+        &test_generics::test_concatenate_param_spec,
     ]);
 }
 
@@ -190,7 +196,7 @@ fn test_decorators() {
         &test_hover_shows_callable_type,
         &test_callable_forward_reference,
         &test_hover_shows_decorated_value,
-        &test_with_on_stub_object_is_unknown,
+        &test_with_on_stub_object_is_known,
         &test_decorators_have_no_diagnostics,
     ]);
 }
@@ -207,6 +213,7 @@ fn test_file_lifecycle() {
         &test_did_open_of_evicted_file_is_not_a_change,
         &test_watcher_event_of_unchanged_evicted_file_is_not_a_change,
         &test_change_on_disk_during_eviction_is_seen,
+        &test_alias_value_follows_the_edit,
         &test_did_delete_on_never_opened_standalone_file_is_a_noop,
         &test_copy_of_an_imported_file_gives_one_definition_level_first,
         &test_copy_of_an_imported_file_gives_one_definition_reader_first,

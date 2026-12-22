@@ -212,7 +212,7 @@ wk = Worker().work()
 wk
 
 
-# `with` on an object of a stub without type arguments: unknown, as its other methods.
+# `with` on an object of a stub without type arguments: the receiver of `__enter__` (`-> Self`).
 with open("x") as opened:
     opened
 

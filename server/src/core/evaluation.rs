@@ -958,6 +958,12 @@ impl Evaluation {
         }
     }
 
+    /// The same evaluation, with its symbol replaced (`-> Self` of `__enter__` by its receiver).
+    pub fn with_symbol_ptr(mut self, ptr: EvaluationSymbolPtr) -> Evaluation {
+        self.symbol.sym = ptr;
+        self
+    }
+
     /// The function whose first argument `super()` takes in `scope`: that of a comprehension (Python 3.12) is the one
     /// around it.
     fn method_around(session: &SessionInfo, mut scope: SymbolKey) -> SymbolKey {
@@ -2592,6 +2598,37 @@ impl Evaluation {
                             None => generics::CallableParams::Any,
                         }
                     }
+                    // `Callable[Concatenate[X, P], R]`: fixed leading parameters and a ParamSpec.
+                    Expr::Subscript(subscript)
+                        if match subscript.value.as_ref() {
+                            Expr::Name(name) => name.id.as_str() == "Concatenate",
+                            Expr::Attribute(attribute) => attribute.attr.id.as_str() == "Concatenate",
+                            _ => false,
+                        } =>
+                    {
+                        let elements: Vec<&Expr> = match subscript.slice.as_ref() {
+                            Expr::Tuple(tuple) => tuple.elts.iter().collect(),
+                            other => vec![other],
+                        };
+                        let last = elements.last().copied();
+                        let var = last.and_then(|last| {
+                            let types = eval_type(session, last, diagnostics);
+                            types.iter().find_map(|ptr| {
+                                ptr.upgrade_weak(session.st())
+                                    .filter(|&sym| generics::is_param_spec(session, sym))
+                            })
+                        });
+                        match var {
+                            Some(var) => {
+                                let prefix = elements[..elements.len().saturating_sub(1)]
+                                    .iter()
+                                    .map(|elt| eval_type(session, elt, diagnostics))
+                                    .collect();
+                                generics::CallableParams::Concatenate(prefix, generics::resolve_imports(session, var).into())
+                            }
+                            None => generics::CallableParams::Any,
+                        }
+                    }
                     _ => generics::CallableParams::Any,
                 };
                 (params, eval_type(session, &tuple.elts[1], diagnostics))
@@ -2716,7 +2753,8 @@ impl Evaluation {
         (positional, keywords)
     }
 
-    /// The types of the positional arguments of a call. A starred one keeps its position, with no types.
+    /// The types of the positional arguments of a call. A starred one keeps its position without types,
+    /// or is expanded when it is a tuple of known length (`tuple[A, B]`).
     fn positional_argument_types(
         session: &mut SessionInfo,
         arguments: &ruff_python_ast::Arguments,
@@ -2726,14 +2764,49 @@ impl Evaluation {
         context: &mut Context,
         required_dependencies: &mut Vec<Vec<SourceFileKey>>,
     ) -> generics::TypeArgs {
-        arguments
-            .args
-            .iter()
-            .enumerate()
-            .map(|(index, arg)| {
-                Evaluation::argument_types(session, arg, evaluated.get(index), parent, max_infer, context, required_dependencies)
-            })
-            .collect()
+        let mut positional = vec![];
+        for (index, arg) in arguments.args.iter().enumerate() {
+            if let Expr::Starred(starred) = arg {
+                let types = Evaluation::argument_types(
+                    session,
+                    &starred.value,
+                    None,
+                    parent,
+                    max_infer,
+                    context,
+                    required_dependencies,
+                );
+                if let Some(expanded) = Evaluation::fixed_tuple_element_types(session, &types) {
+                    positional.extend(expanded);
+                } else {
+                    positional.push(vec![]);
+                }
+            } else {
+                positional.push(Evaluation::argument_types(
+                    session,
+                    arg,
+                    evaluated.get(index),
+                    parent,
+                    max_infer,
+                    context,
+                    required_dependencies,
+                ));
+            }
+        }
+        positional
+    }
+
+    /// The element types of a fixed-length `tuple[A, B]` (`None` for another type or `tuple[A, ...]`).
+    fn fixed_tuple_element_types(session: &SessionInfo, types: &[EvaluationSymbolPtr]) -> Option<generics::TypeArgs> {
+        let [tuple] = types else { return None };
+        if !tuple.upgrade_weak(session.st()).is_some_and(|class| generics::is_tuple(session, class)) {
+            return None;
+        }
+        let args = generics::type_args(tuple)?;
+        if args.is_empty() || (args.len() == 2 && generics::is_ellipsis(session, &args[1])) {
+            return None;
+        }
+        Some(args.clone())
     }
 
     /// `evaluated`: the evaluations of the argument when the caller already made them.
@@ -3563,6 +3636,38 @@ impl Evaluation {
                     EvaluationSymbolPtr::SELF(weak) => EvaluationSymbolPtr::WEAK(weak),
                     other => other,
                 }).collect();
+                // `ItemId = NewType("ItemId", Item)`: the type is the base type, a subtype of it.
+                if !base_eval_ptrs.is_empty()
+                    && base_eval_ptrs
+                        .iter()
+                        .all(|ptr| ptr.upgrade_weak(session.st()).is_some_and(|symbol| generics::is_new_type_class(session, symbol)))
+                {
+                    let type_arg = expr.arguments.args.get(1).or_else(|| {
+                        expr.arguments
+                            .keywords
+                            .iter()
+                            .find(|keyword| keyword.arg.as_ref().is_some_and(|name| name.id == "tp"))
+                            .map(|keyword| &keyword.value)
+                    });
+                    if let Some(type_arg) = type_arg {
+                        let (type_evals, _) = Evaluation::eval_from_context(
+                            session,
+                            type_arg,
+                            parent,
+                            max_infer,
+                            true,
+                            required_dependencies,
+                            context,
+                        );
+                        if !type_evals.is_empty() {
+                            for mut eval in type_evals {
+                                eval.range = Some(expr.range());
+                                evals.push(eval);
+                            }
+                            return AnalyzeAstResult { evaluations: evals, diagnostics };
+                        }
+                    }
+                }
                 // `type(x)`: the class of the value `x`, as a class object (`type(self)()` constructs an instance).
                 if !base_eval_ptrs.is_empty()
                     && base_eval_ptrs.iter().all(|ptr| ptr.upgrade_weak(session.st()).is_some_and(|symbol| session.sync_odoo.match_tree_from_any_entry(symbol, (&["builtins"], &["type"]))))
@@ -3892,8 +3997,17 @@ impl Evaluation {
                                 .map(|v| v.as_bool())
                                 == Some(false);
                         if matches!(decorated, Some(Decorated::Loose(_))) || through_uncertain_class {
-                            // Not checked: it takes no part in the comparison of the candidates (OLS01009).
+                            // Not checked against the wrapped function: it takes no part in the comparison of the
+                            // candidates (OLS01009). A callable type that is what the name means still has its
+                            // parameters checked.
                             call_argument_diagnostics.pop();
+                            if is_in_validation
+                                && let Some(Decorated::Loose(values)) = &decorated
+                            {
+                                for value in values.iter().filter(|value| generics::signature(value).is_some()) {
+                                    diagnostics.extend(Evaluation::validate_callable_arguments(session, value, expr));
+                                }
+                            }
                         } else if shadowed_candidates.contains(&candidate_index) {
                             // Hidden by the MRO of the receiver: Python never calls it.
                             call_argument_diagnostics.pop();
@@ -4025,15 +4139,24 @@ impl Evaluation {
                                     .iter()
                                     .any(|eval| generics::has_type_vars(session, eval.symbol.get_symbol_ptr()));
                             let on_object = generics::binds_first_param(session, f, &base_sym_weak_eval.context);
-                            // On a generic class (`dict[str, Item].get(...)`) or of a generic function, the overloads
-                            // matching the call.
-                            let overloads = if is_generic_call && FunctionSymbol::is_func_overloaded(session.st(), f) {
+                            // The overloads matching the call, of a generic function or not. A hook on the implementation
+                            // (`Environment.ref` on Odoo 19+) still runs for its diagnostics and its precise result; when it
+                            // tells nothing, it falls back to the overloads below.
+                            let overloaded = FunctionSymbol::is_func_overloaded(session.st(), f);
+                            let has_hook = session.st()[f]
+                                .evaluations
+                                .iter()
+                                .any(|eval| eval.symbol.get_symbol_hook.is_some());
+                            let overloads = if overloaded && !has_hook {
                                 let selected = generics::select_call_overloads(session, f, &expr.arguments, on_object);
                                 for &overload in selected.iter() {
                                     SyncOdoo::ensure_generic_func_evaluations(session, overload);
                                 }
                                 selected
                             } else {
+                                // Its results may not be built yet in an external file (a module function
+                                // called while a file is evaluated, before its dependencies are).
+                                SyncOdoo::ensure_generic_func_evaluations(session, f);
                                 vec![f]
                             };
                             let mut call_results = vec![];
@@ -4103,7 +4226,7 @@ impl Evaluation {
                             }
                             // Several overloads, or a union after substitution (`-> _VT | _T`): see
                             // `merge_alternatives`.
-                            if is_generic_call {
+                            if is_generic_call || overloaded {
                                 call_results = generics::merge_alternatives(session, call_results);
                             }
                             for eval_ptr in call_results {
@@ -4498,6 +4621,14 @@ impl Evaluation {
                         evals.push(Evaluation::eval_from_ptr(&generics::weak(str_class, Some(true))));
                         continue;
                     }
+                    // `X | MaybeNone` is `X | None`, not the open `Any`
+                    if for_annotation
+                        && matches!(inferred_sym, SymbolKey::Variable(_))
+                        && generics::is_maybe_none_symbol(session, inferred_sym)
+                    {
+                        evals.push(Evaluation::new_none());
+                        continue;
+                    }
                     // `@to_factory class C`: the name is what the decorators made of the class
                     if let SymbolKey::Class(class) = inferred_sym
                         && !for_annotation
@@ -4695,7 +4826,26 @@ impl Evaluation {
                                 if for_annotation {
                                     new_base.get_mut_weak().instance = Some(true);
                                 }
-                                let new_base = generics::with_type_args(new_base, args);
+                                // A generic alias already carries the type arguments of its value
+                                // (`_CoroutineLike = Coroutine[Any, Any, T]`): substitute its type variables
+                                // (`_CoroutineLike[X]` is `Coroutine[Any, Any, X]`), not replace them.
+                                let new_base = match generics::type_args(&new_base).cloned() {
+                                    Some(existing) => {
+                                        let vars = generics::type_vars_in_args(session, &existing);
+                                        if !vars.is_empty() && vars.len() == args.len() {
+                                            let bindings: generics::Bindings =
+                                                vars.into_iter().zip(args.iter().cloned()).collect();
+                                            let substituted: generics::TypeArgs = existing
+                                                .iter()
+                                                .map(|alternatives| generics::substitute_all(session, alternatives, &bindings))
+                                                .collect();
+                                            generics::with_type_args(new_base, substituted)
+                                        } else {
+                                            generics::with_type_args(new_base, args)
+                                        }
+                                    }
+                                    None => generics::with_type_args(new_base, args),
+                                };
                                 evals.push(Evaluation {
                                     symbol: EvaluationSymbol {
                                         sym: new_base,
@@ -5200,7 +5350,20 @@ impl Evaluation {
             ExprOrIdent::Expr(Expr::Await(await_expr)) =>{
                 let (evaluations, diags) = Evaluation::eval_from_context(session, &await_expr.value, parent, max_infer, false, required_dependencies, context);
                 diagnostics.extend(diags);
-                evals.extend(evaluations);
+                for evaluation in evaluations {
+                    let ptr = evaluation.symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent));
+                    let mut followed = SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None);
+                    if followed.is_empty() {
+                        followed.push(ptr);
+                    }
+                    for inner in followed {
+                        for awaited in crate::core::python_arch_eval::PythonArchEval::awaited(session, inner) {
+                            let mut eval = Evaluation::eval_from_ptr(&awaited);
+                            eval.range = Some(await_expr.range());
+                            evals.push(eval);
+                        }
+                    }
+                }
             },
             ExprOrIdent::Expr(Expr::Slice(slice_expr)) => {
                 if is_in_validation || odoo.evaluation_search.is_some() {
@@ -5500,8 +5663,22 @@ impl Evaluation {
             session.st()[flags_from].is_class_method,
         );
         let function = &session.st()[function_key];
-        if (!check_overloaded && FunctionSymbol::is_func_overloaded(session.st(), function_key)) || function.is_property {
+        if function.is_property {
             return vec![];
+        }
+        if !check_overloaded && FunctionSymbol::is_func_overloaded(session.st(), function_key) {
+            // A `@overload` stub: the call is wrong only when no overload accepts it. In a Python source file
+            // the implementation (not decorated) is the signature at run time.
+            if session.st()[function_key].is_overloaded {
+                let skip_first = !is_static
+                    && (object_instance.is_some_and(|x| x)
+                        || (object_instance.is_some_and(|x| !x) && is_class_method));
+                if generics::overload_accepts_call(session, function_key, &expr_call.arguments, skip_first).unwrap_or(true)
+                    || !generics::overloads_surely_reject(session, function_key, &expr_call.arguments, skip_first)
+                {
+                    return vec![];
+                }
+            }
         }
         let mut diagnostics = vec![];
         // A wrapper is reported under the name of the function it decorates.
@@ -5662,7 +5839,15 @@ impl Evaluation {
                         break;
                     }
                 }
-                if !found_one && kwarg_index == i32::MAX {
+                if !found_one
+                    && kwarg_index == i32::MAX
+                    && (!session.st()[function_key].is_overloaded
+                        || !generics::overloads_have_keyword(session, function_key, arg_identifier.id.as_str())
+                        // given by position already
+                        || session.st()[function_key].args.iter().take(to_skip as usize).any(|arg| {
+                            arg.symbol.upgrade(session.st()).is_some_and(|v| session.st().name(v) == arg_identifier.id.as_str())
+                        }))
+                {
                     *mismatched = true;
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS01008, &[&function_name, &arg_identifier.id], expr_call.range()));
                 }
@@ -5713,6 +5898,11 @@ impl Evaluation {
         else {
             return vec![];
         };
+        // The parameters of a function behind `P` (`Callable[Concatenate[A, P], R]`) are known by their number only, not
+        // by the names a keyword may use.
+        if !expr_call.arguments.keywords.is_empty() && params.iter().any(Vec::is_empty) {
+            return vec![];
+        }
         let expected = params.len();
         let name = name.id.to_string();
         let mut diagnostics = vec![];

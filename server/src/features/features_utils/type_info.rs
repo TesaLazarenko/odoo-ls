@@ -90,6 +90,11 @@ fn has_unknown_type_part(ptr: &EvaluationSymbolPtr, depth: u32) -> bool {
                     return true;
                 }
             },
+            generics::CallableParams::Concatenate(prefix, _) => {
+                if prefix.iter().any(|alternatives| alternatives_unknown(alternatives)) {
+                    return true;
+                }
+            },
             generics::CallableParams::ParamSpec(_) | generics::CallableParams::Of(_) | generics::CallableParams::Any => {},
         }
     }

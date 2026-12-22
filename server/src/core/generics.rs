@@ -21,10 +21,11 @@ use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
 use crate::core::odoo::SyncOdoo;
 use crate::core::import_resolver::resolve_import_stmt;
 use ruff_python_ast::{Alias, ExceptHandler, Expr, Identifier, Stmt};
+use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_text_size::{Ranged, TextRange};
 use crate::core::symbols::SymbolTable;
-use crate::core::symbols::function_symbol::{Argument, ArgumentType};
+use crate::core::symbols::function_symbol::{Argument, ArgumentType, FunctionSymbol};
 use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey, VariableKey, Wk};
 use crate::threads::SessionInfo;
 use crate::utils::HashSet;
@@ -79,6 +80,8 @@ pub enum CallableParams {
     ParamSpec(Wk<SymbolKey>),
     /// Those of this function (a `ParamSpec` bound to it).
     Of(Wk<SymbolKey>),
+    /// `Concatenate[X, Y, P]`: the fixed leading parameters of the wrapped function before its `ParamSpec`.
+    Concatenate(Vec<Vec<EvaluationSymbolPtr>>, Wk<SymbolKey>),
 }
 
 /// The signature of a callable type (`Callable[[A, B], R]`).
@@ -749,9 +752,9 @@ pub fn is_ellipsis(session: &SessionInfo, alternatives: &[EvaluationSymbolPtr]) 
         })
 }
 
-/// The item at index `index` (an integer literal, negative from the end) of a tuple of
-/// several types (`tuple[A, B]`): its alternatives, empty when unknown. `None` when `class` is
-/// not such a tuple or `index` not such a literal.
+/// The item at index `index` (an integer literal, negative from the end; any other expression is the union
+/// of the element types) of a tuple of several types (`tuple[A, B]`): its alternatives, empty when unknown.
+/// `None` when `class` is not such a tuple or `index` is a slice.
 pub fn tuple_item(session: &SessionInfo, class: SymbolKey, args: Option<&TypeArgs>, index: &ruff_python_ast::Expr) -> Option<Vec<EvaluationSymbolPtr>> {
     use ruff_python_ast::{Expr, UnaryOp};
     let args = args?;
@@ -763,8 +766,24 @@ pub fn tuple_item(session: &SessionInfo, class: SymbolKey, args: Option<&TypeArg
         _ => None,
     };
     let index = match index {
-        Expr::UnaryOp(unary) if unary.op == UnaryOp::USub => -literal(&unary.operand)?,
-        other => literal(other)?,
+        Expr::Slice(_) => return None,
+        Expr::UnaryOp(unary) if unary.op == UnaryOp::USub => literal(&unary.operand).map(|value| -value),
+        other => literal(other),
+    };
+    let Some(index) = index else {
+        // A non-literal index: the value may be the item of any position.
+        let mut alternatives: Vec<EvaluationSymbolPtr> = vec![];
+        for position in args.iter() {
+            for alternative in position.iter() {
+                if alternative.has_weak()
+                    && type_var_of(session, alternative).is_none()
+                    && !alternatives.contains(alternative)
+                {
+                    alternatives.push(alternative.clone());
+                }
+            }
+        }
+        return Some(merge_alternatives(session, alternatives));
     };
     let index = if index < 0 { args.len() as i64 + index } else { index };
     let Some(alternatives) = usize::try_from(index).ok().and_then(|i| args.get(i)) else { return Some(vec![]) };
@@ -825,6 +844,15 @@ pub fn bindings_for(session: &SessionInfo, receiver: SymbolKey, args: Option<&Ty
     vec![]
 }
 
+/// The number of parameters of `f` when each of them is positional and required: a list of types says all of its
+/// signature then. `None` with a default value, `*args`, `**kwargs` or a keyword-only parameter.
+fn required_positional_count(session: &SessionInfo, f: FunctionKey) -> Option<usize> {
+    let args = &session.st()[f].args;
+    args.iter()
+        .all(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG) && arg.default_value.is_none())
+        .then_some(args.len())
+}
+
 pub fn substitute_all(session: &SessionInfo, ptrs: &[EvaluationSymbolPtr], bindings: &Bindings) -> Vec<EvaluationSymbolPtr> {
     ptrs.iter().flat_map(|ptr| substitute(session, ptr, bindings)).collect()
 }
@@ -844,7 +872,35 @@ pub fn substitute(session: &SessionInfo, ptr: &EvaluationSymbolPtr, bindings: &B
             CallableParams::ParamSpec(var) => {
                 match bindings.iter().find(|(v, _)| v == var).and_then(|(_, values)| values.first()) {
                     Some(function) if matches!(function.upgrade_weak(session.st()), Some(SymbolKey::Function(_))) => CallableParams::Of(function.get_weak().weak),
+                    Some(bound) if let Some(signature) = signature(bound) => signature.params.clone(),
                     _ => callable.params.clone(),
+                }
+            },
+            CallableParams::Concatenate(prefix, var) => {
+                let mut params: Vec<Vec<EvaluationSymbolPtr>> = prefix
+                    .iter()
+                    .map(|alternatives| substitute_all(session, alternatives, bindings))
+                    .collect();
+                match bindings.iter().find(|(v, _)| v == var).and_then(|(_, values)| values.first()) {
+                    Some(function) if matches!(function.upgrade_weak(session.st()), Some(SymbolKey::Function(_))) => {
+                        match function.upgrade_weak(session.st()) {
+                            Some(SymbolKey::Function(function)) if let Some(count) = required_positional_count(session, function) => {
+                                params.extend((0..count).map(|_| vec![]));
+                                CallableParams::Positional(params)
+                            }
+                            _ => CallableParams::Any,
+                        }
+                    },
+                    Some(bound) if let Some(signature) = signature(bound) => {
+                        match &signature.params {
+                            CallableParams::Positional(tail) => {
+                                params.extend(tail.iter().cloned());
+                                CallableParams::Positional(params)
+                            }
+                            _ => CallableParams::Any,
+                        }
+                    },
+                    _ => CallableParams::Concatenate(prefix.clone(), *var),
                 }
             },
             other => other.clone(),
@@ -942,58 +998,413 @@ pub fn overload_chain(session: &SessionInfo, f: FunctionKey) -> Vec<FunctionKey>
     chain
 }
 
-/// The overloads of `f` that accept the arguments of `call` (`skip_first`: the first
-/// parameter is bound, `self` or `cls`): positional arguments by position, keyword arguments
-/// by name, every parameter without default given once. All of them when none does.
-pub fn select_call_overloads(session: &SessionInfo, f: FunctionKey, call: &ruff_python_ast::Arguments, skip_first: bool) -> Vec<FunctionKey> {
+/// `Literal[...]` values of a literal expression (`"rb"`, `1`, `True`, `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LiteralValue {
+    None,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+fn literal_value(expr: &Expr) -> Option<LiteralValue> {
+    match expr {
+        Expr::StringLiteral(string) => Some(LiteralValue::Str(string.value.to_str().to_string())),
+        Expr::NumberLiteral(number) => number.value.as_int()?.as_i64().map(LiteralValue::Int),
+        Expr::BooleanLiteral(boolean) => Some(LiteralValue::Bool(boolean.value)),
+        Expr::NoneLiteral(_) => Some(LiteralValue::None),
+        Expr::UnaryOp(unary) if unary.op == ruff_python_ast::UnaryOp::USub => {
+            match &*unary.operand {
+                Expr::NumberLiteral(number) => Some(LiteralValue::Int(-number.value.as_int()?.as_i64()?)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Finds the value of an assignment or `type` statement whose target is `range`.
+fn alias_value_in_stmts(stmts: &[Stmt], range: TextRange) -> Option<Expr> {
+    for stmt in stmts {
+        let value = match stmt {
+            Stmt::AnnAssign(assign) => match assign.target.as_ref() {
+                Expr::Name(name) if name.range == range || name.range.contains_range(range) || range.contains_range(name.range) => {
+                    assign.value.as_deref().cloned()
+                }
+                _ => None,
+            },
+            Stmt::Assign(assign) => assign.targets.iter().find_map(|target| match target {
+                Expr::Name(name) if name.range == range || name.range.contains_range(range) || range.contains_range(name.range) => {
+                    Some(assign.value.as_ref().clone())
+                }
+                _ => None,
+            }),
+            Stmt::TypeAlias(alias) => match alias.name.as_ref() {
+                Expr::Name(name) if name.range == range || name.range.contains_range(range) || range.contains_range(name.range) => {
+                    Some(alias.value.as_ref().clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if value.is_some() {
+            return value;
+        }
+        let nested: Option<Expr> = match stmt {
+            Stmt::ClassDef(class) => alias_value_in_stmts(&class.body, range),
+            Stmt::If(branch) => alias_value_in_stmts(&branch.body, range)
+                .or_else(|| branch.elif_else_clauses.iter().find_map(|clause| alias_value_in_stmts(&clause.body, range))),
+            Stmt::Try(try_stmt) => alias_value_in_stmts(&try_stmt.body, range)
+                .or_else(|| try_stmt.handlers.iter().find_map(|handler| match handler {
+                    ExceptHandler::ExceptHandler(except) => alias_value_in_stmts(&except.body, range),
+                }))
+                .or_else(|| alias_value_in_stmts(&try_stmt.orelse, range))
+                .or_else(|| alias_value_in_stmts(&try_stmt.finalbody, range)),
+            Stmt::With(with_stmt) => alias_value_in_stmts(&with_stmt.body, range),
+            _ => None,
+        };
+        if nested.is_some() {
+            return nested;
+        }
+    }
+    None
+}
+
+/// The symbol a name in an annotation of `scope` at `position` names, walking up the scopes.
+fn annotation_name_symbol(session: &SessionInfo, mut scope: SymbolKey, name: &str, position: u32) -> Option<SymbolKey> {
+    for _ in 0..8 {
+        if matches!(scope, SymbolKey::Class(_) | SymbolKey::File(_) | SymbolKey::PythonPackage(_) | SymbolKey::Module(_))
+            && let Some(&symbol) = session.st().get_sub_symbol(scope, name, position).symbols.last()
+        {
+            return Some(symbol);
+        }
+        scope = session.st().parent(scope)?;
+    }
+    None
+}
+
+/// The `Literal[...]` values `annotation` accepts, `None` when it accepts more than literals (or is not known).
+fn annotation_literals(
+    session: &SessionInfo,
+    annotation: &Expr,
+    scope: SymbolKey,
+    position: u32,
+    seen: &mut Vec<SymbolKey>,
+    depth: u32,
+) -> Option<HashSet<LiteralValue>> {
+    if depth > 16 {
+        return None;
+    }
+
+    let union = |parts: Vec<Option<HashSet<LiteralValue>>>| {
+        let mut values = HashSet::default();
+        for part in parts {
+            values.extend(part?);
+        }
+        Some(values)
+    };
+    match annotation {
+        Expr::Subscript(subscript) => {
+            let name = match subscript.value.as_ref() {
+                Expr::Name(name) => Some(name.id.as_str()),
+                Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+                _ => None,
+            };
+            match name {
+                Some("Literal") => {
+                    let elements: Vec<&Expr> = match subscript.slice.as_ref() {
+                        Expr::Tuple(tuple) => tuple.elts.iter().collect(),
+                        other => vec![other],
+                    };
+                    let mut values = HashSet::default();
+                    for element in elements {
+                        values.insert(literal_value(element)?);
+                    }
+                    Some(values)
+                }
+                Some("Union") => {
+                    let elements: Vec<&Expr> = match subscript.slice.as_ref() {
+                        Expr::Tuple(tuple) => tuple.elts.iter().collect(),
+                        other => vec![other],
+                    };
+                    union(elements.into_iter().map(|element| annotation_literals(session, element, scope, position, seen, depth + 1)).collect())
+                }
+                Some("Annotated" | "Final" | "ClassVar" | "Required" | "NotRequired" | "ReadOnly") => {
+                    match subscript.slice.as_ref() {
+                        Expr::Tuple(tuple) => tuple.elts.first().and_then(|first| annotation_literals(session, first, scope, position, seen, depth + 1)),
+                        other => annotation_literals(session, other, scope, position, seen, depth + 1),
+                    }
+                }
+                _ => None,
+            }
+        }
+        Expr::BinOp(binop) if binop.op == ruff_python_ast::Operator::BitOr => {
+            union(vec![
+                annotation_literals(session, &binop.left, scope, position, seen, depth + 1),
+                annotation_literals(session, &binop.right, scope, position, seen, depth + 1),
+            ])
+        }
+        Expr::NoneLiteral(_) => Some(HashSet::from_iter([LiteralValue::None])),
+        Expr::Name(name) => {
+            let mut symbol = annotation_name_symbol(session, scope, name.id.as_str(), position)?;
+            symbol = resolve_imports(session, symbol);
+            if seen.contains(&symbol) {
+                return None;
+            }
+            let SymbolKey::Variable(variable) = symbol else { return None };
+            let (range, scope) = {
+                let var = &session.st()[variable];
+                let scope = session.st().parent(symbol)?;
+                (var.range, scope)
+            };
+            let file = session.st().get_file(symbol)?;
+            let path = session.st().file_path(file);
+            let parsed_value = || {
+                let text = crate::utils::read_source(path).ok()?;
+                let source_type = if path.ends_with(".pyi") { ruff_python_ast::PySourceType::Stub } else { ruff_python_ast::PySourceType::Python };
+                alias_value_in_stmts(ruff_python_parser::parse_unchecked_source(&text, source_type).suite(), range)
+            };
+            let value = match session.file_mgr().get_file_info(path) {
+                Some(file_info) => session.file_mgr()[file_info].alias_value(range, |file_info| match file_info.file_info_ast.ast.as_py_ast() {
+                    Some(ast) => alias_value_in_stmts(ast.get_stmts(), range),
+                    None => parsed_value(),
+                }),
+                None => parsed_value(),
+            };
+            let value = value?;
+            seen.push(symbol);
+            let result = annotation_literals(session, &value, scope, range.start().to_u32(), seen, depth + 1);
+            seen.pop();
+            result
+        }
+        _ => None,
+    }
+}
+
+fn overload_stubs(session: &SessionInfo, f: FunctionKey) -> Vec<FunctionKey> {
     let chain = overload_chain(session, f);
     if chain.len() < 2 {
         return chain;
     }
+    if chain.iter().any(|&func| session.st()[func].is_overloaded) {
+        let stubs = chain.into_iter().filter(|&func| session.st()[func].is_overloaded).collect::<Vec<_>>();
+        if !stubs.is_empty() {
+            return stubs;
+        }
+        vec![f]
+    } else {
+        chain
+    }
+}
+
+/// The overloads of `f` that accept the arguments of `call`, `None` when the arguments cannot be matched
+/// (`f(*xs)`, `f(**kw)`).
+fn accepting_overloads(session: &SessionInfo, f: FunctionKey, call: &ruff_python_ast::Arguments, skip_first: bool) -> Option<Vec<FunctionKey>> {
+    if !FunctionSymbol::is_func_overloaded(session.st(), f) {
+        return None;
+    }
+    let chain = overload_stubs(session, f);
     // `f(*xs)`, `f(**kw)`: the arguments cannot be matched to the parameters.
     if call.args.iter().any(|arg| arg.is_starred_expr()) || call.keywords.iter().any(|k| k.arg.is_none()) {
-        return chain;
+        return None;
+    }
+    /// The annotation of the parameter `value` is given to, `None` when it surely fits: `None` or a literal it names.
+    fn unsure_annotation<'a>(
+        session: &SessionInfo,
+        param: Option<&'a Argument>,
+        value: &Expr,
+        scope: SymbolKey,
+        position: u32,
+    ) -> Option<ComparableExpr<'a>> {
+        let annotation = param?.annotation.as_deref()?;
+        let fits = matches!(value, Expr::NoneLiteral(_))
+            || literal_value(value).is_some_and(|actual| {
+                annotation_literals(session, annotation, scope, position, &mut vec![], 0)
+                    .is_some_and(|allowed| allowed.contains(&actual))
+            });
+        (!fits).then(|| ComparableExpr::from(annotation))
     }
     let is_none = |e: &ruff_python_ast::Expr| matches!(e, ruff_python_ast::Expr::NoneLiteral(_));
     // `def get(self, key, default: None = None)`: only when that argument is None.
     let none_only = |p: &Argument| matches!(p.annotation.as_deref(), Some(ruff_python_ast::Expr::NoneLiteral(_)));
-    let accepts = |candidate: &FunctionKey| {
+    // Returns the number of arguments whose literal value matched a `Literal[...]` parameter: overloads with
+    // literal constraints that match are preferred over a broad parameter (`mode: str` of `open`).
+    let specificity = |candidate: &FunctionKey| -> Option<usize> {
         let func = &session.st()[*candidate];
+        let scope = session.st().parent(SymbolKey::Function(*candidate)).unwrap_or(SymbolKey::Function(*candidate));
+        let position = func.range.start().to_u32();
+        let mut matched_literals = 0usize;
+        let mut literal_fits = |param: &Argument, value: &Expr| {
+            let Some(annotation) = param.annotation.as_deref() else { return true };
+            let Some(actual) = literal_value(value) else { return true };
+            let mut seen = vec![];
+            match annotation_literals(session, annotation, scope, position, &mut seen, 0) {
+                Some(allowed) if allowed.contains(&actual) => {
+                    matched_literals += 1;
+                    true
+                }
+                Some(_) => false,
+                None => true,
+            }
+        };
         let params: Vec<&Argument> = func.args.iter().skip(usize::from(skip_first)).collect();
         let has = |t: ArgumentType| params.iter().any(|p| p.arg_type == t);
         let positional: Vec<usize> = (0..params.len())
             .filter(|&i| matches!(params[i].arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
             .collect();
         if call.args.len() > positional.len() && !has(ArgumentType::VARARG) {
-            return false;
+            return None;
         }
         let mut given: Vec<usize> = positional.iter().copied().take(call.args.len()).collect();
-        if given.iter().zip(call.args.iter()).any(|(&i, value)| none_only(params[i]) && !is_none(value)) {
-            return false;
+        if given.iter().zip(call.args.iter()).any(|(&i, value)| {
+            (none_only(params[i]) && !is_none(value)) || !literal_fits(params[i], value)
+        }) {
+            return None;
         }
         for keyword in call.keywords.iter() {
-            let Some(name) = keyword.arg.as_ref() else { return false };
+            let name = keyword.arg.as_ref()?;
             let param = (0..params.len()).find(|&i| {
                 matches!(params[i].arg_type, ArgumentType::ARG | ArgumentType::KWORD_ONLY)
                     && params[i].symbol.upgrade(session.st()).is_some_and(|v| session.st().name(v) == name.id.as_str())
             });
             match param {
-                Some(i) if given.contains(&i) => return false,
-                Some(i) if none_only(params[i]) && !is_none(&keyword.value) => return false,
+                Some(i) if given.contains(&i) => return None,
+                Some(i) if (none_only(params[i]) && !is_none(&keyword.value)) || !literal_fits(params[i], &keyword.value) => return None,
                 Some(i) => given.push(i),
                 None if has(ArgumentType::KWARG) => {}
-                None => return false,
+                None => return None,
             }
         }
-        (0..params.len()).all(|i| {
+        let complete = (0..params.len()).all(|i| {
             matches!(params[i].arg_type, ArgumentType::VARARG | ArgumentType::KWARG)
                 || params[i].default_value.is_some()
                 || given.contains(&i)
+        });
+        complete.then_some(matched_literals)
+    };
+    let accepted: Vec<(FunctionKey, usize)> =
+        chain.into_iter().filter_map(|candidate| specificity(&candidate).map(|score| (candidate, score))).collect();
+    let best = accepted.iter().map(|(_, score)| *score).max().unwrap_or(0);
+    if accepted.iter().all(|(_, score)| *score == best) {
+        return Some(accepted.into_iter().map(|(candidate, _)| candidate).collect());
+    }
+    // The annotation each argument is given to, `None` for one that surely fits it (a matched literal, `None`).
+    let given_annotations = |candidate: FunctionKey| -> Vec<Option<ComparableExpr>> {
+        let func = &session.st()[candidate];
+        let scope = session.st().parent(SymbolKey::Function(candidate)).unwrap_or(SymbolKey::Function(candidate));
+        let position = func.range.start().to_u32();
+        let params: Vec<&Argument> = func.args.iter().skip(usize::from(skip_first)).collect();
+        let positional: Vec<&Argument> =
+            params.iter().copied().filter(|param| matches!(param.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG)).collect();
+        let mut annotations: Vec<Option<ComparableExpr>> = call
+            .args
+            .iter()
+            .enumerate()
+            .map(|(index, value)| unsure_annotation(session, positional.get(index).copied(), value, scope, position))
+            .collect();
+        annotations.extend(call.keywords.iter().map(|keyword| {
+            let param = params.iter().find(|param| {
+                keyword.arg.as_ref().is_some_and(|name| {
+                    param.symbol.upgrade(session.st()).is_some_and(|v| session.st().name(v) == name.id.as_str())
+                })
+            });
+            unsure_annotation(session, param.copied(), &keyword.value, scope, position)
+        }));
+        annotations
+    };
+    let accepted: Vec<(FunctionKey, usize, Vec<Option<ComparableExpr>>)> =
+        accepted.into_iter().map(|(candidate, score)| (candidate, score, given_annotations(candidate))).collect();
+    // An overload with fewer matched literals gives way to one with more only when the other arguments fit both alike:
+    // `rd("csv", [1])` is not `def rd(kind: Literal["csv"], src: str)` but `def rd(kind: str, src: list)`.
+    let gives_way = |annotations: &[Option<ComparableExpr>]| {
+        accepted.iter().any(|(_, score, others)| {
+            *score == best
+                && others.iter().zip(annotations).all(|(other, annotation)| other.is_none() || other == annotation)
         })
     };
-    // Stubs list the overloads from the most specific: keep their order.
-    let selected: Vec<FunctionKey> = chain.iter().rev().copied().filter(accepts).collect();
+    Some(
+        accepted
+            .iter()
+            .filter(|(_, score, annotations)| *score == best || !gives_way(annotations))
+            .map(|(candidate, _, _)| *candidate)
+            .collect(),
+    )
+}
+
+/// Whether no overload of `f` can take `call`, whatever the types: too many positional arguments for each of them, a
+/// keyword none of them has, or a required parameter missing in each. A call that only mixes the parameters of
+/// several overloads may be fine at run time (`etree.tostring(node, method="c14n", strip_text=False)`).
+pub fn overloads_surely_reject(session: &SessionInfo, f: FunctionKey, call: &ruff_python_ast::Arguments, skip_first: bool) -> bool {
+    let chain = overload_stubs(session, f);
+    let params = |&f: &FunctionKey| session.st()[f].args.iter().skip(usize::from(skip_first)).collect::<Vec<_>>();
+    let is_positional = |arg: &Argument| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG);
+    let too_many = chain.iter().all(|f| {
+        let params = params(f);
+        !params.iter().any(|arg| arg.arg_type == ArgumentType::VARARG)
+            && params.iter().filter(|arg| is_positional(arg)).count() < call.args.len()
+    });
+    let unknown_keyword = call
+        .keywords
+        .iter()
+        .filter_map(|keyword| keyword.arg.as_ref())
+        .any(|name| !overloads_have_keyword(session, f, name.id.as_str()));
+    let missing = chain.iter().all(|f| {
+        let params = params(f);
+        let positional = params.iter().filter(|arg| is_positional(arg)).take(call.args.len()).map(|arg| arg.symbol).collect::<Vec<_>>();
+        params.iter().any(|arg| {
+            !matches!(arg.arg_type, ArgumentType::VARARG | ArgumentType::KWARG)
+                && arg.default_value.is_none()
+                && !positional.contains(&arg.symbol)
+                && !call.keywords.iter().any(|keyword| {
+                    keyword.arg.as_ref().is_some_and(|name| {
+                        arg.symbol.upgrade(session.st()).is_some_and(|v| session.st().name(v) == name.id.as_str())
+                    })
+                })
+        })
+    });
+    // a keyword for a parameter already given by position
+    let given_twice = !call.args.iter().any(|arg| arg.is_starred_expr())
+        && chain.iter().all(|f| {
+            params(f).iter().filter(|arg| is_positional(arg)).take(call.args.len()).any(|arg| {
+                call.keywords.iter().any(|keyword| {
+                    keyword.arg.as_ref().is_some_and(|name| {
+                        arg.symbol.upgrade(session.st()).is_some_and(|v| session.st().name(v) == name.id.as_str())
+                    })
+                })
+            })
+        });
+    too_many || unknown_keyword || missing || given_twice
+}
+
+/// Whether some overload of `f` has a parameter `name` that a keyword argument may give, or `**kwargs`.
+pub fn overloads_have_keyword(session: &SessionInfo, f: FunctionKey, name: &str) -> bool {
+    overload_stubs(session, f).into_iter().any(|f| {
+        session.st()[f].args.iter().any(|arg| match arg.arg_type {
+            ArgumentType::KWARG => true,
+            ArgumentType::ARG | ArgumentType::KWORD_ONLY => {
+                arg.symbol.upgrade(session.st()).is_some_and(|v| session.st().name(v) == name)
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The overloads of `f` that accept the arguments of `call` (`skip_first`: the first
+/// parameter is bound, `self` or `cls`): positional arguments by position, keyword arguments
+/// by name, every parameter without default given once, literal values against `Literal[...]`.
+/// All of them when none does.
+pub fn select_call_overloads(session: &SessionInfo, f: FunctionKey, call: &ruff_python_ast::Arguments, skip_first: bool) -> Vec<FunctionKey> {
+    if !FunctionSymbol::is_func_overloaded(session.st(), f) {
+        return overload_stubs(session, f);
+    }
+    let chain = overload_stubs(session, f);
+    let Some(selected) = accepting_overloads(session, f, call, skip_first) else { return chain };
     if selected.is_empty() { chain } else { selected }
+}
+
+/// Whether some overload of `f` accepts the arguments of `call`, `None` when it cannot be judged.
+pub fn overload_accepts_call(session: &SessionInfo, f: FunctionKey, call: &ruff_python_ast::Arguments, skip_first: bool) -> Option<bool> {
+    accepting_overloads(session, f, call, skip_first).map(|accepted| !accepted.is_empty())
 }
 
 /// The possible types of a call or an item from several overloads or a substituted union,
@@ -1051,6 +1462,26 @@ pub fn union_of(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -
         }
         ptr
     }).collect()
+}
+
+/// `typing.NewType` or `typing_extensions.NewType`.
+pub fn is_new_type_class(session: &SessionInfo, symbol: SymbolKey) -> bool {
+    matches!(symbol, SymbolKey::Class(_))
+        && session.st().name(symbol) == "NewType"
+        && ["typing", "typing_extensions"]
+            .iter()
+            .any(|module| session.sync_odoo.match_tree_from_any_entry(symbol, (&[module], &["NewType"])))
+}
+
+/// typeshed's `_typeshed.MaybeNone` (an alias of `Any` for a value that may be `None`): `X | MaybeNone` is
+/// `X | None`, not the open `Any`.
+pub fn is_maybe_none_symbol(session: &SessionInfo, symbol: SymbolKey) -> bool {
+    let resolved = resolve_imports(session, symbol);
+    let SymbolKey::Variable(variable) = resolved else { return false };
+    session.st()[variable].name == "MaybeNone"
+        && session.st().get_file(resolved).is_some_and(|file| {
+            session.st().file_path(file).ends_with("/_typeshed/__init__.pyi")
+        })
 }
 
 /// `typing.Any`
@@ -1156,6 +1587,44 @@ pub fn optional_union(session: &SessionInfo, alternatives: Vec<EvaluationSymbolP
     alternatives
 }
 
+/// The type variables appearing in these type arguments, in order of first appearance.
+pub fn type_vars_in_args(session: &SessionInfo, args: &TypeArgs) -> Vec<Wk<SymbolKey>> {
+    fn collect(session: &SessionInfo, ptr: &EvaluationSymbolPtr, out: &mut Vec<Wk<SymbolKey>>) {
+        if let Some(var) = type_var_of(session, ptr) {
+            if !out.contains(&var) {
+                out.push(var);
+            }
+            return;
+        }
+        if let Some(args) = type_args(ptr) {
+            for alternatives in args {
+                for arg in alternatives {
+                    collect(session, arg, out);
+                }
+            }
+        }
+        if let Some(callable) = signature(ptr) {
+            for result in callable.returns.iter() {
+                collect(session, result, out);
+            }
+            if let CallableParams::Positional(params) = &callable.params {
+                for alternatives in params {
+                    for param in alternatives {
+                        collect(session, param, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut vars = vec![];
+    for alternatives in args {
+        for arg in alternatives {
+            collect(session, arg, &mut vars);
+        }
+    }
+    vars
+}
+
 /// Whether `ptr` is or contains a type variable.
 pub fn has_type_vars(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
     type_var_of(session, ptr).is_some()
@@ -1164,7 +1633,7 @@ pub fn has_type_vars(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
             callable.returns.iter().any(|r| has_type_vars(session, r))
                 || match &callable.params {
                     CallableParams::Positional(params) => params.iter().flatten().any(|p| has_type_vars(session, p)),
-                    CallableParams::ParamSpec(_) => true,
+                    CallableParams::ParamSpec(_) | CallableParams::Concatenate(_, _) => true,
                     _ => false,
                 }
         })
@@ -1378,8 +1847,21 @@ fn bind_callable(session: &mut SessionInfo, callable: &CallableSignature, arg: &
         };
         (params, arg_callable.returns.clone())
     } else if let Some(SymbolKey::Function(f)) = arg.upgrade_weak(session.st()) {
-        if let CallableParams::ParamSpec(var) = &callable.params {
-            push_binding(out, *var, arg.clone());
+        match &callable.params {
+            CallableParams::ParamSpec(var) => push_binding(out, *var, arg.clone()),
+            CallableParams::Concatenate(prefix, var) => {
+                // `Callable[Concatenate[int, P], R]` given a function: P is its parameters after the injected
+                // leading `prefix.len()` ones (PEP 612).
+                let params = match required_positional_count(session, f) {
+                    Some(count) => CallableParams::Positional(vec![vec![]; count.saturating_sub(prefix.len())]),
+                    None => CallableParams::Any,
+                };
+                let signature = CallableSignature { params, returns: vec![] };
+                if let Some(callable) = callable_type(session, signature, None) {
+                    push_binding(out, *var, callable);
+                }
+            }
+            _ => {}
         }
         // Its results as they are: they are not forced here.
         (None, session.st()[f].evaluations.iter().filter(|eval| eval.symbol.get_symbol_hook.is_none()).map(|eval| eval.symbol.get_symbol_ptr().clone()).collect())
@@ -1575,6 +2057,14 @@ fn display_signature(session: &SessionInfo, callable: &CallableSignature, depth:
         CallableParams::ParamSpec(var) => match var.upgrade(session.st()) {
             Some(var) => session.st().name(var).to_string(),
             None => "...".to_string(),
+        },
+        CallableParams::Concatenate(prefix, var) => {
+            let mut parts: Vec<String> = prefix.iter().map(|alts| display_alternatives(session, alts, depth + 1)).collect();
+            parts.push(match var.upgrade(session.st()) {
+                Some(var) => session.st().name(var).to_string(),
+                None => "...".to_string(),
+            });
+            format!("Concatenate[{}]", parts.join(", "))
         },
         CallableParams::Any => "...".to_string(),
     };

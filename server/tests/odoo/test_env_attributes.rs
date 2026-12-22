@@ -517,9 +517,9 @@ pub fn test_overload_fallback_of_unknown_hook_results(mut session: SessionInfo) 
             // a non-literal flag and a positional `False`: both stubs accept the first, the second selects one
             (&ref_flag, "(variable) ref_flag: (BaseModel | None)"),
             (&ref_positional, "(variable) ref_positional: (BaseModel | None)"),
-            // G7, pins today's imprecision (accepted, not fixed here): overload selection does not tell
-            // `Literal[True]` from `Literal[False]`, so `raise_if_not_found=True` also gives the union
-            (&ref_true, "(variable) ref_true: (BaseModel | None)"),
+            // overload selection tells `Literal[True]` from `Literal[False]`: `raise_if_not_found=True` selects the
+            // first overload alone
+            (&ref_true, "(variable) ref_true: BaseModel"),
         ] {
             if shown != expected {
                 failures.push(format!("shows `{shown}`, expected `{expected}`"));

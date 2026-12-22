@@ -112,7 +112,7 @@ async def async_items():
     yield Item()
 
 
-async def async_typed() -> AsyncIterator[Item]: ...
+def async_typed() -> AsyncIterator[Item]: ...
 
 
 async def async_for():

@@ -208,6 +208,7 @@ impl PythonArchEval {
                     self.handle_generator(session, func_stmt, f);
                 }
                 PythonArchEval::handle_func_evaluations(&mut session.sync_odoo.symbol_table, ast, f);
+                self.handle_async_function(session, func_stmt, f);
                 decorators::apply_decorators(session, func_stmt, f, self.file, self.current_step, self.file_mode);
             }
             session.current_noqa = old_noqa;
@@ -1371,36 +1372,58 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         if !SyncOdoo::ensure_evaluations_for_use(session, next, !next_bindings.is_empty()) {
             return None;
         }
-        let items: Vec<Evaluation> = session.st()[next]
+        let substituted: Vec<EvaluationSymbolPtr> = session.st()[next]
             .evaluations
             .clone()
             .iter()
             .flat_map(|eval| generics::substitute(session, eval.symbol.get_symbol_ptr(), &next_bindings))
-            // only `__anext__` gives what is awaited: a plain `for` over awaitables gives the awaitables
-            .flat_map(|item| if is_async { Self::awaited(session, item) } else { vec![item] })
-            .filter(|item| item.has_weak() && generics::type_var_of(session, item).is_none())
-            .map(|item| Evaluation::eval_from_ptr(&item))
             .collect();
+        let mut items: Vec<Evaluation> = vec![];
+        for item in substituted {
+            // only `__anext__` gives what is awaited: a plain `for` over awaitables gives the awaitables
+            let awaited = if is_async { Self::awaited(session, item) } else { vec![item] };
+            for item in awaited {
+                if item.has_weak() && generics::type_var_of(session, &item).is_none() {
+                    items.push(Evaluation::eval_from_ptr(&item));
+                }
+            }
+        }
         (!items.is_empty()).then_some(items)
     }
 
-    /// What `await value` gives for an `Awaitable[T]` or a `Coroutine[S, R, T]`: `T`, else the value itself (a call of
-    /// an
-    /// `async def` evaluates to its result).
-    fn awaited(session: &SessionInfo, value: EvaluationSymbolPtr) -> Vec<EvaluationSymbolPtr> {
-        let is_awaitable = value.upgrade_weak(session.st()).is_some_and(|class| {
-            ["Awaitable", "Coroutine"].into_iter().any(|name| {
-                session
-                    .sync_odoo
-                    .match_tree_from_any_entry(class, (&["typing"], &[name]))
-            })
-        });
-        if !is_awaitable {
+    /// What `await value` gives: for an `Awaitable[T]` or `Coroutine[S, R, T]` either `T`, or the last type argument
+    /// of what the `__await__` method of its class returns (a `Task[T]`, `Future[T]`); else the value itself.
+    pub(crate) fn awaited(session: &mut SessionInfo, value: EvaluationSymbolPtr) -> Vec<EvaluationSymbolPtr> {
+        let Some(class) = value.upgrade_weak(session.st()) else {
             return vec![value];
+        };
+        let is_awaitable = ["Awaitable", "Coroutine"].into_iter().any(|name| {
+            session.sync_odoo.match_tree_from_any_entry(class, (&["typing"], &[name]))
+        });
+        if is_awaitable {
+            return generics::type_args(&value)
+                .and_then(|args| args.last().cloned())
+                .unwrap_or_default();
         }
-        generics::type_args(&value)
-            .and_then(|args| args.last().cloned())
-            .unwrap_or_default()
+        let (members, _) = SymbolTable::get_member_symbol(session, class, "__await__", None, true, false, true, false, false);
+        let Some(&SymbolKey::Function(method)) = members.first() else {
+            return vec![value];
+        };
+        let results = decorators::method_results(session, &value, class, method, &[]);
+        let mut awaited: Vec<EvaluationSymbolPtr> = vec![];
+        for result in results {
+            if let Some(args) = generics::type_args(&result)
+                && args.len() >= 3
+                && let Some(last) = args.last()
+            {
+                awaited.extend(last.iter().filter(|ptr| generics::type_var_of(session, ptr).is_none()).cloned());
+            }
+        }
+        if awaited.is_empty() {
+            vec![value]
+        } else {
+            awaited
+        }
     }
 
     /// The method that gives the iterator of `class`, and that of the iterator that gives its items: those of `async
@@ -1580,6 +1603,25 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             .upgrade_weak(session.st())
             .filter(|symbol| matches!(symbol, SymbolKey::Class(_)))?;
         let iterable_args = generics::type_args(iterable).cloned();
+        // `for x in pair()` on a mixed `tuple[A, B]`: x is the union of the element types.
+        if generics::is_tuple(session, symbol_type)
+            && let Some(args) = iterable_args.as_ref()
+            && !args.is_empty()
+            && !(args.len() == 2 && generics::is_ellipsis(session, &args[1]))
+        {
+            let mut alternatives: Vec<EvaluationSymbolPtr> = vec![];
+            for position in args.iter() {
+                for alternative in position.iter() {
+                    if alternative.has_weak()
+                        && generics::type_var_of(session, alternative).is_none()
+                        && !alternatives.contains(alternative)
+                    {
+                        alternatives.push(alternative.clone());
+                    }
+                }
+            }
+            return Some(generics::merge_alternatives(session, alternatives).iter().map(Evaluation::eval_from_ptr).collect());
+        }
         let (iter, next) = Self::iteration_methods(session, symbol_type)?;
         let iter_bindings = generics::owner_class(session, iter.into())
             .filter(|&owner| generics::may_bind(session, symbol_type, owner, iterable_args.is_some()))
@@ -2078,6 +2120,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 self.handle_generator(session, func_stmt, f);
             }
             PythonArchEval::handle_func_evaluations(&mut session.sync_odoo.symbol_table, &func_stmt.body, f);
+            self.handle_async_function(session, func_stmt, f);
             session.st_mut().set_build_status(BuildableSymbolKey::Function(f), BuildSteps::ARCH_EVAL, BuildStatus::DONE);
             decorators::apply_decorators(session, func_stmt, f, self.file, self.current_step, self.file_mode);
         }
@@ -2809,22 +2852,49 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                             let mut enter_evals = vec![];
                             for context_mgr_eval in context_mgr_evals.iter() {
                                 let symbol = context_mgr_eval.symbol.get_symbol_as_weak(session, None, &mut self.diagnostics, Some(session.st().parent_file_or_function(variable_key.into()).unwrap()));
-                                if let Some(symbol_key) = symbol.weak.upgrade(session.st()) {
+                                // The context manager may be a variable, a type alias (`with open(...) as fh`: the
+                                // imports of the stubs), or several alternatives.
+                                let manager = EvaluationSymbolPtr::WEAK(symbol.clone());
+                                let mut managers = SymbolTable::follow_ref(&manager, session, None, false, false, None, None);
+                                if managers.is_empty() {
+                                    managers.push(manager);
+                                }
+                                for manager in managers {
+                                    let Some(symbol_key) = manager.upgrade_weak(session.st()) else { continue };
+                                    let instance = manager.has_weak() && manager.get_weak().instance == Some(true);
+                                    // `with open(...) as fh`: the receiver of `-> Self`, also in a stub without type arguments.
+                                    let receiver = if manager.has_weak() {
+                                        EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak {
+                                            weak: manager.get_weak().weak,
+                                            context: manager.get_weak().context.clone(),
+                                            instance: Some(true),
+                                            is_super: false,
+                                        })
+                                    } else {
+                                        EvaluationSymbolPtr::ANY
+                                    };
+                                    let normalize = |ptr: EvaluationSymbolPtr| match ptr {
+                                        EvaluationSymbolPtr::SELF(_) => receiver.clone(),
+                                        other => generics::replace_self_args(other, &receiver),
+                                    };
                                     let _enter_ = session.st().get_symbol(symbol_key, (&[], &["__enter__"]), u32::MAX);
                                     if let Some(&SymbolKey::Function(_enter_)) = _enter_.last() {
-                                        SyncOdoo::ensure_func_evaluations(session, _enter_);
-                                        enter_evals.extend(session.st()[_enter_].evaluations.clone());
-                                    } else if matches!(symbol_key, SymbolKey::Class(_)) && symbol.instance == Some(true)
+                                        SyncOdoo::ensure_generic_func_evaluations(session, _enter_);
+                                        enter_evals.extend(session.st()[_enter_].evaluations.iter().cloned().map(|eval| {
+                                            let ptr = normalize(eval.symbol.get_symbol_ptr().clone());
+                                            eval.with_symbol_ptr(ptr)
+                                        }));
+                                    } else if matches!(symbol_key, SymbolKey::Class(_)) && instance
                                     {
                                         // An inherited `__enter__` (`@contextmanager` gives a
                                         // `_GeneratorContextManager[T]`), with the type arguments of the object.
-                                        let ptr = EvaluationSymbolPtr::WEAK(symbol.clone());
-                                        let results = decorators::member_results(session, &ptr, "__enter__");
+                                        let results = decorators::member_results(session, &manager, "__enter__");
                                         enter_evals.extend(
                                             results
-                                                .iter()
+                                                .into_iter()
+                                                .map(normalize)
                                                 .filter(|result| generics::type_var_of(session, result).is_none())
-                                                .map(Evaluation::eval_from_ptr),
+                                                .map(|result| Evaluation::eval_from_ptr(&result)),
                                         );
                                     }
                                 }
@@ -3226,6 +3296,63 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             vec![yielded, vec![EvaluationSymbolPtr::ANY], returned]
         };
         let ptr = generics::with_type_args(generics::weak(generator, Some(true)), args);
+        session.st_mut()[f].evaluations = vec![Evaluation::eval_from_ptr(&ptr)];
+    }
+
+    /// Whether the body of `func_stmt` yields (not in a nested function, lambda or class).
+    fn body_has_yield(func_stmt: &StmtFunctionDef) -> bool {
+        use ruff_python_ast::visitor::{self, Visitor};
+        struct Yields(bool);
+        impl<'a> Visitor<'a> for Yields {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                    visitor::walk_stmt(self, stmt);
+                }
+            }
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::Yield(_) | Expr::YieldFrom(_) => self.0 = true,
+                    Expr::Lambda(_) => return,
+                    _ => {}
+                }
+                visitor::walk_expr(self, expr);
+            }
+        }
+        let mut yields = Yields(false);
+        for stmt in func_stmt.body.iter() {
+            yields.visit_stmt(stmt);
+        }
+        yields.0
+    }
+
+    /// An `async def` that is not an async generator returns `Coroutine[Any, Any, R]`: calling it does not run the
+    /// body (`fetch()` has no `ping`), `await fetch()` gives `R`.
+    fn handle_async_function(&mut self, session: &mut SessionInfo, func_stmt: &StmtFunctionDef, f: FunctionKey) {
+        if !func_stmt.is_async || Self::body_has_yield(func_stmt) {
+            return;
+        }
+        let Some(&SymbolKey::Class(coroutine)) = session
+            .sync_odoo
+            .get_symbol("", (&["typing"], &["Coroutine"]), u32::MAX)
+            .last()
+        else {
+            return;
+        };
+        let Some(&SymbolKey::Class(any)) = session
+            .sync_odoo
+            .get_symbol("", (&["typing"], &["Any"]), u32::MAX)
+            .last()
+        else {
+            return;
+        };
+        let any = generics::weak(any, Some(true));
+        let results: Vec<EvaluationSymbolPtr> = session.st()[f]
+            .evaluations
+            .iter()
+            .map(|eval| eval.symbol.get_symbol_ptr().clone())
+            .collect();
+        let args = vec![vec![any.clone()], vec![any], results];
+        let ptr = generics::with_type_args(generics::weak(coroutine, Some(true)), args);
         session.st_mut()[f].evaluations = vec![Evaluation::eval_from_ptr(&ptr)];
     }
 

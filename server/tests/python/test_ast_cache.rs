@@ -93,3 +93,42 @@ pub fn test_change_on_disk_during_eviction_is_seen(mut session: SessionInfo) {
     assert!(class_symbol(&mut session, &path, "Bar").is_some(), "the change on disk must rebuild the file");
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The value of a type alias is kept for each text of its file: an edit that leaves its name where it was is seen by
+/// the overloads that use it.
+pub fn test_alias_value_follows_the_edit(mut session: SessionInfo) {
+    let text = |mode: &str| format!(
+        "from typing import Literal, overload\n\nMode = Literal[\"{mode}\"]\n\n\n@overload\ndef read(mode: Mode) -> int: ...\n@overload\n\
+         def read(mode: str) -> bytes: ...\ndef read(mode):\n    return mode\n\n\nx = read(\"a\")\n"
+    );
+    let path = std::env::temp_dir().join(format!("odoo_ls_alias_value_{}.py", std::process::id())).sanitize();
+    fs::write(&path, text("a")).expect("Failed to write python file");
+    let uri = FileMgr::pathname2uri(&path);
+    let line = text("a").lines().position(|line| line.starts_with("x = ")).unwrap() as u32;
+    let hover = |session: &mut SessionInfo| {
+        let hover = Odoo::handle_hover(session, lsp_types::HoverParams {
+            text_document_position_params: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
+                position: lsp_types::Position { line, character: 0 },
+            },
+            work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
+        });
+        format!("{:?}", hover.expect("hover").expect("a hover on x").contents)
+    };
+    Odoo::handle_did_open(&mut session, lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem { uri: uri.clone(), language_id: "python".to_string(), version: 1, text: text("a") },
+    });
+    let before = hover(&mut session);
+    assert!(before.contains("x: int"), "{before}");
+    Odoo::handle_did_change(&mut session, lsp_types::DidChangeTextDocumentParams {
+        text_document: lsp_types::VersionedTextDocumentIdentifier { uri: uri.clone(), version: 2 },
+        content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+            range: Some(lsp_types::Range::new(lsp_types::Position::new(2, 16), lsp_types::Position::new(2, 17))),
+            range_length: None,
+            text: "b".to_string(),
+        }],
+    });
+    let after = hover(&mut session);
+    let _ = fs::remove_file(&path);
+    assert!(after.contains("x: bytes"), "{after}");
+}
