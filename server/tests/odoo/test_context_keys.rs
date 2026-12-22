@@ -27,7 +27,9 @@ const KEY: &str = "default_ctx_amount";
 
 /// The numbers after the keys that name the field of the order: each key of a file has its own. Those from 100 on name
 /// no field that is known.
-const PYTHON_KEYS: [u32; 24] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
+const PYTHON_KEYS: [u32; 33] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+];
 const VIEW_KEYS: [u32; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15];
 const ACTION_KEYS: [u32; 1] = [11];
 /// The keys of the line.
@@ -80,6 +82,7 @@ pub fn test_definition_of_context_keys(mut session: SessionInfo) {
     let end = KEY.len() as u32;
     // the file, the position, what is there, the targets
     type Case<'a> = (&'a str, Position, String, Vec<(String, u32)>);
+    let mut failures = vec![];
     let mut cases: Vec<Case> = vec![];
     for (path, content, numbers, expected) in [
         (&python, &python_content, &PYTHON_KEYS[..], &of_order),
@@ -102,7 +105,9 @@ pub fn test_definition_of_context_keys(mut session: SessionInfo) {
             }
             // the end of a keyword argument is on the call, so that of a key may lead to its class, but to no field
             let targets = definition_targets(&mut session, path, key_position(content, number, end));
-            assert!([&of_order, &of_line, &of_key_name].iter().all(|field| !targets.contains(&field[0])), "{path} {number}, its end: {targets:?}");
+            if [&of_order, &of_line, &of_key_name].iter().any(|field| targets.contains(&field[0])) {
+                failures.push(format!("{path} {number}, its end: {targets:?}"));
+            }
         }
         for (needle, expected) in [
             ("default_ctx_mixed", target("    ctx_mixed = fields", 0)),
@@ -122,7 +127,6 @@ pub fn test_definition_of_context_keys(mut session: SessionInfo) {
     // the field named as the key, out of a context and in a key of its own
     cases.push((&python, key_position(&python_content, 400, 12), "a value of create".to_string(), of_key_name.clone()));
     cases.push((&python, key_position(&python_content, 60, 12), "default_default_".to_string(), of_key_name.clone()));
-    let mut failures = vec![];
     for (path, position, what, expected) in cases {
         let targets = definition_targets(&mut session, path, position);
         if targets != expected {

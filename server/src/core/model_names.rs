@@ -86,7 +86,7 @@ fn records_path(expr: &Expr) -> Option<String> {
 }
 
 /// A method of the ORM giving records of the model it is called on.
-fn keeps_model(method: &str) -> bool {
+pub fn keeps_model(method: &str) -> bool {
     keeps_records(method)
         || matches!(method, "browse" | "search" | "search_fetch" | "filtered" | "filtered_domain" | "sorted" | "create" | "copy" | "new" | "ensure_one")
 }
