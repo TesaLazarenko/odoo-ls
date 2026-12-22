@@ -14,6 +14,7 @@ pub mod folding_range;
 pub mod lsp_requests;
 pub mod manifest_keys;
 pub mod orm_strings;
+pub mod po_navigation;
 pub mod template_checks;
 pub mod rename;
 pub mod signature_help;

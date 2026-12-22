@@ -1,5 +1,5 @@
 //! `textDocument/prepareRename` and `textDocument/rename`: a symbol of the workspace (function,
-//! class, variable, field, model name) renamed with all its references, in Python, XML and CSV.
+//! class, variable, field, model name) renamed with all its references, in Python, XML, CSV and gettext catalogues.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -24,6 +24,7 @@ use crate::features::ast_utils::AstUtils;
 use crate::features::goto_utils::GotoSourceType;
 use crate::features::hierarchy::HierarchyFeature;
 use crate::features::lsp_requests::opened_file;
+use crate::features::po_navigation::PoNavigation;
 use crate::features::python_scopes::{NameKind, Occurrence, PythonScopes, ScopeKind};
 use crate::features::references::ReferenceFeature;
 use crate::features::xml_ast_utils::XmlAstUtils;
@@ -1067,6 +1068,9 @@ impl RenameFeature {
                     );
                 }
             }
+        }
+        if !edits.refused {
+            Self::edit_catalogues(session, &mut edits, &target, &fields, &params.new_name, &position.text_document.uri);
         }
         if edits.refused {
             return None;
@@ -2405,6 +2409,133 @@ impl RenameFeature {
             }
         }
         locations
+    }
+
+    /// The comments of the gettext catalogues that name what is renamed: `#: model:<model>,<field>:<module>.<xml_id>`,
+    /// where the XML id may be one Odoo builds from the model and the field. Without it Odoo drops the translation.
+    /// Read are the catalogues of the modules that declare the model or the field and of those the rename edits a file
+    /// of: a module exports the records it has.
+    fn edit_catalogues(
+        session: &mut SessionInfo,
+        edits: &mut Edits,
+        target: &Target,
+        fields: &HashSet<SymbolKey>,
+        new_name: &str,
+        from: &Uri,
+    ) {
+        if !target.model && !target.xml_id && fields.is_empty() {
+            return;
+        }
+        let spelled = |model: &str| model.replace('.', "_");
+        let models: Vec<OYarn> = if target.model {
+            vec![oyarn!("{}", target.name)]
+        } else if target.xml_id {
+            vec![]
+        } else {
+            // also those that have the field from a mixin
+            let all: Vec<OYarn> = session.model_mgr().iter_models().map(|(name, _)| name.clone()).collect();
+            all.into_iter()
+                .filter(|model| {
+                    XmlAstUtils::resolve_member_on_model(session, model, &target.name, None, false)
+                        .iter()
+                        .any(|symbol| fields.contains(symbol))
+                })
+                .collect()
+        };
+        let declaring: HashSet<ModuleKey> = Self::modules_of(session, &models).into_iter().collect();
+        let edited: HashSet<String> = edits.changes.keys().map(|uri| FileMgr::uri2pathname(uri.as_str())).collect();
+        let modules: Vec<(String, ModuleKey)> = session
+            .sync_odoo
+            .modules
+            .iter()
+            .filter_map(|(name, module)| Some((name.to_string(), module.upgrade(session.st())?)))
+            .collect();
+        let declaring_names: HashSet<&str> =
+            modules.iter().filter(|(_, module)| declaring.contains(module)).map(|(name, _)| name.as_str()).collect();
+        let member = format!("__{}", target.name);
+        let encoding = session.sync_odoo.encoding;
+        for (_, module) in modules.iter() {
+            let root = format!("{}/", session.st()[*module].path);
+            if !declaring.contains(module) && !edited.iter().any(|path| path.starts_with(&root)) {
+                continue;
+            }
+            for path in PoNavigation::catalogues(session, *module) {
+                if session.sync_odoo.is_request_cancelled() {
+                    return;
+                }
+                let uri = FileMgr::pathname2uri(&path);
+                if !Self::is_editable_file(session, &uri, from) {
+                    continue;
+                }
+                // one that is not opened may have changed on the disk since it was read
+                let opened = session.sync_odoo.opened_files.contains(&path);
+                let text = match opened {
+                    true => HierarchyFeature::text_of(session, &path),
+                    false => crate::utils::read_source(&path).ok(),
+                };
+                let Some(text) = text.filter(|text| text.contains(&target.name) || text.contains(&spelled(&target.name))) else {
+                    continue;
+                };
+                let mut found: Vec<(std::ops::Range<usize>, String)> = vec![];
+                for reference in PoNavigation::record_references(&text) {
+                    let (id, id_range) = reference.id;
+                    if target.xml_id {
+                        // the id of another module may be spelled alike
+                        if id == target.name
+                            && PoNavigation::resolve_xml_id(session, &format!("{}.{id}", reference.module))
+                                .into_iter()
+                                .filter_map(|symbol| session.st().get_file(symbol))
+                                .any(|file| edited.contains(session.st().file_path(file)))
+                        {
+                            found.push((id_range, new_name.to_string()));
+                        }
+                        continue;
+                    }
+                    let (model, model_range) = reference.model;
+                    if target.model && model == target.name {
+                        found.push((model_range, new_name.to_string()));
+                    }
+                    let (field, field_range) = reference.field;
+                    if !target.model && field == target.name && models.iter().any(|other| other.as_str() == model) {
+                        found.push((field_range, new_name.to_string()));
+                    }
+                    // an id Odoo builds, in a module that has a class of the model
+                    if !declaring_names.contains(reference.module) || !target.model && !id.contains(member.as_str()) {
+                        continue;
+                    }
+                    let new_id = models.iter().find_map(|model| {
+                        let old_model = spelled(model);
+                        if target.model {
+                            let new_model = spelled(new_name);
+                            if id.strip_prefix("model_") == Some(old_model.as_str()) {
+                                return Some(format!("model_{new_model}"));
+                            }
+                            return ["field_", "selection__"].iter().find_map(|prefix| {
+                                let rest = id.strip_prefix(prefix)?.strip_prefix(old_model.as_str())?;
+                                rest.starts_with("__").then(|| format!("{prefix}{new_model}{rest}"))
+                            });
+                        }
+                        let named = format!("{old_model}{member}");
+                        if id.strip_prefix("field_") == Some(named.as_str()) {
+                            return Some(format!("field_{old_model}__{new_name}"));
+                        }
+                        let value = id.strip_prefix("selection__")?.strip_prefix(named.as_str())?;
+                        value.starts_with("__").then(|| format!("selection__{old_model}__{new_name}{value}"))
+                    });
+                    if let Some(new_id) = new_id {
+                        found.push((id_range, new_id));
+                    }
+                }
+                if found.is_empty() {
+                    continue;
+                }
+                let indexed = IndexedText::of(text);
+                for (range, value) in found {
+                    let range = TextRange::new(TextSize::new(range.start as u32), TextSize::new(range.end as u32));
+                    edits.add(&uri, indexed.range(range, encoding), value);
+                }
+            }
+        }
     }
 
     /// The modules that have a class of one of `models`.

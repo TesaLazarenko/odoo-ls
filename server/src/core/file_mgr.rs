@@ -441,6 +441,8 @@ pub enum Ast {
     XmlAst,
     CsvAst,
     JsAst(JsAst),
+    /// A gettext catalogue (`.po`/`.pot`), whose text is read by `po_navigation`.
+    PoAst,
 }
 
 impl Ast {
@@ -462,6 +464,7 @@ impl Ast {
             Ast::XmlAst => AstKind::XmlAst,
             Ast::CsvAst => AstKind::CsvAst,
             Ast::JsAst(_) => AstKind::JsAst,
+            Ast::PoAst => AstKind::PoAst,
         }
     }
 }
@@ -473,6 +476,7 @@ pub enum AstKind {
     XmlAst,
     CsvAst,
     JsAst,
+    PoAst,
 }
 
 /// Holds the text document of a [`FileInfo`] and its AST
@@ -559,7 +563,7 @@ impl FileInfo {
             Ast::PythonAst(_) => text_len * (1 + AST_BYTES_PER_SOURCE_BYTE),
             // Data and asset files: their symbols are built, only the text stays around.
             // A Python file without AST: a text reloaded by `text_document` (positions, diagnostics).
-            Ast::XmlAst | Ast::CsvAst | Ast::JsAst(_) | Ast::Pending => text_len,
+            Ast::XmlAst | Ast::CsvAst | Ast::JsAst(_) | Ast::PoAst | Ast::Pending => text_len,
         }
     }
 
@@ -749,7 +753,7 @@ impl FileInfo {
 
     /// `previous_js`: the text of a JS file before the change that is built now, if there was one
     pub fn _build_ast(session: &mut SessionInfo, key: FileInfoKey, is_external: bool, previous_js: Option<String>) {
-        let ext = Path::new(&session.file_mgr()[key].uri).extension().and_then(|s| s.to_str()).map(|s| s.to_string());
+        let ext = Path::new(&session.file_mgr()[key].uri).extension().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase());
         match ext.as_deref() {
             Some("xml") => {
                 session.file_mgr_mut()[key].file_info_ast.ast = Ast::XmlAst;
@@ -757,6 +761,10 @@ impl FileInfo {
             }
             Some("csv") => {
                 session.file_mgr_mut()[key].file_info_ast.ast = Ast::CsvAst;
+                session.file_mgr()[key].record_loaded_text();
+            }
+            Some("po") | Some("pot") => {
+                session.file_mgr_mut()[key].file_info_ast.ast = Ast::PoAst;
                 session.file_mgr()[key].record_loaded_text();
             }
             Some("js") | Some("ts") => {

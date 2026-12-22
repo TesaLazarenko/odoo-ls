@@ -36,6 +36,7 @@ impl DefinitionFeature {
             AstKind::XmlAst => GotoUtils::get_symbols_xml(session, file_symbol, file_info, line, character),
             AstKind::CsvAst => GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character),
             AstKind::JsAst => {return DefinitionFeature::get_js_definition(session, file_info, line, character);},
+            AstKind::PoAst => return None,
         };
         let mut links: Vec<LocationLink> = definitions_sources
             .iter()

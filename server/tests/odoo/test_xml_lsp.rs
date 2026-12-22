@@ -1122,6 +1122,7 @@ pub fn test_rename_of_view_places(mut session: SessionInfo) {
             r#"view_places.xml: <field name="condition" ref="field_xml_lsp_vp_doc__new_mixed"/>"#,
         ]),
         (&[(&models, "vp_state = ", 1)], "new_state", &[
+            "uk.po: #: model:ir.model.fields.selection,name:module_xml_lsp.selection__xml_lsp_vp_doc__new_state__draft",
             r#"view_places.py: new_state = fields.Selection([('draft', 'Draft')])"#,
             r#"view_places.xml: <field name="json_value" eval="ref('selection__xml_lsp_vp_doc__new_state__draft')"/>"#,
         ]),
@@ -1130,6 +1131,7 @@ pub fn test_rename_of_view_places(mut session: SessionInfo) {
             r#"view_places_uses.py: vp_more = fields.Char(compute='_compute_new', search="_compute_new")"#,
         ]),
         (&[(&models, "_name = 'xml_lsp.vp.doc'", 12), (&views, "res_model\">xml_lsp.vp.doc", 14)], "xml_lsp.vp.new", &[
+            "uk.po: #: model:ir.model.fields.selection,name:module_xml_lsp.selection__xml_lsp_vp_new__vp_state__draft",
             r#"view_places.py: _name = 'xml_lsp.vp.new'"#,
             r#"view_places.py: doc_id = fields.Many2one('xml_lsp.vp.new')"#,
             r#"view_places_uses.py: _inherit = 'xml_lsp.vp.new'"#,
@@ -1357,6 +1359,147 @@ pub fn test_rename_model_xml_ids(mut session: SessionInfo) {
     assert!(views.contains("<field name=\"model\">xml_lsp.item</field>") && views.contains("<field name=\"res_model\">xml_lsp.item</field>"), "{views}");
     let py = &texts["xml_lsp_thing.py"];
     assert!(py.contains("_name = 'xml_lsp.item'") && py.contains("fields.Many2one('xml_lsp.item')"), "{py}");
+}
+
+/// `(file name, line)` of the targets of go-to-definition for a gettext reference, sorted.
+fn po_definition_links(session: &mut SessionInfo, path: &str, position: Position) -> Vec<lsp_types::LocationLink> {
+    let params = lsp_types::GotoDefinitionParams {
+        text_document_position_params: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },
+            position,
+        },
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    };
+    match Odoo::handle_goto_definition(session, params).expect("definition") {
+        Some(lsp_types::GotoDefinitionResponse::Link(links)) => links,
+        Some(lsp_types::GotoDefinitionResponse::Array(locs)) => locs
+            .into_iter()
+            .map(|loc| lsp_types::LocationLink {
+                origin_selection_range: None,
+                target_uri: loc.uri,
+                target_selection_range: loc.range,
+                target_range: loc.range,
+            })
+            .collect(),
+        Some(lsp_types::GotoDefinitionResponse::Scalar(loc)) => vec![lsp_types::LocationLink {
+            origin_selection_range: None,
+            target_uri: loc.uri,
+            target_selection_range: loc.range,
+            target_range: loc.range,
+        }],
+        None => vec![],
+    }
+}
+
+fn po_definition_targets(session: &mut SessionInfo, path: &str, position: Position) -> Vec<(String, u32)> {
+    let mut targets: Vec<_> = po_definition_links(session, path, position)
+        .iter()
+        .map(|link| (link.target_uri.as_str().rsplit('/').next().unwrap().to_string(), link.target_range.start.line))
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// A gettext catalogue (`#: model:`/`#: code:` references) leads to the field, the model, the XML record or the
+/// line of the source it names, also before the file is opened.
+pub fn test_po_navigation(mut session: SessionInfo) {
+    let python = module_file("models/xml_lsp_thing.py");
+    let python_content = std::fs::read_to_string(&python).unwrap();
+    let views = module_file("views/xml_lsp_views.xml");
+    let views_content = std::fs::read_to_string(&views).unwrap();
+    let po = module_file("i18n/uk.po");
+    let po_content = std::fs::read_to_string(&po).unwrap();
+    Odoo::handle_did_open(&mut session, lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: FileMgr::pathname2uri(&po),
+            language_id: "po".to_string(),
+            version: 1,
+            text: po_content.clone(),
+        },
+    });
+    let name_line = line_of(&python_content, "    name = fields.Char()");
+    let class_line = line_of(&python_content, "class XmlLspThing(");
+    let compute_line = line_of(&python_content, "    def _compute_total");
+    let places = module_file("models/view_places.py");
+    let places_content = std::fs::read_to_string(&places).unwrap();
+    let selection_line = line_of(&places_content, "    vp_state = fields.Selection");
+    let action_line = line_of(&views_content, r#"<record id="thing_action""#);
+    let view_line = line_of(&views_content, r#"<record id="thing_form""#);
+    let py = "xml_lsp_thing.py".to_string();
+    let views_file = "xml_lsp_views.xml".to_string();
+    let cases = [
+        ("module_xml_lsp.field_xml_lsp_thing__name", (py.clone(), name_line)),
+        ("module_xml_lsp.model_xml_lsp_thing", (py.clone(), class_line)),
+        ("module_xml_lsp.thing_action", (views_file.clone(), action_line)),
+        ("module_xml_lsp.thing_form", (views_file.clone(), view_line)),
+        ("module_xml_lsp.selection__xml_lsp_vp_doc__vp_state__draft", ("view_places.py".to_string(), selection_line)),
+        ("code:addons/module_xml_lsp/models/xml_lsp_thing.py:8", (py.clone(), name_line)),
+        ("code:addons/module_xml_lsp/models/xml_lsp_thing.py:0", (py.clone(), 0)),
+    ];
+    for (needle, expected) in cases {
+        let position = position_of(&po_content, needle, 0, 3);
+        assert_eq!(po_definition_targets(&mut session, &po, position), vec![expected], "definition of {needle}");
+    }
+    let position = position_of(&po_content, "module_xml_lsp.thing_action", 0, 3);
+    let origin = po_definition_links(&mut session, &po, position)[0].origin_selection_range.expect("origin range");
+    assert_eq!(origin.start.line, position.line, "the origin is the reference token");
+    // several references on one `#:` line: each token leads to its own source
+    for (needle, delta, expected) in [
+        ("py:8 code:addons", 0, (py.clone(), name_line)),
+        ("xml_lsp_thing.py:15", 3, (py.clone(), compute_line)),
+    ] {
+        let position = position_of(&po_content, needle, 0, delta);
+        assert_eq!(po_definition_targets(&mut session, &po, position), vec![expected], "definition of {needle}");
+    }
+    // a line that names nothing (a message, not a `#:` reference)
+    let position = position_of(&po_content, "msgid \"Name\"", 0, 3);
+    assert!(po_definition_targets(&mut session, &po, position).is_empty(), "nothing on a message line");
+
+    // a `.pot` that is not opened is read from disk
+    let pot = module_file("i18n/module_xml_lsp.pot");
+    let pot_content = std::fs::read_to_string(&pot).unwrap();
+    let position = position_of(&pot_content, "code:addons/module_xml_lsp/models/xml_lsp_thing.py:15", 0, 3);
+    assert_eq!(po_definition_targets(&mut session, &pot, position), vec![(py, compute_line)], "definition of a .pot code reference");
+}
+
+/// The rename of a model, a field or an XML id also changes the `#:` comments of the gettext catalogues that name it, and
+/// nothing else of them: not the messages, not the ids of a model or a field whose name only starts like it.
+pub fn test_rename_in_gettext(mut session: SessionInfo) {
+    let in_po = |lines: Vec<String>| lines.into_iter().filter(|line| line.starts_with("uk.po: ")).collect::<Vec<_>>();
+    let thing = module_file("models/xml_lsp_thing.py");
+    let places = module_file("models/view_places.py");
+    let views = module_file("views/xml_lsp_views.xml");
+    assert_eq!(
+        in_po(renamed_lines(&mut session, &thing, "_name = 'xml_lsp.thing'", 10, "xml_lsp.item")),
+        [
+            "uk.po: #: model:ir.model.fields,field_description:module_xml_lsp.field_xml_lsp_item__name",
+            "uk.po: #: model:ir.model,name:module_xml_lsp.model_xml_lsp_item",
+            "uk.po: #: model:xml_lsp.item,name:module_xml_lsp.thing_1",
+        ],
+        "rename of a model"
+    );
+    assert_eq!(
+        in_po(renamed_lines(&mut session, &thing, "    name = fields.Char()", 5, "title")),
+        [
+            "uk.po: #: model:ir.model.fields,field_description:module_xml_lsp.field_xml_lsp_thing__title",
+            "uk.po: #: model:xml_lsp.thing,title:module_xml_lsp.thing_1",
+        ],
+        "rename of a field"
+    );
+    assert_eq!(
+        in_po(renamed_lines(&mut session, &places, "    vp_state = fields.Selection", 5, "vp_stage")),
+        ["uk.po: #: model:ir.model.fields.selection,name:module_xml_lsp.selection__xml_lsp_vp_doc__vp_stage__draft"],
+        "rename of a selection field"
+    );
+    assert_eq!(
+        in_po(renamed_lines(&mut session, &views, r#"<record id="thing_action""#, 13, "thing_window")),
+        ["uk.po: #: model:ir.actions.act_window,name:module_xml_lsp.thing_window"],
+        "rename of an XML id"
+    );
+    // a method has no translation of its own
+    assert!(in_po(renamed_lines(&mut session, &thing, "def action_confirm", 6, "action_accept")).is_empty());
 }
 
 /// The fields named in the expressions of the views and actions: modifiers, domains, context,

@@ -1,0 +1,58 @@
+# Translation of Odoo Server.
+# This file contains the translation of the following modules:
+# * module_xml_lsp
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: Odoo Server 18.0\n"
+"Language: uk\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: \n"
+
+#. module: module_xml_lsp
+#: model:ir.model.fields,field_description:module_xml_lsp.field_xml_lsp_thing__name
+msgid "Name"
+msgstr "Назва"
+
+#. module: module_xml_lsp
+#: model:ir.model,name:module_xml_lsp.model_xml_lsp_thing
+msgid "Thing"
+msgstr "Річ"
+
+#. module: module_xml_lsp
+#: model:ir.actions.act_window,name:module_xml_lsp.thing_action
+msgid "Things"
+msgstr "Речі"
+
+#. module: module_xml_lsp
+#: model_terms:ir.ui.view,arch_db:module_xml_lsp.thing_form
+msgid "Arch"
+msgstr "Арх"
+
+#. module: module_xml_lsp
+#: code:addons/module_xml_lsp/models/xml_lsp_thing.py:8
+msgid "Thing"
+msgstr "Річ"
+
+#. module: module_xml_lsp
+#: code:addons/module_xml_lsp/models/xml_lsp_thing.py:0
+msgid "Thing without line"
+msgstr "Річ без рядка"
+
+#. module: module_xml_lsp
+#: model:ir.model.fields.selection,name:module_xml_lsp.selection__xml_lsp_vp_doc__vp_state__draft
+msgid "Draft"
+msgstr "Чернетка"
+
+#. module: module_xml_lsp
+#: code:addons/module_xml_lsp/models/xml_lsp_thing.py:8 code:addons/module_xml_lsp/models/xml_lsp_thing.py:15
+msgid "Two sources"
+msgstr "Два джерела"
+
+#. module: module_xml_lsp
+#: model:ir.model,name:module_xml_lsp.model_xml_lsp_thing_line
+#: model:ir.model.fields,field_description:module_xml_lsp.field_xml_lsp_thing_line__name
+#: model:xml_lsp.thing,name:module_xml_lsp.thing_1
+msgid "Кілька посилань"
+msgstr "module_xml_lsp.field_xml_lsp_thing__name"

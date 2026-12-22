@@ -211,6 +211,12 @@ fn test_features() {
 }
 
 #[test]
+fn test_po_navigation_only() {
+    let (odoo, config) = setup_server(true);
+    build_once_run_isolated(odoo, config, &[&test_xml_lsp::test_po_navigation, &test_xml_lsp::test_rename_in_gettext]);
+}
+
+#[test]
 fn test_xml_lsp() {
     let (odoo, config) = setup_server(true);
     build_once_run_isolated(odoo, config, &[
@@ -221,6 +227,8 @@ fn test_xml_lsp() {
         &test_xml_lsp::test_groups,
         &test_xml_lsp::test_recordset_method_strings,
         &test_xml_lsp::test_rename_model_xml_ids,
+        &test_xml_lsp::test_po_navigation,
+        &test_xml_lsp::test_rename_in_gettext,
         &test_xml_lsp::test_rename_positions,
         &test_xml_lsp::test_rename_in_views,
         &test_xml_lsp::test_rename_of_the_name_only,

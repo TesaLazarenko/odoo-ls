@@ -3863,7 +3863,8 @@ impl Odoo {
                     AstKind::JsAst => {
                         let uri = file_mgr[file_info].uri.clone();
                         return Ok(HoverFeature::hover_js(session, &uri, params.text_document_position_params.position.line, params.text_document_position_params.position.character));
-                    }
+                    },
+                    AstKind::PoAst => return Ok(None),
                 }
             }
         }
@@ -3976,7 +3977,8 @@ impl Odoo {
         let path = match params.text_document_position_params.text_document.uri.scheme().map(|scheme| scheme.to_lowercase()) {
             Some(schema) if schema == "file" => {
                 let uri = params.text_document_position_params.text_document.uri.to_string();
-                if [".py", ".pyi", ".xml", ".csv", ".js", ".ts"].iter().all(|ext| !uri.ends_with(ext)) {
+                let is_po = Path::new(&uri).extension().and_then(|ext| ext.to_str()).is_some_and(Odoo::is_po_extension);
+                if !is_po && [".py", ".pyi", ".xml", ".csv", ".js", ".ts"].iter().all(|ext| !uri.ends_with(ext)) {
                     return Ok(None);
                 }
                 match params.text_document_position_params.text_document.uri.to_file_path(){
@@ -3993,6 +3995,22 @@ impl Odoo {
             Some(schema) if schema == "untitled" => params.text_document_position_params.text_document.uri.to_string(),
             _ => return Ok(None),
         };
+        if Path::new(&path).extension().and_then(|ext| ext.to_str()).is_some_and(Odoo::is_po_extension) {
+            let file_info = match session.file_mgr().get_file_info(&path) {
+                Some(info) if session.file_mgr()[info].opened => info,
+                // no watcher tells of a change of a catalogue on the disk: one that is not opened is read again
+                _ => FileMgr::update_file_info(session, &path, None, Some(-100), true).1,
+            };
+            if !session.file_mgr()[file_info].file_info_ast.ast.is_built() {
+                FileInfo::prepare_ast(session, file_info);
+            }
+            return Ok(crate::features::po_navigation::PoNavigation::definition(
+                session,
+                file_info,
+                params.text_document_position_params.position.line,
+                params.text_document_position_params.position.character,
+            ));
+        }
         let file_path_buf = Path::new(&path);
         if let Some(file_symbol) = Odoo::get_symbol_or_loader(session, &path) {
             if SyncOdoo::is_non_main_manifest_file(session.st(), session.ep_mgr(), file_symbol, file_path_buf) {
@@ -4409,6 +4427,22 @@ impl Odoo {
                         let sanitized_path = path.sanitize_cow();
                         session.log_message(MessageType::INFO, format!("File opened: {}", sanitized_path));
                         let file_extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        if Odoo::is_po_extension(file_extension) {
+                            let (valid, _updated) = Odoo::update_file_cache(session, &sanitized_path, file_extension, Some(&[TextDocumentContentChangeEvent{
+                                range: None,
+                                range_length: None,
+                                text: params.text_document.text
+                            }]), params.text_document.version);
+                            if valid {
+                                session.sync_odoo.opened_files.push(sanitized_path.to_string());
+                                if session.sync_odoo.state_init != InitState::NOT_READY
+                                    && SyncOdoo::load_module_of_path(session, &path)
+                                {
+                                    BuildScheduler::process_rebuilds(session, false);
+                                }
+                            }
+                            return;
+                        }
                         if ["js", "ts"].contains(&file_extension) && session.sync_odoo.tsserver_bridge.is_some() {
                             // Staged first, so the send below already carries the declarations
                             // and the module's importable JS.
@@ -4972,10 +5006,15 @@ impl Odoo {
         }
     }
 
+    /// Whether `extension` (no leading dot) is a gettext catalogue: cached text, read by `po_navigation`.
+    fn is_po_extension(extension: &str) -> bool {
+        extension.eq_ignore_ascii_case("po") || extension.eq_ignore_ascii_case("pot")
+    }
+
     // return (valid, updated) booleans
     // if the file has been updated, is valid for an index reload, and contents have been changed
     fn update_file_cache(session: &mut SessionInfo, path: &str, extension: &str, content: Option<&[TextDocumentContentChangeEvent]>, version: i32) -> (bool, bool) {
-        if Odoo::is_recognized_extension(session, extension) || Odoo::is_config_workspace_file(session, Path::new(path)){
+        if Odoo::is_recognized_extension(session, extension) || Odoo::is_po_extension(extension) || Odoo::is_config_workspace_file(session, Path::new(path)){
             session.log_message(MessageType::INFO, format!("File Change Event: {}, version {}", path, version));
             let (file_updated, file_info) = FileMgr::update_file_info(session, path, content, Some(version), false);
             FileInfo::publish_diagnostics(session, file_info); //To push potential syntax errors or refresh previous one

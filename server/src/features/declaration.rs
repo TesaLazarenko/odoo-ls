@@ -26,6 +26,7 @@ impl DeclarationFeature {
             AstKind::XmlAst => GotoUtils::get_symbols_xml(session, file_symbol, file_info, line, character),
             AstKind::CsvAst => GotoUtils::get_symbols_csv(session, file_symbol, file_info, line, character),
             AstKind::JsAst => {return Self::get_js_declaration(session, file_info, line, character);},
+            AstKind::PoAst => return None,
         };
         let mut links = vec![];
         for def in definitions_sources.iter() {

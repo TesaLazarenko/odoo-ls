@@ -441,7 +441,7 @@ impl ReferenceFeature {
         character: u32,
     ) -> Option<Vec<crate::features::goto_utils::GotoSource>> {
         Some(match session.file_mgr()[file_info].file_info_ast.ast.kind() {
-            AstKind::Pending | AstKind::JsAst => return None,
+            AstKind::Pending | AstKind::JsAst | AstKind::PoAst => return None,
             AstKind::PythonAst => GotoUtils::get_symbols(
                 session,
                 GotoRequest::Definition,

@@ -1,0 +1,8 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+#. module: module_xml_lsp
+#: code:addons/module_xml_lsp/models/xml_lsp_thing.py:15
+msgid "Compute total"
+msgstr ""
