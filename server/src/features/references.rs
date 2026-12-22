@@ -11,6 +11,7 @@ use crate::core::symbols::symbol_keys::{CsvFileKey, ModuleKey, SourceFileKey, Sy
 use crate::core::symbols::storage::SymbolTable;
 use crate::features::csv_ast_utils::CsvAstUtils;
 use crate::features::ast_utils::AstUtils;
+use crate::features::features_utils;
 use crate::features::definition::DefinitionFeature;
 use crate::features::hierarchy::HierarchyFeature;
 use crate::features::goto_utils::{GotoRequest, GotoSource, GotoSourceType, GotoUtils};
@@ -484,7 +485,15 @@ impl ReferenceFeature {
                         .is_none_or(|parent| parent.typ() != SymType::FUNCTION)
             })
             .collect();
-        ReferenceFeature::spelled_names_of(session, &symbols)
+        let mut names = ReferenceFeature::spelled_names_of(session, &symbols);
+        // the key of a context that gives a field its default
+        names.extend(
+            symbols
+                .iter()
+                .filter(|symbol| matches!(symbol, SymbolKey::Variable(_)) && ReferenceFeature::is_field_or_method(session, **symbol))
+                .map(|&symbol| format!("{}{}", features_utils::DEFAULT_PREFIX, session.st().name(symbol))),
+        );
+        names
     }
 
     /// The names a reference to one of `symbols` spells, see [`Self::spelled_names`].
@@ -2092,7 +2101,7 @@ impl ReferenceFeature {
     }
 
     /// Each occurrence of one of `names` in a string literal of the file where go-to-definition gives symbols,
-    /// with them.
+    /// with them. And in a key `default_<name>` of a context, also a keyword argument.
     fn strings_naming(
         session: &mut SessionInfo,
         file_symbol: SourceFileKey,
@@ -2150,6 +2159,15 @@ impl ReferenceFeature {
                         let range = session.file_mgr()[file_info].text_range_to_range(name_range, session.sync_odoo.encoding);
                         found.push((range, sources));
                     }
+                }
+            }
+        }
+        if names.iter().any(|name| text.contains(&format!("{}{name}", features_utils::DEFAULT_PREFIX))) {
+            for key in features_utils::context_keys(stmts).into_iter().filter(|key| names.contains(key.field)) {
+                let sources = features_utils::context_key_fields(session, file_symbol, &key);
+                if !sources.is_empty() {
+                    let range = session.file_mgr()[file_info].text_range_to_range(key.range, session.sync_odoo.encoding);
+                    found.push((range, sources));
                 }
             }
         }

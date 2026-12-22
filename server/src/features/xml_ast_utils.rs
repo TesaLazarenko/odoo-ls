@@ -672,7 +672,10 @@ impl XmlAstUtils {
     fn add_mention_result(session: &mut SessionInfo, mentions: &[xml_expressions::FieldMention], offset: usize, from_module: Option<ModuleKey>, results: &mut (Vec<SymbolKey>, Option<Range<usize>>), on_dep_only: bool) {
         let from_module = if on_dep_only { from_module } else { None };
         for mention in mentions {
-            let Some(index) = mention.segments.iter().position(|(_, range)| range.start <= offset && offset <= range.end) else { continue };
+            let Some(index) = mention.segments.iter().enumerate().position(|(index, (_, range))| {
+                let lead = if index == 0 { mention.lead } else { 0 };
+                range.start - lead <= offset && offset <= range.end
+            }) else { continue };
             let symbols = xml_expressions::resolve_mention(session, mention, index, from_module);
             if !symbols.is_empty() {
                 results.0.extend(symbols);

@@ -9,7 +9,7 @@ use odoo_ls_server::threads::SessionInfo;
 use crate::test_xml_lsp::{assert_not_renamed, module_file, position_of, references, renamed_lines, spots};
 
 /// The position, in UTF-16 units, of the `nth` occurrence (0-based) of `needle` in `content`, plus `delta` units.
-fn utf16_position(content: &str, needle: &str, nth: usize, delta: u32) -> Position {
+pub(crate) fn utf16_position(content: &str, needle: &str, nth: usize, delta: u32) -> Position {
     let start = content.match_indices(needle).nth(nth).unwrap_or_else(|| panic!("{needle:?} #{nth} not found")).0;
     let line = content[..start].matches('\n').count() as u32;
     let before = &content[content[..start].rfind('\n').map_or(0, |i| i + 1)..start];
@@ -17,7 +17,7 @@ fn utf16_position(content: &str, needle: &str, nth: usize, delta: u32) -> Positi
 }
 
 /// `(line, character)` of the highlights of the file at `position`, sorted.
-fn highlights(session: &mut SessionInfo, path: &str, position: Position) -> Vec<(u32, u32)> {
+pub(crate) fn highlights(session: &mut SessionInfo, path: &str, position: Position) -> Vec<(u32, u32)> {
     let params = DocumentHighlightParams {
         text_document_position_params: TextDocumentPositionParams {
             text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(path) },

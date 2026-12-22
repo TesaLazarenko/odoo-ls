@@ -23,6 +23,8 @@
         'views/view_places.xml',
         'data/xml_lsp.vp.line.csv',
         'views/view_specs.xml',
+        'views/context_cases.xml',
+        'views/context_cases_action.xml',
         'security/ir.access.csv',
         'data/xml_lsp.search.marked.csv',
     ],

@@ -55,6 +55,7 @@ pub enum XmlFieldName {
     Relation,
     Model,
     ModelId,
+    ResModel,
     Code,
     Id,
 }
@@ -67,6 +68,7 @@ impl XmlFieldName {
             XmlFieldName::Relation => "relation",
             XmlFieldName::Model => "model",
             XmlFieldName::ModelId => "model_id",
+            XmlFieldName::ResModel => "res_model",
             XmlFieldName::Code => "code",
             XmlFieldName::Id => "id",
         }

@@ -47,6 +47,7 @@ mod test_start_server;
 mod test_xml_fields;
 mod test_xml_lsp;
 mod test_xml_lsp_references;
+mod test_context_keys;
 
 use crate::{
     common::{build_once_run_isolated, setup_server},
@@ -259,6 +260,17 @@ fn test_xml_lsp() {
         &test_xml_lsp_references::test_rename_after_a_comment,
         &test_xml_lsp_references::test_highlights_of_csv_files,
         &test_xml_lsp_references::test_references_of_an_alias_outside_of_ascii,
+    ]);
+}
+
+#[test]
+fn test_context_keys() {
+    let (odoo, config) = setup_server(true);
+    build_once_run_isolated(odoo, config, &[
+        &test_context_keys::test_definition_of_context_keys,
+        &test_context_keys::test_references_of_context_keys,
+        &test_context_keys::test_rename_of_context_keys,
+        &test_context_keys::test_hover_of_context_keys,
     ]);
 }
 mod test_lambda_param_types;

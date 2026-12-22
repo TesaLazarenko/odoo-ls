@@ -65,7 +65,8 @@ pub(crate) fn spots(locations: &[Location]) -> Vec<(String, u32, u32)> {
 
 /// The module is valid Odoo: what the tests navigate is what Odoo loads.
 pub fn test_xml_lsp_module_is_valid(mut session: SessionInfo) {
-    let files: Vec<String> = ["models/xml_lsp_thing.py", "data/xml_lsp_data.xml", "data/ir.actions.server.csv", "views/xml_lsp_views.xml", "views/xml_lsp_templates.xml", "models/search_cases.py", "models/search_uses.py"]
+    let files: Vec<String> = ["models/xml_lsp_thing.py", "data/xml_lsp_data.xml", "data/ir.actions.server.csv", "views/xml_lsp_views.xml", "views/xml_lsp_templates.xml", "models/search_cases.py", "models/search_uses.py",
+        "models/context_cases.py", "views/context_cases.xml", "views/context_cases_action.xml"]
         .iter().map(|f| module_file(f)).collect();
     let diagnostics = crate::common::get_diagnostics_for_paths(&mut session, &files);
     let found: Vec<String> = diagnostics.iter()
@@ -75,7 +76,7 @@ pub fn test_xml_lsp_module_is_valid(mut session: SessionInfo) {
 }
 
 /// `(file name, line)` of the targets of go-to-definition at `position`, sorted.
-fn definition_targets(session: &mut SessionInfo, path: &str, position: Position) -> Vec<(String, u32)> {
+pub(crate) fn definition_targets(session: &mut SessionInfo, path: &str, position: Position) -> Vec<(String, u32)> {
     let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(path)).expect("file symbol");
     let file_info = session.file_mgr().get_file_info(path).expect("file info");
     let mut targets: Vec<_> = crate::common::get_definition_locs(session, file_symbol, file_info, position.line, position.character)
@@ -87,7 +88,7 @@ fn definition_targets(session: &mut SessionInfo, path: &str, position: Position)
     targets
 }
 
-fn hover_xml(session: &mut SessionInfo, path: &str, position: Position) -> Option<String> {
+pub(crate) fn hover_xml(session: &mut SessionInfo, path: &str, position: Position) -> Option<String> {
     let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(path)).expect("file symbol");
     let file_info = session.file_mgr().get_file_info(path).expect("file info");
     crate::common::get_hover_xml_markdown(session, file_symbol, file_info, position.line, position.character)
@@ -165,7 +166,7 @@ pub(crate) fn renamed_lines(session: &mut SessionInfo, path: &str, needle: &str,
 
 /// The texts of the files the rename at `position` changes, before and after it, by path.
 #[track_caller]
-fn renamed_files(session: &mut SessionInfo, path: &str, position: Position, new_name: &str) -> std::collections::BTreeMap<String, (String, String)> {
+pub(crate) fn renamed_files(session: &mut SessionInfo, path: &str, position: Position, new_name: &str) -> std::collections::BTreeMap<String, (String, String)> {
     use odoo_ls_server::features::rename::RenameFeature;
     let params = lsp_types::RenameParams {
         text_document_position: lsp_types::TextDocumentPositionParams {

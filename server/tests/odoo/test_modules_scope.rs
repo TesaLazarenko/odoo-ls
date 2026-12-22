@@ -787,6 +787,21 @@ fn test_modules_scope_references() {
     assert_eq!(all, dependencies);
 }
 
+/// A module that names the field in a key `default_<field>` of a context only is loaded for its references.
+#[test]
+fn test_modules_scope_references_of_context_keys() {
+    let fx = IdentityFixture::new();
+    write_files(&fx.root, &[
+        ("lib/rctx/__manifest__.py", "{'name': 'rctx', 'depends': ['ws_mod']}\n"),
+        ("lib/rctx/__init__.py", "from . import models\n"),
+        ("lib/rctx/models.py", "from odoo import models\n\n\nclass WsC(models.Model):\n    _inherit = 'ws.c'\n\n    def rctx_use(self):\n        return self.with_context(default_rdep_target='x')\n"),
+    ]);
+    let all = workspace_references(&fx, "all", 35, 4, |_| {});
+    assert!(all.contains(&("lib/rctx/models.py".to_string(), 7, 41)), "{all:?}");
+    let dependencies = workspace_references(&fx, "dependencies", 35, 4, |s| assert!(loaded(s, "rctx"), "rctx names the field"));
+    assert_eq!(all, dependencies);
+}
+
 /// Find References on a function of a workspace module loads no module: a file out of the
 /// workspace folders is not searched for it (with "all" neither), whatever it imports.
 #[test]

@@ -21,6 +21,7 @@ use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::storage::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_keys::{ClassKey, ModuleKey, SourceFileKey, SymbolKey, VariableKey};
 use crate::features::ast_utils::AstUtils;
+use crate::features::features_utils::{DEFAULT_PREFIX, default_field};
 use crate::features::goto_utils::GotoSourceType;
 use crate::features::hierarchy::HierarchyFeature;
 use crate::features::lsp_requests::opened_file;
@@ -2646,7 +2647,7 @@ impl RenameFeature {
         if session.file_mgr()[file.info].uri.ends_with(".xml") && roxmltree::Document::parse(&text).is_err() {
             return None;
         }
-        let offset = session.file_mgr()[file.info].position_to_offset(
+        let mut offset = session.file_mgr()[file.info].position_to_offset(
             params.position.line,
             params.position.character,
             session.sync_odoo.encoding,
@@ -2656,6 +2657,28 @@ impl RenameFeature {
         let py_ast = session.file_mgr()[file.info].file_info_ast.ast.as_py_ast().cloned();
         let is_python = py_ast.is_some();
         let mut position = params.clone();
+        // the key `default_<field>` of a context: the name of the field alone
+        if let Some(field) = default_field(&identifier) {
+            let of_field = session.file_mgr()[file.info]
+                .offset_to_position((start + DEFAULT_PREFIX.len()) as u32, session.sync_odoo.encoding);
+            let sources = ReferenceFeature::definition_sources(
+                session,
+                file_symbol,
+                file.info,
+                params.position.line,
+                params.position.character,
+            );
+            if sources
+                .iter()
+                .flatten()
+                .any(|source| source.origin_selection_range.is_some_and(|origin| origin.start == of_field))
+            {
+                identifier = field.to_string();
+                start += DEFAULT_PREFIX.len();
+                offset = offset.max(start);
+                position.position = of_field;
+            }
+        }
         // a keyword argument is the parameter of what is called, whatever else has its name here. Checked before
         // building the scopes, which the recursive target builds only for the parameter it reaches.
         if is_python && !identifier.is_empty() {

@@ -13,9 +13,11 @@ use ruff_python_ast::{Expr, ExprContext, ExprStringLiteral};
 
 use crate::constants::{OYarn, SymType};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
-use crate::core::symbols::symbol_keys::{ModuleKey, SymbolKey};
+use crate::core::symbols::ModuleSymbol;
+use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
+use crate::core::symbols::symbol_keys::{ModuleKey, SymbolKey, XmlId};
 use crate::features::ast_utils::AstUtils;
-use crate::features::features_utils::{domain_leaves, values_keys};
+use crate::features::features_utils::{DEFAULT_PREFIX, default_field, domain_leaves, values_keys};
 use crate::features::xml_ast_utils::{SUBVIEW_TAGS, XmlAstUtils, XmlScope};
 use crate::oyarn;
 use crate::threads::SessionInfo;
@@ -28,6 +30,8 @@ pub struct FieldMention {
     pub segments: Vec<(String, Range<usize>)>,
     /// `//button[@name='x']`: a method of the model, not a field
     pub method: bool,
+    /// The length of what is written before the first segment and is of the same word: `default_`, in a context
+    pub lead: usize,
 }
 
 impl FieldMention {
@@ -37,6 +41,7 @@ impl FieldMention {
             model: model.clone(),
             segments: vec![(name.into(), range)],
             method,
+            lead: 0,
         }
     }
 }
@@ -168,6 +173,8 @@ pub fn element_mentions(
                 let on = On {
                     model: &model,
                     parent: scope.parent_model_name(session),
+                    module: scope.module,
+                    opens_action: node.attribute("type") == Some("action"),
                 };
                 expression_mentions(
                     session,
@@ -204,6 +211,45 @@ fn comodel_name(session: &mut SessionInfo, model: &str, field: &str) -> Option<O
 struct On<'m> {
     model: &'m OYarn,
     parent: Option<OYarn>,
+    /// The module of the file
+    module: Option<ModuleKey>,
+    /// The element is a button that opens an action (`type="action"`)
+    opens_action: bool,
+}
+
+/// The model that receives the `context` of an element of a view (its tag and its `name`), if known: the one its keys
+/// `default_<field>` are for. That of the context of an action is its `res_model` (`record_field_mentions`), that of the
+/// context of a `<record>` its model (`data_mentions`).
+fn context_model(session: &mut SessionInfo, tag: &str, name: Option<&str>, in_search: bool, on: &On) -> Option<OYarn> {
+    match tag {
+        // the records that the field leads to
+        "field" if !in_search => comodel_name(session, on.model, name?),
+        // what is created from the view: from the list that is searched, by the `<control>` of a list
+        "field" | "filter" | "create" => Some(on.model.clone()),
+        // the action it opens; what a method does with the context is not known
+        "button" | "a" if on.opens_action => {
+            let name = name?;
+            let id = XmlAstUtils::format_xml_ids(name).into_iter().next()?;
+            action_model(session, &name[id], on.module)
+        }
+        _ => None,
+    }
+}
+
+/// The `res_model` of the action `xml_id`, named in a file of `module`.
+fn action_model(session: &SessionInfo, xml_id: &str, module: Option<ModuleKey>) -> Option<OYarn> {
+    let (module, id) = match xml_id.split_once('.') {
+        Some((name, id)) => (session.sync_odoo.modules.get(name)?.upgrade(session.st())?, id),
+        None => (module?, xml_id),
+    };
+    // a record that changes the action may not name the model
+    ModuleSymbol::get_xml_id(session.st(), module, id)?
+        .iter_valid(session.st())
+        .find_map(|xml_id| match xml_id {
+            XmlId::XmlRecord(record) => session.st()[record].get_field_text(XmlFieldName::ResModel, session.st()),
+            _ => None,
+        })
+        .map(|model| oyarn!("{}", model.trim()))
 }
 
 /// The mentions of the expression `value` of the attribute `attr` of an element (its tag and its `name`).
@@ -247,7 +293,7 @@ fn expression_mentions(
     }
     let read = match (tag, attr) {
         (_, "invisible" | "readonly" | "required") => !in_search,
-        ("field" | "filter", "domain") | ("field", "filter_domain") | ("field" | "button" | "filter", "context") => {
+        ("field" | "filter", "domain") | ("field", "filter_domain") | ("field" | "button" | "filter" | "a" | "create", "context") => {
             true
         }
         // of the list, not of its records
@@ -275,7 +321,12 @@ fn expression_mentions(
             if tag == "filter" {
                 group_by_mentions(&expr, &offsets, on.model, mentions);
             }
-            if !in_search {
+            if value.contains(DEFAULT_PREFIX)
+                && let Some(model) = context_model(session, tag, name, in_search, on)
+            {
+                default_mentions(&expr, &offsets, &model, mentions);
+            }
+            if !in_search && !matches!(tag, "a" | "create") {
                 name_mentions(&expr, &offsets, on, mentions);
             }
         }
@@ -378,6 +429,7 @@ fn items_mentions(value: &str, offsets: &[usize], model: &OYarn, mentions: &mut 
                 model: model.clone(),
                 segments,
                 method: false,
+                lead: 0,
             });
         }
         start += item.len() + 1;
@@ -409,7 +461,7 @@ pub fn text_mentions(
     {
         let doc_text = node.document().input_text();
         if let Some(offsets) = text_offsets(doc_text, node.range(), text) {
-            return record_field_mentions(session, &parent, record_model, field, text, &offsets);
+            return record_field_mentions(session, &parent, record_model, field, text, &offsets, scope.module);
         }
     }
     vec![]
@@ -424,6 +476,7 @@ fn record_field_mentions(
     field: &str,
     value: &str,
     offsets: &[usize],
+    module: Option<ModuleKey>,
 ) -> Vec<FieldMention> {
     let mut mentions = vec![];
     let sibling = |name: &str| {
@@ -443,7 +496,10 @@ fn record_field_mentions(
         })
     };
     let model = match (record_model, field) {
-        ("ir.actions.act_window", "domain" | "context") => text_of("res_model"),
+        ("ir.actions.act_window", "domain") => text_of("res_model"),
+        // also in a record that changes an action
+        ("ir.actions.act_window", "context") => text_of("res_model")
+            .or_else(|| action_model(session, node.parent_element()?.attribute("id")?, module)),
         ("ir.filters", "domain" | "context" | "sort") => text_of("model_id"),
         // `<field name="model_id" ref="model_res_partner"/>`
         ("ir.rule", "domain_force") | ("ir.access", "domain") => sibling("model_id")
@@ -456,6 +512,7 @@ fn record_field_mentions(
     {
         if field == "context" {
             group_by_mentions(&expr, &offsets, &model, &mut mentions);
+            default_mentions(&expr, &offsets, &model, &mut mentions);
         } else if field == "sort" {
             // `["date desc", "name"]`
             let items = match &expr {
@@ -499,6 +556,14 @@ pub fn data_mentions(
                     mentions.extend(name_mention(attr.value(), &offsets, &oyarn!("{}", model), true));
                 }
             }
+            // `<record model="x" context="{'default_y': 1}">`
+            ("record", "context") => {
+                if let Some(model) = node.attribute("model")
+                    && let Some(Parsed { expr, offsets, .. }) = parse(attr.value(), &offsets)
+                {
+                    default_mentions(&expr, &offsets, &oyarn!("{}", model), &mut mentions);
+                }
+            }
             ("field" | "value" | "delete", "search") => {
                 // of the model given, or of the comodel of the field
                 let model = node
@@ -518,6 +583,7 @@ pub fn data_mentions(
                         field,
                         attr.value(),
                         &offsets,
+                        scope.module,
                     ));
                     // `[(0, 0, {'name': 'x'})]`
                     if attr.value().contains('{')
@@ -578,6 +644,7 @@ fn key_mentions(value: &str, offsets: &[usize], model: &OYarn, commands: bool, m
                 model: model.clone(),
                 segments,
                 method: false,
+                lead: 0,
             });
         }
     }
@@ -664,6 +731,8 @@ fn attribute_mentions(
     let on = On {
         model: &model,
         parent: scope.parent_model_name(session),
+        module: scope.module,
+        opens_action: target.attribute("type") == Some("action"),
     };
     // the method of the rows of a list or kanban of type object (`<attribute name="action">open</attribute>`)
     if attr == "action" && SUBVIEW_TAGS.contains(&element.0) {
@@ -875,7 +944,7 @@ pub fn domain_mentions(value: &str, offsets: &[usize], comodel: &OYarn, model: O
     if let Some(Parsed { expr, offsets, .. }) = parse(value, offsets) {
         leaf_mentions(&expr, &offsets, comodel, &mut mentions);
         if let Some(model) = model {
-            name_mentions(&expr, &offsets, &On { model, parent: None }, &mut mentions);
+            name_mentions(&expr, &offsets, &On { model, parent: None, module: None, opens_action: false }, &mut mentions);
         }
     }
     mentions
@@ -975,6 +1044,7 @@ fn path_mention(
         model: model.clone(),
         segments: path_segments(path, content.start, offsets)?,
         method: false,
+        lead: 0,
     })
 }
 
@@ -1018,6 +1088,23 @@ fn group_by_mentions(expr: &Expr, offsets: &[usize], model: &OYarn, mentions: &m
                 let path_len = string.value.to_str().find(':');
                 mentions.extend(path_mention(string, offsets, model, path_len));
             }
+        }
+    }
+}
+
+/// The fields that a context gives a default to (`'default_name': 'x'`), on the model that receives it.
+fn default_mentions(expr: &Expr, offsets: &[usize], model: &OYarn, mentions: &mut Vec<FieldMention>) {
+    let Expr::Dict(dict) = expr else { return };
+    for item in dict.items.iter() {
+        if let Some(Expr::StringLiteral(key)) = &item.key
+            && let Some(field) = default_field(key.value.to_str()).filter(|field| is_name(field))
+            && let Some(start) = AstUtils::plain_content_range(key).map(|content| content.start + DEFAULT_PREFIX.len())
+            && let Some(range) = file_range(offsets, start..start + field.len())
+        {
+            mentions.push(FieldMention {
+                lead: DEFAULT_PREFIX.len(),
+                ..FieldMention::single(model, field, range, false)
+            });
         }
     }
 }

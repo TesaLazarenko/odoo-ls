@@ -175,6 +175,13 @@ impl GotoUtils {
         if let Some(key) = manifest_keys::key_at(&path, py_ast.get_stmts(), offset as u32) {
             return manifest_keys::sources(session, &path, &key);
         }
+        // the key `default_<field>` of a context
+        if let Some((fields, range)) = features_utils::context_key_at(session, file_symbol, file_info, offset) {
+            let mut sources = vec![];
+            let fields = StringResolution::Members(fields.into_iter().map(|field| (field, range)).collect());
+            GotoUtils::push_string_sources(session, fields, file_symbol, range, &mut sources);
+            return sources;
+        }
         let (analyse_ast_result, _range, expr, string_ctx) = AstUtils::get_symbols(session, &py_ast, file_symbol, offset as u32);
         if analyse_ast_result.evaluations.is_empty() {
             return vec![];

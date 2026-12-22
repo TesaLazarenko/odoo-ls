@@ -24,6 +24,16 @@ impl HoverFeature {
         if let Some(hover) = crate::features::registry_keys::hover_python(session, file_info, line, character) {
             return Some(hover);
         }
+        // the key `default_<field>` of a context
+        if let Some((fields, range)) = features_utils::context_key_at(session, file_symbol, file_info, offset) {
+            let evals = fields.iter().map(|field| Evaluation::eval_from_symbol(session.st(), *field, Some(false))).collect::<Vec<Evaluation>>();
+            let uri = session.file_mgr()[file_info].uri.clone();
+            let value = features_utils::build_markdown_description(session, Some(file_symbol), Some(&uri), &evals, &None, Some(offset));
+            return (!value.is_empty()).then(|| Hover {
+                contents: HoverContents::Markup(MarkupContent { kind: lsp_types::MarkupKind::Markdown, value }),
+                range: Some(session.file_mgr()[file_info].text_range_to_range(range, session.sync_odoo.encoding)),
+            });
+        }
         let (analyse_ast_result, range, expr, call_expr) = AstUtils::get_symbols(session, &py_ast, file_symbol, offset as u32);
         // the range is what the answer is about: the name of the attribute and not the whole chain before it, the
         // segment of a path in a string and not the whole string. A client keeps the answer while the pointer is in it

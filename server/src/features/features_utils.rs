@@ -1,5 +1,6 @@
 mod api_decorators;
 mod call_args;
+mod context_keys;
 mod description;
 mod field_params;
 mod field_paths;
@@ -16,6 +17,7 @@ mod tests;
 
 pub use api_decorators::{classify_api_decorator, ApiDecorator};
 pub use call_args::{find_call_param, model_called_on};
+pub use context_keys::{context_key_at, context_key_fields, context_keys, default_field, DEFAULT_PREFIX};
 pub use description::build_markdown_description;
 pub use field_params::{field_comodel_name, FieldParam};
 pub use order::order_model_class;

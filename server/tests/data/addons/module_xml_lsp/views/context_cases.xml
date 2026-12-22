@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="ctx_order_action" model="ir.actions.act_window">
+        <field name="name">Orders</field>
+        <field name="res_model">xml_lsp.ctx.order</field>
+        <field name="context">{'default_ctx_amount': 1, 'default_res_model': 'x', 'search_default_ctx_amount': 1}</field>
+    </record>
+    <record id="ctx_order_action_eval" model="ir.actions.act_window">
+        <field name="name">Orders</field>
+        <field name="res_model">xml_lsp.ctx.order</field>
+        <field name="context" eval="{'default_ctx_amount': 2, 'context': {'default_ctx_amount': 120}}"/>
+    </record>
+    <record id="ctx_line_action" model="ir.actions.act_window">
+        <field name="name">Lines</field>
+        <field name="res_model">xml_lsp.ctx.line</field>
+        <field name="context">{'default_ctx_amount': 21}</field>
+    </record>
+    <record id="ctx_unknown_action" model="ir.actions.act_window">
+        <field name="name">Unknown</field>
+        <field name="context">{'default_ctx_amount': 122}</field>
+    </record>
+    <!-- named as the method of a button -->
+    <record id="forms" model="ir.actions.act_window">
+        <field name="name">Forms</field>
+        <field name="res_model">xml_lsp.ctx.order</field>
+    </record>
+    <record id="ctx_filter" model="ir.filters">
+        <field name="name">Filter</field>
+        <field name="model_id">xml_lsp.ctx.order</field>
+        <field name="context">{'default_ctx_amount': 3}</field>
+    </record>
+    <record id="ctx_line" model="xml_lsp.ctx.line" context="{'default_ctx_amount': 23}"/>
+    <record id="ctx_order" model="xml_lsp.ctx.order" context="{'default_ctx_amount': 4}"/>
+    <record id="ctx_uses_form" model="ir.ui.view">
+        <field name="name">uses.form</field>
+        <field name="model">xml_lsp.ctx.uses</field>
+        <field name="arch" type="xml">
+            <form>
+                <button name="%(ctx_order_action)d" type="action" context="{'default_ctx_amount': 5}"/>
+                <button name="%(module_xml_lsp.ctx_line_action)d" type="action" context="{'default_ctx_amount': 24}"/>
+                <button name="forms" type="object" context="{'default_ctx_amount': 125}"/>
+                <button name="%(ctx_order_action)d" type="object" context="{'default_ctx_amount': 126}"/>
+                <button name="%(ctx_order_action)d" type="action" context="{'default_' 'ctx_amount': 127}"/>
+                <button name="%(ctx_order_action)d" type="action" context="{&apos;default_ctx_amount&apos;: 13}"/>
+                <button name="%(ctx_order_action)d" type="action" context="{'lang': 'їжак €𝄞', 'default_ctx_amount': 14}"/>
+                <button name="%(ctx_order_action)d" type="action" context="{
+                    'lang': 'en_US',
+                    'default_ctx_amount': 15,
+                }"/>
+                <a name="%(ctx_order_action)d" type="action" context="{'default_ctx_amount': 6}"/>
+                <field name="order_id" context="{&quot;default_ctx_amount&quot;: 7, 'default_ctx_mixed': 'a', 'default_ctx_code': 'b', 'default_ctx_only_line': 1}"/>
+            </form>
+        </field>
+    </record>
+    <record id="ctx_order_form" model="ir.ui.view">
+        <field name="name">order.form</field>
+        <field name="model">xml_lsp.ctx.order</field>
+        <field name="arch" type="xml">
+            <form>
+                <field name="line_ids" context="{'default_ctx_amount': 26}">
+                    <list>
+                        <control>
+                            <create string="Line" context="{'default_ctx_amount': 27}"/>
+                        </control>
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="ctx_order_list" model="ir.ui.view">
+        <field name="name">order.list</field>
+        <field name="model">xml_lsp.ctx.order</field>
+        <field name="arch" type="xml">
+            <list>
+                <control>
+                    <create string="Order" context="{'default_ctx_amount.color': 8}"/>
+                </control>
+            </list>
+        </field>
+    </record>
+    <record id="ctx_order_search" model="ir.ui.view">
+        <field name="name">order.search</field>
+        <field name="model">xml_lsp.ctx.order</field>
+        <field name="arch" type="xml">
+            <search>
+                <filter name="big" string="Big" context="{'default_ctx_amount': 9}"/>
+                <field name="line_ids" context="{'default_ctx_amount': 12}"/>
+            </search>
+        </field>
+    </record>
+    <record id="ctx_uses_form_inherit" model="ir.ui.view">
+        <field name="name">uses.form.inherit</field>
+        <field name="model">xml_lsp.ctx.uses</field>
+        <field name="inherit_id" ref="ctx_uses_form"/>
+        <field name="arch" type="xml">
+            <field name="order_id" position="attributes">
+                <attribute name="context">{'default_ctx_amount': 10}</attribute>
+            </field>
+        </field>
+    </record>
+</odoo>
