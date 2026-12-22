@@ -81,6 +81,8 @@ pub struct PythonArchEval {
     retype_only: bool,
     /// The names declared `global` in the function last asked for, see `declares_global`.
     globals: Option<(FunctionKey, HashSet<String>)>,
+    /// A class of the file has a base read from a file that was still being evaluated: the file is evaluated again.
+    bases_in_progress: bool,
 }
 
 impl PythonArchEval {
@@ -97,6 +99,7 @@ impl PythonArchEval {
             safe_import: vec![false],
             retype_only: false,
             globals: None,
+            bases_in_progress: false,
         })
     }
 
@@ -141,6 +144,7 @@ impl PythonArchEval {
             safe_import: vec![false],
             retype_only: true,
             globals: None,
+            bases_in_progress: false,
         };
         Retyper { session, eval: &mut eval }.visit_expr(expr);
     }
@@ -236,6 +240,10 @@ impl PythonArchEval {
         session.st_mut().set_build_status(self.sym_stack[0].unwrap_buildable_key(), BuildSteps::ARCH_EVAL, BuildStatus::DONE);
         if !self.file_mode {
             return;
+        }
+        if self.bases_in_progress {
+            // applied once the builds in progress are done
+            SymbolTable::invalidate(session, self.file, BuildSteps::ARCH_EVAL);
         }
         if session.st().is_external(self.sym_stack[0])
         && let Some(file_info_key) = session.file_mgr().get_file_info(&file_path)
@@ -1270,8 +1278,12 @@ impl PythonArchEval {
         });
         // the other values (`is_alive or (lambda: True)`: a callable value, None) are never bound either
         // also through a name (`self.fn = fn`, a parameter with a function as default)
+        // Followed only when it matters: following the value of `odoo._ = _` builds the files it leads to, and those
+        // that import `_` from `odoo` would be evaluated before it exists.
+        let on_instance = through_instance && targets.iter().any(|target| matches!(target, SymbolKey::Class(_)));
         let followed: Vec<EvaluationSymbolPtr> = evaluations
             .iter()
+            .filter(|_| on_instance)
             .flat_map(|evaluation| {
                 let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
                 SymbolTable::follow_ref(&symbol, session, None, false, false, None, None)
@@ -1294,7 +1306,7 @@ impl PythonArchEval {
             targets,
             owner,
             evaluations,
-            is_instance_attribute: through_instance && plain_functions,
+            is_instance_attribute: on_instance && plain_functions,
         })
     }
 
@@ -1936,6 +1948,31 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         }
     }
 
+    /// Whether an ancestor of `class` is in a file that is still being evaluated and has no base yet: a type needed
+    /// inside a function of `odoo/orm/models.py` led here, and `Model` is not known to inherit `BaseModel`.
+    fn has_ancestor_in_progress(&self, session: &SessionInfo, class: ClassKey) -> bool {
+        if session.st().is_external(SymbolKey::Class(class)) {
+            return false;
+        }
+        let mut seen: HashSet<ClassKey> = HashSet::default();
+        let mut todo = vec![class];
+        while let Some(current) = todo.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            let bases = &session.st()[current].bases;
+            if bases.is_empty()
+                && session.st().get_file(SymbolKey::Class(current)).is_some_and(|file| {
+                    file != self.file && session.st().build_status(file.into(), BuildSteps::ARCH_EVAL) == BuildStatus::IN_PROGRESS
+                })
+            {
+                return true;
+            }
+            todo.extend(bases.iter().filter_map(|base| base.upgrade(session.st())));
+        }
+        false
+    }
+
     fn load_base_classes(&mut self, session: &mut SessionInfo, loc_sym: ClassKey, class_stmt: &StmtClassDef) {
         session.st_mut()[loc_sym].bases.clear();
         session.st_mut()[loc_sym].uncertain_bases = false;
@@ -2076,6 +2113,11 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             };
             if !matches!(symbol, SymbolKey::Class(_)) {
                 session.st_mut()[loc_sym].unknown_bases = true;
+                // `models.Model` read while `odoo/models/__init__.py` is still being evaluated (a type needed inside
+                // a function led here): the base is known once that is done
+                self.bases_in_progress |= session.st().get_file(symbol).is_some_and(|file| {
+                    file != self.file && session.st().build_status(file.into(), BuildSteps::ARCH_EVAL) == BuildStatus::IN_PROGRESS
+                });
             }
             if matches!(symbol, SymbolKey::Compiled(_)) {
                 continue; //Compiled classes do not have their bases loaded
@@ -2223,6 +2265,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         let c = class_key.unwrap_class_key();
         python_utils::expressions_of_class(class_stmt).for_each(|expression| self.visit_expr(session, expression));
         self.load_base_classes(session, c, class_stmt);
+        self.bases_in_progress |= self.has_ancestor_in_progress(session, c);
         let old_noqa = session.current_noqa.clone();
         session.current_noqa = session.st().get_noqas(class_key);
         self.sym_stack.push(class_key);
