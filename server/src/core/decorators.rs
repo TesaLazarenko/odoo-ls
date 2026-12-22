@@ -242,6 +242,7 @@ fn has_pass_through_call(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr) -
     let Some(class @ SymbolKey::Class(_)) = ptr.upgrade_weak(session.st()) else { return false };
     session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["_lru_cache_wrapper"]))
         || session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["_SingleDispatchCallable"]))
+        || session.sync_odoo.match_tree_from_any_entry(class, (&["functools"], &["singledispatchmethod"]))
 }
 
 /// A wrapper called with the arguments of the function it wraps: one passing them all through
@@ -345,7 +346,15 @@ fn call_one(session: &mut SessionInfo, callee: &EvaluationSymbolPtr, positional:
                 return results;
             }
             let overloads = if FunctionSymbol::is_func_overloaded(session.st(), g) {
-                generics::overload_chain(session, g)
+                let chain = generics::overload_chain(session, g);
+                // `@lru_cache` bare: the function is given to the overload whose first parameter is a callable
+                // (`maxsize: Callable`), not the one taking `maxsize: int | None`.
+                let fitting: Vec<FunctionKey> = chain
+                    .iter()
+                    .copied()
+                    .filter(|overload| !overload_takes_non_callable(session, *overload, positional))
+                    .collect();
+                if fitting.is_empty() { chain } else { fitting }
             } else {
                 vec![g]
             };
@@ -368,6 +377,42 @@ fn call_one(session: &mut SessionInfo, callee: &EvaluationSymbolPtr, positional:
         _ => {}
     }
     results
+}
+
+/// Whether a parameter annotation is clearly a value that is not a function (`int`, `None`, `int | None`).
+fn annotation_is_non_callable(expression: &Expr) -> bool {
+    match expression {
+        Expr::Name(name) => matches!(
+            name.id.as_str(),
+            "int" | "str" | "float" | "bool" | "bytes" | "list" | "dict" | "tuple" | "set"
+        ),
+        Expr::NoneLiteral(_) => true,
+        Expr::BinOp(operation) if operation.op == ruff_python_ast::Operator::BitOr => {
+            annotation_is_non_callable(&operation.left) && annotation_is_non_callable(&operation.right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether calling the overloaded `function` with a function argument to a parameter annotated as a plain value
+/// (`maxsize: int | None`) is excluded: for `@lru_cache` given a function directly.
+fn overload_takes_non_callable(session: &SessionInfo, function: FunctionKey, positional: &[Vec<EvaluationSymbolPtr>]) -> bool {
+    let params: Vec<&crate::core::symbols::function_symbol::Argument> = session.st()[function]
+        .args
+        .iter()
+        .filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
+        .collect();
+    positional.iter().zip(params).any(|(args, param)| {
+        args.iter().any(|arg| {
+            let is_callable = matches!(arg.upgrade_weak(session.st()), Some(SymbolKey::Function(_)))
+                || generics::signature(arg).is_some();
+            is_callable
+                && param
+                    .annotation
+                    .as_deref()
+                    .is_some_and(annotation_is_non_callable)
+        })
+    })
 }
 
 /// The results of `function` called with `positional` (`skip_first`: a method called on an

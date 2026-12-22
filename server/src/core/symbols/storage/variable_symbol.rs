@@ -69,6 +69,8 @@ pub struct VariableSymbol {
     pub visibility: Option<Box<Visibility>>,
     /// Bound by a `:=`.
     pub is_named_expr: bool,
+    /// A class attribute assigned `name = property(fget, ...)`: accessing it gives what `fget` gives.
+    pub property_getter: Option<Wk<SymbolKey>>,
     /// A member of an `Enum`: its name in the body of the class is still the value.
     pub is_enum_member: bool,
     /// A parameter known by its default only (`def f(rec=None)`): what it is given may be of any type.
@@ -115,6 +117,7 @@ impl VariableSymbol {
             bound_at: None,
             visibility: None,
             is_named_expr: false,
+            property_getter: None,
             is_enum_member: false,
             noop_narrowing: false,
             narrowing_reset: false,

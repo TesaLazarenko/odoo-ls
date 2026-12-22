@@ -789,6 +789,54 @@ impl PythonArchEval {
         }
     }
 
+    /// `name = property(fget, ...)` in a class body: the getter function, whose result is the value of the
+    /// attribute when it is read.
+    fn property_assignment_getter(
+        &self,
+        session: &mut SessionInfo,
+        value: Option<&Expr>,
+        evaluations: &[Evaluation],
+        parent: SymbolKey,
+        position: &TextSize,
+    ) -> Option<Wk<SymbolKey>> {
+        let value = value?;
+        let Expr::Call(call) = value else { return None };
+        // the call gives an instance of `builtins.property`
+        let is_property = evaluations.iter().any(|evaluation| {
+            evaluation
+                .symbol
+                .get_symbol_ptr()
+                .upgrade_weak(session.st())
+                .is_some_and(|symbol| matches!(symbol, SymbolKey::Class(_))
+                    && session.sync_odoo.match_tree_from_any_entry(symbol, (&["builtins"], &["property"])))
+        });
+        if !is_property {
+            return None;
+        }
+        let fget = call.arguments.args.first().or_else(|| {
+            call.arguments
+                .keywords
+                .iter()
+                .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg.id == "fget"))
+                .map(|keyword| &keyword.value)
+        })?;
+        let mut deps = vec![vec![], vec![]];
+        if !self.file_mode {
+            deps.push(vec![]);
+        }
+        let (evals, _) = Evaluation::eval_from_ast(session, fget, parent, position, false, &mut deps);
+        session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+        evals.iter().find_map(|evaluation| {
+            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            SymbolTable::follow_ref(&ptr, session, None, false, false, None, None)
+                .into_iter()
+                .find_map(|followed| match followed.upgrade_weak(session.st()) {
+                    Some(SymbolKey::Function(function)) => Some(Wk::from(SymbolKey::Function(function))),
+                    _ => None,
+                })
+        })
+    }
+
     fn handle_assigns(&mut self, session: &mut SessionInfo, assigns: Vec<Assign>, range: &TextRange, value_is_type_alias: bool){
         // the values of the attribute targets are all evaluated before any symbol is created
         let mut pending_ext: Vec<Option<PendingExtSymbol>> = assigns
@@ -961,8 +1009,23 @@ impl PythonArchEval {
                                 }
                             }
                         }
+                        let property_getter = if matches!(
+                            parent,
+                            crate::core::symbols::storage::FileContentParent::Class(_)
+                        ) {
+                            self.property_assignment_getter(
+                                session,
+                                assign.value.as_ref(),
+                                &eval,
+                                parent.into(),
+                                &range.start(),
+                            )
+                        } else {
+                            None
+                        };
                         let v_mut = &mut session.st_mut()[variable_key];
                         v_mut.evaluations = eval;
+                        v_mut.property_getter = property_getter;
                         self.diagnostics.extend(diags);
                         let var_name = v_mut.name.clone();
                         let evaluations = v_mut.evaluations.clone();
@@ -3001,25 +3064,35 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                                         EvaluationSymbolPtr::SELF(_) => receiver.clone(),
                                         other => generics::replace_self_args(other, &receiver),
                                     };
-                                    let _enter_ = session.st().get_symbol(symbol_key, (&[], &["__enter__"]), u32::MAX);
+                                    let method_name = if with_stmt.is_async { "__aenter__" } else { "__enter__" };
+                                    let _enter_ = session.st().get_symbol(symbol_key, (&[], &[method_name]), u32::MAX);
+                                    let mut push_enter = |session: &mut SessionInfo, ptr: EvaluationSymbolPtr| {
+                                        let ptr = normalize(ptr);
+                                        if with_stmt.is_async {
+                                            for awaited in PythonArchEval::awaited(session, ptr) {
+                                                enter_evals.push(Evaluation::eval_from_ptr(&normalize(awaited)));
+                                            }
+                                        } else {
+                                            enter_evals.push(Evaluation::eval_from_ptr(&ptr));
+                                        }
+                                    };
                                     if let Some(&SymbolKey::Function(_enter_)) = _enter_.last() {
                                         SyncOdoo::ensure_generic_func_evaluations(session, _enter_);
-                                        enter_evals.extend(session.st()[_enter_].evaluations.iter().cloned().map(|eval| {
-                                            let ptr = normalize(eval.symbol.get_symbol_ptr().clone());
-                                            eval.with_symbol_ptr(ptr)
-                                        }));
+                                        let evaluations = session.st()[_enter_].evaluations.clone();
+                                        for eval in evaluations.iter() {
+                                            push_enter(session, eval.symbol.get_symbol_ptr().clone());
+                                        }
                                     } else if matches!(symbol_key, SymbolKey::Class(_)) && instance
                                     {
                                         // An inherited `__enter__` (`@contextmanager` gives a
                                         // `_GeneratorContextManager[T]`), with the type arguments of the object.
-                                        let results = decorators::member_results(session, &manager, "__enter__");
-                                        enter_evals.extend(
-                                            results
-                                                .into_iter()
-                                                .map(normalize)
-                                                .filter(|result| generics::type_var_of(session, result).is_none())
-                                                .map(|result| Evaluation::eval_from_ptr(&result)),
-                                        );
+                                        let results: Vec<_> = decorators::member_results(session, &manager, method_name)
+                                            .into_iter()
+                                            .filter(|result| generics::type_var_of(session, result).is_none())
+                                            .collect();
+                                        for result in results {
+                                            push_enter(session, result);
+                                        }
                                     }
                                 }
                             }

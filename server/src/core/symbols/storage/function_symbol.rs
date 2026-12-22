@@ -162,14 +162,55 @@ impl FunctionSymbol {
         let mut literal_item = false;
         for new_eval in evals {
             let returned = new_eval.symbol.get_symbol_ptr().upgrade_weak(session.st());
-            if let Some(SymbolKey::Variable(v)) = returned {
-                let index = session.st()[function].args.iter()
-                    .filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
-                    .position(|arg| arg.symbol.upgrade(session.st()) == Some(v));
+            // A parameter returned directly or through local aliases (`g = func; return g`), even when the
+            // parameter is annotated (`func: Callable[..., Any]`): the argument itself, not its annotation.
+            let mut returned_param = None;
+            if let Some(SymbolKey::Variable(mut variable)) = returned {
+                let mut seen = vec![variable];
+                for _ in 0..16 {
+                    let index = session.st()[function].args.iter()
+                        .filter(|arg| matches!(arg.arg_type, ArgumentType::POS_ONLY | ArgumentType::ARG))
+                        .position(|arg| arg.symbol.upgrade(session.st()) == Some(variable));
+                    if let Some(index) = index {
+                        returned_param = Some((index, variable));
+                        break;
+                    }
+                    let local = &session.st()[variable];
+                    if !matches!(local.parent(), crate::core::symbols::storage::FileContentParent::Function(parent)
+                        if parent == function)
+                        || local.evaluations.len() != 1
+                    {
+                        break;
+                    }
+                    let next = local.evaluations[0].symbol.get_symbol_ptr().upgrade_weak(session.st());
+                    match next {
+                        Some(SymbolKey::Variable(next)) if !seen.contains(&next) => {
+                            seen.push(next);
+                            variable = next;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            if let Some((index, parameter)) = returned_param {
                 let function_symbol = &mut session.sync_odoo.symbol_table[function];
-                if let Some(index) = index && !function_symbol.returned_params.contains(&index) {
+                if !function_symbol.returned_params.contains(&index) {
                     function_symbol.returned_params.push(index);
                 }
+                // `self`/`cls` (`return self`, also through a local alias) keeps its receiver: the object the
+                // method is called on, not the class that declares the method.
+                let receiver = session.st()[parameter]
+                    .evaluations
+                    .iter()
+                    .filter(|eval| matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::SELF(_)))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !receiver.is_empty() {
+                    returned_values.extend(receiver);
+                } else {
+                    returned_values.push(Evaluation::eval_from_symbol(session.st(), parameter, None));
+                }
+                continue;
             }
             for mut out_eval in new_eval.get_eval_out_of_function_scope(session, function) {
                 literal_item |= generics::drop_literal_items(out_eval.symbol.get_mut_symbol_ptr(), direct_display) && !direct_display;

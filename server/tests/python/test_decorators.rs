@@ -123,3 +123,45 @@ pub fn test_decorators_have_no_diagnostics(mut session: SessionInfo) {
     let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
     assert!(diagnostics.is_empty(), "unexpected diagnostics: {:?}", diagnostics.iter().map(|d| (d.range.start.line, &d.code, &d.message)).collect::<Vec<_>>());
 }
+
+
+/// A descriptor instance decorating a method gives what its `__get__` gives when reached as an attribute, and
+/// `name = property(fget, ...)` in a class body is a property of the getter's result.
+pub fn test_descriptor_and_property_call(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/descriptor_property.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+
+/// `functools.partial(f, ...)(...)` and `partialmethod` give the result of `f`.
+pub fn test_partial_and_partialmethod(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/partial.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+
+/// Arguments of a callable value (`Callable[[A], R]`, an object's `__call__`), of methods under
+/// `lru_cache`/`singledispatchmethod`; alias of an annotated parameter, bare `@lru_cache`, `asynccontextmanager`.
+pub fn test_loose_arguments_and_minor_boundaries(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/loose_arguments.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+
+/// `Self` returned by a method of an external stub class is the receiver.
+pub fn test_external_self_methods(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/external_self.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}

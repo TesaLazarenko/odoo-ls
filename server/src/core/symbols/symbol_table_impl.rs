@@ -1945,7 +1945,11 @@ impl SymbolTable {
         let Some(SymbolKey::Function(get_method)) = get_method else {
             return res;
         };
-        SyncOdoo::ensure_func_evaluations(session, get_method);
+        if session.st().get_file(get_method.into()).is_some_and(|file| session.st().is_external(file.into())) {
+            SyncOdoo::ensure_generic_func_evaluations(session, get_method);
+        } else {
+            SyncOdoo::ensure_func_evaluations(session, get_method);
+        }
         let evaluations = session.st()[get_method].evaluations.clone();
         let merged_context = if let Some(context) = context {
             &Context::merge(context, symbol_context)
@@ -1963,20 +1967,37 @@ impl SymbolTable {
                 }
                 return res;
             }
+        let receiver_args = match symbol_context.get(ContextKey::TypeArgs) {
+            Some(ContextValue::TypeArgs(args)) => Some(args.clone()),
+            _ => None,
+        };
         for get_method_eval in evaluations.iter() {
             let get_result = get_method_eval.symbol.get_symbol_as_weak(session, Some(merged_context), &mut vec![], None);
             if !get_result.weak.is_expired(session.st()) {
                 let mut eval = Evaluation::eval_from_symbol(session.st(), get_result.weak, get_result.instance);
-                match eval.symbol.get_mut_symbol_ptr() {
-                    EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) => {
+                if let EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) = eval.symbol.get_mut_symbol_ptr() {
+                    weak.context = get_result.context.clone();
+                }
+                let mut values = vec![eval.symbol.get_symbol_ptr().clone()];
+                // `partialmethod[T].__get__ -> Callable[..., T]`: the type variables of the instance are
+                // bound in what the descriptor gives.
+                if let Some(args) = receiver_args.as_ref()
+                    && let Some(owner) = crate::core::generics::owner_class(session, get_method.into())
+                {
+                    let bindings = crate::core::generics::bindings_for(session, class_key.into(), Some(args), owner);
+                    if !bindings.is_empty() {
+                        values = values.iter().flat_map(|value| crate::core::generics::substitute(session, value, &bindings)).collect();
+                    }
+                }
+                for mut value in values {
+                    if let EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) = &mut value {
                         if let Some(eval_sym) = weak.weak.upgrade(session.st())
                             && eval_sym == class_key {
                                 continue;
                             }
                         weak.context.insert(ContextKey::BaseAttr, ContextValue::SYMBOL(base_attr.into()));
-                        res.push(eval.symbol.get_symbol_ptr().clone());
-                    },
-                    _ => {}
+                        res.push(value);
+                    }
                 }
             }
         }
@@ -1984,9 +2005,55 @@ impl SymbolTable {
     }
 
     fn next_refs_variable(session: &mut SessionInfo, key: VariableKey, context: Option<&Context>, symbol_context: &Context) -> Vec<EvaluationSymbolPtr> {
+        // `name = property(fget, ...)` in a class body: what the getter returns
+        if let Some(getter) = session.sync_odoo.symbol_table[key].property_getter
+            && let Some(SymbolKey::Function(getter)) = getter.upgrade(session.st())
+        {
+            return Self::next_refs_property_function(session, getter, context, symbol_context);
+        }
         let evaluations = session.sync_odoo.symbol_table[key].evaluations.clone();
         let refs = Self::next_refs_of_evaluations(session, evaluations, context, symbol_context);
         Self::substitute_member_type(session, refs, symbol_context)
+    }
+
+    /// The values a decorated function was replaced by when it is reached as an attribute of a class or an object
+    /// (`@descriptor def v`: `self.v` is what `__get__` gives). A decorated name by itself keeps the function, which
+    /// the call logic checks.
+    fn next_refs_decorated_function(session: &mut SessionInfo, function: FunctionKey, symbol_context: &Context) -> Vec<EvaluationSymbolPtr> {
+        if symbol_context.get(ContextKey::IsAttrOfInstance).is_none()
+            && symbol_context.get(ContextKey::ParentInstance).is_none()
+        {
+            return vec![];
+        }
+        SyncOdoo::ensure_func_evaluations(session, function);
+        let values = match session.st()[function].decorated.as_deref() {
+            Some(crate::core::decorators::Decorated::Loose(values)) => values.to_vec(),
+            Some(crate::core::decorators::Decorated::Typed(values)) => values
+                .iter()
+                .filter(|value| crate::core::generics::signature(value).is_none())
+                .cloned()
+                .collect(),
+            _ => vec![],
+        };
+        values
+            .into_iter()
+            .map(|mut value| {
+                if let EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak) = &mut value {
+                    for key in [
+                        ContextKey::BaseAttr,
+                        ContextKey::BaseIsSelf,
+                        ContextKey::IsAttrOfInstance,
+                        ContextKey::ParentInstance,
+                        ContextKey::UnionAlternative,
+                    ] {
+                        if let Some(entry) = symbol_context.get(key) {
+                            weak.context.insert(key, entry.clone());
+                        }
+                    }
+                }
+                value
+            })
+            .collect()
     }
 
     /// A data member or a property of a generic class (`value: T`, `@property -> T`) found on a
@@ -2084,6 +2151,7 @@ impl SymbolTable {
             SymbolKey::Class(c) if !stop_on_type => Self::next_refs_class(session, c, context, symbol_context),
             SymbolKey::Variable(v) => Self::next_refs_variable(session, v, context, symbol_context),
             SymbolKey::Function(f) if session.sync_odoo.symbol_table[f].is_property => Self::next_refs_property_function(session, f, context, symbol_context),
+            SymbolKey::Function(f) if !stop_on_type => Self::next_refs_decorated_function(session, f, symbol_context),
             _ => vec![],
         }
     }
@@ -2230,8 +2298,11 @@ impl SymbolTable {
                     // enqueue evaluations to follow, replacing current evaluation
                     work_queue.extend(Self::propagate_instance(next_sym_refs, next_ref_weak_instance));
                 },
-                SymbolKey::Class(c) if !stop_on_type => {
-                    //On class, follow descriptor declarations
+                SymbolKey::Class(c) if !stop_on_type
+                    || (next_ref_weak.instance == Some(true)
+                        && next_ref_weak.context.get(ContextKey::IsAttrOfInstance).is_some()) => {
+                    //On class, follow descriptor declarations; also for a descriptor reached as an attribute when
+                    //the call logic follows the callee (`self.set_done()`)
                     let next_sym_refs = Self::next_refs_class(session, c, context, &next_ref_weak.context);
                     if next_sym_refs.is_empty() {
                         // keep current evaluation

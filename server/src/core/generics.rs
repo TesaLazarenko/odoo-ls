@@ -1227,6 +1227,44 @@ fn accepting_overloads(session: &SessionInfo, f: FunctionKey, call: &ruff_python
     let is_none = |e: &ruff_python_ast::Expr| matches!(e, ruff_python_ast::Expr::NoneLiteral(_));
     // `def get(self, key, default: None = None)`: only when that argument is None.
     let none_only = |p: &Argument| matches!(p.annotation.as_deref(), Some(ruff_python_ast::Expr::NoneLiteral(_)));
+    // A `None` argument fits a parameter only when its annotation may be `None` (`Optional`, `X | None`,
+    // `Any`, a type variable); not `Callable[..., T]` (`lru_cache(maxsize=...)`).
+    fn annotation_accepts_none(annotation: Option<&ruff_python_ast::Expr>) -> bool {
+        use ruff_python_ast::{Expr, Operator};
+        match annotation {
+            None => true,
+            Some(Expr::NoneLiteral(_)) => true,
+            Some(Expr::Name(name)) => !matches!(name.id.as_str(), "int" | "str" | "float" | "bool" | "bytes"),
+            Some(Expr::BinOp(operation)) if operation.op == Operator::BitOr => {
+                annotation_accepts_none(Some(&operation.left)) || annotation_accepts_none(Some(&operation.right))
+            }
+            Some(Expr::Subscript(subscript)) => {
+                let name = match subscript.value.as_ref() {
+                    Expr::Name(name) => Some(name.id.as_str()),
+                    Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+                    _ => None,
+                };
+                match name {
+                    Some("Callable" | "type") => false,
+                    Some("Optional") => true,
+                    Some("Union" | "Literal") => {
+                        let elements: Vec<&ruff_python_ast::Expr> = match subscript.slice.as_ref() {
+                            Expr::Tuple(tuple) => tuple.elts.iter().collect(),
+                            other => vec![other],
+                        };
+                        elements.iter().any(|element| {
+                            matches!(element, Expr::NoneLiteral(_)) || annotation_accepts_none(Some(element))
+                        })
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+    let none_fits = |param: &Argument, value: &ruff_python_ast::Expr| {
+        !is_none(value) || annotation_accepts_none(param.annotation.as_deref())
+    };
     // Returns the number of arguments whose literal value matched a `Literal[...]` parameter: overloads with
     // literal constraints that match are preferred over a broad parameter (`mode: str` of `open`).
     let specificity = |candidate: &FunctionKey| -> Option<usize> {
@@ -1257,7 +1295,7 @@ fn accepting_overloads(session: &SessionInfo, f: FunctionKey, call: &ruff_python
         }
         let mut given: Vec<usize> = positional.iter().copied().take(call.args.len()).collect();
         if given.iter().zip(call.args.iter()).any(|(&i, value)| {
-            (none_only(params[i]) && !is_none(value)) || !literal_fits(params[i], value)
+            (none_only(params[i]) && !is_none(value)) || !none_fits(params[i], value) || !literal_fits(params[i], value)
         }) {
             return None;
         }
@@ -1269,7 +1307,7 @@ fn accepting_overloads(session: &SessionInfo, f: FunctionKey, call: &ruff_python
             });
             match param {
                 Some(i) if given.contains(&i) => return None,
-                Some(i) if (none_only(params[i]) && !is_none(&keyword.value)) || !literal_fits(params[i], &keyword.value) => return None,
+                Some(i) if (none_only(params[i]) && !is_none(&keyword.value)) || !none_fits(params[i], &keyword.value) || !literal_fits(params[i], &keyword.value) => return None,
                 Some(i) => given.push(i),
                 None if has(ArgumentType::KWARG) => {}
                 None => return None,
@@ -1847,6 +1885,7 @@ fn bind_callable(session: &mut SessionInfo, callable: &CallableSignature, arg: &
         };
         (params, arg_callable.returns.clone())
     } else if let Some(SymbolKey::Function(f)) = arg.upgrade_weak(session.st()) {
+        SyncOdoo::ensure_func_evaluations(session, f);
         match &callable.params {
             CallableParams::ParamSpec(var) => push_binding(out, *var, arg.clone()),
             CallableParams::Concatenate(prefix, var) => {

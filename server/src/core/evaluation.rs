@@ -2940,6 +2940,67 @@ impl Evaluation {
         Some(args)
     }
 
+    /// Whether a returned type is only the receiver (`Self`, `list[Self]`, with no other type variable):
+    /// a method of an external generic class still gives the object it is called on, without bindings.
+    fn returns_only_receiver(session: &mut SessionInfo, function: FunctionKey) -> bool {
+        fn contains_self(ptr: &EvaluationSymbolPtr) -> bool {
+            matches!(ptr, EvaluationSymbolPtr::SELF(_))
+                || generics::type_args(ptr).is_some_and(|args| args.iter().flatten().any(contains_self))
+        }
+        SyncOdoo::ensure_generic_func_evaluations(session, function);
+        let evaluations = session.st()[function].evaluations.clone();
+        !evaluations.is_empty()
+            && evaluations.iter().all(|eval| {
+                let ptr = eval.symbol.get_symbol_ptr();
+                contains_self(ptr) && !generics::has_type_vars(session, ptr)
+            })
+    }
+
+    /// The type variables of a method bound by its receiver: `def copy(self: M) -> M` on an object of a subclass
+    /// (`M` is the object), `def parse_obj(cls: type[M]) -> M` on the class (`M` is an instance of it).
+    fn bind_receiver_type_vars(
+        session: &mut SessionInfo,
+        function: FunctionKey,
+        context: &Context,
+        bindings: &mut generics::Bindings,
+    ) {
+        if !generics::binds_first_param(session, function, context) {
+            return;
+        }
+        let Some(ContextValue::SYMBOL(receiver)) = context.get(ContextKey::BaseAttr) else { return };
+        let Some(receiver @ SymbolKey::Class(_)) = receiver.upgrade(session.st()) else { return };
+        // The annotation itself: the first parameter's value is the class around (`self`/`cls`), not its type.
+        let Some(annotation) = session.st()[function]
+            .args
+            .iter()
+            .find(|arg| matches!(arg.arg_type, crate::core::symbols::function_symbol::ArgumentType::POS_ONLY | crate::core::symbols::function_symbol::ArgumentType::ARG))
+            .and_then(|arg| arg.annotation.clone())
+        else {
+            return;
+        };
+        let position = session.st()[function].body_range.start();
+        let mut deps = vec![vec![], vec![]];
+        let (types, _) = Evaluation::eval_annotation_of_function(
+            session,
+            &annotation,
+            function,
+            function,
+            &position,
+            &mut deps,
+        );
+        for param in types.iter().map(|eval| eval.symbol.get_symbol_ptr()) {
+            let Some(var) = generics::type_var_of(session, param) else { continue };
+            if bindings.iter().any(|(bound, _)| *bound == var) {
+                continue;
+            }
+            let mut receiver_object = generics::weak(receiver, Some(true));
+            if let Some(ContextValue::TypeArgs(args)) = context.get(ContextKey::ReceiverTypeArgs) {
+                receiver_object = generics::with_type_args(receiver_object, args.clone());
+            }
+            bindings.push((var, vec![receiver_object]));
+        }
+    }
+
     /// Whether `expr` can only be a type: `None` or a subscript like `list[int]`.
     fn is_type_expr(expr: &Expr) -> bool {
         matches!(expr, Expr::NoneLiteral(_) | Expr::Subscript(_))
@@ -4004,8 +4065,57 @@ impl Evaluation {
                             if is_in_validation
                                 && let Some(Decorated::Loose(values)) = &decorated
                             {
-                                for value in values.iter().filter(|value| generics::signature(value).is_some()) {
-                                    diagnostics.extend(Evaluation::validate_callable_arguments(session, value, expr));
+                                for value in values.iter() {
+                                    if generics::signature(value).is_some() {
+                                        diagnostics.extend(Evaluation::validate_callable_arguments(session, value, expr));
+                                    } else if value.has_weak()
+                                        && value.get_weak().instance == Some(true)
+                                        && let Some(SymbolKey::Class(class)) = value.upgrade_weak(session.st())
+                                    {
+                                        // An object with `__call__`: its parameters without `self`.
+                                        let (members, _) = SymbolTable::get_member_symbol(
+                                            session,
+                                            class.into(),
+                                            "__call__",
+                                            None,
+                                            true,
+                                            false,
+                                            true,
+                                            false,
+                                            false,
+                                        );
+                                        // `obj.method(x)` of an object with `__get__` calls what that gives
+                                        let is_bound = matches!(expr.func.as_ref(), Expr::Attribute(_))
+                                            && !SymbolTable::get_member_symbol(
+                                                session,
+                                                class.into(),
+                                                "__get__",
+                                                None,
+                                                true,
+                                                false,
+                                                true,
+                                                false,
+                                                false,
+                                            )
+                                            .0
+                                            .is_empty();
+                                        if !is_bound && let Some(&SymbolKey::Function(call)) = members.first() {
+                                            let mut mismatched = false;
+                                            diagnostics.extend(Evaluation::validate_call_arguments(
+                                                session,
+                                                call,
+                                                f,
+                                                expr,
+                                                class.into(),
+                                                None,
+                                                Some(true),
+                                                false,
+                                                Some(parent),
+                                                &mut mismatched,
+                                                false,
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         } else if shadowed_candidates.contains(&candidate_index) {
@@ -4126,7 +4236,11 @@ impl Evaluation {
                                 && !readable
                                 && generics::owner_class(session, f.into())
                                     .is_some_and(|owner| !generics::has_type_params(session, owner));
-                            if call_bindings.is_empty() && !readable && !plain_class_method {
+                            let receiver_only = call_bindings.is_empty()
+                                && !readable
+                                && !plain_class_method
+                                && Evaluation::returns_only_receiver(session, f);
+                            if call_bindings.is_empty() && !readable && !plain_class_method && !receiver_only {
                                 continue;
                             }
                             if plain_class_method {
@@ -4211,12 +4325,18 @@ impl Evaluation {
                                         context,
                                         required_dependencies,
                                     );
-                                    let inferred = generics::infer_call_bindings(
+                                    let mut inferred = generics::infer_call_bindings(
                                         session,
                                         overload,
                                         &positional,
                                         &keywords,
                                         on_object,
+                                    );
+                                    Evaluation::bind_receiver_type_vars(
+                                        session,
+                                        overload,
+                                        &base_sym_weak_eval.context,
+                                        &mut inferred,
                                     );
                                     if !inferred.is_empty() {
                                         results = generics::substitute_all(session, &results, &inferred);
