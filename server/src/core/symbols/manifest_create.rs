@@ -25,9 +25,6 @@ impl ModuleSymbol {
             return;
         };
         let diags = ModuleSymbol::load_manifest(session, module_key, &py_ast);
-        if session.sync_odoo.modules.contains_key(&session.st()[module_key].dir_name) {
-            //TODO: handle multiple modules with the same name
-        }
         session.file_mgr_mut()[manifest_file_info].replace_diagnostics(DiagnosticSource::PY_SYNTAX, diags);
         FileInfo::publish_diagnostics(session, manifest_file_info);
         info!("Detected module: {:?}", session.st()[module_key].path);

@@ -3553,31 +3553,7 @@ impl Evaluation {
                     // No statically known type argument (`cast()`, `cast(*args)`, `cast(**kwargs)`): the normal
                     // stub call gives what it can (`Any`).
                 }
-                //TODO actually we only evaluate if there is only one function behind the evaluation.
-                // we could evaluate the result of each function and filter results by signature matching.
-                /* example:
-
-                def test():
-                    return "5"
-
-                def other_test():
-                    return 5
-
-                b = input()
-                if b:
-                    a = test
-                else:
-                    a = other_test
-
-                print(a)
-
-                c = a()
-
-                print(c) <= string/int with value 5. if we had a parameter to 'other_test', only string with value 5
-                */
                 if base_evals.is_empty() {
-                    /*TODO if multiple evals are found, we could maybe try to validate that they all have the same signature in case of diamond inheritance?
-                    However, other cases should be handled by arch step or syntax? */
                     return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                 }
                 let base_eval_ptrs: Vec<EvaluationSymbolPtr> = base_evals.iter().flat_map(|base_eval| {

@@ -180,18 +180,6 @@ pub fn is_dir_cs(path: &str) -> bool {
     p.is_dir()
 }
 
-//TODO use it?
-pub fn is_symlink_cs(path: String) -> bool {
-    match fs::canonicalize(path) {
-        Ok(canonical_path) => {
-            fs::metadata(canonical_path).unwrap().is_symlink()
-        }
-        Err(_err) => {
-            false
-        }
-    }
-}
-
 pub trait ToFilePath {
     fn to_file_path(&self) -> Result<PathBuf, Box<dyn std::error::Error>>;
 }

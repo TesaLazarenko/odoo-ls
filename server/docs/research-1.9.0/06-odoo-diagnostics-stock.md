@@ -320,7 +320,7 @@ l10n_ch_pos, nemhandel, hr_skills). Рекомендовано: P1 — 16 мал
   - `account_test/report/report_account_test.py:22`: `account.move` не має `reconciled` (є в `account.move.line`) (OLS03011).
   - `l10n_cz/tests/test_moves.py:57` (18): `bank.rec.widget` (Enterprise) без перевірки; `sale_timesheet/tests/test_sale_timesheet_portal.py:31`
     (20): поле `validated` (Enterprise) без перевірки; `stock_dropshipping/tests/test_purchase_order.py:92` (18):
-    `sale.order.project_id` з `sale_project`, що не встановлюється (README regression-1.7.0).
+    `sale.order.project_id` з `sale_project`, що не встановлюється (README regression-1.8.0).
 - **Мертвий застарілий код** (поле/модель/метод зник): `website_slides` `_generate_signed_token` (18),
   `l10n_ro_efactura_synchronize` компут без поля (18), `hr_holidays/tests/test_allocations.py:167` (не `test_`-метод),
   `l10n_account_withholding_tax` `_compute_comodel_full_amount` без поля, `website_event/tests/common.py`
@@ -500,7 +500,7 @@ python3 $T/guards.py OLS03002 18.0,19.0,20.0 # рядки перевірок (in
 # фікстура (cwd server/ репозиторію, ~4 с):
 $T/run.sh $PWD/server/docs/research-1.9.0/fixtures/06-diagnostics-stock/addons 18.0
 # закриття встановлення, як в Odoo:
-python3 server/docs/regression-1.7.0/tools/closure.py ~/odoo_linter/.odoo-src/18.0 l10n_sg_ubl_pint l10n_sg
+python3 server/docs/regression-1.8.0/tools/closure.py ~/odoo_linter/.odoo-src/18.0 l10n_sg_ubl_pint l10n_sg
 # контейнер Odoo 18 (лише читання): monkeypatch werkzeug.urls
 docker exec -i odoo-bot18-odoo python3 -c "import odoo, odoo.http; import werkzeug.urls as u; print(hasattr(u, 'url_parse'))"
 ```

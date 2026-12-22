@@ -57,7 +57,7 @@ references) працюють через tsserver і на Odoo 18 добре ти
   `browser`/`es2022`/`qunit`) і `_eslintignore`. Діагностики правил, яких немає в конфігурації, — не порушення стандарту
   проєкту. Для проєкту зі своєю конфігурацією так само: показувати треба те, що вмикає вона.
 - **Частота** — таблиця «правило → діагностик сервера / з них дає конфігурація Odoo» на всьому Odoo
-  (`whole-*-star.json`; ESLint 8.57.1, `tools/eslint_check.js` з regression-1.7.0):
+  (`whole-*-star.json`; ESLint 8.57.1, `tools/eslint_check.js` з regression-1.8.0):
 
   | правило | 18.0 | 19.0 | 20.0 |
   |---|---|---|---|
@@ -318,7 +318,7 @@ eslint-plugin-unicorn) — у `$S/eslint`. tsserver 5.9.3 — `$S/tsc/node_modul
 python3 $F/tools/count.py                       # таблиця правил 18/19/20
 for v in 18.0 19.0 20.0; do python3 $F/tools/items.py $v; done   # research/w07/items-<v>.json
 # кожна діагностика сервера проти ESLint 8: правило окремо і конфігурація Odoo
-node server/docs/regression-1.7.0/tools/eslint_check.js $S/eslint $W/items-18.0.json \
+node server/docs/regression-1.8.0/tools/eslint_check.js $S/eslint $W/items-18.0.json \
      ~/odoo_linter/.odoo-src/18.0/addons/web/tooling/_eslintrc.json $W/eslint-18.0.txt
 # конфігурація Odoo на всіх JS Odoo (поза static/lib) і лише на файлах _eslintignore Odoo
 node $F/tools/odoo_cfg_all.js $S/eslint ~/odoo_linter/.odoo-src/18.0 $W/odoo-cfg-all-18.0.json

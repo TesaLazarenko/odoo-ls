@@ -1,4 +1,4 @@
-# Regression of the 1.7.0 work (`roadmap-1.7.0` against `integration-1.7.0` = b48335fb)
+# Regression of the 1.8.0 work (`roadmap-1.7.0` against `integration-1.7.0` = b48335fb)
 
 Every diagnostic that differs between the two, on the whole of Odoo 18.0, 19.0 and 20.0 (`--parse`, Odoo tracked), is
 classified with evidence, and what the classification rests on is checked against Odoo itself.

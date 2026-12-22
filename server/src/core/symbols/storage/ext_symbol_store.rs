@@ -194,7 +194,7 @@ impl ExtSymbolStore {
         if let Some(object_decl_symbols) = decl_ext_symbols.get(&target)
             && let Some(symbols) = object_decl_symbols.get(name) {
                 for end_symbols in symbols.values() {
-                    //TODO actually we don't take position into account, but can we really?
+                    // External attributes are visible regardless of where they are assigned.
                     result.extend(end_symbols);
                 }
             }

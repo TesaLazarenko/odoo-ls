@@ -436,7 +436,6 @@ impl Server {
 
             // If the operation turns out not to be ready, retry.
             if let Err(e) = res {
-                //TODO what if non-0 index disconnect?
                 if e.is_empty() {
                     continue;
                 }

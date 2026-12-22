@@ -54,7 +54,10 @@ A candidate whose call is not checked takes no part in the comparison of the can
 (OLS01009). When several values give different result types, the result is unknown (as for
 the overloads of a generic call, `generics::merge_alternatives`).
 
-`functools.update_wrapper(w, f)` and `functools.wraps(f)(w)` give back the wrapper `w` itself, read as above.
+`functools.update_wrapper(w, f)`, `functools.wraps(f)(w)` and `@functools.wraps(f)` on `w` give
+back the wrapper `w` itself: a pass-through wrapper (`*args, **kwargs`) keeps the signature of `f`,
+while a wrapper with parameters of its own is checked against its own signature (its body gives
+the result).
 
 A wrapper that keeps the signature of its argument (`functools.wraps`, `(*args, **kwargs)`)
 keeps the meaning of that argument when it is not the function itself: `@logged
@@ -73,9 +76,12 @@ class, but the methods called through it are not checked.
 
 `Callable[[A, B], R]`, `Callable[..., R]` and `Callable[P, R]` (from `typing` or
 `collections.abc`) are instances of `builtins.function` with their signature
-(`ContextKey::Signature`). Calling one gives `R`; its arguments are never checked. Hover shows
-`Callable[[A, B], R]`. A forward reference in it (`Callable[[int], "Item"]`) is the type it names,
-as in other type arguments.
+(`ContextKey::Signature`). Calling one gives `R`; a value of `Callable[[A, B], R]` named by a
+parameter or a variable is called with exactly two positional arguments and no keyword (OLS01007,
+OLS01008), while `Callable[..., R]` and `Callable[P, R]` take anything. An attribute declared
+`Callable[...]` is not checked, as `generics.md` explains. Hover shows `Callable[[A, B], R]`. A
+forward reference in it (`Callable[[int], "Item"]`) is the type it names, as in other type
+arguments.
 
 Calling an object (`Registry()(f)`, `self.env(su=True)`) gives the result of its `__call__`, with
 the type arguments of the object and the type variables of the method bound from the arguments;
@@ -96,12 +102,14 @@ typeshed's stubs (`SyncOdoo::default_stubs`); the directories of the `additional
 come after both, and `no_typeshed_stubs` removes both built-in directories, so this stub too
 (the false OLS01007 on calls of functions made by `decorator` then comes back).
 
+A library on `sys.path` without a stub or `py.typed` is read from its source, so its decorators
+are applied like the project's own.
+
 ## Not supported
 
-Checking the arguments of a callable type; `P.args`/`P.kwargs` and `Concatenate`;
-the parameters a wrapper adds or removes (its calls are not checked); descriptors with `__get__` other than the flags above; decorators
-in libraries without stubs (their bodies are not evaluated).
+`P.args`/`P.kwargs` and `Concatenate`; the parameters a wrapper adds or removes (its calls are
+not checked); descriptors with `__get__` other than the flags above.
 
-A pass-through wrapper that adds or drops arguments (`return f(cr, *args, **kwargs)`) is
+A pass-through wrapper that adds or drops arguments (`return f(cr, *args, **kwargs)`) is not
 checked against `f`. Returned parameters are recognized directly (`return func`), not through
 a local alias (`g = func; return g`) when the parameter is annotated.

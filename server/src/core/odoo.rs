@@ -2231,7 +2231,8 @@ impl SyncOdoo {
         sort_result.sorted
             .iter()
             .skip(1) // skip "base"
-            // TODO: decide what to do with invalid modules. For now, we append them at the end.
+            // Invalid modules (a missing dependency or a cycle) are appended after the valid ones;
+            // a missing dependency is reported on the manifest.
             .chain(sort_result.invalid.iter())
             .map(|&name| module_info.get(name).expect("module should exist").0)
             .collect()

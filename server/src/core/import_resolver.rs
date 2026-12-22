@@ -257,7 +257,6 @@ pub fn resolve_import_stmt(session: &mut SessionInfo, source_file_symbol: Symbol
                 0
             );
             if last_symbol.is_none() { //If not a file/package, try to look up in symbols in current file (second parameter of get_symbol)
-                //TODO what if multiple values?
                 let name_symbol_vec = next_symbol.as_ref().unwrap().iter().flat_map(|&s| session.st().get_symbol(s, (&[], &name_last_name), u32::MAX)).collect::<Vec<_>>();
                 last_symbol = if !name_symbol_vec.is_empty() {Some(name_symbol_vec.clone())} else {None};
                 if last_symbol.is_none() {

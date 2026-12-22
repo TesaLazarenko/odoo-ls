@@ -16,10 +16,10 @@ P1 №1: модуль xml_id у `env.ref()` не звірявся з залеж�
 (OLS05078, тести `test_ols05000_2_3_py_file` — рядки `# OLS05078` у `tests/test_env_ref.py`,
 `test_auto_install_is_in_dependencies`), `TODO` прибрано (`git grep` його не знаходить). Кожен рядок `env.ref()` того тесту
 звірено з установником Odoo 18: де стоїть `# OLS05078`, модуль xml_id не встановлюється разом із модулем тесту, де немає —
-встановлюється чи перевірку пройдено (`server/docs/regression-1.7.0/e2e/odoo_env_ref_fixture.sh`). Решта пунктів відтворено
+встановлюється чи перевірку пройдено (`server/docs/regression-1.8.0/e2e/odoo_env_ref_fixture.sh`). Решта пунктів відтворено
 тестом, названим у кожному.
 Регресія діагностик на всьому Odoo 18.0/19.0/20.0 щодо `integration-1.7.0` — у
-[server/docs/regression-1.7.0](server/docs/regression-1.7.0/README.md): кожну з 1404 різниць підтверджено фактами
+[server/docs/regression-1.8.0](server/docs/regression-1.8.0/README.md): кожну з 1404 різниць підтверджено фактами
 самого Odoo (його установник, класи моделей, база з демо-даними), без жодної непідтвердженої; кожну з 1338
 лінтерних діагностик бота — парсером acorn і ESLint 8 (`evidence/lint-*.txt`).
 Місця в коді названо файлом і функцією або текстом коментаря `TODO`: їх знаходить `git grep`.
@@ -82,7 +82,7 @@ P1 №1: модуль xml_id у `env.ref()` не звірявся з залеж�
   розрізняв цього: на `ws_guarded`/`ws_t` він мовчав на 4 справжніх помилках і давав 2 хибні діагностики. На
   Odoo 18/19/20 й проєкті бота результат не змінився (0 різниць): кожну з 276 діагностик, прибраних за
   перевіркою, підтвердило незалежне строге читання (`strict_guards.py`) з фактами самого Odoo
-  (`server/docs/regression-1.7.0`).
+  (`server/docs/regression-1.8.0`).
 - [x] `docker compose exec <service>`, `docker container exec`, глобальні опції (`--context`,
   `-H`), `podman exec -l` і префікс `sudo` розпізнаються: контейнер сервісу береться з
   `docker compose ... ps -a -q <service>` (перевірено на `odoo-bot18-odoo`; тести `parses_docker_exec`, `compose_service_and_global_options`).
@@ -101,7 +101,7 @@ P1 №1: модуль xml_id у `env.ref()` не звірявся з залеж�
   файлів самого Odoo для `odoo-bot18` з addons Odoo 18, так само з Odoo в розкладці deb) — тепер діагностики мають
   лише файли робочого простору, окремих entry і відкриті; у модулях бота жодна діагностика не змінилась (тест
   `test_shadowed_modules`: модуль Odoo поза робочим простором має діагностику, але не публікує її; кожну з 1409 —
-  `server/docs/regression-1.7.0/evidence/botfull-recheck.txt`).
+  `server/docs/regression-1.8.0/evidence/botfull-recheck.txt`).
 
 ### 3. ✅ `modules_scope = "dependencies"`: те, що бачить лише `"all"`
 
