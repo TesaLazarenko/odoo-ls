@@ -68,3 +68,21 @@ class TestGuardedClass(common.TransactionCase):
     def test_ref(self):
         self.env.ref('module_1.xml_test_model')
         self.env['module_1.env_ref_probe']
+
+
+class TestGuardedHelper(common.TransactionCase):
+
+    def _helper_guarded(self):
+        return self.env['module_1.env_ref_probe']
+
+    def _helper_unguarded(self):
+        return self.env['module_1.env_ref_probe']  # OLS03001
+
+    def test_helper_all_calls_guarded(self):
+        if self.env['ir.module.module']._get('module_1').state != 'installed':
+            self.skipTest("module_1 is required")
+        self._helper_guarded()
+        self._helper_guarded()
+
+    def test_helper_called_unguarded(self):
+        self._helper_unguarded()

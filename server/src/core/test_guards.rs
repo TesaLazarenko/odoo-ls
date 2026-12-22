@@ -27,7 +27,8 @@
 //!   without the module ([`Failure`]).
 
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Int, Number, Stmt, UnaryOp};
+use ruff_python_ast::{BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Int, ModModule, Number, PySourceType, Stmt, UnaryOp};
+use ruff_python_parser::Parsed;
 use ruff_text_size::{Ranged, TextSize};
 
 use crate::core::file_mgr::FileMgr;
@@ -35,6 +36,7 @@ use crate::core::flow_checks::{fact_at, leaves, test_after, FlowCheck};
 use std::path::Path;
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::core::symbols::ModuleSymbol;
 use crate::core::symbols::symbol_keys::{ModuleKey, SourceFileKey, SymbolKey};
@@ -144,8 +146,162 @@ fn guarded(
     let session: &SessionInfo = session;
     let own = session.st()[from_module].dir_name.to_string();
     let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()), unknown };
-    let guards = Guards { proof: &proof, in_tests, failure, assigned: RefCell::new(vec![]) };
-    fact_at(&guards, ast.get_stmts(), offset, false)
+    let mut callers = HelperCalls { from_module, failure, files: None, known: HashMap::default() };
+    guarded_in_ast(&proof, &mut callers, in_tests, ast.get_stmts(), offset)
+}
+
+/// The calls of the helpers of the tests of a module, for one check.
+struct HelperCalls {
+    from_module: ModuleKey,
+    failure: Failure,
+    /// The Python files of its tests, read at the first helper, each parsed once and only when it names a helper.
+    files: Option<Vec<TestFile>>,
+    /// Whether every call of a helper is guarded; `None` while it is looked at (a helper that calls itself).
+    known: HashMap<String, Option<bool>>,
+}
+
+struct TestFile {
+    text: String,
+    parsed: Option<Rc<Parsed<ModModule>>>,
+}
+
+/// The direct check at `offset`, else interprocedural: inside a helper method of the tests of a module, when every call
+/// of the helper is guarded (a `skipTest`/`ensure_installed` or a check before the call).
+fn guarded_in_ast(proof: &Proof, callers: &mut HelperCalls, in_tests: bool, stmts: &[Stmt], offset: TextSize) -> bool {
+    let guards = Guards { proof, in_tests, failure: callers.failure, assigned: RefCell::new(vec![]) };
+    if fact_at(&guards, stmts, offset, false) {
+        return true;
+    }
+    in_tests
+        && enclosing_function_name(stmts, offset)
+            .is_some_and(|helper| helper_is_guarded(proof, callers, &helper).unwrap_or(false))
+}
+
+/// Whether `helper` is called, and only where the check holds. `None` inside itself: that call says nothing.
+fn helper_is_guarded(proof: &Proof, callers: &mut HelperCalls, helper: &str) -> Option<bool> {
+    if let Some(known) = callers.known.get(helper) {
+        return *known;
+    }
+    callers.known.insert(helper.to_string(), None);
+    let count = callers.test_files(proof.session).len();
+    let mut calls = 0usize;
+    let mut guarded = true;
+    let mut recursive = false;
+    'files: for index in 0..count {
+        let file = &mut callers.test_files(proof.session)[index];
+        if !file.text.contains(helper) {
+            continue;
+        }
+        let parsed = file
+            .parsed
+            .get_or_insert_with(|| Rc::new(ruff_python_parser::parse_unchecked_source(&file.text, PySourceType::Python)))
+            .clone();
+        let stmts: &[Stmt] = parsed.suite().as_ref();
+        let mut finder = CallFinder { name: helper, calls: vec![] };
+        visitor::walk_body(&mut finder, stmts);
+        for call in finder.calls {
+            let offset = call.range().start();
+            let guards = Guards { proof, in_tests: true, failure: callers.failure, assigned: RefCell::new(vec![]) };
+            let holds = fact_at(&guards, stmts, offset, false).then_some(true).or_else(|| {
+                enclosing_function_name(stmts, offset).map_or(Some(false), |caller| helper_is_guarded(proof, callers, &caller))
+            });
+            match holds {
+                Some(true) => calls += 1,
+                Some(false) => {
+                    guarded = false;
+                    break 'files;
+                }
+                None => recursive = true,
+            }
+        }
+    }
+    if guarded && calls == 0 && recursive {
+        // called only by the helpers being looked at: they decide
+        callers.known.remove(helper);
+        return None;
+    }
+    let result = guarded && calls > 0;
+    callers.known.insert(helper.to_string(), Some(result));
+    Some(result)
+}
+
+impl HelperCalls {
+    fn test_files(&mut self, session: &SessionInfo) -> &mut Vec<TestFile> {
+        self.files.get_or_insert_with(|| {
+            let tests_dir = Path::new(&session.st()[self.from_module].path).join("tests");
+            if !tests_dir.is_dir() {
+                return vec![];
+            }
+            crate::core::module_index::python_files(&tests_dir)
+                .into_iter()
+                .filter_map(|path| {
+                    let path = path.to_string_lossy().to_string();
+                    let text = session
+                        .file_mgr()
+                        .get_file_info(&path)
+                        .and_then(|info| session.file_mgr()[info].text_document().map(|document| document.contents().to_string()))
+                        .or_else(|| crate::utils::read_source(&path).ok())?;
+                    Some(TestFile { text, parsed: None })
+                })
+                .collect()
+        })
+    }
+}
+
+/// The name of the function whose body contains `offset`.
+fn enclosing_function_name(stmts: &[Stmt], offset: TextSize) -> Option<String> {
+    for stmt in stmts {
+        if !stmt.range().contains_inclusive(offset) {
+            continue;
+        }
+        match stmt {
+            Stmt::FunctionDef(f) => return Some(f.name.to_string()),
+            Stmt::ClassDef(c) => return enclosing_function_name(&c.body, offset),
+            Stmt::If(i) => {
+                if let Some(found) = enclosing_function_name(&i.body, offset) {
+                    return Some(found);
+                }
+                if let Some(found) = i.elif_else_clauses.iter().find_map(|clause| enclosing_function_name(&clause.body, offset)) {
+                    return Some(found);
+                }
+            },
+            Stmt::For(f) => return enclosing_function_name(&f.body, offset).or_else(|| enclosing_function_name(&f.orelse, offset)),
+            Stmt::While(w) => return enclosing_function_name(&w.body, offset).or_else(|| enclosing_function_name(&w.orelse, offset)),
+            Stmt::With(w) => return enclosing_function_name(&w.body, offset),
+            Stmt::Try(t) => {
+                return enclosing_function_name(&t.body, offset)
+                    .or_else(|| t.handlers.iter().filter_map(|handler| handler.as_except_handler()).find_map(|handler| enclosing_function_name(&handler.body, offset)))
+                    .or_else(|| enclosing_function_name(&t.orelse, offset))
+                    .or_else(|| enclosing_function_name(&t.finalbody, offset));
+            },
+            Stmt::Match(m) => {
+                return m.cases.iter().find_map(|case| enclosing_function_name(&case.body, offset));
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+struct CallFinder<'a> {
+    name: &'a str,
+    calls: Vec<ExprCall>,
+}
+
+impl<'x> Visitor<'x> for CallFinder<'_> {
+    fn visit_expr(&mut self, expr: &'x Expr) {
+        if let Expr::Call(call) = expr {
+            let matches = match &*call.func {
+                Expr::Name(name) => name.id == self.name,
+                Expr::Attribute(attribute) => attribute.attr.id == self.name,
+                _ => false,
+            };
+            if matches {
+                self.calls.push(call.clone());
+            }
+        }
+        visitor::walk_expr(self, expr);
+    }
 }
 
 /// What proves that `optional` is installed.

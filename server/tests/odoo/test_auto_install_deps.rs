@@ -174,3 +174,62 @@ fn test_auto_install_override_and_model_ids() {
     assert_eq!(codes(&models), [(9, S!("OLS01007"))], "neither definition takes two arguments");
     assert_eq!(codes(&data), [(8, S!("OLS05001"))], "no model lib.nothing");
 }
+
+/// A helper of the tests is guarded when all its calls are, whatever calls it (another helper, itself); a data path that
+/// is a folder (`..`) is reported.
+#[test]
+fn test_guarded_helpers_and_folder_in_data() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (lib, ws) = (root.join("lib"), root.join("ws"));
+    module(&lib, "lib_a", "{'name': 'lib_a', 'depends': ['base']}\n",
+        "from odoo import fields, models\n\n\nclass M(models.Model):\n    _name = 'lib.a'\n    _description = 'a'\n\n    name = fields.Char()\n");
+    module(&lib, "lib_x", "{'name': 'lib_x', 'depends': ['lib_a']}\n",
+        "from odoo import fields, models\n\n\nclass X(models.Model):\n    _inherit = 'lib.a'\n\n    x_b = fields.Char()\n");
+    module(&ws, "ws_t", "{'name': 'ws_t', 'depends': ['lib_a'], 'data': ['..']}\n", "");
+    write(&ws, "ws_t/tests/__init__.py", "from . import test_x\n");
+    let test_x = "from odoo.tests import common
+
+
+class T(common.TransactionCase):
+
+    def _guarded(self):
+        self.env['lib.a'].create({'x_b': 'guarded'})
+
+    def _through(self):
+        self._guarded()
+
+    def _recursive(self, depth):
+        self.env['lib.a'].create({'x_b': 'recursive'})
+        if depth:
+            self._recursive(depth - 1)
+
+    def _half(self):
+        self.env['lib.a'].create({'x_b': 'half'})
+
+    def _only_itself(self):
+        self.env['lib.a'].create({'x_b': 'only itself'})
+        self._only_itself()
+
+    def test_guarded(self):
+        self.ensure_installed('lib_x')
+        self._through()
+        self._recursive(3)
+        self._half()
+
+    def test_not_guarded(self):
+        self._half()
+";
+    write(&ws, "ws_t/tests/test_x.py", test_x);
+    let (mut odoo, mut config) = crate::common::setup_server(true);
+    config.set_string_list(ConfigKey::AddonsPaths, [lib.sanitize(), ws.sanitize()]);
+    odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let tests = ws.join("ws_t/tests/test_x.py").sanitize();
+    let manifest = ws.join("ws_t/__manifest__.py").sanitize();
+    let published = crate::common::get_diagnostics_for_paths(&mut session, &[tests.clone(), manifest.clone()]);
+    let reported: Vec<&str> = published[&tests].iter().map(|d| test_x.lines().nth(d.range.start.line as usize).unwrap().trim()).collect();
+    assert_eq!(reported, ["self.env['lib.a'].create({'x_b': 'half'})", "self.env['lib.a'].create({'x_b': 'only itself'})"]);
+    let codes: Vec<_> = published[&manifest].iter().map(|d| d.code.clone()).collect();
+    assert_eq!(codes, [Some(NumberOrString::String(S!("OLS05050")))]);
+}
