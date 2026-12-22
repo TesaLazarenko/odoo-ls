@@ -192,7 +192,7 @@ impl PythonValidator {
                     self.file_info = None; // Now that the file is deleted, we should drop the key
                 }
             } else if let Some(file_info_key) = self.file_info {
-                FileInfo::publish_diagnostics(session, file_info_key);
+                FileInfo::release_diagnostics(session, file_info_key);
             }
             if !session.sync_odoo.config.file_cache() {
                 if let SymbolKey::Module(m) = symbol {

@@ -8,7 +8,7 @@ use lsp_types::{CompletionItem, CompletionResponse, DocumentSymbolResponse, Goto
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use tracing::{error, info, warn};
-use crate::{constants::{DiagnosticSource, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{build_scheduler::BuildScheduler, entry_point::EntryPointMgr, file_mgr::FileMgr, model::ModelMgr, symbols::{storage::SymbolTable, symbol_table_impl::MemberCache}, tsserver_bridge::TsDiagnostic}, create_session, lsp_types_custom::{ConfigDiagnosticAction, ConfigDiagnosticMessage}};
+use crate::{constants::{DiagnosticSource, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{build_scheduler::BuildScheduler, entry_point::EntryPointMgr, file_mgr::{FileInfo, FileMgr}, model::ModelMgr, symbols::{storage::SymbolTable, symbol_table_impl::MemberCache}, tsserver_bridge::TsDiagnostic}, create_session, lsp_types_custom::{ConfigDiagnosticAction, ConfigDiagnosticMessage}};
 
 use crate::{core::{file_mgr::NoqaInfo, odoo::{Odoo, OdooNotification, RequestYield, SyncOdoo}}, server::ServerError, utils::PathSanitizer, S};
 
@@ -178,6 +178,7 @@ impl <'a> SessionInfo<'a> {
         }
         if session.sync_odoo.watched_file_updates > MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART {
             let _ = session.delayed_process_sender.as_ref().unwrap().send(DelayedProcessingMessage::RESTART);
+            FileInfo::release_all_diagnostics(session);
             return;
         }
         // a dependency removed from a manifest, a module deleted: the closure may have shrunk

@@ -1,10 +1,10 @@
-use crate::core::file_mgr::FileMgr;
+use crate::core::file_mgr::{FileInfo, FileMgr};
 use std::{path::Path, sync::atomic::Ordering};
 
 use lsp_types::MessageType;
 use tracing::{error, info, trace};
 
-use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification, Yield}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet}};
+use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification, Yield}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet, PathSanitizer}};
 
 #[derive(Debug, Clone)]
 pub struct BuildScheduler {
@@ -264,6 +264,19 @@ impl BuildScheduler {
         Some(selected_sym_unwrapped)
     }
 
+    /// The files queued for validation whose diagnostics wait for it (`FileInfo::hold_diagnostics`)
+    fn edited_files_to_validate(session: &SessionInfo) -> Vec<BuildableSymbolKey> {
+        if !session.file_mgr().has_awaiting_validation() {
+            return vec![];
+        }
+        let is_awaiting = |symbol: &BuildableSymbolKey| {
+            symbol.as_source_file_key().is_some_and(|file| session.file_mgr().is_path_awaiting_validation(session.st().file_path(file)))
+                || matches!(symbol, BuildableSymbolKey::Module(module)
+                    if session.file_mgr().is_path_awaiting_validation(&Path::new(&session.st()[*module].path).join("__manifest__.py").sanitize_cow()))
+        };
+        bs!(session).rebuild_validation.iter_valid(&session.sync_odoo.symbol_table).filter(is_awaiting).collect()
+    }
+
     fn add_from_self_reload(session: &mut SessionInfo) {
         for (weak_sym, path, by_itself) in std::mem::take(&mut session.sync_odoo.must_reload_paths) {
             let Some(parent) = weak_sym.upgrade(session.st()) else {
@@ -324,6 +337,10 @@ impl BuildScheduler {
         let resumed = done && Self::has_work_or_pending(session) && session.has_delayed_rebuilds()
             && !session.sync_odoo.need_rebuild && !session.sync_odoo.terminate_rebuild.load(Ordering::SeqCst);
         crate::progress_reporter::rebuild_stopped(session, resumed);
+        // an edited file that nothing is left to validate (not loaded, built too many times..), or a server that has to restart
+        if !done || !Self::has_work(session) || session.sync_odoo.need_rebuild {
+            FileInfo::release_all_diagnostics(session);
+        }
         // pull diagnostics: the diagnostics of an open file changed, the client pulls them again
         if std::mem::take(&mut session.sync_odoo.diagnostics_refresh_pending) {
             let _ = session.send_request::<(), ()>(<lsp_types::request::WorkspaceDiagnosticRefresh as lsp_types::request::Request>::METHOD, ());
@@ -391,6 +408,9 @@ impl BuildScheduler {
             return true;
         }
 
+        // the edited files are validated before the files that depend on them: the client waits for their diagnostics. Read
+        // once, at the first validation: all are queued then. No validation needs another one (see `pop_item`).
+        let mut edited: Option<std::vec::IntoIter<BuildableSymbolKey>> = None;
         //workdone progress
         let mut reporter = ProgressReporterRemaining::new();
         trace!("Starting rebuild: {:?} - {:?} - {:?} - {:?}", bs!(session).rebuild_arch.len(), bs!(session).rebuild_arch_eval.len(), Self::functions_queue_len(session), bs!(session).rebuild_validation.len());
@@ -476,7 +496,9 @@ impl BuildScheduler {
                 session.request_delayed_rebuild();
                 break;
             }
-            let sym = BuildScheduler::pop_item(session, BuildSteps::VALIDATION);
+            let edited = edited.get_or_insert_with(|| Self::edited_files_to_validate(session).into_iter());
+            let sym = edited.find(|symbol| session.st().is_key_valid(*symbol) && bs!(session).rebuild_validation.remove(symbol))
+                .or_else(|| BuildScheduler::pop_item(session, BuildSteps::VALIDATION));
             if let Some(sym_key) = sym {
                 if DEBUG_STEPS {
                     trace!("PROCESSING FROM VALIDATION - {}", session.st().debug_path(sym_key.into()));

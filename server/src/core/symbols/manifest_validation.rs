@@ -40,6 +40,6 @@ impl ModuleSymbol {
         let manifest_path = Path::new(&root_path).join("__manifest__.py");
         let manifest_file_info = session.file_mgr().get_file_info(&manifest_path.sanitize_cow()).expect("file not found in cache");
         session.file_mgr_mut()[manifest_file_info].replace_diagnostics(DiagnosticSource::PY_VALIDATION, diagnostics);
-        FileInfo::publish_diagnostics(session, manifest_file_info);
+        FileInfo::release_diagnostics(session, manifest_file_info);
     }
 }

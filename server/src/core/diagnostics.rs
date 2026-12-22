@@ -90,6 +90,14 @@ impl Diag {
         self.range = range;
     }
 
+    /// The report at the place `shift` gives for its range, `None` if it gives none. A related information without a
+    /// place is left out.
+    pub fn shifted(mut self, shift: impl Fn(TextRange) -> Option<TextRange>) -> Option<Self> {
+        self.range = shift(self.range)?;
+        self.related_info.retain_mut(|related| shift(related.range).map(|range| related.range = range).is_some());
+        Some(self)
+    }
+
     pub fn add_related_info(&mut self, message: String, range: TextRange) {
         self.related_info.push(RelatedInfo { message, range });
     }

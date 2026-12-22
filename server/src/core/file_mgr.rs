@@ -20,6 +20,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use crate::utils::{HashMap, HashSet};
 use crate::core::{config::{DiagnosticFilter, DiagnosticFilterPathType}, js_arch_builder, js_registry, js_utils};
 use crate::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
+use crate::core::js_last_good::TextEdit;
 use crate::core::text_document::TextDocument;
 use crate::features::node_index_ast::IndexedModule;
 use crate::core::symbols::symbol_keys::SourceFileKey;
@@ -513,6 +514,16 @@ pub struct FileInfo {
     alias_values: RefCell<HashMap<TextRange, Option<Expr>>>,
 }
 
+/// The text before an edit and its diagnostics (see [`FileInfo::diagnostics_before_edit`])
+#[derive(Debug, Default)]
+pub struct DiagnosticsBeforeEdit {
+    text: String,
+    /// Without the syntax errors: the parse of the new text gives them at once
+    reports: Vec<Diag>,
+    /// The text had a syntax error
+    syntax_error: bool,
+}
+
 /// Monotonic clock for [`FileInfo::touch`].
 static FILE_ACCESS_TICK: AtomicU64 = AtomicU64::new(1);
 /// Estimated bytes of evictable ASTs/texts loaded since the last budget scan; lets
@@ -746,6 +757,10 @@ impl FileInfo {
         // each of them: kept until then, they do not vanish and come back on each edit
         if !session.file_mgr()[key].uri.ends_with(".xml") {
             session.file_mgr_mut()[key].clear_diagnostics();
+        }
+        // those of the text before, see `hold_diagnostics`
+        if let Some(kept) = session.file_mgr_mut().awaiting_validation.get_mut(&key) {
+            kept.clear();
         }
         Self::_build_ast(session, key, is_external, previous_js);
         true
@@ -1177,7 +1192,70 @@ impl FileInfo {
         diagnostics
     }
 
+    /// What the client shows for the text before an edit, to move it to the text after it (see [`Self::hold_diagnostics`])
+    pub fn diagnostics_before_edit(session: &SessionInfo, key: FileInfoKey) -> DiagnosticsBeforeEdit {
+        let file = &session.file_mgr()[key];
+        let reports: Vec<Diag> = match session.file_mgr().awaiting_validation.get(&key) {
+            Some(kept) => kept.clone(),
+            None => file.diagnostics.values().flatten().filter(|d| !d.has_code(DiagnosticCode::OLS01000)).cloned().collect(),
+        };
+        let syntax_error = !file.syntax_errors().is_empty();
+        match file.file_info_ast.text_document.get() {
+            Some(text) if !reports.is_empty() => DiagnosticsBeforeEdit { text: text.contents().to_string(), reports, syntax_error },
+            _ => DiagnosticsBeforeEdit { syntax_error, ..Default::default() },
+        }
+    }
+
+    /// A Python file was edited and waits for its validation: nothing is published for it until then (or until
+    /// [`Self::release_all_diagnostics`]), so that its reports do not vanish and come back on each edit. Only a syntax
+    /// error, or that it is fixed, is published at once, with the reports of the text before that the edit did not touch.
+    pub fn hold_diagnostics(session: &mut SessionInfo, key: FileInfoKey, before: DiagnosticsBeforeEdit) {
+        let DiagnosticsBeforeEdit { text: previous, reports, syntax_error } = before;
+        let kept = match session.file_mgr()[key].file_info_ast.text_document.get() {
+            Some(text) if !reports.is_empty() => {
+                let edit = TextEdit::between(&previous, text.contents());
+                reports.into_iter().filter_map(|report| report.shifted(|range| edit.shift(range))).collect()
+            }
+            _ => vec![],
+        };
+        session.file_mgr_mut().awaiting_validation.insert(key, kept);
+        if syntax_error || !session.file_mgr()[key].syntax_errors().is_empty() {
+            Self::send_diagnostics(session, key);
+        }
+    }
+
+    /// The file is validated, or will not be: its diagnostics are published as they are now.
+    pub fn release_diagnostics(session: &mut SessionInfo, key: FileInfoKey) {
+        if session.file_mgr_mut().awaiting_validation.remove(&key).is_some() {
+            session.file_mgr_mut()[key].need_push = true;
+        }
+        Self::publish_diagnostics(session, key);
+    }
+
+    /// Releases every file that still waits for its validation: a rebuild ended, and nothing would validate them.
+    pub fn release_all_diagnostics(session: &mut SessionInfo) {
+        let keys: Vec<FileInfoKey> = session.file_mgr().awaiting_validation.keys().copied().collect();
+        for key in keys {
+            // closed meanwhile, and no file of the workspace: it reports nothing any more
+            if !session.file_mgr()[key].opened && !SyncOdoo::is_in_workspace_or_entry(session, &session.file_mgr()[key].uri) {
+                session.file_mgr_mut()[key].clear_diagnostics();
+            }
+            Self::release_diagnostics(session, key);
+        }
+    }
+
+    fn syntax_errors(&self) -> Vec<Diag> {
+        self.diagnostics.get(&DiagnosticSource::PY_SYNTAX).into_iter().flatten().filter(|d| d.has_code(DiagnosticCode::OLS01000)).cloned().collect()
+    }
+
     pub fn publish_diagnostics(session: &mut SessionInfo, key: FileInfoKey) {
+        if session.file_mgr().is_awaiting_validation(key) {
+            return;
+        }
+        Self::send_diagnostics(session, key);
+    }
+
+    fn send_diagnostics(session: &mut SessionInfo, key: FileInfoKey) {
         if !session.file_mgr()[key].need_push {
             return;
         }
@@ -1196,7 +1274,7 @@ impl FileInfo {
             session.file_mgr_mut()[key].need_push = false;
             return;
         }
-        let Some((uri, diagnostics, version)) = Self::lsp_diagnostics(session, key) else { return };
+        let Some((uri, diagnostics, version)) = Self::client_diagnostics(session, key) else { return };
         session.file_mgr_mut()[key].need_push = false;
         // an empty list only clears: nothing to send for a file the client shows nothing for (the
         // thousands of XML, JS and CSV files of Odoo that are validated at load)
@@ -1217,6 +1295,22 @@ impl FileInfo {
     /// The diagnostics of the file as the client gets them (noqa and filters applied), with its
     /// URI and version: `None` if its text cannot be read to place them.
     pub fn lsp_diagnostics(session: &SessionInfo, key: FileInfoKey) -> Option<(Uri, Vec<lsp_types::Diagnostic>, Option<i32>)> {
+        Self::place_diagnostics(session, key, None)
+    }
+
+    /// Those the client is to show now: [`Self::lsp_diagnostics`], or while the file waits for its validation its syntax
+    /// errors and the reports kept from the text before (see [`Self::hold_diagnostics`]).
+    pub fn client_diagnostics(session: &SessionInfo, key: FileInfoKey) -> Option<(Uri, Vec<lsp_types::Diagnostic>, Option<i32>)> {
+        let held = session.file_mgr().awaiting_validation.get(&key).map(|kept| {
+            let mut held = session.file_mgr()[key].syntax_errors();
+            held.extend(kept.iter().cloned());
+            held
+        });
+        Self::place_diagnostics(session, key, held)
+    }
+
+    /// `held`: these instead of the diagnostics of the file
+    fn place_diagnostics(session: &SessionInfo, key: FileInfoKey, held: Option<Vec<Diag>>) -> Option<(Uri, Vec<lsp_types::Diagnostic>, Option<i32>)> {
         // Diagnostics keep offsets; converting them to positions needs the text,
         // which may have been evicted from the AST/text cache.
         let has_diagnostics = !session.file_mgr()[key].diagnostics.values().all(|d| d.is_empty());
@@ -1227,7 +1321,9 @@ impl FileInfo {
         let mut all_diagnostics = Vec::new();
         let mut seen = HashSet::default();
         let is_js = file.file_info_ast.ast.kind() == AstKind::JsAst;
-        let diagnostics = if is_js {
+        let diagnostics = if let Some(held) = held {
+            held
+        } else if is_js {
             Self::js_diagnostics(file)
         } else {
             file.diagnostics.values().flatten().cloned().collect::<Vec<_>>()
@@ -1393,6 +1489,9 @@ pub struct FileMgr {
     /// The files the client holds pushed diagnostics for. Kept apart from the `FileInfo`s: those
     /// are dropped and created again (a reset of the server, a file deleted and back).
     shown_diagnostics: HashSet<String>,
+    /// The Python files edited and not validated since, with the reports of the text before that still have a place
+    /// (see [`FileInfo::hold_diagnostics`]).
+    awaiting_validation: HashMap<FileInfoKey, Vec<Diag>>,
     /// Multiplier of `ast_cache_size` used by `enforce_ast_budget`; 1 except during a references request.
     ast_budget_factor: usize,
 }
@@ -1443,6 +1542,7 @@ impl FileMgr {
             workspace_folders: HashSet::default(),
             file_arena: SlotMap::with_key(),
             shown_diagnostics: HashSet::default(),
+            awaiting_validation: HashMap::default(),
             ast_budget_factor: 1,
         }
     }
@@ -1467,11 +1567,27 @@ impl FileMgr {
         }
     }
 
+    /// Whether the file was edited and not validated since (see [`FileInfo::hold_diagnostics`])
+    pub fn is_awaiting_validation(&self, file_info: FileInfoKey) -> bool {
+        self.awaiting_validation.contains_key(&file_info)
+    }
+
+    /// [`Self::is_awaiting_validation`] of the file at `path`
+    pub fn is_path_awaiting_validation(&self, path: &str) -> bool {
+        self.files.get(path).is_some_and(|&file_info| self.is_awaiting_validation(file_info))
+    }
+
+    pub fn has_awaiting_validation(&self) -> bool {
+        !self.awaiting_validation.is_empty()
+    }
+
     fn drop_file_info(&mut self, file_info: FileInfoKey) {
+        self.awaiting_validation.remove(&file_info);
         self.file_arena.remove(file_info);
     }
 
     fn clear_file_infos(&mut self) {
+        self.awaiting_validation.clear();
         self.file_arena.clear();
     }
 
@@ -1779,9 +1895,9 @@ impl FileMgr {
         } else {
             session.file_mgr_mut().files.remove(file_path);
         }
-        if publish_diagnostics || is_untitled {
+        if publish_diagnostics || is_untitled || session.file_mgr().is_awaiting_validation(file_info) {
             session.file_mgr_mut()[file_info].clear_diagnostics();
-            FileInfo::publish_diagnostics(session, file_info);
+            FileInfo::release_diagnostics(session, file_info);
         }
         session.file_mgr_mut().drop_file_info(file_info);
         session.sync_odoo.component_mgr.forget_file(file_path);
@@ -1794,6 +1910,10 @@ impl FileMgr {
     pub fn clear(session: &mut SessionInfo) {
         let files = session.file_mgr().files.values().copied().collect::<Vec<_>>();
         for file in files {
+            if session.file_mgr().is_awaiting_validation(file) {
+                session.file_mgr_mut()[file].clear_diagnostics();
+                FileInfo::release_diagnostics(session, file);
+            }
             let file_mgr = session.file_mgr();
             if !file_mgr.is_in_workspace(&file_mgr[file].uri) {
                 continue;

@@ -4387,7 +4387,7 @@ impl Odoo {
             session.log_message(MessageType::INFO, format!("File update: {}", path.sanitize_cow()));
             SyncOdoo::refresh_unloaded_module_of_path(session, &path);
             let file_extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            let (valid, updated) = Odoo::update_file_cache(session, &path.sanitize_cow(), file_extension, None, -100);
+            let (valid, updated) = Odoo::update_file_cache(session, &path.sanitize_cow(), file_extension, None, -100, false);
             if updated && matches!(file_extension, "xml" | "csv") {
                 DynamicXmlIds::loaded_file_changed(session, &path.sanitize());
             }
@@ -4432,7 +4432,7 @@ impl Odoo {
                                 range: None,
                                 range_length: None,
                                 text: params.text_document.text
-                            }]), params.text_document.version);
+                            }]), params.text_document.version, false);
                             if valid {
                                 session.sync_odoo.opened_files.push(sanitized_path.to_string());
                                 if session.sync_odoo.state_init != InitState::NOT_READY
@@ -4471,7 +4471,7 @@ impl Odoo {
                             range: None,
                             range_length: None,
                             text: params.text_document.text
-                        }]), params.text_document.version);
+                        }]), params.text_document.version, false);
                         if updated && matches!(file_extension, "xml" | "csv") {
                             DynamicXmlIds::loaded_file_changed(session, &sanitized_path);
                         }
@@ -4562,7 +4562,7 @@ impl Odoo {
                     range: None,
                     range_length: None,
                     text: params.text_document.text
-                }]), params.text_document.version);
+                }]), params.text_document.version, false);
                 if valid {
                     session.sync_odoo.opened_files.push(path.clone());
                     if session.sync_odoo.state_init == InitState::NOT_READY {
@@ -4636,7 +4636,7 @@ impl Odoo {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            let updated = Odoo::update_file_cache(session, &path, &extension, None, -100) == (true, true);
+            let updated = Odoo::update_file_cache(session, &path, &extension, None, -100, false) == (true, true);
             if updated && session.sync_odoo.state_init != InitState::NOT_READY {
                 Odoo::update_file_index(session, Path::new(&path), &extension, false, false);
                 let is_custom = session
@@ -4942,7 +4942,7 @@ impl Odoo {
             "untitled" => "py",
             _ => return,
         };
-        let (valid, updated) = Odoo::update_file_cache(session, &path, file_extension, Some(&params.content_changes), params.text_document.version);
+        let (valid, updated) = Odoo::update_file_cache(session, &path, file_extension, Some(&params.content_changes), params.text_document.version, true);
         if updated && matches!(file_extension, "xml" | "csv") {
             DynamicXmlIds::loaded_file_changed(session, &path);
         }
@@ -5013,12 +5013,22 @@ impl Odoo {
 
     // return (valid, updated) booleans
     // if the file has been updated, is valid for an index reload, and contents have been changed
-    fn update_file_cache(session: &mut SessionInfo, path: &str, extension: &str, content: Option<&[TextDocumentContentChangeEvent]>, version: i32) -> (bool, bool) {
+    // `is_edit`: a didChange. The diagnostics of a Python file wait for the validation (`FileInfo::hold_diagnostics`)
+    fn update_file_cache(session: &mut SessionInfo, path: &str, extension: &str, content: Option<&[TextDocumentContentChangeEvent]>, version: i32, is_edit: bool) -> (bool, bool) {
         if Odoo::is_recognized_extension(session, extension) || Odoo::is_po_extension(extension) || Odoo::is_config_workspace_file(session, Path::new(path)){
             session.log_message(MessageType::INFO, format!("File Change Event: {}, version {}", path, version));
+            // only a file of the workspace is validated, once the server is ready
+            let before = (is_edit && extension == "py" && session.sync_odoo.state_init != InitState::NOT_READY && SyncOdoo::is_in_workspace_or_entry(session, path))
+                .then(|| session.file_mgr().get_file_info(path).map(|file_info| FileInfo::diagnostics_before_edit(session, file_info)).unwrap_or_default());
             let (file_updated, file_info) = FileMgr::update_file_info(session, path, content, Some(version), false);
-            FileInfo::publish_diagnostics(session, file_info); //To push potential syntax errors or refresh previous one
-            return (!session.file_mgr()[file_info].opened || version >= 0, file_updated);
+            let valid = !session.file_mgr()[file_info].opened || version >= 0;
+            match before {
+                Some(before) if file_updated && valid => FileInfo::hold_diagnostics(session, file_info, before),
+                // opened, or read again from the disk: as before any edit
+                _ if file_updated => FileInfo::release_diagnostics(session, file_info),
+                _ => FileInfo::publish_diagnostics(session, file_info), //To push potential syntax errors or refresh previous one
+            }
+            return (valid, file_updated);
         }
         (false, false)
     }

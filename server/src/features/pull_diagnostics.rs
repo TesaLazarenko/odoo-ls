@@ -19,7 +19,7 @@ impl PullDiagnosticsFeature {
     pub fn get(session: &mut SessionInfo, params: DocumentDiagnosticParams) -> Option<DocumentDiagnosticReportResult> {
         let path = FileMgr::uri2pathname(params.text_document.uri.as_str());
         let items = session.file_mgr().get_file_info(&path)
-            .and_then(|key| FileInfo::lsp_diagnostics(session, key))
+            .and_then(|key| FileInfo::client_diagnostics(session, key))
             .map(|(_, diagnostics, _)| diagnostics)
             .unwrap_or_default();
         let mut hasher = DefaultHasher::new();

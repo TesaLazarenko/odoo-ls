@@ -43,24 +43,43 @@ fn in_text(text: &str, range: TextRange) -> bool {
 
 /// `range` of `previous` after the edit that made `text` of it, if the edit does not touch it
 fn shifted(previous: &str, text: &str, range: TextRange) -> Option<TextRange> {
-    let (old, new) = (previous.as_bytes(), text.as_bytes());
-    let mut prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    while !previous.is_char_boundary(prefix) {
-        prefix -= 1;
+    TextEdit::between(previous, text).shift(range)
+}
+
+/// What an edit left alone: the common prefix and suffix of the texts before and after it
+pub struct TextEdit {
+    prefix: usize,
+    suffix: usize,
+    old_len: usize,
+    new_len: usize,
+}
+
+impl TextEdit {
+    pub fn between(previous: &str, text: &str) -> Self {
+        let (old, new) = (previous.as_bytes(), text.as_bytes());
+        let mut prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        while !previous.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        let most = old.len().min(new.len()) - prefix;
+        let mut suffix = old.iter().rev().zip(new.iter().rev()).take(most).take_while(|(a, b)| a == b).count();
+        while suffix > 0 && !(previous.is_char_boundary(old.len() - suffix) && text.is_char_boundary(new.len() - suffix)) {
+            suffix -= 1;
+        }
+        Self { prefix, suffix, old_len: old.len(), new_len: new.len() }
     }
-    let most = old.len().min(new.len()) - prefix;
-    let mut suffix = old.iter().rev().zip(new.iter().rev()).take(most).take_while(|(a, b)| a == b).count();
-    while suffix > 0 && !(previous.is_char_boundary(old.len() - suffix) && text.is_char_boundary(new.len() - suffix)) {
-        suffix -= 1;
+
+    /// `range` of the text before the edit in the text after it, if the edit does not touch it
+    pub fn shift(&self, range: TextRange) -> Option<TextRange> {
+        if range.end().to_usize() <= self.prefix {
+            return Some(range);
+        }
+        if range.start().to_usize() >= self.old_len - self.suffix {
+            let start = range.start().to_usize() + self.new_len - self.old_len;
+            return Some(TextRange::at(TextSize::new(u32::try_from(start).ok()?), range.len()));
+        }
+        None
     }
-    if range.end().to_usize() <= prefix {
-        return Some(range);
-    }
-    if range.start().to_usize() >= old.len() - suffix {
-        let start = range.start().to_usize() + new.len() - old.len();
-        return Some(TextRange::at(TextSize::new(u32::try_from(start).ok()?), range.len()));
-    }
-    None
 }
 
 #[cfg(test)]

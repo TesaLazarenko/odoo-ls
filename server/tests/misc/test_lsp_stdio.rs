@@ -353,6 +353,46 @@ fn test_lsp_over_stdio() {
     assert!(status.success());
 }
 
+/// Each edit of a Python file publishes its report again, without a list that lacks it before.
+#[cfg(unix)]
+#[test]
+fn test_python_reports_do_not_vanish_between_edits() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
+    let text = "import missing_mod_ols\nimport os\n";
+    std::fs::write(workspace.join("script.py"), text).unwrap();
+    let uri = format!("file://{}", workspace.join("script.py").display());
+    let logs = temp.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut client = Client::start(&logs);
+    client.request("initialize", json!({
+        "processId": null, "rootUri": null, "capabilities": {"workspace": {"configuration": true, "workspaceFolders": true}},
+        "workspaceFolders": [{"uri": format!("file://{}", workspace.display()), "name": "ws"}],
+    }));
+    client.notify("initialized", json!({}));
+    assert!(client.wait_for(Duration::from_secs(120), |m| m["method"] == "$Odoo/loadingStatusUpdate" && m["params"] == "stop").is_some());
+    let lines = |m: &Value| -> Vec<u64> { m["params"]["diagnostics"].as_array().unwrap().iter().map(|d| d["range"]["start"]["line"].as_u64().unwrap()).collect() };
+    let last_edit = |m: &Value, version: u64| m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == json!(uri)
+        && m["params"]["version"] == json!(version) && lines(m) == [version - 1];
+    client.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "python", "version": 1, "text": text}}));
+    assert!(client.wait_for(Duration::from_secs(60), |m| last_edit(m, 1)).is_some(), "the report of the file");
+    client.seen.clear();
+    let start = json!({"line": 0, "character": 0});
+    for version in 2..=6 {
+        client.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"range": {"start": start, "end": start}, "text": "\n"}]}));
+    }
+    assert!(client.wait_for(Duration::from_secs(60), |m| last_edit(m, 6)).is_some(), "the report after the last edit");
+    client.request("shutdown", Value::Null);
+    client.notify("exit", Value::Null);
+    assert!(client.child.wait().unwrap().success());
+    // what came after the last version, to the end of the stream
+    client.wait_for(Duration::from_secs(60), |_| false);
+    let published: Vec<(u64, Vec<u64>)> = published_for(&client.seen, &uri).into_iter().map(|m| (m["params"]["version"].as_u64().unwrap(), lines(m))).collect();
+    assert!(published.iter().all(|(version, lines)| *lines == [version - 1]), "a list without the report, or with it at the place of another version: {published:?}");
+}
+
 /// Clients that are not as the protocol wants: the server answers what it can and goes on.
 #[cfg(unix)]
 #[test]
