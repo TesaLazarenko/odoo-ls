@@ -562,3 +562,70 @@ def break_else_exits(items):
     else:
         return
     value
+
+
+def type_is_narrowing():
+    value = Dog()
+    if bool():
+        value = Cat()
+    if type(value) is Dog:
+        value
+    if type(value) == Dog:
+        value
+
+
+def match_narrowing(subject: Animal):
+    match subject:
+        case Dog():
+            subject
+        case Cat() as y:
+            subject
+            y
+        case other:
+            other
+
+
+from typing import TypeGuard, TypeIs, NoReturn
+
+
+def is_dog_guard(value) -> TypeGuard[Dog]:
+    return isinstance(value, Dog)
+
+
+def is_dog_typeis(value) -> TypeIs[Dog]:
+    return isinstance(value, Dog)
+
+
+def stop() -> NoReturn:
+    raise SystemExit()
+
+
+def guard_narrowing(value: Animal):
+    if is_dog_guard(value):
+        value
+    else:
+        value
+    if is_dog_typeis(value):
+        value
+    if not isinstance(value, Dog):
+        stop()
+    value
+
+
+GlobalValue = Dog()
+
+
+def assign_global():
+    global GlobalValue
+    GlobalValue = Cat()
+
+
+def read_global():
+    GlobalValue
+
+
+def for_target_after_loop():
+    value = Dog()
+    for value in [Cat()]:
+        pass
+    value

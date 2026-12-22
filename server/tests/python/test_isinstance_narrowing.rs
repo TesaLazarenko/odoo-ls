@@ -406,6 +406,42 @@ fn explicit_else_of_negated_check_narrows() {
     });
 }
 
+#[test]
+fn type_is_comparison_narrows() {
+    with_fixture(|session, file_info, file_symbol| {
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 571, 8), vec!["Dog"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 573, 8), vec!["Dog"]);
+    });
+}
+
+#[test]
+fn match_class_pattern_narrows() {
+    with_fixture(|session, file_info, file_symbol| {
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 579, 12), vec!["Dog"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 581, 12), vec!["Cat"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 582, 12), vec!["Cat"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 584, 12), vec!["Animal"]);
+    });
+}
+
+#[test]
+fn type_guard_type_is_and_no_return_narrow() {
+    with_fixture(|session, file_info, file_symbol| {
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 604, 8), vec!["Dog"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 606, 8), vec!["Animal"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 608, 8), vec!["Dog"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 611, 4), vec!["Dog"]);
+    });
+}
+
+#[test]
+fn global_assignment_and_for_target_keep_both_types() {
+    with_fixture(|session, file_info, file_symbol| {
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 623, 4), vec!["Cat", "Dog"]);
+        assert_eq!(sorted_resolved_names(session, file_symbol, file_info, 630, 4), vec!["Cat", "Dog"]);
+    });
+}
+
 fn get_references(session: &mut SessionInfo, path: &str, position: Position) -> Vec<Location> {
     let references_params = ReferenceParams {
         text_document_position: TextDocumentPositionParams {

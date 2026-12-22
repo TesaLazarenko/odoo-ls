@@ -1,4 +1,5 @@
 use super::case_failures;
+use odoo_ls_server::utils::PathSanitizer;
 
 /// Test OLS03011 on the `domain` of the search methods other than `search`, and of the other methods taking one.
 /// The domain is given by position or by keyword, on the model the method is called on.
@@ -41,4 +42,24 @@ fn test_ols03011_search_methods() {
         "search domain diagnostics:\n{}",
         failures.join("\n")
     );
+}
+
+/// A field of one model of a union of models is missing on another one: a warning, not an error.
+#[test]
+fn test_union_of_models_domain_is_warning() {
+    let (mut odoo, config) = crate::common::setup_server(true);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/addons/module_for_diagnostics/models/search_domain.py")
+        .sanitize();
+    let diagnostics = crate::common::get_diagnostics_for_path(&mut session, &path);
+    let lines: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(str::to_string).collect();
+    let line = lines
+        .iter()
+        .position(|text| text.trim() == "return records.search([('parent_id', '=', 'x')])")
+        .expect("union domain line") as u32;
+    let found = crate::common::diag_on_line(&diagnostics, line);
+    assert_eq!(found.len(), 1, "expected one union domain diagnostic, got {found:?}");
+    assert!(matches!(&found[0].code, Some(lsp_types::NumberOrString::String(code)) if code == "OLS03011"));
+    assert_eq!(found[0].severity, Some(lsp_types::DiagnosticSeverity::WARNING));
 }

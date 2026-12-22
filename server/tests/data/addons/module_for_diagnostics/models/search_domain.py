@@ -68,3 +68,14 @@ class SearchDomainDeclared(models.Model):
     def declared_domains(self):
         self.search_count([('unknown_declared_field', '=', 'x')])
         self.search_count(domain=[('unknown_declared_kwarg_field', '=', 'x')])
+
+
+class SearchDomainUnion(models.Model):
+    _name = 'search_domain.union'
+    _description = 'Search Domain Union'
+
+    name = fields.Char()
+
+    def search_union(self, flag):
+        records = self.env['search_domain.record'] if flag else self.env['search_domain.kwargs']
+        return records.search([('parent_id', '=', 'x')])

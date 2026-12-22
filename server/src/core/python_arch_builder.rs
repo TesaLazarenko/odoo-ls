@@ -841,7 +841,13 @@ impl PythonArchBuilder {
             return;
         };
         let Some(last) = tests.last() else { return };
-        let checks = match_narrowing_checks(last, want_negated);
+        let position = last.range().start().to_u32();
+        let guard = |call: &ruff_python_ast::ExprCall| -> Option<type_narrowing::GuardKind> {
+            let function = type_narrowing::callable_function(session, scope, &call.func, position)?;
+            let annotation = type_narrowing::function_return_annotation(session, function)?;
+            type_narrowing::guard_annotation_payload(&annotation).map(|(kind, _)| kind)
+        };
+        let checks = match_narrowing_checks(last, want_negated, Some(&guard));
         let endings: Vec<Ending> = tests
             .iter()
             .flat_map(|test| type_narrowing::expr_endings(test))
@@ -1677,7 +1683,12 @@ impl PythonArchBuilder {
         want_negated: bool,
     ) -> Option<SectionIndex> {
         let test_start = test.range().start();
-        let checks: Vec<_> = match_narrowing_checks(test, want_negated).into_iter()
+        let guard = |call: &ruff_python_ast::ExprCall| -> Option<type_narrowing::GuardKind> {
+            let function = type_narrowing::callable_function(session, scope, &call.func, test_start.to_u32())?;
+            let annotation = type_narrowing::function_return_annotation(session, function)?;
+            type_narrowing::guard_annotation_payload(&annotation).map(|(kind, _)| kind)
+        };
+        let checks: Vec<_> = match_narrowing_checks(test, want_negated, Some(&guard)).into_iter()
             .filter_map(|check| Self::infer_narrowed_name(session, scope, &check, test_start).map(|shadowed| (check, shadowed)))
             .collect();
         if checks.is_empty() {
@@ -1819,7 +1830,7 @@ impl PythonArchBuilder {
     /// `exit()`, `quit()`, `assert_never()`, and `self.skipTest()`/`self.fail()` of a test case.
     fn never_returns(&self, session: &mut SessionInfo, expr: &Expr) -> bool {
         let Expr::Call(call) = expr else { return false };
-        match call.func.as_ref() {
+        let known = match call.func.as_ref() {
             Expr::Name(name) => matches!(name.id.as_str(), "exit" | "quit" | "assert_never"),
             Expr::Attribute(attribute) => match (attribute.value.as_ref(), attribute.attr.id.as_str()) {
                 (Expr::Name(object), "skipTest" | "fail") if matches!(object.id.as_str(), "self" | "cls") => {
@@ -1835,6 +1846,10 @@ impl PythonArchBuilder {
                 _ => false,
             },
             _ => false,
+        };
+        known || {
+            let scope = *self.sym_stack.last().unwrap();
+            type_narrowing::call_never_returns(session, scope, &call.func, call.range().start().to_u32())
         }
     }
 
@@ -2434,6 +2449,13 @@ impl PythonArchBuilder {
             type_narrowing::for_endings(for_stmt)
         });
         let typing_after_iter = self.snapshot_typing_state(session);
+        let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
+        let previous_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
+        // The target belongs to the loop body: after the loop it is one of the ways the loop can end (zero
+        // iterations keep the previous value), so the previous binding is not overwritten. The section starts at
+        // the target, and the target is visible only once the body starts (not in the iterable).
+        let body_start = for_stmt.body.first().map(|stmt| TextSize::new(stmt.range().start().to_u32().saturating_sub(1)));
+        scope_as_sym_mgr.add_section(for_stmt.target.range().start(), None);
         // every name of the target, nested and starred ones too (`for i, (k, *x) in ...`)
         let mut names = vec![];
         python_utils::target_names(&for_stmt.target, &mut names);
@@ -2441,16 +2463,9 @@ impl PythonArchBuilder {
             if binds {
                 self.replace_named_exprs(session, &name.id, for_stmt.iter.range(), for_stmt.iter.range().end());
             }
-            session.st_mut().add_new_variable(scope, &name.id, name.range);
+            let variable = session.st_mut().add_new_variable(scope, &name.id, name.range);
+            session.st_mut()[variable].bound_at = body_start;
             self.on_binding(session, scope, &name.id, None);
-        }
-        let scope_as_sym_mgr = session.st_mut().as_mut_symbol_mgr(scope);
-        let previous_section = SectionIndex::INDEX(scope_as_sym_mgr.get_last_index());
-        if let Some(first_body_stmt) = for_stmt.body.first() {
-            scope_as_sym_mgr.add_section(
-                first_body_stmt.range().start(),
-                None
-            );
         }
 
         let (breaks, continues) = self.visit_loop_body(session, &for_stmt.body);
@@ -2842,6 +2857,11 @@ impl PythonArchBuilder {
                 case.range().start(),
                 Some(previous_section.clone())
             );
+            if let Some(check) = type_narrowing::match_pattern_check(&match_stmt.subject, &case.pattern)
+                && let Some(shadowed) = Self::infer_narrowed_name(session, scope, &check, match_stmt.subject.range().start())
+            {
+                self.declare_narrowing_for_check(session, scope, &check, &shadowed, case.range().start());
+            }
             let mut pattern_names = vec![];
             traverse_match(&case.pattern, &mut pattern_names);
             for (name, range) in pattern_names {
@@ -2849,7 +2869,14 @@ impl PythonArchBuilder {
                 self.on_binding(session, scope, &name, None);
             }
             self.end_narrowings(session, || type_narrowing::pattern_endings(&case.pattern));
-            if let Some(test_clause) = case.guard.as_ref() { self.visit_expr(session, test_clause) }
+            if let Some(test_clause) = case.guard.as_deref() {
+                self.visit_expr(session, test_clause);
+                // `case A() as y if isinstance(y, B):`
+                if let Some(first_stmt) = case.body.first() {
+                    let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
+                    self.declare_narrowing_at(session, scope, test_clause, first_stmt.range().start(), Some(section), false);
+                }
+            }
             self.visit_node(session, &case.body);
             let section = SectionIndex::INDEX(session.st().as_symbol_mgr(scope).get_last_index());
             let exits = self.body_always_exits(session, &case.body);

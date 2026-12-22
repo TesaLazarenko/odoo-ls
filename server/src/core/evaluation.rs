@@ -6195,7 +6195,7 @@ impl Evaluation {
         matches!(diag.code(), "OLS01007" | "OLS01008" | "OLS01010" | "OLS01011")
     }
 
-    fn process_argument_diagnostics(session: &SessionInfo, expr_call: &ExprCall, diagnostics: Vec<Vec<Diag>>, _eval_count: usize) -> Vec<Diag> {
+    fn process_argument_diagnostics(session: &SessionInfo, expr_call: &ExprCall, diagnostics: Vec<Vec<Diag>>, eval_count: usize) -> Vec<Diag> {
         let mut filtered_diagnostics = vec![];
         //iter through diagnostics and check that each evaluation has the same amount of diagnostics with code OLS01007 or OLS01008 or OLS01010
         let all_same_issues = diagnostics.iter().fold_while(None, |acc, diags| {
@@ -6220,9 +6220,17 @@ impl Evaluation {
             },
             None => {}
         }
-        // // we add the rest of the diagnostics as is
+        // // we add the rest of the diagnostics as is; a field missing on one model of a union of models is a
+        // warning (another model may accept it), not an error
+        let union_of_models = eval_count > 1;
         for eval_diag in diagnostics {
-            filtered_diagnostics.extend(eval_diag.into_iter().filter(|d| !Self::is_arity_diag(d)));
+            filtered_diagnostics.extend(eval_diag.into_iter().filter(|d| !Self::is_arity_diag(d)).map(|diag| {
+                if union_of_models && matches!(diag.code(), "OLS03011" | "OLS03014") {
+                    diag.with_severity(lsp_types::DiagnosticSeverity::WARNING)
+                } else {
+                    diag
+                }
+            }));
         }
         filtered_diagnostics
     }

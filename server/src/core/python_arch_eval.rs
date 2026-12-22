@@ -78,6 +78,8 @@ pub struct PythonArchEval {
     safe_import: Vec<bool>,
     /// Re-typing of lambda parameters at validation: only those still without evaluations are typed.
     retype_only: bool,
+    /// The names declared `global` in the function last asked for, see `declares_global`.
+    globals: Option<(FunctionKey, HashSet<String>)>,
 }
 
 impl PythonArchEval {
@@ -93,6 +95,7 @@ impl PythonArchEval {
             diagnostics: Vec::new(),
             safe_import: vec![false],
             retype_only: false,
+            globals: None,
         })
     }
 
@@ -136,6 +139,7 @@ impl PythonArchEval {
             diagnostics: Vec::new(),
             safe_import: vec![false],
             retype_only: true,
+            globals: None,
         };
         Retyper { session, eval: &mut eval }.visit_expr(expr);
     }
@@ -923,6 +927,39 @@ impl PythonArchEval {
                                 }) {
                                     weak.context.insert(ContextKey::FieldName, ContextValue::STRING(name_expr.id.to_string()));
                                 }
+                        }
+                        // A `global name` assignment in a function writes the module variable: its value is one
+                        // of the possible values of the module name (`G = A()` at module level, `G = B()` here).
+                        if let crate::core::symbols::storage::parents::FileContentParent::Function(function) = parent
+                            && self.declares_global(session, function, name_expr.id.as_str())
+                        {
+                            let file = session.st().get_file(variable_key.into());
+                            if let Some(file) = file {
+                                let file_scope = SymbolKey::from(file);
+                                let symbols = session
+                                    .st()
+                                    .get_content_symbol(file_scope, name_expr.id.as_str(), name_expr.range.start().to_u32())
+                                    .symbols;
+                                for symbol in symbols {
+                                    let SymbolKey::Variable(target) = symbol else { continue };
+                                    let target_parent = session.st()[target].parent();
+                                    if target != variable_key
+                                        && !matches!(
+                                            target_parent,
+                                            crate::core::symbols::storage::parents::FileContentParent::Function(_)
+                                                | crate::core::symbols::storage::parents::FileContentParent::Class(_)
+                                        )
+                                    {
+                                        let mut evaluations = session.st()[target].evaluations.clone();
+                                        for evaluation in eval.iter() {
+                                            if !evaluations.contains(evaluation) {
+                                                evaluations.push(evaluation.clone());
+                                            }
+                                        }
+                                        session.st_mut()[target].evaluations = evaluations;
+                                    }
+                                }
+                            }
                         }
                         let v_mut = &mut session.st_mut()[variable_key];
                         v_mut.evaluations = eval;
@@ -2164,6 +2201,103 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         }
     }
 
+    /// The types an `IsinstanceCheck` checks: the expressions of `isinstance(x, T)`, `type(x) is T`, a class pattern,
+    /// or the return annotation of a `TypeGuard`/`TypeIs` function call.
+    fn checked_types_for(
+        &mut self,
+        session: &mut SessionInfo,
+        check: &IsinstanceCheck,
+        scope: SymbolKey,
+        body_start: TextSize,
+    ) -> Vec<CheckedType> {
+        if let Some(guard_func) = check.guard_func {
+            let Some(function) =
+                crate::core::type_narrowing::callable_function(session, scope, guard_func, body_start.to_u32())
+            else {
+                return vec![];
+            };
+            let Some(annotation) = crate::core::type_narrowing::function_return_annotation(session, function) else {
+                return vec![];
+            };
+            let Some((_, payload)) = crate::core::type_narrowing::guard_annotation_payload(&annotation) else {
+                return vec![];
+            };
+            let annotation_scope = session.st().parent(SymbolKey::Function(function)).unwrap_or(scope);
+            let annotation_position = session.st()[function].range.start();
+            let (types, _) = self.checked_type(session, &payload, annotation_scope, annotation_position);
+            return vec![types];
+        }
+        let mut checked = vec![];
+        for type_expr in &check.type_exprs {
+            let (types, diags) = self.checked_type(session, type_expr, scope, body_start);
+            self.diagnostics.extend(diags);
+            checked.push(types);
+        }
+        checked
+    }
+
+    /// Whether `function` declares `name` with `global`. The body is read once for all its assignments.
+    fn declares_global(&mut self, session: &SessionInfo, function: FunctionKey, name: &str) -> bool {
+        if self.globals.as_ref().is_none_or(|(known, _)| *known != function) {
+            self.globals = Some((function, crate::core::type_narrowing::function_globals(session, function)));
+        }
+        self.globals.as_ref().is_some_and(|(_, names)| names.contains(name))
+    }
+
+    /// The classes of the objects `evaluations` give, and whether that is all they may be (`None` aside).
+    fn instance_classes(session: &mut SessionInfo, evaluations: &[Evaluation]) -> (Vec<ClassKey>, bool) {
+        let mut classes = vec![];
+        let mut complete = !evaluations.is_empty();
+        for evaluation in evaluations {
+            let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for followed in SymbolTable::follow_ref(&symbol, session, None, false, false, None, None) {
+                if matches!(followed, EvaluationSymbolPtr::NONE) {
+                    continue;
+                }
+                if followed.has_weak()
+                    && followed.get_weak().instance == Some(true)
+                    && let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st())
+                {
+                    complete &= !generics::is_any(session, &followed) && !generics::is_open_union_alternative(&followed);
+                    if !classes.contains(&class) {
+                        classes.push(class);
+                    }
+                } else {
+                    complete = false;
+                }
+            }
+        }
+        (classes, complete)
+    }
+
+    /// What an object of one of the classes `known` is once checked to be of one of `checked`: a known class that is a
+    /// subclass of a checked one is kept (typing spec, pyright). `complete`: the object is of no other class than
+    /// `known`; when each of them passes the check, the other checked classes say nothing.
+    fn checked_classes(session: &mut SessionInfo, known: &[ClassKey], complete: bool, checked: &[ClassKey]) -> Vec<ClassKey> {
+        let mut kept: Vec<Vec<ClassKey>> = vec![];
+        for &check in checked {
+            let mut passing = vec![];
+            for &class in known {
+                if class == check || ClassSymbol::inherits(session, class, check, &mut None) {
+                    passing.push(class);
+                }
+            }
+            kept.push(passing);
+        }
+        let only_known =
+            complete && !known.is_empty() && known.iter().all(|class| kept.iter().any(|passing| passing.contains(class)));
+        let mut result = vec![];
+        for (&check, passing) in checked.iter().zip(kept) {
+            let narrowed = if passing.is_empty() && !only_known { vec![check] } else { passing };
+            for class in narrowed {
+                if !result.contains(&class) {
+                    result.push(class);
+                }
+            }
+        }
+        result
+    }
+
     /// Fills in the narrowed type for the symbol `declare_narrowing_for_check` declared.
     fn resolve_narrowing_for_check(&mut self, session: &mut SessionInfo, check: &IsinstanceCheck, body_start: TextSize) {
         let scope = *self.sym_stack.last().unwrap();
@@ -2187,21 +2321,19 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         }
         // the classes the name had before the check (a recordset of `res.partner`, a `Sub`)
         let mut shadowed_classes: Vec<ClassKey> = vec![];
+        let mut shadowed_complete = true;
         let narrowed_from = session.st()[variable_key].narrowed_from.clone();
         for shadowed in Self::effective_shadowed(session, &narrowed_from) {
             let SymbolKey::Variable(shadowed) = shadowed else {
+                shadowed_complete = false;
                 continue;
             };
-            for evaluation in session.st()[shadowed].evaluations.clone() {
-                let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
-                for followed in SymbolTable::follow_ref(&symbol, session, None, false, false, None, None) {
-                    if followed.has_weak()
-                        && followed.get_weak().instance == Some(true)
-                        && let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st())
-                        && !shadowed_classes.contains(&class)
-                    {
-                        shadowed_classes.push(class);
-                    }
+            let evaluations = session.st()[shadowed].evaluations.clone();
+            let (classes, complete) = Self::instance_classes(session, &evaluations);
+            shadowed_complete &= complete;
+            for class in classes {
+                if !shadowed_classes.contains(&class) {
+                    shadowed_classes.push(class);
                 }
             }
         }
@@ -2216,12 +2348,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             self.resolve_exclusion(session, check, variable_key, parent, body_start);
             return;
         }
-        let mut checked = vec![];
-        for type_expr in &check.type_exprs {
-            let (types, diags) = self.checked_type(session, type_expr, parent.into(), body_start);
-            self.diagnostics.extend(diags);
-            checked.push(types);
-        }
+        let checked = self.checked_types_for(session, check, parent.into(), body_start);
         let evaluations = if checked.iter().all(|types| types.classes.is_empty() && !types.other) {
             // Unresolved checked type (unimported, TYPE_CHECKING-only, a typo): point at the
             // shadowed declarations, so the narrowing is a no-op instead of erasing the type.
@@ -2233,22 +2360,12 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             .iter()
             .all(|types| !types.classes.is_empty() && !types.other && !types.unresolved)
         {
-            let mut evaluations = vec![];
-            for class in checked.iter().flat_map(|types| types.classes.iter().copied()) {
-                // a known type that is already a subclass of the checked one is kept (typing spec, pyright)
-                let kept: Vec<ClassKey> = shadowed_classes
-                    .iter()
-                    .copied()
-                    .filter(|&known| known == class || ClassSymbol::inherits(session, known, class, &mut None))
+            let classes: Vec<ClassKey> = checked.iter().flat_map(|types| types.classes.iter().copied()).collect();
+            let mut evaluations: Vec<Evaluation> =
+                Self::checked_classes(session, &shadowed_classes, shadowed_complete, &classes)
+                    .into_iter()
+                    .map(|class| Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(class), Some(true)))
                     .collect();
-                for narrowed in if kept.is_empty() { vec![class] } else { kept } {
-                    evaluations.push(Evaluation::eval_from_symbol(
-                        session.st(),
-                        SymbolKey::Class(narrowed),
-                        Some(true),
-                    ));
-                }
-            }
             if check.none {
                 evaluations.push(Evaluation::new_none());
             }
@@ -2430,10 +2547,10 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         body_start: TextSize,
     ) {
         // an unknown type excludes nothing
-        let checked: Vec<ClassKey> = check
-            .type_exprs
+        let checked: Vec<ClassKey> = self
+            .checked_types_for(session, check, parent.into(), body_start)
             .iter()
-            .filter_map(|type_expr| self.checked_type(session, type_expr, parent.into(), body_start).0.sure_class())
+            .filter_map(|types| types.sure_class())
             .collect();
         // the members of a protocol are read too
         let mut deps = vec![vec![], vec![]];
@@ -2579,7 +2696,14 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
 
     /// Counterpart of `declare_narrowing_at`: resolves what it declared at `anchor`.
     fn resolve_narrowing_at(&mut self, session: &mut SessionInfo, test: &Expr, anchor: TextSize, want_negated: bool) {
-        for check in match_narrowing_checks(test, want_negated) {
+        let scope = *self.sym_stack.last().unwrap();
+        let position = test.range().start().to_u32();
+        let guard = |call: &ruff_python_ast::ExprCall| -> Option<crate::core::type_narrowing::GuardKind> {
+            let function = crate::core::type_narrowing::callable_function(session, scope, &call.func, position)?;
+            let annotation = crate::core::type_narrowing::function_return_annotation(session, function)?;
+            crate::core::type_narrowing::guard_annotation_payload(&annotation).map(|(kind, _)| kind)
+        };
+        for check in match_narrowing_checks(test, want_negated, Some(&guard)) {
             self.resolve_narrowing_for_check(session, &check, anchor);
         }
     }
@@ -2915,10 +3039,110 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
 
     fn _visit_match(&mut self, session: &mut SessionInfo<'_>, match_stmt: &ruff_python_ast::StmtMatch) {
         self.visit_expr(session, &match_stmt.subject);
-        match_stmt.cases.iter().for_each(|case| {
-            if let Some(test_clause) = case.guard.as_ref() { self.visit_expr(session, test_clause) }
+        let scope = *self.sym_stack.last().unwrap();
+        for case in match_stmt.cases.iter() {
+            if let Some(check) = crate::core::type_narrowing::match_pattern_check(&match_stmt.subject, &case.pattern) {
+                self.resolve_narrowing_for_check(session, &check, case.range().start());
+            }
+            self.bind_match_captures(session, scope, &match_stmt.subject, &case.pattern);
+            if let Some(test_clause) = case.guard.as_deref() {
+                self.visit_expr(session, test_clause);
+                if let Some(first_stmt) = case.body.first() {
+                    self.resolve_narrowing_at(session, test_clause, first_stmt.range().start(), false);
+                }
+            }
             self.visit_sub_stmts(session, &case.body)
-        });
+        }
+    }
+
+    fn deps_to_file(&mut self, session: &mut SessionInfo, deps: Vec<Vec<crate::core::symbols::symbol_keys::SourceFileKey>>) {
+        session
+            .st_mut()
+            .insert_dependencies(self.file, &deps, self.current_step);
+    }
+
+    /// The type of a captured name of a pattern (`case y:`, `case A() as y`), before its guard and body.
+    fn bind_match_captures(
+        &mut self,
+        session: &mut SessionInfo,
+        scope: SymbolKey,
+        subject: &Expr,
+        pattern: &ruff_python_ast::Pattern,
+    ) {
+        let mut deps = self.new_deps();
+        let subject_evals = Evaluation::eval_from_ast(session, subject, scope, &subject.range().start(), false, &mut deps).0;
+        self.deps_to_file(session, deps);
+        fn bind(session: &mut SessionInfo, scope: SymbolKey, name: &ruff_python_ast::Identifier, evals: Vec<Evaluation>) {
+            if let Some(SymbolKey::Variable(variable)) = session.st().get_positioned_symbol(scope, name.id.as_str(), &name.range) {
+                session.st_mut()[variable].evaluations = evals;
+            }
+        }
+        fn capture_type(
+            eval: &mut PythonArchEval,
+            session: &mut SessionInfo,
+            scope: SymbolKey,
+            pattern: &ruff_python_ast::Pattern,
+            subject_evals: &[Evaluation],
+            position: TextSize,
+        ) -> Vec<Evaluation> {
+            // a pattern that matches something else than objects of known classes leaves the type of the subject
+            let Some((class_exprs, none)) = crate::core::type_narrowing::pattern_class_exprs(pattern) else {
+                return subject_evals.to_vec();
+            };
+            let mut checked = vec![];
+            for class_expr in class_exprs {
+                match eval.checked_type(session, class_expr, scope, position).0 {
+                    types if types.classes.is_empty() || types.other || types.unresolved => return subject_evals.to_vec(),
+                    types => checked.extend(types.classes),
+                }
+            }
+            let (known, complete) = PythonArchEval::instance_classes(session, subject_evals);
+            let mut deps = eval.new_deps();
+            for &class in known.iter() {
+                ClassSymbol::ensure_bases(session, class, eval.file, &mut deps);
+            }
+            eval.deps_to_file(session, deps);
+            let mut instances: Vec<Evaluation> = PythonArchEval::checked_classes(session, &known, complete, &checked)
+                .into_iter()
+                .map(|class| Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(class), Some(true)))
+                .collect();
+            if none {
+                instances.push(Evaluation::new_none());
+            }
+            instances
+        }
+        fn walk(
+            eval: &mut PythonArchEval,
+            session: &mut SessionInfo,
+            scope: SymbolKey,
+            pattern: &ruff_python_ast::Pattern,
+            subject_evals: &[Evaluation],
+            position: TextSize,
+        ) {
+            match pattern {
+                ruff_python_ast::Pattern::MatchAs(as_pattern) => {
+                    if let Some(name) = as_pattern.name.as_ref() {
+                        let evals = match as_pattern.pattern.as_deref() {
+                            Some(inner) => capture_type(eval, session, scope, inner, subject_evals, position),
+                            None => subject_evals.to_vec(),
+                        };
+                        bind(session, scope, name, evals);
+                    }
+                    if let Some(inner) = as_pattern.pattern.as_deref()
+                        && matches!(inner, ruff_python_ast::Pattern::MatchAs(_) | ruff_python_ast::Pattern::MatchOr(_))
+                    {
+                        walk(eval, session, scope, inner, subject_evals, position);
+                    }
+                }
+                ruff_python_ast::Pattern::MatchOr(or_pattern) => {
+                    for alternative in or_pattern.patterns.iter() {
+                        walk(eval, session, scope, alternative, subject_evals, position);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(self, session, scope, pattern, &subject_evals, pattern.range().start());
     }
 
     fn visit_while(&mut self, session: &mut SessionInfo, while_stmt: &StmtWhile) {

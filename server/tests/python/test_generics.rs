@@ -329,6 +329,15 @@ pub fn test_async_await(mut session: SessionInfo) {
 }
 
 
+/// Statements after `return`, `raise` or `sys.exit()` are unreachable: no diagnostics in them.
+pub fn test_unreachable_code(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/unreachable.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
 /// `Callable[Concatenate[X, P], R]`: `P` is the parameters of the wrapped function after the injected leading ones,
 /// and `Callable[Concatenate[X, P], R]` as a result prepends them.
 pub fn test_concatenate_param_spec(mut session: SessionInfo) {

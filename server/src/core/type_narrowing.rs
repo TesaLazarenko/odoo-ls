@@ -4,6 +4,19 @@
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ExprAttribute, ExprBoolOp, ExprCall, ExprCompare, Operator, Parameters, Pattern, Stmt, StmtFor, StmtImport, StmtImportFrom, StmtWhile, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use crate::core::symbols::SymbolTable;
+use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey};
+use crate::core::generics;
+use ruff_python_ast::AnyRootNodeRef;
+use crate::threads::SessionInfo;
+use crate::utils::HashSet;
+
+/// `TypeGuard[T]` narrows the positive branch only; `TypeIs[T]` both branches (PEP 647, PEP 742).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuardKind {
+    TypeGuard,
+    TypeIs,
+}
 
 /// An `isinstance` check on a plain name, or on a chain of attributes of a name (`self.x`, named `self.x`).
 /// It also stands for `x is None` (see `none`): the check of the name against `NoneType`.
@@ -18,6 +31,10 @@ pub struct IsinstanceCheck<'a> {
     pub exclude: bool,
     /// `None` is one of the checked types: `x is None`
     pub none: bool,
+    /// A `TypeGuard`/`TypeIs` function call: the type narrowed to is its return annotation.
+    pub guard: Option<GuardKind>,
+    /// The callee of a `TypeGuard`/`TypeIs` call.
+    pub guard_func: Option<&'a Expr>,
 }
 
 impl IsinstanceCheck<'_> {
@@ -42,10 +59,16 @@ pub fn loop_exit_anchor(orelse: &[Stmt], loop_end: TextSize) -> TextSize {
     orelse.first().map_or_else(|| narrowing_anchor_after(loop_end), |stmt| stmt.range().start())
 }
 
+type GuardLookup<'a> = Option<&'a dyn Fn(&ExprCall) -> Option<GuardKind>>;
+
 /// The checks that hold when `test` evaluated to `!want_negated`.
-pub fn match_narrowing_checks(test: &Expr, want_negated: bool) -> Vec<IsinstanceCheck<'_>> {
+pub fn match_narrowing_checks<'a>(
+    test: &'a Expr,
+    want_negated: bool,
+    guard: GuardLookup<'_>,
+) -> Vec<IsinstanceCheck<'a>> {
     let mut checks = Vec::new();
-    collect_narrowing_checks(test, want_negated, &mut checks);
+    collect_narrowing_checks(test, want_negated, guard, &mut checks);
     // Two declarations at one position are indistinguishable to the lookup, so one name keeps
     // only its last check. Leaves `deduped` in reverse source order.
     // Several false checks of a name (`not (isinstance(x, A) or isinstance(x, B))`) exclude all their types.
@@ -67,30 +90,39 @@ pub fn match_narrowing_checks(test: &Expr, want_negated: bool) -> Vec<Isinstance
     deduped
 }
 
-fn collect_narrowing_checks<'a>(test: &'a Expr, want_negated: bool, out: &mut Vec<IsinstanceCheck<'a>>) {
+fn collect_narrowing_checks<'a>(test: &'a Expr, want_negated: bool, guard: GuardLookup<'_>, out: &mut Vec<IsinstanceCheck<'a>>) {
     if let Expr::BoolOp(bool_op) = test {
         if matches!(bool_op.op, BoolOp::And) == !want_negated {
             // A true `and` or a false `or`: every operand's outcome is known.
             for value in bool_op.values.iter() {
-                collect_narrowing_checks(value, want_negated, out);
+                collect_narrowing_checks(value, want_negated, guard, out);
             }
         } else {
-            intersect_operand_checks(bool_op, want_negated, out);
+            intersect_operand_checks(bool_op, want_negated, guard, out);
         }
         return;
     }
-    if let Some((negated, check)) = match_isinstance_check(test) {
-        out.push(IsinstanceCheck { exclude: negated != want_negated, ..check });
+    if let Some((negated, check)) = match_isinstance_check(test, guard) {
+        // PEP 647: `TypeGuard` only narrows when the call was true.
+        if check.guard == Some(GuardKind::TypeGuard) && negated != want_negated {
+            return;
+        }
+        let exclude = negated != want_negated;
+        // `type(x) is C` is false for an object of a subclass of `C` too: `x` may still be a `C`.
+        if exclude && is_exact_type_compare(test) {
+            return;
+        }
+        out.push(IsinstanceCheck { exclude, ..check });
     }
 }
 
 /// A true `or` or a false `and` says only that *some* operand decided it. Any of them could
 /// have, so a name is narrowed only if every operand narrows it, to the union of what they allow:
 /// `isinstance(a, Dog) or isinstance(a, Cat)` gives `Dog | Cat`, `or flag` gives nothing.
-fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, out: &mut Vec<IsinstanceCheck<'a>>) {
+fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, guard: GuardLookup<'_>, out: &mut Vec<IsinstanceCheck<'a>>) {
     let per_operand: Vec<Vec<IsinstanceCheck<'a>>> = bool_op.values.iter().map(|value| {
         let mut checks = Vec::new();
-        collect_narrowing_checks(value, want_negated, &mut checks);
+        collect_narrowing_checks(value, want_negated, guard, &mut checks);
         checks
     }).collect();
     // only the checks known to hold: one that may be false in some operand excludes nothing for sure
@@ -108,27 +140,93 @@ fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, out
                 .copied().collect(),
             exclude: false,
             none: check.none || same_name.iter().any(|other| other.none),
+            guard: check.guard,
+            guard_func: check.guard_func,
         });
     }
 }
 
+/// `type(x) is C`, `not (type(x) == C)`: a comparison of the class itself, not of the classes it inherits.
+fn is_exact_type_compare(test: &Expr) -> bool {
+    match test {
+        Expr::UnaryOp(unary) => is_exact_type_compare(&unary.operand),
+        Expr::Compare(compare) => match_none_compare(compare).is_none(),
+        _ => false,
+    }
+}
+
 /// `(negated, check)`
-fn match_isinstance_check(test: &Expr) -> Option<(bool, IsinstanceCheck<'_>)> {
+fn match_isinstance_check<'a>(test: &'a Expr, guard: GuardLookup<'_>) -> Option<(bool, IsinstanceCheck<'a>)> {
     if let Expr::UnaryOp(unary) = test {
         if !matches!(unary.op, UnaryOp::Not) {
             return None;
         }
-        let (negated, check) = match_atomic_check(&unary.operand)?;
+        let (negated, check) = match_atomic_check(&unary.operand, guard)?;
         return Some((!negated, check));
     }
-    match_atomic_check(test)
+    match_atomic_check(test, guard)
 }
 
-fn match_atomic_check(expr: &Expr) -> Option<(bool, IsinstanceCheck<'_>)> {
+fn match_atomic_check<'a>(expr: &'a Expr, guard: GuardLookup<'_>) -> Option<(bool, IsinstanceCheck<'a>)> {
     if let Expr::Compare(compare) = expr {
-        return match_none_compare(compare);
+        if let Some(check) = match_none_compare(compare) {
+            return Some(check);
+        }
+        return match_type_compare(compare);
     }
-    Some((false, match_isinstance_call(expr)?))
+    if let Some(check) = match_isinstance_call(expr) {
+        return Some((false, check));
+    }
+    let Expr::Call(call) = expr else { return None };
+    let kind = guard?(call)?;
+    let target = call.arguments.args.first()?;
+    let target_name = attribute_path(target)?;
+    Some((false, IsinstanceCheck {
+        target_name,
+        target_range: target.range(),
+        target,
+        type_exprs: Vec::new(),
+        exclude: false,
+        none: false,
+        guard: Some(kind),
+        guard_func: Some(&call.func),
+    }))
+}
+
+/// `type(x) is C`, `type(x) == C` (and `is not`/`!=`): the checked object is the single argument of `type()`.
+fn match_type_compare(compare: &ExprCompare) -> Option<(bool, IsinstanceCheck<'_>)> {
+    let ([op], [left, right]) = (compare.ops.as_ref(), compare.operands.as_ref()) else { return None };
+    let negated = match op {
+        CmpOp::Is | CmpOp::Eq => false,
+        CmpOp::IsNot | CmpOp::NotEq => true,
+        _ => return None,
+    };
+    fn type_call_target(expr: &Expr) -> Option<&Expr> {
+        let Expr::Call(call) = expr else { return None };
+        let Expr::Name(func) = call.func.as_ref() else { return None };
+        if func.id.as_str() != "type" || call.arguments.args.len() != 1 || !call.arguments.keywords.is_empty() {
+            return None;
+        }
+        Some(&call.arguments.args[0])
+    }
+    let (target, type_expr) = if let Some(target) = type_call_target(left) {
+        (target, right)
+    } else {
+        (type_call_target(right)?, left)
+    };
+    let target_name = attribute_path(target)?;
+    let mut type_exprs = Vec::new();
+    collect_type_exprs(type_expr, &mut type_exprs);
+    Some((negated, IsinstanceCheck {
+        target_name,
+        target_range: target.range(),
+        target,
+        type_exprs,
+        exclude: false,
+        none: false,
+        guard: None,
+        guard_func: None,
+    }))
 }
 
 /// `x is None`, `None is x`, `x is not None`, `self.a.b is None`: exactly one operator.
@@ -151,6 +249,8 @@ fn match_none_compare(compare: &ExprCompare) -> Option<(bool, IsinstanceCheck<'_
         type_exprs: Vec::new(),
         exclude: false,
         none: true,
+        guard: None,
+        guard_func: None,
     }))
 }
 
@@ -174,7 +274,149 @@ fn match_isinstance_call(expr: &Expr) -> Option<IsinstanceCheck<'_>> {
         type_exprs,
         exclude: false,
         none: false,
+        guard: None,
+        guard_func: None,
     })
+}
+
+/// The class expressions a pattern checks its subject against (`case A():`, `case A() as y:`, the alternatives of
+/// `case A() | B():`), and whether `None` is one of its alternatives. `None` when it matches something else too
+/// (`case A() | "auto":`, `case A() | _:`) or no class: it says nothing of the type of the subject then. Class
+/// patterns nested in the attributes of a subject (`case Point(x=A()):`) do not check the subject itself.
+pub fn pattern_class_exprs(pattern: &Pattern) -> Option<(Vec<&Expr>, bool)> {
+    fn collect<'a>(pattern: &'a Pattern, classes: &mut Vec<&'a Expr>, none: &mut bool) -> bool {
+        match pattern {
+            Pattern::MatchClass(class) => {
+                classes.push(&class.cls);
+                true
+            }
+            Pattern::MatchSingleton(singleton) if matches!(singleton.value, ruff_python_ast::Singleton::None) => {
+                *none = true;
+                true
+            }
+            Pattern::MatchAs(as_pattern) => {
+                as_pattern.pattern.as_deref().is_some_and(|inner| collect(inner, classes, none))
+            }
+            Pattern::MatchOr(or_pattern) => {
+                or_pattern.patterns.iter().all(|alternative| collect(alternative, classes, none))
+            }
+            _ => false,
+        }
+    }
+    let (mut classes, mut none) = (vec![], false);
+    (collect(pattern, &mut classes, &mut none) && !classes.is_empty()).then_some((classes, none))
+}
+
+/// `match x: case A():` narrows `x` to `A` (and its `case A() as y` capture to an `A`). The check of the subject.
+pub fn match_pattern_check<'a>(subject: &'a Expr, pattern: &'a Pattern) -> Option<IsinstanceCheck<'a>> {
+    let target_name = attribute_path(subject)?;
+    let (type_exprs, none) = pattern_class_exprs(pattern)?;
+    Some(IsinstanceCheck {
+        target_name,
+        target_range: subject.range(),
+        target: subject,
+        type_exprs,
+        exclude: false,
+        none,
+        guard: None,
+        guard_func: None,
+    })
+}
+
+/// The function a call expression names, when it is a function of the scope. One imported from another file is not
+/// found while the file is built: imports are resolved later.
+pub fn callable_function(session: &SessionInfo, scope: SymbolKey, func: &Expr, position: u32) -> Option<FunctionKey> {
+    let name = match func {
+        Expr::Name(name) => name.id.as_str(),
+        _ => return None,
+    };
+    let inferred = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(position));
+    inferred.symbols.into_iter().rev().find_map(|symbol| {
+        match generics::resolve_imports(session, symbol) {
+            SymbolKey::Function(function) => Some(function),
+            _ => None,
+        }
+    })
+}
+
+/// The definition AST of `function`.
+fn function_definition<'a>(session: &'a SessionInfo<'_>, function: FunctionKey) -> Option<&'a ruff_python_ast::StmtFunctionDef> {
+    let file = session.st().get_file(function.into())?;
+    let path = session.st().file_path(file);
+    let file_info = session.file_mgr().get_file_info(path)?;
+    let ast = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast()?;
+    let node_index = session.st()[function].node_index.load();
+    // A lambda or a function built on the fly has no AST node in the file.
+    let _ = node_index.as_u32()?;
+    match ast.get_by_index(node_index) {
+        AnyRootNodeRef::Stmt(Stmt::FunctionDef(definition)) => Some(definition),
+        _ => None,
+    }
+}
+
+/// The return annotation of `function`, as written.
+pub fn function_return_annotation(session: &SessionInfo, function: FunctionKey) -> Option<Expr> {
+    function_definition(session, function).and_then(|definition| definition.returns.as_deref().cloned())
+}
+
+/// The names `function` declares with `global` (anywhere in its body, not in nested functions or classes).
+pub fn function_globals(session: &SessionInfo, function: FunctionKey) -> HashSet<String> {
+    struct Globals(HashSet<String>);
+    impl<'a> Visitor<'a> for Globals {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Global(global) => self.0.extend(global.names.iter().map(|name| name.id.to_string())),
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => visitor::walk_stmt(self, stmt),
+            }
+        }
+        // a `global` is a statement
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+    let mut globals = Globals(HashSet::default());
+    if let Some(definition) = function_definition(session, function) {
+        definition.body.iter().for_each(|stmt| globals.visit_stmt(stmt));
+    }
+    globals.0
+}
+
+/// Whether the return annotation is `TypeGuard[...]` or `TypeIs[...]`; the slice expression of the type.
+pub fn guard_annotation_payload(annotation: &Expr) -> Option<(GuardKind, Expr)> {
+    let Expr::Subscript(subscript) = annotation else { return None };
+    let name = match subscript.value.as_ref() {
+        Expr::Name(name) => name.id.as_str(),
+        Expr::Attribute(attribute) => attribute.attr.id.as_str(),
+        _ => return None,
+    };
+    let kind = match name {
+        "TypeGuard" => GuardKind::TypeGuard,
+        "TypeIs" => GuardKind::TypeIs,
+        _ => return None,
+    };
+    Some((kind, subscript.slice.as_ref().clone()))
+}
+
+/// Whether the call of `func` never returns: every function the name may be here is annotated `NoReturn` or `Never`
+/// (`if A: def fail() -> None` / `else: def fail() -> NoReturn` may return).
+pub fn call_never_returns(session: &SessionInfo, scope: SymbolKey, func: &Expr, position: u32) -> bool {
+    let Expr::Name(name) = func else { return false };
+    let symbols = SymbolTable::infer_name(session.sync_odoo, scope, name.id.as_str(), Some(position)).symbols;
+    !symbols.is_empty()
+        && symbols.into_iter().all(|symbol| {
+            matches!(generics::resolve_imports(session, symbol), SymbolKey::Function(function) if returns_no_return(session, function))
+        })
+}
+
+/// Whether the return annotation names `NoReturn` or `Never`; not of an `async def`, whose call gives a coroutine.
+fn returns_no_return(session: &SessionInfo, function: FunctionKey) -> bool {
+    let Some(definition) = function_definition(session, function).filter(|definition| !definition.is_async) else { return false };
+    let Some(annotation) = definition.returns.as_deref() else { return false };
+    match annotation {
+        Expr::Name(name) => matches!(name.id.as_str(), "NoReturn" | "Never"),
+        Expr::Attribute(attribute) => matches!(attribute.attr.id.as_str(), "NoReturn" | "Never"),
+        Expr::StringLiteral(string) => matches!(string.value.to_str(), "NoReturn" | "Never"),
+        _ => false,
+    }
 }
 
 /// The name of a plain name (`x`), or the path of a chain of attributes of a name (`self.a.b`).

@@ -158,6 +158,7 @@ fn test_generics() {
         &test_generics::test_tuple_unions_and_starred_calls,
         &test_generics::test_new_type,
         &test_generics::test_async_await,
+        &test_generics::test_unreachable_code,
         &test_generics::test_concatenate_param_spec,
     ]);
 }

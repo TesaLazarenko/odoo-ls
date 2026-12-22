@@ -209,8 +209,36 @@ impl PythonValidator {
         }
     }
 
+    /// Whether `stmt` never reaches the next statement of its body: `return`, `raise`, a call known never to return,
+    /// or an `if` all whose branches do so.
+    fn statement_terminates(stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Return(_) | Stmt::Raise(_) => true,
+            Stmt::Expr(expr) => matches!(expr.value.as_ref(), Expr::Call(call) if match call.func.as_ref() {
+                Expr::Name(name) => matches!(name.id.as_str(), "exit" | "quit" | "assert_never"),
+                Expr::Attribute(attribute) => match (attribute.value.as_ref(), attribute.attr.id.as_str()) {
+                    (Expr::Name(module), name) => matches!(
+                        (module.id.as_str(), name),
+                        ("sys", "exit") | ("os", "_exit") | ("os", "abort")
+                            | ("typing" | "typing_extensions", "assert_never")
+                    ),
+                    _ => false,
+                },
+                _ => false,
+            }),
+            Stmt::If(if_stmt) => if_stmt.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none())
+                && if_stmt.body.first().is_some_and(Self::statement_terminates)
+                && if_stmt.elif_else_clauses.iter().all(|clause| clause.body.first().is_some_and(Self::statement_terminates)),
+            _ => false,
+        }
+    }
+
     fn validate_body(&mut self, session: &mut SessionInfo, vec_ast: &[Stmt]) {
+        let mut terminated = false;
         for stmt in vec_ast.iter() {
+            if terminated {
+                break;
+            }
             match stmt {
                 Stmt::FunctionDef(f) => {
                     // Decorators and default values are evaluated where the `def` stands.
@@ -321,6 +349,7 @@ impl PythonValidator {
                 Stmt::Pass(_) => {},
                 Stmt::IpyEscapeCommand(_) => {},
             }
+            terminated = !matches!(stmt, Stmt::If(_)) && Self::statement_terminates(stmt);
         }
     }
 
@@ -991,7 +1020,8 @@ impl PythonValidator {
         for case in stmt_match.cases.iter() {
             self.validate_pattern(session, &case.pattern);
             if let Some(guard) = case.guard.as_ref() {
-                self.validate_expr(session, guard, &case.pattern.start());
+                // after the names the pattern binds
+                self.validate_expr(session, guard, &guard.start());
             }
             self.validate_body(session, &case.body);
         }
