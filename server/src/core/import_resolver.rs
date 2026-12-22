@@ -667,6 +667,15 @@ fn valid_name_from_disk(path: &str, start_filter: &str) -> HashMap<OYarn, SymTyp
                 let Ok(file_type) = entry.file_type() else {
                     continue;
                 };
+                // a symlink is what it points to: a linked file or folder of a package is importable
+                let file_type = if file_type.is_symlink() {
+                    match std::fs::metadata(entry.path()) {
+                        Ok(metadata) => metadata.file_type(),
+                        Err(_) => continue,
+                    }
+                } else {
+                    file_type
+                };
                 if file_type.is_dir() {
                     let dir_name = entry.file_name();
                     let dir_name_str = dir_name.to_string_lossy();
@@ -687,7 +696,6 @@ fn valid_name_from_disk(path: &str, start_filter: &str) -> HashMap<OYarn, SymTyp
                         res.insert(oyarn!("{}", filename), SymType::FILE);
                     }
                 }
-                //TODO support for symlinks?
             }
         }
     res
@@ -710,4 +718,32 @@ fn valid_name_from_symbol(symbol_table: &SymbolTable, symbol: SymbolKey, start_f
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_name_from_disk;
+    use crate::constants::SymType;
+
+    #[test]
+    fn import_completion_follows_symlinks() {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let root = temp.path();
+        let target = root.join("real");
+        std::fs::create_dir_all(target.join("linked_pkg")).unwrap();
+        std::fs::write(target.join("linked_pkg").join("__init__.py"), "").unwrap();
+        std::fs::write(target.join("linked_module.py"), "").unwrap();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target.join("linked_pkg"), root.join("pkg").join("alias_pkg")).unwrap();
+            std::os::unix::fs::symlink(target.join("linked_module.py"), root.join("pkg").join("alias_module.py")).unwrap();
+        }
+        #[cfg(not(unix))]
+        return;
+        let names = valid_name_from_disk(root.join("pkg").to_str().unwrap(), "");
+        assert!(names.contains_key("alias_module"), "{names:?}");
+        assert_eq!(names.get("alias_module"), Some(&SymType::FILE));
+        assert!(matches!(names.get("alias_pkg"), Some(SymType::PACKAGE(_))), "{names:?}");
+    }
 }

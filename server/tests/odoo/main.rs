@@ -184,6 +184,7 @@ fn test_features() {
         &test_references,
         &test_manifest_key_definitions,
         &test_manifest_keys::test_manifest_completion,
+        &test_manifest_keys::test_manifest_data_rename,
         &test_references_to_symbol_of_evicted_file,
         &test_workspace_symbols_of_evicted_file,
         &test_semantic_tokens_python,

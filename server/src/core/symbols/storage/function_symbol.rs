@@ -27,6 +27,8 @@ pub struct Argument {
     pub symbol: Wk<VariableKey>,
     //other informations about arg
     pub default_value: Option<Evaluation>,
+    /// Where the default expression is written (`default_value` only tells that there is one).
+    pub default_range: Option<TextRange>,
     pub arg_type: ArgumentType,
     pub annotation: Option<Box<Expr>>,
 }

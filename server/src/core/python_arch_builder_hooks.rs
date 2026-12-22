@@ -202,6 +202,17 @@ impl PythonArchBuilderHooks {
         }
     }
 
+    /// The names Odoo adds to `werkzeug.urls` (`patch_werkzeug`), unless the installed werkzeug has them already.
+    fn add_patched_url_names(session: &mut SessionInfo, werkzeug_url: SymbolKey) {
+        let url_join = session.st().get_symbol(werkzeug_url, (&[], &["url_join"]), u32::MAX);
+        if url_join.is_empty() { //else, installed version is already patched
+            //fake variable, as ext_symbols are not seen through get_symbol, etc...
+            for name in ["url_decode", "url_encode", "url_join", "url_parse", "url_quote", "url_unquote", "url_quote_plus", "url_unquote_plus", "url_unparse", "URL"] {
+                session.st_mut().add_new_variable(werkzeug_url, name, TextRange::default());
+            }
+        }
+    }
+
     pub fn on_file_done(session: &mut SessionInfo, symbol: SourceFileKey) {
         let name = session.st().name(symbol).clone();
         if name == "release" {
@@ -212,26 +223,14 @@ impl PythonArchBuilderHooks {
                     session.sync_odoo.need_rebuild = true;
                 }
             }
-        } else if name == "werkzeug" {
-            if session.sync_odoo.get_main_entry_tree(symbol) == (&["odoo", "_monkeypatches", "werkzeug"], &[]) {
+        } else if name == "werkzeug" || name == "werkzeug_urls" {
+            // `werkzeug.py` from Odoo 19, `werkzeug_urls.py` before
+            if session.sync_odoo.get_main_entry_tree(symbol) == (&["odoo", "_monkeypatches", name.as_str()], &[]) {
                 //doing this patch like this imply that an odoo project will make these functions available for all entrypoints, but heh
                 let file_path = session.st().path(symbol);
                 let werkzeug_url = session.sync_odoo.get_symbol(file_path, (&["werkzeug", "urls"], &[]), u32::MAX);
                 if let Some(&werkzeug_url) = werkzeug_url.first() {
-                    let url_join = session.st().get_symbol(werkzeug_url, (&[], &["url_join"]), u32::MAX);
-                    if url_join.is_empty() { //else, installed version is already patched
-                        //fake variable, as ext_symbols are not seen through get_symbol, etc...
-                        session.st_mut().add_new_variable(werkzeug_url, "url_decode", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_encode", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_join", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_parse", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_quote", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_unquote", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_quote_plus", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_unquote_plus", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "url_unparse", TextRange::default());
-                        session.st_mut().add_new_variable(werkzeug_url, "URL", TextRange::default());
-                    }
+                    Self::add_patched_url_names(session, werkzeug_url);
                 } else {
                     warn!("Unable to find werkzeug.urls to monkeypatch it");
                 }
@@ -247,11 +246,19 @@ impl PythonArchBuilderHooks {
                     main_odoo_symbol = session.ep_mgr()[main_ep].get_symbol(session.st());
                 }
                 if let Some(main_odoo_symbol) = main_odoo_symbol {
-                    let werkzeug_patch = manual_import(session, main_odoo_symbol, Some(full_path_monkeypatches), "werkzeug", None, 0, None);
-                    for werkzeug_patch in werkzeug_patch {
-                        if werkzeug_patch.found {
-                            info!("monkeypatch manually found");
+                    let mut patched = false;
+                    for patch_module in ["werkzeug", "werkzeug_urls"] {
+                        let werkzeug_patch = manual_import(session, main_odoo_symbol, Some(full_path_monkeypatches.clone()), patch_module, None, 0, None);
+                        for werkzeug_patch in werkzeug_patch {
+                            if werkzeug_patch.found {
+                                info!("monkeypatch manually found");
+                                patched = true;
+                            }
                         }
+                    }
+                    // the patch may be built before `werkzeug.urls` exists: its names are then added from here
+                    if patched {
+                        Self::add_patched_url_names(session, symbol.into());
                     }
                 }
             }

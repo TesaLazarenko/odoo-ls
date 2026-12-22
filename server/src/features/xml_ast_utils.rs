@@ -31,6 +31,8 @@ pub struct XmlScope<'a> {
     /// For an `ir.ui.view` record, the model its arch targets (captured from the
     /// record's `<field name="model">`). Applied to the `<field name="arch">` subtree.
     pub view_target_model: Option<&'a str>,
+    /// For a view that extends another one without naming its model: the model of the view it extends.
+    pub inherited_view_model: Option<ModelKey>,
     /// Inside the subview of a relational `<field>` (`<field name="line_ids"><list>...`): the comodel of
     /// that field, which the subview is built on, or `Some(None)` when it is unknown (nothing resolves).
     pub subview_model: Option<Option<ModelKey>>,
@@ -88,7 +90,8 @@ impl<'a> XmlScope<'a> {
         match self.subview_model {
             Some(Some(model)) => Some(session.model_mgr()[model].name().clone()),
             Some(None) => None,
-            None => self.record_model.filter(|m| !m.is_empty()).map(|m| oyarn!("{}", m)),
+            None => self.inherited_view_model.map(|model| session.model_mgr()[model].name().clone())
+                .or_else(|| self.record_model.filter(|m| !m.is_empty()).map(|m| oyarn!("{}", m))),
         }
     }
 
@@ -100,6 +103,7 @@ impl<'a> XmlScope<'a> {
                 if let Some(model) = node.attribute("model") {
                     self.record_model = Some(model);
                     self.subview_model = None;
+                    self.inherited_view_model = None;
                 }
                 if self.record_model == Some("ir.ui.view") {
                     self.view_target_model = XmlAstUtils::view_target_model(node);
@@ -203,12 +207,19 @@ impl<'a> XmlScope<'a> {
     /// Enter the arch `node` of a view record: on its target model, on an unknown one when the view names none.
     pub fn enter_arch(&mut self, session: &mut SessionInfo, node: &Node) {
         self.in_view_arch = true;
-        self.base = node.parent().and_then(|record| XmlAstUtils::base_of_record(session, &record, self.module, 0));
+        self.inherited_view_model = None;
+        let record = node.parent();
+        self.base = record.and_then(|record| XmlAstUtils::base_of_record(session, &record, self.module, 0));
         if let Some(target) = self.view_target_model {
             self.record_model = Some(target);
             self.subview_model = None;
         } else if self.record_model == Some("ir.ui.view") {
-            self.subview_model = Some(None);
+            self.inherited_view_model = record.and_then(|record| XmlAstUtils::inherited_view_model(session, &record, self.module));
+            if self.inherited_view_model.is_none() {
+                self.subview_model = Some(None);
+            } else {
+                self.subview_model = None;
+            }
         }
     }
 
@@ -501,6 +512,7 @@ impl XmlAstUtils {
         }
         if scope.record_model == Some("ir.ui.view") {
             scope.view_target_model = XmlAstUtils::view_target_model(node);
+            scope.inherited_view_model = None;
         }
         for child in node.children() {
             XmlAstUtils::visit_node(session, &child, offset, from_module, scope, results, on_dep_only);
@@ -993,6 +1005,34 @@ impl XmlAstUtils {
             && node.parent_element().is_some_and(|record| record.has_tag_name("record") && record.attribute("model") == Some("ir.ui.view")
                 && record.children().any(|child| child.has_tag_name("field") && child.attribute("name") == Some("type")
                     && child.text().is_some_and(|text| text.trim() == "qweb")))
+    }
+
+    /// The model of the view that an `ir.ui.view` record extends (`inherit_id`) when the record names none: its
+    /// `<field name="model">` in the document, then among the records of the modules.
+    pub fn inherited_view_model(session: &mut SessionInfo, record: &Node, module: Option<ModuleKey>) -> Option<ModelKey> {
+        let inherit = record.children()
+            .find(|child| child.has_tag_name("field") && child.attribute("name") == Some("inherit_id"))?
+            .attribute("ref")?;
+        let (base_module, id) = match inherit.split_once('.') {
+            Some((name, id)) => (session.sync_odoo.modules.get(name).and_then(|m| m.upgrade(session.st())), id),
+            None => (module, inherit),
+        };
+        if base_module.is_some() && base_module == module {
+            for base in record.document().descendants().filter(|n| n.has_tag_name("record") && n.attribute("id") == Some(id)) {
+                if let Some(model) = XmlAstUtils::view_target_model(&base) {
+                    return session.model_mgr().get_model_key(model.trim());
+                }
+            }
+        }
+        let base_module = base_module?;
+        let xml_ids = ModuleSymbol::get_xml_id(session.st(), base_module, id)?;
+        for xml_id in xml_ids.iter_valid(session.st()) {
+            if let XmlId::XmlRecord(record_key) = xml_id
+                && let Some(model) = session.st()[record_key].get_field_text(XmlFieldName::Model, session.st()) {
+                    return session.model_mgr().get_model_key(model.trim());
+                }
+        }
+        None
     }
 
     /// For an `ir.ui.view` record, the model its arch targets, read from the

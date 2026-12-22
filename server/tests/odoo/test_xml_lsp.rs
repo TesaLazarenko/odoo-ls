@@ -1341,6 +1341,9 @@ pub fn test_rename_model_xml_ids(mut session: SessionInfo) {
     let class_line = line_of(&content, "class XmlLspThing(");
     let targets = definition_targets(&mut session, &data, position_of(&data_content, r#"<function model="xml_lsp.thing"#, 0, 20));
     assert_eq!(targets, vec![("xml_lsp_thing.py".to_string(), class_line)], "definition of <function model>");
+    let method_line = line_of(&content, "def action_confirm");
+    let function_name = definition_targets(&mut session, &data, position_of(&data_content, r#"name="action_confirm""#, 0, 7));
+    assert_eq!(function_name, vec![("xml_lsp_thing.py".to_string(), method_line)], "definition of <function name>");
 
     let texts = renamed_texts(&mut session, &python, position_of(&content, "_name = 'xml_lsp.thing'", 0, 10), "xml_lsp.item");
     let csv = &texts["ir.actions.server.csv"];
@@ -1662,6 +1665,13 @@ pub fn test_view_without_model(mut session: SessionInfo) {
     for needle in ["title\" string=\"in list\"", "title\" string=\"of the view\""] {
         assert!(!definition_targets(&mut session, &views, position_of(&content, needle, 0, 2)).is_empty(), "definition of {needle}");
     }
+    // a view extending another one without naming its model takes the model of the view it extends
+    let models = module_file("models/lambda_cases.py");
+    let python = std::fs::read_to_string(&models).unwrap();
+    let title = vec![("lambda_cases.py".to_string(), line_of(&python, "    title = fields"))];
+    let qty = vec![("lambda_cases.py".to_string(), line_of(&python, "    qty = fields"))];
+    assert_eq!(definition_targets(&mut session, &views, position_of(&content, "not title", 0, 5)), title, "definition in inherited view without model");
+    assert_eq!(definition_targets(&mut session, &views, position_of(&content, "qty\" string=\"from the inherited model", 0, 2)), qty, "field of inherited view without model");
     let no_model = content.find("lambda_no_model").unwrap();
     let nth = content[..no_model].matches("<field name=\"arch\"").count() as u32;
     let target = definition_targets(&mut session, &views, position_of(&content, "<field name=\"arch\"", nth as usize, 15));

@@ -266,38 +266,47 @@ impl DocumentSymbolFeature {
         DocumentSymbolFeature::push_expr_names(session, results, file_info, &stmt_for.iter);
         let unpacked = unpack_assign(&[*stmt_for.target.clone()], None, None);
         DocumentSymbolFeature::build_assign_results(session, results, file_info, unpacked);
-        for child in stmt_for.body.iter() {
-            DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
-        }
-        //TODO should split evaluations as in if
-        for child in stmt_for.orelse.iter() {
-            DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
-        }
+        DocumentSymbolFeature::push_branch_symbols(session, results, file_info, stmt_for.body.iter().chain(stmt_for.orelse.iter()));
     }
 
     fn visit_while(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, stmt_while: &StmtWhile) {
         DocumentSymbolFeature::push_expr_names(session, results, file_info, &stmt_while.test);
-        for child in stmt_while.body.iter() {
-            DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
-        }
-        //TODO should split evaluations as in if
-        for child in stmt_while.orelse.iter() {
-            DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
-        }
+        DocumentSymbolFeature::push_branch_symbols(session, results, file_info, stmt_while.body.iter().chain(stmt_while.orelse.iter()));
     }
 
     fn visit_if(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, stmt_if: &StmtIf) {
         DocumentSymbolFeature::push_expr_names(session, results, file_info, &stmt_if.test);
+        // a name bound by several branches is listed once: the first branch that binds it
+        let mut branch_symbols = vec![];
         for child in stmt_if.body.iter() {
-            DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
+            DocumentSymbolFeature::visit_stmt(session, child, &mut branch_symbols, file_info);
         }
-        //TODO should split evaluations as in if
         for _else in stmt_if.elif_else_clauses.iter() {
             if let Some(test) = &_else.test {
-                DocumentSymbolFeature::push_expr_names(session, results, file_info, test);
+                DocumentSymbolFeature::push_expr_names(session, &mut branch_symbols, file_info, test);
             }
             for child in _else.body.iter() {
-                DocumentSymbolFeature::visit_stmt(session, child, results, file_info);
+                DocumentSymbolFeature::visit_stmt(session, child, &mut branch_symbols, file_info);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for symbol in branch_symbols {
+            if seen.insert(symbol.name.clone()) {
+                results.push(symbol);
+            }
+        }
+    }
+
+    /// The symbols of the statements of several branches, a name bound in several listed once (the first).
+    fn push_branch_symbols<'a>(session: &SessionInfo, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey, branches: impl Iterator<Item = &'a Stmt>) {
+        let mut symbols = vec![];
+        for child in branches {
+            DocumentSymbolFeature::visit_stmt(session, child, &mut symbols, file_info);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for symbol in symbols {
+            if seen.insert(symbol.name.clone()) {
+                results.push(symbol);
             }
         }
     }

@@ -203,7 +203,8 @@ static arch_eval_file_hooks: LazyLock<Vec<PythonArchEvalFileHook>> = LazyLock::n
         }
     }},
     PythonArchEvalFileHook {odoo_entry: true,
-                            trees: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["URL"]))],
+                            trees: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["URL"])),
+                                   ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["URL"]))],
                             if_exist_only: true,
                             func: |odoo: &mut SyncOdoo, _entry: EntryPointKey, file_symbol: SourceFileKey, symbol: SymbolKey| {
         let file_path = odoo.symbol_table.path(file_symbol).to_string();
@@ -751,55 +752,64 @@ static arch_eval_function_hooks: LazyLock<Vec<PythonArchEvalFunctionHook>> = Laz
         PythonArchEvalHooks::update_get_eval_func_level(odoo, entry_point, symbol, (&["builtins"], &["list"]));
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_decode"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_decode"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_decode"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_decode");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_encode"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_encode"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_encode"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_encode");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_join"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_join"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_join"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_join");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_parse"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_parse"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_parse"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_parse");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_quote"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_quote"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_quote"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_quote");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_unquote"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_unquote"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_unquote"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_unquote");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_quote_plus"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_quote_plus"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_quote_plus"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_quote_plus");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_unquote_plus"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_unquote_plus"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_unquote_plus"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_unquote_plus");
     }},
     PythonArchEvalFunctionHook {odoo_entry: true,
-                        tree: vec![((0, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_unparse"]))],
+                        tree: vec![((0, 0), (19, 0), (&["odoo", "_monkeypatches", "werkzeug_urls"], &["url_unparse"])),
+                                  ((19, 0), (999, 0), (&["odoo", "_monkeypatches", "werkzeug"], &["url_unparse"]))],
                         if_exist_only: true,
                         func: |odoo: &mut SyncOdoo, _entry_point: EntryPointKey, symbol: FunctionKey| {
         PythonArchEvalHooks::patch_werkzeug_url_function(odoo, symbol, "url_unparse");

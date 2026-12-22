@@ -94,3 +94,25 @@ pub fn test_manifest_completion(mut session: SessionInfo) {
     // a value that names nothing, and a cursor outside of the strings
     assert!(complete("module_1", "'LGPL-3'", "'LG").is_empty());
 }
+
+/// `workspace/willRenameFiles` on a data file: the `data` entry of the manifest follows the file.
+pub fn test_manifest_data_rename(mut session: SessionInfo) {
+    use lsp_types::{FileRename, RenameFilesParams};
+    use odoo_ls_server::core::file_mgr::FileMgr;
+    use odoo_ls_server::features::js_rename::will_rename_files;
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/addons/module_1/__manifest__.py").sanitize();
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/addons/module_1/records/env_ref_probe.xml").sanitize();
+    let new = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/addons/module_1/records/env_ref_renamed.xml").sanitize();
+    let edit = will_rename_files(&mut session, RenameFilesParams {
+        files: vec![FileRename { old_uri: FileMgr::pathname2uri(&old).to_string(), new_uri: FileMgr::pathname2uri(&new).to_string() }],
+    }).expect("an edit of the manifest");
+    let changes = edit.changes.expect("changes");
+    let edits = changes.get(&FileMgr::pathname2uri(&manifest)).expect("edits of the manifest");
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    assert_eq!(edits[0].new_text, "'records/env_ref_renamed.xml'");
+    let manifest_text = std::fs::read_to_string(&manifest).unwrap();
+    let old_text = "'records/env_ref_probe.xml'";
+    let offset = manifest_text.find(old_text).unwrap();
+    let line = manifest_text[..offset].matches('\n').count() as u32;
+    assert_eq!(edits[0].range.start.line, line);
+}

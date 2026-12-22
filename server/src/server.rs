@@ -262,6 +262,14 @@ impl Server {
                                 },
                                 FileOperationFilter {
                                     scheme: Some(S!("file")),
+                                    pattern: FileOperationPattern { glob: S!("**/*.xml"), matches: Some(lsp_types::FileOperationPatternKind::File), options: None },
+                                },
+                                FileOperationFilter {
+                                    scheme: Some(S!("file")),
+                                    pattern: FileOperationPattern { glob: S!("**/*.csv"), matches: Some(lsp_types::FileOperationPatternKind::File), options: None },
+                                },
+                                FileOperationFilter {
+                                    scheme: Some(S!("file")),
                                     pattern: FileOperationPattern { glob: S!("**"), matches: Some(lsp_types::FileOperationPatternKind::Folder), options: None },
                                 },
                             ]

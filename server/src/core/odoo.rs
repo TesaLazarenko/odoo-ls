@@ -3743,17 +3743,7 @@ impl Odoo {
         let mut registrations = vec![];
         if watched_files_dynamic {
             let options = DidChangeWatchedFilesRegistrationOptions {
-                watchers: vec![
-                    FileSystemWatcher {
-                        glob_pattern: GlobPattern::String("**/*.{py,pyi,xml,csv,js,ts}".to_string()),
-                        kind: Some(WatchKind::Change | WatchKind::Create | WatchKind::Delete),
-                    },
-                    // JS lint configs (see `js_lint`)
-                    FileSystemWatcher {
-                        glob_pattern: GlobPattern::String(crate::core::js_lint::watch_glob()),
-                        kind: Some(WatchKind::Change | WatchKind::Create | WatchKind::Delete),
-                    },
-                ],
+                watchers: watched_file_watchers(),
             };
             registrations.push(Registration {
                 id: "workspace/didChangeWatchedFiles".to_string(),
@@ -5141,5 +5131,34 @@ impl Odoo {
         } else {
             warn!("Received diagnostics for unknown file: {}", msg.file);
         }
+    }
+}
+
+/// The watchers the client registers on `workspace/didChangeWatchedFiles`: the source files of Odoo, the JS lint
+/// configs and `odools.toml` in the workspace.
+pub(crate) fn watched_file_watchers() -> Vec<FileSystemWatcher> {
+    let all = Some(WatchKind::Change | WatchKind::Create | WatchKind::Delete);
+    vec![
+        FileSystemWatcher { glob_pattern: GlobPattern::String("**/*.{py,pyi,xml,csv,js,ts}".to_string()), kind: all },
+        // JS lint configs (see `js_lint`)
+        FileSystemWatcher { glob_pattern: GlobPattern::String(crate::core::js_lint::watch_glob()), kind: all },
+        // the configuration of the server in the workspace (`check_handle_config_file_update`)
+        FileSystemWatcher { glob_pattern: GlobPattern::String("**/odools.toml".to_string()), kind: all },
+    ]
+}
+
+#[cfg(test)]
+mod watched_file_watchers_tests {
+    use super::watched_file_watchers;
+    use lsp_types::GlobPattern;
+
+    #[test]
+    fn watches_the_workspace_configuration() {
+        let globs: Vec<String> = watched_file_watchers().into_iter().map(|watcher| match watcher.glob_pattern {
+            GlobPattern::String(glob) => glob,
+            other => panic!("expected a string glob, got {other:?}"),
+        }).collect();
+        assert!(globs.iter().any(|glob| glob == "**/odools.toml"), "{globs:?}");
+        assert!(globs.iter().any(|glob| glob.contains("tsconfig") || glob.contains("oxlint") || glob.contains("biome")), "{globs:?}");
     }
 }

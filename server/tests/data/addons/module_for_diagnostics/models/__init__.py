@@ -5,6 +5,7 @@ from . import magic_fields
 from . import domain_operators
 from . import model_order
 from . import rec_name
+from . import werkzeug_urls
 from . import search_order
 from . import search_domain
 from . import record_values

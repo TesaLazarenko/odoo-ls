@@ -45,12 +45,12 @@ pub fn test_signature_help(mut session: SessionInfo) {
     };
     // `greet("a", 2|)`: the second parameter
     let at_second = help(position(&content, "greet(\"a\", 2)", 12));
-    assert_eq!(at_second.signatures[0].label, "greet(name: str, times=…, *rest, loud: bool=…, **extra)");
+    assert_eq!(at_second.signatures[0].label, "greet(name: str, times=1, *rest, loud: bool=False, **extra)");
     assert_eq!(at_second.active_parameter, Some(1));
     assert_eq!(at_second.signatures[0].documentation, Some(lsp_types::Documentation::String("Greets.".to_string())));
     // a method called on an instance: without `self`
     let method = help(position(&content, "hello(\"b\", \"?\")", 12));
-    assert_eq!(method.signatures[0].label, "hello(who, punctuation=…)");
+    assert_eq!(method.signatures[0].label, "hello(who, punctuation=\"!\")");
     assert_eq!(method.active_parameter, Some(1));
     // a keyword argument: its parameter
     let keyword = help(position(&content, "times=3", 7));

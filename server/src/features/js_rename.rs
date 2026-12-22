@@ -50,7 +50,8 @@ fn is_editable_js(session: &SessionInfo, path: &str) -> bool {
 /// `workspace/willRenameFiles`: the edits of the imports that name the files that move. TypeScript computes them; what it
 /// edits outside the JS files of the workspace (the `jsconfig.json` that names the file, a generated document) is dropped.
 pub fn will_rename_files(session: &mut SessionInfo, params: RenameFilesParams) -> Option<WorkspaceEdit> {
-    session.sync_odoo.tsserver_bridge.as_ref()?;
+    let mut by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
+    manifest_data_edits(session, &params.files, &mut by_file);
     let mut renames: Vec<(String, String)> = vec![];
     let mut anchors: Vec<String> = vec![];
     for file in &params.files {
@@ -69,38 +70,41 @@ pub fn will_rename_files(session: &mut SessionInfo, params: RenameFilesParams) -
         }
         renames.push((old, new));
     }
-    if renames.is_empty() || anchors.is_empty() {
-        return None;
-    }
-    // the files that import the ones that move are in TypeScript's program, open or not
-    let roots = crate::core::js_import_graph::reference_roots(session, &anchors);
-    let bridge = session.sync_odoo.tsserver_bridge.as_mut()?;
-    bridge.stage_transient_roots(&roots);
-    bridge.stage_transient_roots(&anchors);
-    bridge.commit_staged_roots();
-    let answer = bridge.will_rename_files(&renames)?;
-    let given: WorkspaceEdit = serde_json::from_value(answer).ok()?;
-    let mut by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
-    for (uri, edits) in given.changes.unwrap_or_default() {
-        let path = FileMgr::uri2pathname(uri.as_str());
-        if !is_editable_js(session, &path) {
-            tracing::debug!("willRenameFiles: an edit of {path} is dropped, it is no JS file of the workspace");
-            continue;
-        }
-        by_file.entry(path).or_default().extend(edits);
-    }
-    if let Some(lsp_types::DocumentChanges::Edits(documents)) = given.document_changes {
-        for document in documents {
-            let path = FileMgr::uri2pathname(document.text_document.uri.as_str());
-            if !is_editable_js(session, &path) {
-                tracing::debug!("willRenameFiles: an edit of {path} is dropped, it is no JS file of the workspace");
-                continue;
+    if !renames.is_empty() && !anchors.is_empty() {
+        // the files that import the ones that move are in TypeScript's program, open or not
+        let roots = crate::core::js_import_graph::reference_roots(session, &anchors);
+        let answer = session.sync_odoo.tsserver_bridge.as_mut().and_then(|bridge| {
+            bridge.stage_transient_roots(&roots);
+            bridge.stage_transient_roots(&anchors);
+            bridge.commit_staged_roots();
+            bridge.will_rename_files(&renames)
+        });
+        if let Some(answer) = answer
+            && let Ok(given) = serde_json::from_value::<WorkspaceEdit>(answer)
+        {
+            for (uri, edits) in given.changes.unwrap_or_default() {
+                let path = FileMgr::uri2pathname(uri.as_str());
+                if !is_editable_js(session, &path) {
+                    tracing::debug!("willRenameFiles: an edit of {path} is dropped, it is no JS file of the workspace");
+                    continue;
+                }
+                by_file.entry(path).or_default().extend(edits);
             }
-            for edit in document.edits {
-                by_file.entry(path.clone()).or_default().push(match edit {
-                    lsp_types::OneOf::Left(edit) => edit,
-                    lsp_types::OneOf::Right(annotated) => annotated.text_edit,
-                });
+            if let Some(lsp_types::DocumentChanges::Edits(documents)) = given.document_changes {
+                for document in documents {
+                    let path = FileMgr::uri2pathname(document.text_document.uri.as_str());
+                    if !is_editable_js(session, &path) {
+                        tracing::debug!("willRenameFiles: an edit of {path} is dropped, it is no JS file of the workspace");
+                        continue;
+                    }
+                    for edit in document.edits {
+                        let edit = match edit {
+                            lsp_types::OneOf::Left(edit) => edit,
+                            lsp_types::OneOf::Right(annotated) => annotated.text_edit,
+                        };
+                        by_file.entry(path.clone()).or_default().push(edit);
+                    }
+                }
             }
         }
     }
@@ -109,7 +113,7 @@ pub fn will_rename_files(session: &mut SessionInfo, params: RenameFilesParams) -
         return None;
     }
     // a relative path that leaves the module is written the way Odoo writes it: `@module/path`
-    for (path, edits) in by_file.iter_mut() {
+    for (path, edits) in by_file.iter_mut().filter(|(path, _)| path.ends_with(".js")) {
         let importer_after = new_place(path, &renames);
         for edit in edits.iter_mut() {
             if edit.new_text.starts_with('.') && let Some(alias) = alias_for(&importer_after, &edit.new_text) {
@@ -119,6 +123,69 @@ pub fn will_rename_files(session: &mut SessionInfo, params: RenameFilesParams) -
     }
     let changes: std::collections::HashMap<Uri, Vec<TextEdit>> = by_file.into_iter().map(|(path, edits)| (FileMgr::pathname2uri(&path), edits)).collect();
     Some(WorkspaceEdit { changes: Some(changes), document_changes: None, change_annotations: None })
+}
+
+/// The edits of the `data`, `demo` and other lists of paths of a manifest whose module has a file (or a folder) renamed.
+fn manifest_data_edits(session: &SessionInfo, files: &[lsp_types::FileRename], by_file: &mut BTreeMap<String, Vec<TextEdit>>) {
+    use ruff_python_ast::{Expr, Stmt};
+    use ruff_text_size::Ranged;
+
+    let module_root = |path: &str| -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(path);
+        path.ancestors().skip(1).find(|ancestor| ancestor.join("__manifest__.py").is_file()).map(std::path::Path::to_path_buf)
+    };
+    for file in files {
+        let old_path = FileMgr::uri2pathname(&file.old_uri);
+        let new_path = FileMgr::uri2pathname(&file.new_uri);
+        let (Some(old_root), Some(new_root)) = (module_root(&old_path), module_root(&new_path)) else { continue };
+        if old_root != new_root {
+            continue;
+        }
+        let Ok(old_rel) = std::path::Path::new(&old_path).strip_prefix(&old_root) else { continue };
+        let Ok(new_rel) = std::path::Path::new(&new_path).strip_prefix(&new_root) else { continue };
+        let old_rel = old_rel.to_string_lossy().replace('\\', "/");
+        let new_rel = new_rel.to_string_lossy().replace('\\', "/");
+        let manifest_path = old_root.join("__manifest__.py").to_string_lossy().replace('\\', "/");
+        let text = match session.file_mgr().get_file_info(&manifest_path).and_then(|info| session.file_mgr()[info].text_document()) {
+            Some(document) => document.contents().to_string(),
+            None => match crate::utils::read_source(&manifest_path) {
+                Ok(text) => text,
+                Err(_) => continue,
+            },
+        };
+        let Ok(parsed) = ruff_python_parser::parse_module(&text) else { continue };
+        let [Stmt::Expr(manifest_stmt)] = parsed.suite().as_ref() else { continue };
+        let Expr::Dict(dict) = &*manifest_stmt.value else { continue };
+        let mut edits = vec![];
+        for item in dict.items.iter() {
+            let Some(Expr::StringLiteral(key)) = &item.key else { continue };
+            if !crate::features::document_link::MODULE_PATHS.contains(&key.value.to_str()) {
+                continue;
+            }
+            let Expr::List(list) = &item.value else { continue };
+            for entry in list.elts.iter() {
+                let Expr::StringLiteral(value) = entry else { continue };
+                let value_text = value.value.to_str();
+                let updated = if value_text == old_rel {
+                    Some(new_rel.clone())
+                } else {
+                    value_text.strip_prefix(old_rel.as_str()).filter(|rest| rest.starts_with('/'))
+                        .map(|rest| format!("{new_rel}{rest}"))
+                };
+                let Some(updated) = updated else { continue };
+                let raw = &text[value.range().start().to_usize()..value.range().end().to_usize()];
+                let quote = raw.chars().next().filter(|c| *c == '\'' || *c == '"').unwrap_or('\'');
+                if updated.contains(quote) {
+                    continue;
+                }
+                let range = crate::features::owl_virtual::byte_range_to_lsp_range(&text, value.range().start().to_usize()..value.range().end().to_usize(), session.sync_odoo.encoding);
+                edits.push(TextEdit { range, new_text: format!("{quote}{updated}{quote}") });
+            }
+        }
+        if !edits.is_empty() {
+            by_file.entry(manifest_path).or_default().extend(edits);
+        }
+    }
 }
 
 /// Where `path` is after the renames (a file in a folder that moves moves with it)

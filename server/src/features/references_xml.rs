@@ -178,6 +178,7 @@ impl XmlAstReferenceVisitor {
         }
         if scope.record_model == Some("ir.ui.view") {
             scope.view_target_model = XmlAstUtils::view_target_model(node);
+            scope.inherited_view_model = None;
         }
         for child in node.children() {
             XmlAstReferenceVisitor::visit_node(session, &child, from_module, scope, results, target);

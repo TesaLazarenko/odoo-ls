@@ -65,6 +65,18 @@
             </field>
         </field>
     </record>
+    <record id="lambda_inherit_no_model" model="ir.ui.view">
+        <field name="name">inherit no model</field>
+        <field name="inherit_id" ref="lambda_form"/>
+        <field name="arch" type="xml">
+            <field name="qty" position="attributes">
+                <attribute name="invisible">not title</attribute>
+            </field>
+            <field name="title" position="after">
+                <field name="qty" string="from the inherited model"/>
+            </field>
+        </field>
+    </record>
     <record id="lambda_no_model" model="ir.ui.view">
         <field name="name">no model</field>
         <field name="arch" type="xml">

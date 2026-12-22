@@ -640,7 +640,7 @@ fn attribute_mentions(
     let (Some(attr), Some(target)) = (attribute.attribute("name"), attribute.parent_element()) else {
         return mentions;
     };
-    if scope.view_target_model.is_none() {
+    if scope.view_target_model.is_none() && scope.inherited_view_model.is_none() {
         return mentions;
     }
     let Some(model) = scope.model_name(session) else {

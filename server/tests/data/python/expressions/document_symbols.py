@@ -28,3 +28,12 @@ class Point:
 
 class Other:
     __match_args__ = ("x",)
+
+
+def branches(flag):
+    if flag:
+        left = 1
+    else:
+        left = 2
+        right = 3
+    return left, right

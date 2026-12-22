@@ -21,11 +21,13 @@ pub fn test_document_symbols_walrus_and_patterns(mut session: SessionInfo) {
     let Some(DocumentSymbolResponse::Nested(symbols)) = DocumentSymbolFeature::get_symbols(&mut session, file_info) else {
         panic!("no document symbols");
     };
-    assert_eq!(names(&symbols), ["re", "posonly", "Point", "Other"]);
+    assert_eq!(names(&symbols), ["re", "posonly", "Point", "Other", "branches"]);
     let function = names(symbols[1].children.as_ref().unwrap());
     assert_eq!(function, [
         "a", "b", "args", "c", "kwargs",
         "m", "n", "chunk", "y", "total", "adder",
         "first", "rest", "value", "others", "px", "px", "g", "text",
     ]);
+    let branches = names(symbols[4].children.as_ref().unwrap());
+    assert_eq!(branches, ["flag", "left", "right"], "a name of both branches is listed once");
 }

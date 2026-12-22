@@ -13,6 +13,7 @@ mod test_buildsteps;
 mod test_call_candidates;
 mod test_cached_property;
 mod test_cast;
+mod test_class_calls;
 mod test_containers;
 mod test_decorators;
 mod test_completion_trigger_kind;
@@ -95,6 +96,7 @@ fn test_expressions() {
         &test_unpack::test_for_unpack_first_element_mismatch,
         &test_unpack::test_for_unpack_non_literal_element,
         &test_unpack::test_for_unpack_longer_element_no_panic,
+        &test_class_calls::test_class_calls_give_the_class,
     ]);
 }
 

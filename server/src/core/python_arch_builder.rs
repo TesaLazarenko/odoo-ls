@@ -1441,11 +1441,12 @@ impl PythonArchBuilder {
             session.st_mut()[param].is_parameter = true;
             let mut default = None;
             if arg.default.is_some() {
-                default = Some(Evaluation::new_none()); //TODO evaluate default? actually only used to know if there is a default or not
+                default = Some(Evaluation::new_none());
             }
             session.st_mut()[function_key].args.push(Argument {
                 symbol: param.into(),
                 default_value: default,
+                default_range: arg.default.as_ref().map(|default| default.range()),
                 arg_type: ArgumentType::POS_ONLY,
                 annotation: arg.parameter.annotation.clone(),
             });
@@ -1455,11 +1456,12 @@ impl PythonArchBuilder {
             session.st_mut()[param].is_parameter = true;
             let mut default = None;
             if arg.default.is_some() {
-                default = Some(Evaluation::new_none()); //TODO evaluate default? actually only used to know if there is a default or not
+                default = Some(Evaluation::new_none());
             }
             session.st_mut()[function_key].args.push(Argument {
                 symbol: param.into(),
                 default_value: default,
+                default_range: arg.default.as_ref().map(|default| default.range()),
                 arg_type: ArgumentType::ARG,
                 annotation: arg.parameter.annotation.clone(),
             });
@@ -1470,6 +1472,7 @@ impl PythonArchBuilder {
             session.st_mut()[function_key].args.push(Argument {
                 symbol: param.into(),
                 default_value: None,
+                default_range: None,
                 arg_type: ArgumentType::VARARG,
                 annotation: arg.annotation.clone(),
             });
@@ -1480,6 +1483,7 @@ impl PythonArchBuilder {
             session.st_mut()[function_key].args.push(Argument {
                 symbol: param.into(),
                 default_value: arg.default.as_ref().map(|_default| Evaluation::new_none()),
+                default_range: arg.default.as_ref().map(|default| default.range()),
                 arg_type: ArgumentType::KWORD_ONLY,
                 annotation: arg.parameter.annotation.clone(),
             });
@@ -1490,6 +1494,7 @@ impl PythonArchBuilder {
             session.st_mut()[function_key].args.push(Argument {
                 symbol: param.into(),
                 default_value: None,
+                default_range: None,
                 arg_type: ArgumentType::KWARG,
                 annotation: arg.annotation.clone(),
             });

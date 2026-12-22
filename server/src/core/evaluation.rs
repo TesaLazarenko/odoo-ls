@@ -3559,7 +3559,40 @@ impl Evaluation {
                 let base_eval_ptrs: Vec<EvaluationSymbolPtr> = base_evals.iter().flat_map(|base_eval| {
                     let base_sym_weak_eval_base = base_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, None);
                     SymbolTable::follow_ref(&base_sym_weak_eval_base, session, Some(context), true, false, None, None)
+                }).map(|ptr| match ptr {
+                    EvaluationSymbolPtr::SELF(weak) => EvaluationSymbolPtr::WEAK(weak),
+                    other => other,
                 }).collect();
+                // `type(x)`: the class of the value `x`, as a class object (`type(self)()` constructs an instance).
+                if !base_eval_ptrs.is_empty()
+                    && base_eval_ptrs.iter().all(|ptr| ptr.upgrade_weak(session.st()).is_some_and(|symbol| session.sync_odoo.match_tree_from_any_entry(symbol, (&["builtins"], &["type"]))))
+                    && expr.arguments.keywords.is_empty()
+                    && expr.arguments.args.len() == 1
+                {
+                    let (arg_evals, arg_diags) = Evaluation::eval_from_context(session, &expr.arguments.args[0], parent, max_infer, false, required_dependencies, context);
+                    if is_in_validation {
+                        diagnostics.extend(arg_diags);
+                    }
+                    let mut classes = vec![];
+                    for arg_eval in arg_evals.iter() {
+                        let ptr = arg_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, None);
+                        for followed in SymbolTable::follow_ref(&ptr, session, Some(context), true, false, None, None) {
+                            if let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st()) {
+                                classes.push(class);
+                            }
+                        }
+                    }
+                    classes.sort();
+                    classes.dedup();
+                    if !classes.is_empty() {
+                        for class in classes {
+                            let mut eval = Evaluation::eval_from_symbol(session.st(), class, Some(false));
+                            eval.range = Some(expr.range());
+                            evals.push(eval);
+                        }
+                        return AnalyzeAstResult { evaluations: evals, diagnostics };
+                    }
+                }
                 // `functools.update_wrapper(w, f)` and `functools.wraps(f)(w)` give back the wrapper `w` itself
                 if let Some(wrapper) = expr.arguments.args.first()
                     && !base_eval_ptrs.is_empty()
@@ -4173,6 +4206,15 @@ impl Evaluation {
                                 }
                             }
                             let is_super = ibase.has_weak() && ibase.get_weak().is_super;
+                            // `x.__class__`: the class of the instance, as a class object
+                            if expr.attr.as_str() == "__class__"
+                                && let SymbolKey::Class(_) = base_loc
+                            {
+                                let mut eval = Evaluation::eval_from_symbol(session.st(), base_loc, Some(false));
+                                eval.range = Some(expr.range());
+                                evals.push(eval);
+                                continue;
+                            }
                             let (mut attributes, mut attributes_diagnostics) = SymbolTable::get_member_symbol(
                                 session, base_loc, &expr.attr, module, false, false, false, true, is_super);
                             // assigned by a method that is evaluated after the one being evaluated

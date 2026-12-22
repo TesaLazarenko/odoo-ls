@@ -102,7 +102,7 @@ impl SignatureHelpFeature {
         Some(SignatureHelp { signatures, active_signature: Some(0), active_parameter })
     }
 
-    /// `name(a: int, b=…, *args, c, **kwargs) -> int`, each parameter with its offsets in the
+    /// `name(a: int, b=1, *args, c, **kwargs) -> int`, each parameter with its offsets in the
     /// label; the parameters as hover shows them, the result as written, none for a constructor.
     fn signature(session: &mut SessionInfo, function: FunctionKey, skip_first: bool, constructor: bool, bindings: Option<&Bindings>) -> SignatureInformation {
         let func = &session.st()[function];
@@ -123,7 +123,14 @@ impl SignatureHelpFeature {
             }
             let mut text = argument_presentation(session, function, index, arg, bindings);
             if arg.default_value.is_some() {
-                text += "=…";
+                let default = arg.default_range
+                    .and_then(|range| file_text.as_ref()?.get(range.start().to_usize()..range.end().to_usize()))
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                match default {
+                    Some(default) => text += &format!("={default}"),
+                    None => text += "=…",
+                }
             }
             if arg.arg_type == ArgumentType::KWORD_ONLY && !keyword_only_marked && !has_vararg {
                 label += "*, ";
