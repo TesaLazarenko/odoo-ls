@@ -208,6 +208,8 @@ fn expected_types_of_target(
                 .into_iter()
                 .collect()
         }
+        // A field of the model whose class body contains the assignment
+        "_rec_name" => vec![ExpectedType::SIMPLE_FIELD(None)],
         _ => vec![],
     }
 }

@@ -158,3 +158,19 @@ class OrderSearchOverrideModel(models.Model):
         self._search([], 0, None, "na")
         self._search([], order="na")
         self.search_read([], None, 0, None, "na")
+
+
+class RecNameCompletionModel(models.Model):
+    _name = "module_1.rec_name_completion_model"
+    _description = "Rec Name Completion"
+    _rec_name = "na"
+
+    name = fields.Char()
+    code = fields.Char()
+
+
+class RecNameFallbackModel(models.Model):
+    _name = "module_1.rec_name_fallback_model"
+    _description = "Rec Name Fallback"
+
+    code = fields.Char()

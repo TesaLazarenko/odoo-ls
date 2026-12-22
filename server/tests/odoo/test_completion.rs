@@ -650,3 +650,20 @@ pub fn test_object_members_completion(session: &mut SessionInfo) {
     let labels = labels(response);
     assert!(labels.iter().any(|l| l == "__class__"), "Expected '__class__' to be suggested after 'self.__cl', got: {:?}", labels);
 }
+
+/// `_rec_name = "..."` completes the fields of the model, and a model without `name` falls back on `id`.
+pub fn test_rec_name_completion_and_fallback(session: &mut SessionInfo) {
+    let test_addons_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
+    let test_file = test_addons_path.join("module_1").join("models").join("to_complete.py").sanitize();
+    let text = std::fs::read_to_string(&test_file).unwrap();
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let Some(file_symbol) = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&test_file)) else { panic!("file symbol") };
+    let (line, line_text) = text.lines().enumerate().find(|(_, l)| l.trim_start().starts_with("_rec_name = \"na")).unwrap();
+    let character = line_text.find("\"na").unwrap() + 3;
+    let labels = labels(CompletionFeature::autocomplete(session, file_symbol, file_info, None, line as u32, character as u32));
+    assert!(labels.iter().any(|label| label == "name"), "{labels:?}");
+    assert!(!labels.iter().any(|label| label == "code"), "only fields matching the prefix: {labels:?}");
+    let model = session.model_mgr().get_model_key("module_1.rec_name_fallback_model").expect("the model");
+    let class = session.model_mgr()[model].get_main_symbols(session, None).next().and_then(|symbol| symbol.as_class_key()).expect("the class");
+    assert_eq!(session.st()[class]._model.as_ref().unwrap().rec_name.as_deref(), Some("id"));
+}

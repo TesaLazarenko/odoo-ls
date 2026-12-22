@@ -797,6 +797,7 @@ impl PythonValidator {
             }
         }
         self.check_model_order(session, class, maybe_from_module);
+        self.check_model_rec_name(session, class, maybe_from_module);
         // Check name for shadowing warning
         let Some(model) = session.model_mgr().get_model_key(&model_name) else {
             return;
@@ -888,6 +889,30 @@ impl PythonValidator {
             maybe_from_module,
             &order_string,
         ));
+    }
+
+    /// Validation for the _rec_name attribute of the model: Odoo asserts that the field exists
+    fn check_model_rec_name(
+        &mut self,
+        session: &mut SessionInfo,
+        class: ClassKey,
+        maybe_from_module: Option<ModuleKey>,
+    ) {
+        let Some(&rec_name) = session.st().get_symbol(class.into(), (&[], &["_rec_name"]), u32::MAX).last() else {
+            return;
+        };
+        let rec_name_string = session
+            .st()
+            .evaluations(rec_name)
+            .cloned()
+            .into_iter()
+            .flatten()
+            .flat_map(|eval| eval.value)
+            .find_map(|ev| ev.as_string_literal().cloned());
+        let Some(rec_name_string) = rec_name_string else {
+            return;
+        };
+        self.diagnostics.extend(order::validate_rec_name(session, class, maybe_from_module, &rec_name_string));
     }
 
     fn _check_module_dependency(&mut self, session: &mut SessionInfo, class_key: ClassKey, model_name: &str, range: TextRange) {

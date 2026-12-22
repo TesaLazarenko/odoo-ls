@@ -252,11 +252,13 @@ impl PythonOdooBuilder {
             session.st_mut()[symbol]._model.as_mut().unwrap().transient = false;
         }
         let rec_name = PythonOdooBuilder::_get_attribute(session, symbol, "_rec_name", diagnostics);
-        //TODO check that rec_name is a field
-        if let Some(s) = rec_name.as_ref().and_then(EvaluationValue::as_string_literal) {
+        if let Some(s) = rec_name.as_ref().and_then(EvaluationValue::as_string_literal).filter(|s| !s.value.to_str().is_empty()) {
             session.st_mut()[symbol]._model.as_mut().unwrap().rec_name = Some(S!(s.value.to_str()));
         } else {
-            session.st_mut()[symbol]._model.as_mut().unwrap().rec_name = Some(S!("name")); //TODO if name is not on model, take 'id'
+            // Odoo uses `name` when the model has it, and falls back on `id` otherwise
+            let has_name = SymbolTable::all_members(symbol.into(), session, false, true, false, None, false)
+                .contains_key(&Sy!("name"));
+            session.st_mut()[symbol]._model.as_mut().unwrap().rec_name = Some(if has_name { S!("name") } else { S!("id") });
         }
         let _check_company_auto = PythonOdooBuilder::_get_attribute(session, symbol, "_check_company_auto", diagnostics);
         if let Some(b) = _check_company_auto.as_ref().and_then(EvaluationValue::as_bool_literal) {

@@ -4,10 +4,11 @@ use ruff_text_size::Ranged;
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
 use crate::core::odoo::{is_field_of_some_model, is_manual_field};
-use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey};
+use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, SymbolKey};
 use crate::features::ast_utils::AstUtils;
 use crate::features::features_utils::OrderItem;
 use crate::threads::SessionInfo;
+use crate::utils::HashSet;
 
 use super::{guarded_field, CallSite};
 
@@ -49,6 +50,57 @@ pub(super) fn validate_order(
         check_order_item(session, &mut diagnostics, class, maybe_from_module, order_string, item);
     }
     diagnostics
+}
+
+/// Validate the `_rec_name` of the model of `class`: Odoo asserts that it is a field of the model.
+pub(super) fn validate_rec_name(
+    session: &mut SessionInfo,
+    class: ClassKey,
+    maybe_from_module: Option<ModuleKey>,
+    rec_name: &ExprStringLiteral,
+) -> Vec<Diag> {
+    let name = rec_name.value.to_str();
+    if name.is_empty() {
+        return vec![]; // as none: Odoo checks a name only
+    }
+    let mut walker = DeepFieldEvalWalker::new(class.into(), maybe_from_module);
+    if !walker.get_model_fields(session, class.into(), name).is_empty() || is_manual_field(session, class.into(), name) {
+        return vec![];
+    }
+    if !fields_are_known(session, class) {
+        return vec![];
+    }
+    let range = AstUtils::range_in_file(rec_name, 0, name.len()).unwrap_or(rec_name.range());
+    create_diag(session, DiagnosticCode::OLS03014, &[], range).into_iter().collect()
+}
+
+/// Whether all the classes that may give a field to the model of `class` are known: its bases, and the models it
+/// inherits from.
+fn fields_are_known(session: &SessionInfo, class: ClassKey) -> bool {
+    let mut seen: HashSet<ClassKey> = HashSet::default();
+    let mut todo = vec![class];
+    while let Some(class) = todo.pop() {
+        if !seen.insert(class) {
+            continue;
+        }
+        let symbol = &session.st()[class];
+        if symbol.unknown_bases {
+            return false;
+        }
+        todo.extend(symbol.bases.iter().filter_map(|base| base.upgrade(session.st())));
+        for name in symbol._model.iter().flat_map(|model| model.inherit.iter()) {
+            let Some(model) = session.sync_odoo.model_mgr.get_model(name) else { return false };
+            let classes: Vec<ModelSymbolKey> = model.get_main_symbols(session, None).collect();
+            if classes.is_empty() {
+                return false;
+            }
+            todo.extend(classes.into_iter().filter_map(|symbol| match SymbolKey::from(symbol) {
+                SymbolKey::Class(class) => Some(class),
+                _ => None,
+            }));
+        }
+    }
+    true
 }
 
 /// Report an empty item of an order, e.g. `name,,id` or a trailing comma.
@@ -141,15 +193,17 @@ fn check_order_item(
     let mut walker = DeepFieldEvalWalker::new(class.into(), maybe_from_module);
     let symbols = walker.get_model_fields(session, class.into(), field_name);
     if symbols.is_empty() && !is_manual_field(session, class.into(), field_name) {
-        push_order_diagnostic(
-            session,
-            diagnostics,
-            DiagnosticCode::OLS03014,
-            &[],
-            order_string,
-            start,
-            end,
-        );
+        if fields_are_known(session, class) {
+            push_order_diagnostic(
+                session,
+                diagnostics,
+                DiagnosticCode::OLS03014,
+                &[],
+                order_string,
+                start,
+                end,
+            );
+        }
     } else if let Some((property_name, prop_start, prop_end)) = item.property()
         // Other field types may accept properties (e.g. Properties fields), so they are not checked
         && walker.last_field_is_many2one(session)
