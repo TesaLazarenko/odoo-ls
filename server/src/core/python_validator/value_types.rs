@@ -1107,13 +1107,13 @@ fn has_other_numerals(text: &str) -> bool {
 }
 
 /// Whether `int(text)` may read `text`: digits with an optional sign, or `has_other_numerals`.
-fn is_python_int(text: &str) -> bool {
+pub(crate) fn is_python_int(text: &str) -> bool {
     let text = text.trim();
     has_other_numerals(text) || digits(text.strip_prefix(['+', '-']).unwrap_or(text))
 }
 
 /// Whether `float(text)` may read `text`: what Rust parses as `f64`, or `has_other_numerals`.
-fn is_python_float(text: &str) -> bool {
+pub(crate) fn is_python_float(text: &str) -> bool {
     let text = text.trim();
     if has_other_numerals(text) {
         return true;

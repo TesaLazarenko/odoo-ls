@@ -30,6 +30,7 @@ mod record_values;
 mod value_types;
 pub(crate) use order::{validate_order_arg, validate_sorted_key};
 pub(crate) use record_values::{guarded_field, is_checked_other_model, validate_record_values_arg, CallSite};
+pub(crate) use value_types::{is_python_float, is_python_int};
 
 #[derive(Debug)]
 pub struct PythonValidator {

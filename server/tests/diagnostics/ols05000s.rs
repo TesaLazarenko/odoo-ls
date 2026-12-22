@@ -114,6 +114,23 @@ pub fn test_ols05000s_xml_file(mut session: SessionInfo) {
     }
     assert!(diag_on_line(&bikes_xml_diagnostics, 126).is_empty());
     assert!(diag_on_line(&bikes_xml_diagnostics, 127).is_empty());
+    // Values of numeric fields, as Python `int()` / `float()` read them
+    let content = std::fs::read_to_string(&bikes_xml_path).unwrap();
+    let line_of = |marker: &str| {
+        content
+            .lines()
+            .position(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("missing fixture marker {marker}")) as u32
+    };
+    for marker in ["fv_int_bad_text", "fv_int_bad_float", "fv_int_bad_underscore", "fv_float_bad", "fv_float_comma"] {
+        check_xml_diag("OLS05085", line_of(marker));
+    }
+    for marker in ["fv_int_ok", "fv_int_sign", "fv_float_ok", "fv_float_exp", "fv_bool", "fv_placeholder"] {
+        let line = line_of(marker);
+        assert!(diag_on_line(&bikes_xml_diagnostics, line).is_empty(), "{marker}: {:?}", diag_on_line(&bikes_xml_diagnostics, line));
+    }
+    // the text beside `eval` is reported as such, not read as a number
+    check_xml_diag("OLS05022", line_of("fv_eval_text"));
 }
 
 /// The action of a menu may be the parent record Odoo creates for an `_inherits` model (`<id>_ir_actions_server`).

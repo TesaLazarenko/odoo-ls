@@ -689,6 +689,13 @@ OLS05083, DiagnosticSetting::Warning, "Component '{1}' requires the prop '{0}'",
 */
 OLS05084, DiagnosticSetting::Info, "'{0}' is not a member of component '{1}'",
 /**
+* A data file gives a numeric field a value that Odoo cannot convert: `int(value)` for an
+* integer field, `float(value)` for a float or monetary field (`convert.py`). Read as Python's
+* `int()`/`float()` read it (whitespace, `_`, exponents, ...); a value with a `%()` placeholder is
+* not checked.
+*/
+OLS05085, DiagnosticSetting::Error, "'{0}' is not a valid {1} value for field '{2}'",
+/**
 * Template not found
 */
 OLS06000, DiagnosticSetting::Error, "Template not found",

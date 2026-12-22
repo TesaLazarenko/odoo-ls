@@ -1,4 +1,4 @@
-use crate::{constants::BuildStatus, core::{diagnostics::{Diag, create_diag}, entry_point::EntryPointMgr, file_mgr::{FileInfo, FileMgr}, model::ModelKey, odoo::{SyncOdoo, Unloaded}, symbols::{ModuleSymbol, storage::xml::xml_field_symbol::XmlFieldName}}, utils::{HashMap, HashSet, range_to_text_range}};
+use crate::{constants::BuildStatus, core::{diagnostics::{Diag, create_diag}, entry_point::EntryPointMgr, file_mgr::{FileInfo, FileMgr}, model::ModelKey, odoo::{SyncOdoo, Unloaded}, symbols::{ModuleSymbol, storage::xml::xml_field_symbol::XmlFieldName, symbol_keys::SymbolKey}}, utils::{HashMap, HashSet, range_to_text_range}};
 
 use tracing::info;
 
@@ -15,11 +15,31 @@ use crate::{
     Sy,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericKind {
+    Integer,
+    Float,
+}
+
+impl NumericKind {
+    fn expected(self) -> &'static str {
+        match self {
+            NumericKind::Integer => "integer",
+            NumericKind::Float => "float",
+        }
+    }
+}
+
+struct CachedModelFields {
+    all: HashSet<OYarn>,
+    numeric: HashMap<OYarn, NumericKind>,
+}
+
 pub struct XmlValidator {
     pub xml_symbol: XmlFileKey,
     pub is_in_main_ep: bool,
     module: ModuleKey,
-    fields_cache: HashMap<OYarn, HashSet<OYarn>>,
+    fields_cache: HashMap<OYarn, CachedModelFields>,
 }
 
 impl XmlValidator {
@@ -133,7 +153,41 @@ impl XmlValidator {
         if !self.fields_cache.contains_key(&model_name) {
             let py_fields = main_symbols.first().map(|&main_symbol| {
                 SymbolTable::all_fields(main_symbol.into(), session, Some(self.module))
-            });
+            }).unwrap_or_default();
+            let mut numeric = HashMap::default();
+            for (field_name, symbols) in &py_fields {
+                let mut kind: Option<NumericKind> = None;
+                let mut all_numeric = !symbols.is_empty();
+                for &symbol in symbols {
+                    let current = match symbol {
+                        SymbolKey::Variable(_) => {
+                            if SymbolTable::is_specific_field(session, symbol, &["Integer"]) {
+                                Some(NumericKind::Integer)
+                            } else if SymbolTable::is_specific_field(session, symbol, &["Float", "Monetary"]) {
+                                Some(NumericKind::Float)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    match (kind, current) {
+                        (_, None) => {
+                            all_numeric = false;
+                            break;
+                        }
+                        (None, Some(current)) => kind = Some(current),
+                        (Some(previous), Some(current)) if previous == current => {}
+                        (Some(_), Some(_)) => {
+                            all_numeric = false;
+                            break;
+                        }
+                    }
+                }
+                if all_numeric && let Some(kind) = kind {
+                    numeric.insert(field_name.clone(), kind);
+                }
+            }
             let xml_field_names_yarn = {
                 session.model_mgr()[model]
                     .get_xml_model_field_symbols(session.st(), Some(self.module))
@@ -144,14 +198,13 @@ impl XmlValidator {
                     .map(OYarn::from)
             };
             let all_fields = py_fields
-                .into_iter()
-                .flat_map(|m| m.into_keys())
+                .into_keys()
                 .chain(xml_field_names_yarn)
                 .collect::<HashSet<_>>();
-            self.fields_cache.insert(model_name.clone(), all_fields);
+            self.fields_cache.insert(model_name.clone(), CachedModelFields { all: all_fields, numeric });
         }
-        let all_fields = self.fields_cache.get(&model_name).unwrap();
-        self.validate_fields(session, xml_data_record, all_fields, diagnostics, missing_model_dependencies);
+        let fields = self.fields_cache.get(&model_name).unwrap();
+        self.validate_fields(session, xml_data_record, &fields.all, &fields.numeric, diagnostics, missing_model_dependencies);
 
         // For view-like records, register the XML file as a dependent of the
         // inner `<field name="model">target</field>` so find-refs on target's
@@ -219,6 +272,7 @@ impl XmlValidator {
         session: &mut SessionInfo,
         xml_data_record: XmlRecordKey,
         all_fields: &HashSet<OYarn>,
+        numeric_fields: &HashMap<OYarn, NumericKind>,
         diagnostics: &mut Vec<Diag>,
         missing_model_dependencies: &mut HashSet<OYarn>,
     ) {
@@ -252,6 +306,7 @@ impl XmlValidator {
                 let (Some(field_text), Some(field_text_range)) = (field.text.as_ref(), field.text_range) else {
                     continue;
                 };
+                let field_text = field_text.clone();
                 let record = &session.st()[xml_data_record];
                 match (record.model.0.as_str(), field_name.as_str()) {
                     ("ir.ui.view", "model") | ("ir.actions.act_window", "res_model") => {
@@ -270,7 +325,7 @@ impl XmlValidator {
                                 diagnostics.extend(create_diag(
                                     session,
                                     DiagnosticCode::OLS05055,
-                                    &[field_text, session.st().name(self.module)],
+                                    &[field_text.as_str(), session.st().name(self.module)],
                                     field_text_range
                                 ));
                             }
@@ -278,7 +333,17 @@ impl XmlValidator {
                     },
                     _ => {}
                 }
-                //TODO check type
+                if let Some(kind) = numeric_fields.get(field_name)
+                    && !field_text.contains("%(")
+                    && !numeric_value_is_valid(*kind, field_text.as_str())
+                {
+                    diagnostics.extend(create_diag(
+                        session,
+                        DiagnosticCode::OLS05085,
+                        &[field_text.as_str(), kind.expected(), field_name],
+                        field_text_range,
+                    ));
+                }
             } else {
                 let (record_model, field_range) = (session.st()[xml_data_record].model.0.clone(), field.range);
                 if has_translation || crate::core::odoo::is_manual_field_of(session, &record_model, field_name) {
@@ -431,5 +496,13 @@ impl XmlValidator {
 
     fn validate_asset(&self, _session: &mut SessionInfo, _xml_data_asset: XmlAssetKey, _diagnostics: &mut Vec<Diag>, _dependencies: &mut Vec<SourceFileKey>, _model_dependencies: &mut Vec<ModelKey>, _missing_model_dependencies: &mut HashSet<OYarn>) {
 
+    }
+}
+
+/// Whether Odoo converts the XML text of a numeric field: `int(value)` or `float(value)`, as Python reads it.
+fn numeric_value_is_valid(kind: NumericKind, text: &str) -> bool {
+    match kind {
+        NumericKind::Integer => crate::core::python_validator::is_python_int(text),
+        NumericKind::Float => crate::core::python_validator::is_python_float(text),
     }
 }

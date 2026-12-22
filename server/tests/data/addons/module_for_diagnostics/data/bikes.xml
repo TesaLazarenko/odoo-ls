@@ -138,4 +138,17 @@
     <record id="inherits_user" model="res.users"><field name="login">inherits_user</field><field name="name">Inherits</field></record>
     <record id="bike_inherits_ref" model="bikes.bike"><field name="wheel_id" ref="inherits_user_res_partner"/></record>
     <record id="bike_generated_ref" model="bikes.bike"><field name="wheel_id" ref="base.module_category_hidden"/></record>
+    <!-- Values of numeric fields, as Odoo converts them (convert.py, `int()`/`float()`) -->
+    <record id="fv_int_ok" model="bike_parts.compute_sql"><field name="part_count"> 1_000 </field></record>
+    <record id="fv_int_sign" model="bike_parts.compute_sql"><field name="part_count">-12</field></record>
+    <record id="fv_int_bad_text" model="bike_parts.compute_sql"><field name="part_count">abc</field></record> <!-- OLS05085 -->
+    <record id="fv_int_bad_float" model="bike_parts.compute_sql"><field name="part_count">1e3</field></record> <!-- OLS05085 -->
+    <record id="fv_int_bad_underscore" model="bike_parts.compute_sql"><field name="part_count">1__0</field></record> <!-- OLS05085 -->
+    <record id="fv_float_ok" model="bike_parts.wheel"><field name="price"> 1_0.5 </field></record>
+    <record id="fv_float_exp" model="bike_parts.wheel"><field name="price">1e3</field></record>
+    <record id="fv_float_bad" model="bike_parts.wheel"><field name="price">abc</field></record> <!-- OLS05085 -->
+    <record id="fv_float_comma" model="bike_parts.wheel"><field name="price">1,5</field></record> <!-- OLS05085 -->
+    <record id="fv_bool" model="bike_parts.wheel"><field name="available">maybe</field></record>
+    <record id="fv_placeholder" model="bike_parts.compute_sql"><field name="part_count">%(bike_wheel_1)d</field></record>
+    <record id="fv_eval_text" model="bike_parts.compute_sql"><field name="part_count" eval="3">abc</field></record>
 </odoo>

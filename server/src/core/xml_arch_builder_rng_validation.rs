@@ -263,6 +263,11 @@ impl XmlArchBuilder {
                 text_range = Some(child.range());
             }
         }
+        // the value is that of the attribute, Odoo does not read the text
+        if has_ref || has_eval || has_search || node.has_attribute("file") {
+            text = None;
+            text_range = None;
+        }
         match session.st_mut().add_new_xml_field(
             parent,
             node_name_node.value(),
