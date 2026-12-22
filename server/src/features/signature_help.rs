@@ -4,6 +4,7 @@
 use lsp_types::{
     Documentation, ParameterInformation, ParameterLabel, SignatureHelp, SignatureHelpParams, SignatureInformation,
 };
+use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprCall};
 use ruff_text_size::{Ranged, TextSize};
@@ -39,6 +40,50 @@ impl<'a> Visitor<'a> for InnermostCall<'_> {
             }
         }
         visitor::walk_expr(self, expr);
+    }
+}
+
+/// The longest default value shown whole.
+const MAX_DEFAULT_CHARS: usize = 80;
+
+/// Python source on one line, without comments: the space between two of its tokens that has a line break is one space,
+/// none next to a bracket or before a dot. A string of several lines keeps them.
+fn on_one_line(source: &str) -> String {
+    let source = source.trim();
+    if !source.contains(['\n', '\r']) {
+        return source.to_string();
+    }
+    // in parentheses a line break ends no statement
+    let source = format!("({source}\n)");
+    let parsed = ruff_python_parser::parse_unchecked_source(&source, ruff_python_ast::PySourceType::Python);
+    let mut line = String::new();
+    let mut previous_end = 1;
+    for token in parsed.tokens() {
+        let (start, end) = (token.start().to_usize(), token.end().to_usize());
+        if start < previous_end || start == end || end == source.len()
+            || matches!(token.kind(), TokenKind::Comment | TokenKind::NonLogicalNewline | TokenKind::Newline) {
+            continue;
+        }
+        let (space, text) = (&source[previous_end..start], &source[start..end]);
+        if !space.contains(['\n', '\r']) {
+            line += space;
+        } else if !line.is_empty() && !line.ends_with(['(', '[', '{']) && !text.starts_with([')', ']', '}', '.']) {
+            line.push(' ');
+        }
+        line += text;
+        previous_end = end;
+    }
+    line
+}
+
+/// The source of a default value as the label shows it: on one line, a string of several lines or a long value cut.
+fn default_presentation(source: &str) -> String {
+    let line = on_one_line(source);
+    let shown = line.lines().next().unwrap_or_default();
+    match shown.char_indices().nth(MAX_DEFAULT_CHARS) {
+        Some((cut, _)) => format!("{}…", shown[..cut].trim_end()),
+        None if shown.len() < line.len() => format!("{shown}…"),
+        None => line,
     }
 }
 
@@ -125,19 +170,19 @@ impl SignatureHelpFeature {
             if arg.default_value.is_some() {
                 let default = arg.default_range
                     .and_then(|range| file_text.as_ref()?.get(range.start().to_usize()..range.end().to_usize()))
-                    .map(str::trim)
+                    .map(default_presentation)
                     .filter(|text| !text.is_empty());
                 match default {
                     Some(default) => text += &format!("={default}"),
                     None => text += "=…",
                 }
             }
+            if !parameters.is_empty() {
+                label += ", ";
+            }
             if arg.arg_type == ArgumentType::KWORD_ONLY && !keyword_only_marked && !has_vararg {
                 label += "*, ";
                 keyword_only_marked = true;
-            }
-            if !parameters.is_empty() {
-                label += ", ";
             }
             let start = label.encode_utf16().count() as u32;
             label += &text;
@@ -148,7 +193,7 @@ impl SignatureHelpFeature {
         if !constructor
             && let (Some(returns), Some(file_text)) = (returns_range, &file_text)
             && let Some(returns_text) = file_text.get(returns.start().to_usize()..returns.end().to_usize()) {
-                label += &format!(" -> {returns_text}");
+                label += &format!(" -> {}", on_one_line(returns_text));
             }
         SignatureInformation {
             label,
@@ -179,5 +224,41 @@ impl SignatureHelpFeature {
         } else {
             labels.iter().position(|label| label.starts_with('*') && !label.starts_with("**")).map(|i| i as u32).or(Some(position as u32))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DEFAULT_CHARS, default_presentation, on_one_line};
+
+    #[test]
+    fn a_default_of_several_lines_is_on_one() {
+        for (source, shown) in [
+            ("{'a':  1}", "{'a':  1}"),
+            ("{\n    'a':  1,  # one (\n    'b': [\n        2,\n    ],\n}", "{'a':  1, 'b': [2,],}"),
+            ("{\r\n    'a': 1,\r\n    'b': 2\r\n}", "{'a': 1, 'b': 2}"),
+            ("cond_a\n          and b\n      or c", "cond_a and b or c"),
+            ("a if b\n        else\n    c", "a if b else c"),
+            ("1 + \\\n    2", "1 + 2"),
+            ("Foo()\n    .bar(\n        1)", "Foo().bar(1)"),
+            ("lambda self: (\n    self.x\n)", "lambda self: (self.x)"),
+            ("f'{a}'\n    'é😀'", "f'{a}' 'é😀'"),
+            ("'''one\n   two'''", "'''one…"),
+            ("[\n    '''one\n   two''',\n]", "['''one…"),
+        ] {
+            assert_eq!(default_presentation(source), shown, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_default_is_cut() {
+        let longest = "é".repeat(MAX_DEFAULT_CHARS);
+        assert_eq!(default_presentation(&longest), longest);
+        assert_eq!(default_presentation(&format!("{longest}é")), format!("{longest}…"));
+    }
+
+    #[test]
+    fn an_annotation_of_several_lines_is_on_one() {
+        assert_eq!(on_one_line("dict[\n    str,\n    int,\n]"), "dict[str, int,]");
     }
 }

@@ -5,7 +5,7 @@ use std::env;
 use std::path::Path;
 
 use lsp_types::{
-    InlayHintLabel, InlayHintParams, Position, Range, SignatureHelpParams, TextDocumentIdentifier,
+    InlayHintLabel, InlayHintParams, ParameterLabel, Position, Range, SignatureHelp, SignatureHelpParams, TextDocumentIdentifier,
     TextDocumentPositionParams, WorkDoneProgressParams,
 };
 use odoo_ls_server::core::file_mgr::{FileInfoKey, FileMgr};
@@ -149,17 +149,49 @@ pub fn test_inlay_hints_show_none(mut session: SessionInfo) {
 
 /// The signature help of the call whose `(` follows `word` in the line containing `line`.
 fn signature_label(session: &mut SessionInfo, fixture: &Fixture, line: &str, word: &str) -> String {
+    signature_help(session, fixture, line, word).signatures[0].label.clone()
+}
+
+/// The signature help at the last character of `word` in the line containing `line`.
+fn signature_help(session: &mut SessionInfo, fixture: &Fixture, line: &str, word: &str) -> SignatureHelp {
     let mut at = position(fixture, line, word);
     at.character += word.len() as u32 - 1;
-    let help = SignatureHelpFeature::get(session, SignatureHelpParams {
+    SignatureHelpFeature::get(session, SignatureHelpParams {
         context: None,
         text_document_position_params: TextDocumentPositionParams {
             text_document: TextDocumentIdentifier { uri: FileMgr::pathname2uri(&fixture.path) },
             position: at,
         },
         work_done_progress_params: WorkDoneProgressParams::default(),
-    }).expect("a signature");
-    help.signatures[0].label.clone()
+    }).expect("a signature")
+}
+
+/// A default written over several lines is shown on one, without its comments (and, as any default, without the
+/// parentheses around it); one of several lines of text, or a long
+/// one, is cut. The offsets of the parameters are those of the text shown.
+pub fn test_signature_help_of_multi_line_defaults(mut session: SessionInfo) {
+    let fixture = load(&mut session);
+    let help = signature_help(&mut session, &fixture, "spread({}, joined", "last=");
+    let label = &help.signatures[0].label;
+    let parameters = [
+        r#"opts={"first": 1, "second": [1, 2,],}"#,
+        r#"joined="a" "b""#,
+        r#"text="""one…"#,
+        r#"flat={"x":  1}"#,
+        r#"long=["aaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccc", "dddddd…"#,
+        "last=1 + 2",
+        r#"smile="😀""#,
+        "after=None",
+    ];
+    let [opts, keyword_only @ ..] = &parameters;
+    assert_eq!(label, &format!("spread({opts}, *, {}) -> dict[str, int]", keyword_only.join(", ")));
+    let units: Vec<u16> = label.encode_utf16().collect();
+    let shown: Vec<String> = help.signatures[0].parameters.iter().flatten().map(|parameter| match parameter.label {
+        ParameterLabel::LabelOffsets([start, end]) => String::from_utf16(&units[start as usize..end as usize]).unwrap(),
+        ParameterLabel::Simple(ref text) => text.clone(),
+    }).collect();
+    assert_eq!(shown, parameters);
+    assert_eq!(help.active_parameter, Some(5), "the parameter of `last=`");
 }
 
 pub fn test_signature_help_shows_the_result(mut session: SessionInfo) {

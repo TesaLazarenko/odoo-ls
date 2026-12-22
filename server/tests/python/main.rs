@@ -185,6 +185,7 @@ fn test_signatures() {
         &test_signatures::test_types_of_star_parameters,
         &test_signatures::test_inlay_hints_show_none,
         &test_signatures::test_signature_help_shows_the_result,
+        &test_signatures::test_signature_help_of_multi_line_defaults,
         &test_signatures::test_overrides_show_the_inherited_types,
     ]);
 }

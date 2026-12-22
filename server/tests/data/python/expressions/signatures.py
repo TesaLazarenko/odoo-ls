@@ -133,3 +133,22 @@ class Overriding(Shapes):
         result_unknown = self.unknown()
         result_none = self.no_return()
         return result_unknown, result_none
+
+
+def spread(opts={
+    "first": 1,  # a comment, with a bracket (
+    "second": [
+        1,
+        2,
+    ],
+}, *, joined=("a"
+              "b"), text="""one
+    two""", flat={"x":  1}, long=[
+    "aaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccc", "dddddddddddddddddddd",
+], last=1 +
+        2, smile="😀", after=None) -> dict[
+            str, int]:
+    pass
+
+
+spread({}, joined="", last=2)
