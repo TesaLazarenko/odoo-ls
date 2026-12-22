@@ -72,6 +72,9 @@ impl CompletionFeature {
         if let Some(list) = crate::features::registry_keys::completion_python(session, file_info, line, character) {
             return Some(CompletionResponse::List(list));
         }
+        if let Some(list) = crate::features::completion_manifest::completion(session, file_info, line, character) {
+            return Some(CompletionResponse::List(list));
+        }
         let ast = py_ast.get_stmts();
         let is_completion_invoked = completion_context.as_ref().is_none_or(|context| {
             context.trigger_kind == lsp_types::CompletionTriggerKind::INVOKED

@@ -1,7 +1,11 @@
 use lsp_types::{DocumentSymbol, DocumentSymbolResponse, Range, SymbolKind};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, ExprName, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssign, StmtAugAssign, StmtClassDef, StmtFor, StmtFunctionDef, StmtGlobal, StmtIf, StmtImport, StmtImportFrom, StmtMatch, StmtNonlocal, StmtTry, StmtTypeAlias, StmtWhile, StmtWith};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use std::path::Path;
+
+use crate::features::csv_ast_utils::{CsvFieldIter, CsvRecordIter};
+use crate::utils::csv_model_name;
 
 use crate::{S, core::{file_mgr::{Ast, FileInfoKey}, python_utils::{Assign, AssignTargetType, unpack_assign}}, threads::SessionInfo};
 
@@ -41,11 +45,54 @@ impl DocumentSymbolFeature {
             if let Some(tree) = crate::features::xml_repair::parse(data, &mut buffer) {
                 DocumentSymbolFeature::visit_xml_document(session, tree.document, &mut results, file_info);
             }
+        } else if file_info_bw.uri.ends_with(".csv") {
+            let data = file_info_bw.text_document()?.contents();
+            results = DocumentSymbolFeature::csv_records(session, file_info, data);
         }
         if results.is_empty() {
             return None;
         }
         Some(DocumentSymbolResponse::Nested(results))
+    }
+
+    /// The outline of a CSV data file: each record, named by its `id`.
+    fn csv_records(session: &SessionInfo, file_info: FileInfoKey, data: &str) -> Vec<DocumentSymbol> {
+        let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(data.as_bytes());
+        let Ok(header) = reader.headers().cloned() else { return vec![] };
+        let Some(id_column) = header.iter().position(|name| name == "id") else { return vec![] };
+        let file = &session.file_mgr()[file_info];
+        let model = Path::new(&file.uri).file_stem().and_then(|stem| stem.to_str()).map(|stem| csv_model_name(stem).to_string());
+        let to_range = |range: TextRange| file.text_range_to_range(range, session.sync_odoo.encoding);
+        let mut records = vec![];
+        for (range, record) in CsvRecordIter::new(&mut reader, data) {
+            let Ok(record) = record else { continue };
+            let Some(mut cells) = CsvFieldIter::new(&record, data) else { continue };
+            let Some((cell, id)) = cells.nth(id_column) else { continue };
+            let name = id.trim();
+            if name.is_empty() {
+                continue;
+            }
+            // the record without the line end that closes it, the id without its quotes
+            let end = range.start().to_usize() + data[range].trim_end_matches(['\r', '\n']).len();
+            let raw = &data[cell];
+            let selection = if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+                TextRange::new(cell.start() + TextSize::new(1), cell.end() - TextSize::new(1))
+            } else {
+                cell
+            };
+            records.push(DocumentSymbol {
+                name: name.to_string(),
+                detail: model.clone(),
+                kind: SymbolKind::OBJECT,
+                tags: None,
+                #[allow(deprecated)]
+                deprecated: None,
+                range: to_range(TextRange::new(range.start(), TextSize::new(end as u32))),
+                selection_range: to_range(selection),
+                children: None,
+            });
+        }
+        records
     }
 
     fn visit_stmt(session: &SessionInfo, stmt: &Stmt, results: &mut Vec<DocumentSymbol>, file_info: FileInfoKey) {

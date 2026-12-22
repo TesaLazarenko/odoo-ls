@@ -22,7 +22,7 @@ use crate::utils::PathSanitizer;
 pub struct DocumentLinkFeature;
 
 /// The keys of a manifest whose values are paths relative to the module.
-const MODULE_PATHS: &[&str] = &["data", "demo", "qweb", "init_xml", "update_xml", "demo_xml", "other_files", "images"];
+pub(crate) const MODULE_PATHS: &[&str] = &["data", "demo", "qweb", "init_xml", "update_xml", "demo_xml", "other_files", "images"];
 
 impl DocumentLinkFeature {
     pub fn get(session: &mut SessionInfo, params: DocumentLinkParams) -> Option<Vec<DocumentLink>> {

@@ -2,6 +2,8 @@ pub mod ast_utils;
 pub mod code_action;
 pub mod code_lens;
 pub mod completion;
+pub mod completion_csv;
+pub mod completion_manifest;
 pub mod completion_xml;
 pub mod declaration;
 pub mod definition;

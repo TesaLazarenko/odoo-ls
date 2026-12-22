@@ -147,6 +147,7 @@ fn test_get_symbol() {
         &test_hover_on_namespace_and_module,
         &test_definition_csv,
         &test_get_symbol::test_hover_csv,
+        &test_get_symbol::test_csv_outline_highlight_and_completion,
         &test_model_subscription,
         &test_self_propagation,
         &test_lambda_parameter_scoping,
@@ -182,6 +183,7 @@ fn test_features() {
     build_once_run_isolated(odoo, config, &[
         &test_references,
         &test_manifest_key_definitions,
+        &test_manifest_keys::test_manifest_completion,
         &test_references_to_symbol_of_evicted_file,
         &test_workspace_symbols_of_evicted_file,
         &test_semantic_tokens_python,

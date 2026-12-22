@@ -29,8 +29,12 @@ impl ModuleSymbol {
         let data_paths = module.data.clone();
         for (data_url, data_range) in data_paths.iter() {
             let path = Path::new(&module_path).join(data_url);
-            let file_name = path.file_name().unwrap().to_str().unwrap().to_string();
             let path_string = path.sanitize();
+            // `..`, `views/..`: a folder, no file
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()).map(str::to_string) else {
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS05050, &[&path_string], *data_range));
+                continue;
+            };
             //check if already exists
             if session.st()[symbol_key].data_file_symbols().contains_key(&path_string) {
                 continue;

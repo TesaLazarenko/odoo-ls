@@ -58,3 +58,39 @@ pub fn test_manifest_key_definitions(mut session: SessionInfo) {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Completion in a manifest: the keys, the modules of `depends`, the files of `data`, the bundles and the files of `assets`.
+pub fn test_manifest_completion(mut session: SessionInfo) {
+    use odoo_ls_server::features::completion_manifest::completion;
+    let addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/addons");
+    let mut complete = |module: &str, token: &str, after: &str| -> Vec<String> {
+        let manifest = addons.join(module).join("__manifest__.py").sanitize();
+        let _ = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&manifest));
+        let file_info = session.file_mgr().get_file_info(&manifest).unwrap();
+        // not opened in an editor, so a small AST cache may have evicted it
+        odoo_ls_server::core::file_mgr::FileMgr::ensure_ast(&mut session, file_info);
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let (line, text_line) = text.lines().enumerate().find(|(_, line)| line.contains(token)).unwrap_or_else(|| panic!("no `{token}`"));
+        let character = text_line.find(token).unwrap() + token.find(after).unwrap() + after.len();
+        completion(&mut session, file_info, line as u32, character as u32)
+            .map(|list| list.items.into_iter().map(|item| item.label).collect())
+            .unwrap_or_default()
+    };
+    let keys = complete("module_1", "'sequence'", "'seq");
+    assert_eq!(keys, ["sequence"]);
+    // 'depends' : ["module_1"]
+    let modules = complete("module_2", "[\"module_1\"]", "[\"mod");
+    assert!(modules.contains(&"module_1".to_string()) && !modules.contains(&"module_2".to_string()), "{modules:?}");
+    assert!(modules.iter().all(|name| name.starts_with("mod")), "{modules:?}");
+    // 'data': ['records/test_records.xml', ...
+    let files = complete("module_1", "'records/test_records.xml'", "'records/");
+    assert!(files.contains(&"records/env_ref_probe.xml".to_string()), "{files:?}");
+    let folders = complete("module_1", "'records/test_records.xml'", "'rec");
+    assert_eq!(folders, ["records/"]);
+    let bundles = complete("module_1", "'web.assets_backend'", "'web.assets_b");
+    assert!(bundles.contains(&"web.assets_backend".to_string()) && bundles.contains(&"web.assets_backend_lazy".to_string()), "{bundles:?}");
+    let assets = complete("module_1", "'module_1/static/src/scoped/shared.js'", "'module_1/static/src/");
+    assert!(assets.contains(&"module_1/static/src/scoped/".to_string()) && assets.iter().all(|path| path.starts_with("module_1/static/src/")), "{assets:?}");
+    // a value that names nothing, and a cursor outside of the strings
+    assert!(complete("module_1", "'LGPL-3'", "'LG").is_empty());
+}

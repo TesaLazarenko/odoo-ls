@@ -4204,6 +4204,17 @@ impl Odoo {
                             return Ok(Some(CompletionResponse::List(list)));
                         }
                     },
+                    AstKind::CsvAst => {
+                        if let Some(list) = crate::features::completion_csv::CsvCompletionFeature::autocomplete(
+                            session,
+                            file_symbol,
+                            file_info,
+                            params.text_document_position.position.line,
+                            params.text_document_position.position.character,
+                        ) {
+                            return Ok(Some(CompletionResponse::List(list)));
+                        }
+                    },
                     AstKind::PythonAst => {
                         return Ok(CompletionFeature::autocomplete(session,
                             file_symbol,

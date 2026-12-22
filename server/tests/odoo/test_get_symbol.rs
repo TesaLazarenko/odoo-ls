@@ -1473,3 +1473,60 @@ pub fn test_hover_csv(mut session: SessionInfo) {
         assert_eq!(fields, vec!["id".to_string()]);
     }
 }
+
+/// The outline, the highlights and the completion of a CSV file: records named by their id, the occurrences of an id,
+/// the fields of the header (and those after a `:`), the XML ids of a `/id` cell.
+pub fn test_csv_outline_highlight_and_completion(mut session: SessionInfo) {
+    use lsp_types::DocumentSymbolResponse;
+    use odoo_ls_server::features::completion_csv::CsvCompletionFeature;
+    use odoo_ls_server::features::document_highlight::DocumentHighlightFeature;
+    use odoo_ls_server::features::document_symbols::DocumentSymbolFeature;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_csv").join("data").join("res.country.state.csv").sanitize();
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&path)).expect("the symbol of the file");
+    let text = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+
+    let Some(DocumentSymbolResponse::Nested(symbols)) = DocumentSymbolFeature::get_symbols(&mut session, file_info) else { panic!("no outline") };
+    let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    assert_eq!(names, ["state_au_1000", "state_us_1000", "state_comma_1"]);
+    for (symbol, line) in symbols.iter().zip(1..) {
+        assert_eq!(symbol.detail.as_deref(), Some("res.country.state"));
+        assert_eq!(symbol.range.start.line, line);
+        let selected = &lines[line as usize][symbol.selection_range.start.character as usize..symbol.selection_range.end.character as usize];
+        assert_eq!(selected, symbol.name);
+    }
+
+    let id_character = lines[1].find("state_au_1000").unwrap() as u32 + 2;
+    let highlights = DocumentHighlightFeature::get(&mut session, lsp_types::DocumentHighlightParams {
+        text_document_position_params: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: FileMgr::pathname2uri(&path) },
+            position: lsp_types::Position::new(1, id_character),
+        },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }).unwrap_or_default();
+    assert!(highlights.iter().any(|highlight| highlight.range.start.line == 1), "{highlights:?}");
+
+    let mut complete = |line: u32, after: &str| -> Vec<String> {
+        let character = (lines[line as usize].find(after).unwrap() + after.len()) as u32;
+        CsvCompletionFeature::autocomplete(&mut session, file_symbol, file_info, line, character)
+            .map(|list| list.items.into_iter().map(|item| item.label).collect())
+            .unwrap_or_default()
+    };
+    // `"id","country_id:id","name","code"`
+    let fields = complete(0, "\"na");
+    assert!(fields.contains(&"name".to_string()) && !fields.contains(&"code".to_string()), "{fields:?}");
+    let all = complete(0, "\"id\",");
+    assert!(all.contains(&"country_id".to_string()) && all.contains(&"code".to_string()), "{all:?}");
+    let after_separator = complete(0, "country_id:");
+    assert!(after_separator.contains(&"id".to_string()) && after_separator.contains(&".id".to_string()), "{after_separator:?}");
+    assert!(after_separator.contains(&"code".to_string()), "the fields of the comodel: {after_separator:?}");
+    // state_au_1000,"base.au","Australian Capital Territories","ACTS"
+    let ids = complete(1, "\"base.a");
+    assert!(ids.contains(&"base.au".to_string()), "{ids:?}");
+    assert!(ids.iter().all(|id| id.starts_with("base.a")), "{ids:?}");
+    // a cell of a column that is no reference completes nothing
+    assert!(complete(1, "\"Austral").is_empty());
+}
