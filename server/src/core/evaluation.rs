@@ -1,4 +1,5 @@
 use crate::core::build_scheduler::BuildScheduler;
+use crate::core::constructors::{self, ClassConstructor, ClassParameters, ConstructorField, ConstructorKind};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation_context::{Context, ContextKey, ContextValue};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
@@ -234,6 +235,13 @@ pub enum EvaluationSymbolPtr {
     UNBOUND(OYarn),
     #[default]
     ANY
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecialClassKind {
+    NamedTuple,
+    FunctionalNamedTuple,
+    TypedDict,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -2797,16 +2805,14 @@ impl Evaluation {
     }
 
     /// The element types of a fixed-length `tuple[A, B]` (`None` for another type or `tuple[A, ...]`).
-    fn fixed_tuple_element_types(session: &SessionInfo, types: &[EvaluationSymbolPtr]) -> Option<generics::TypeArgs> {
+    fn fixed_tuple_element_types(session: &mut SessionInfo, types: &[EvaluationSymbolPtr]) -> Option<generics::TypeArgs> {
         let [tuple] = types else { return None };
-        if !tuple.upgrade_weak(session.st()).is_some_and(|class| generics::is_tuple(session, class)) {
-            return None;
-        }
-        let args = generics::type_args(tuple)?;
+        let class = tuple.upgrade_weak(session.st())?;
+        let args = generics::tuple_type_args(session, class, generics::type_args(tuple))?;
         if args.is_empty() || (args.len() == 2 && generics::is_ellipsis(session, &args[1])) {
             return None;
         }
-        Some(args.clone())
+        Some(args)
     }
 
     /// `evaluated`: the evaluations of the argument when the caller already made them.
@@ -2938,6 +2944,384 @@ impl Evaluation {
             return Some(vec![items.clone(), vec![generics::weak(session.sync_odoo.get_ts_ellipsis(), Some(true))]]);
         }
         Some(args)
+    }
+
+    /// The class named `name` in the first of `modules` that has it (`typing.NamedTuple`, `typing._TypedDict`).
+    fn special_class(session: &mut SessionInfo, modules: &[&'static str], name: &str) -> Option<SymbolKey> {
+        for &module in modules {
+            if let Some(class) = session
+                .sync_odoo
+                .get_symbol("", (&[module], &[name]), u32::MAX)
+                .into_iter()
+                .find(|symbol| matches!(symbol, SymbolKey::Class(_)))
+            {
+                return Some(class);
+            }
+        }
+        None
+    }
+
+    /// Whether a call is the functional form of `NamedTuple(...)`, `TypedDict(...)` or `namedtuple(...)`.
+    fn special_class_call_kind(session: &mut SessionInfo, base_evals: &[Evaluation]) -> Option<SpecialClassKind> {
+        if base_evals.is_empty() {
+            return None;
+        }
+        let mut kind = None;
+        for eval in base_evals {
+            let ptr = eval.symbol.get_symbol_ptr();
+            let current = if generics::imported_symbol_module(
+                session,
+                ptr,
+                "NamedTuple",
+                &["typing", "typing_extensions"],
+            )
+            .is_some()
+            {
+                SpecialClassKind::NamedTuple
+            } else if generics::imported_symbol_module(
+                session,
+                ptr,
+                "TypedDict",
+                &["typing", "typing_extensions"],
+            )
+            .is_some()
+            {
+                SpecialClassKind::TypedDict
+            } else if generics::imported_symbol_module(session, ptr, "namedtuple", &["collections"]).is_some() {
+                SpecialClassKind::FunctionalNamedTuple
+            } else {
+                return None;
+            };
+            if kind.is_some_and(|previous| previous != current) {
+                return None;
+            }
+            kind = Some(current);
+        }
+        kind
+    }
+
+    /// `call` is `NamedTuple("Name", fields)`, `TypedDict("Name", {...})` or `namedtuple("Name", "x y")`: a class
+    /// with those fields (a `NamedTuple` is also a tuple with its fields as type arguments).
+    fn synthesize_special_class(
+        session: &mut SessionInfo,
+        kind: SpecialClassKind,
+        call: &ruff_python_ast::ExprCall,
+        parent: SymbolKey,
+        required_dependencies: &mut [Vec<SourceFileKey>],
+        diagnostics: &mut Vec<Diag>,
+    ) -> Option<Vec<Evaluation>> {
+        let string_value = |expr: &Expr| match expr {
+            Expr::StringLiteral(string) => Some(string.value.to_str().to_string()),
+            _ => None,
+        };
+        let typename = string_value(call.arguments.args.first()?)?;
+        struct Field<'a> {
+            name: String,
+            range: TextRange,
+            annotation: Option<&'a Expr>,
+        }
+        let mut fields: Vec<Field> = vec![];
+        match kind {
+            SpecialClassKind::TypedDict => {
+                let Expr::Dict(dict) = call.arguments.args.get(1)? else { return None };
+                for item in dict.iter() {
+                    let key = item.key.as_ref()?;
+                    let name = string_value(key)?;
+                    fields.push(Field { name, range: key.range(), annotation: Some(&item.value) });
+                }
+            }
+            SpecialClassKind::NamedTuple => {
+                let items: &[Expr] = match call.arguments.args.get(1)? {
+                    Expr::List(list) => list.elts.as_ref(),
+                    Expr::Tuple(tuple) => tuple.elts.as_ref(),
+                    _ => return None,
+                };
+                for item in items {
+                    let pair: &[Expr] = match item {
+                        Expr::Tuple(tuple) => tuple.elts.as_ref(),
+                        Expr::List(list) => list.elts.as_ref(),
+                        _ => return None,
+                    };
+                    if pair.len() != 2 {
+                        return None;
+                    }
+                    let name = match &pair[0] {
+                        Expr::StringLiteral(string) => string.value.to_str().to_string(),
+                        Expr::Name(name) => name.id.to_string(),
+                        _ => return None,
+                    };
+                    fields.push(Field { name, range: pair[0].range(), annotation: Some(&pair[1]) });
+                }
+            }
+            SpecialClassKind::FunctionalNamedTuple => {
+                let names: Vec<(String, TextRange)> = match call.arguments.args.get(1)? {
+                    Expr::StringLiteral(string) => string
+                        .value
+                        .to_str()
+                        .split(|character: char| character == ',' || character.is_whitespace())
+                        .filter(|name| !name.is_empty())
+                        .map(|name| (name.to_string(), string.range()))
+                        .collect(),
+                    Expr::List(list) => list
+                        .elts
+                        .iter()
+                        .map(|elt| {
+                            let name = string_value(elt)?;
+                            Some((name, elt.range()))
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    Expr::Tuple(tuple) => tuple
+                        .elts
+                        .iter()
+                        .map(|elt| {
+                            let name = string_value(elt)?;
+                            Some((name, elt.range()))
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    _ => return None,
+                };
+                fields = names
+                    .into_iter()
+                    .map(|(name, range)| Field { name, range, annotation: None })
+                    .collect();
+            }
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        // how many of the last fields have a default, `None` when that is not known (`defaults=(None,) * 2`)
+        let mut namedtuple_defaults = Some(0);
+        if kind == SpecialClassKind::FunctionalNamedTuple {
+            for keyword in call.arguments.keywords.iter() {
+                match keyword.arg.as_ref().map(|name| name.id.as_str()) {
+                    Some("defaults") => {
+                        let elements = match &keyword.value {
+                            Expr::List(list) => &list.elts,
+                            Expr::Tuple(tuple) => &tuple.elts,
+                            _ => {
+                                namedtuple_defaults = None;
+                                continue;
+                            }
+                        };
+                        namedtuple_defaults = (!elements.iter().any(Expr::is_starred_expr)).then_some(elements.len());
+                    }
+                    // `rename=True` renames the fields that are no identifiers
+                    Some("module") => {}
+                    _ => {
+                        namedtuple_defaults = None;
+                        break;
+                    }
+                }
+            }
+        }
+        let class = match session.st().get_positioned_symbol(parent, &SymbolTable::unnamed_class_entry(&typename), &call.range()) {
+            Some(SymbolKey::Class(class)) => class,
+            Some(_) => return None,
+            None => session.st_mut().add_new_unnamed_class(parent, &typename, call.range(), call.range().start()),
+        };
+        if session
+            .st()
+            .get_positioned_symbol(SymbolKey::Class(class), &fields[0].name, &fields[0].range)
+            .is_none()
+        {
+            let base = match kind {
+                SpecialClassKind::TypedDict => Evaluation::special_class(
+                    session,
+                    &["typing", "typing_extensions"],
+                    "_TypedDict",
+                ),
+                SpecialClassKind::NamedTuple | SpecialClassKind::FunctionalNamedTuple => Evaluation::special_class(
+                    session,
+                    &["typing", "typing_extensions"],
+                    "NamedTuple",
+                ),
+            }
+            .map(|symbol| symbol.unwrap_class_key());
+            if let Some(base) = base {
+                if let Some(file) = session.st().get_file(SymbolKey::Class(base)) {
+                    if session.st().build_status(file.into(), BuildSteps::ARCH_EVAL) != BuildStatus::DONE {
+                        BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
+                    }
+                    if let Some(index) = required_dependencies.len().checked_sub(1)
+                        && !required_dependencies[index].contains(&file)
+                    {
+                        required_dependencies[index].push(file);
+                    }
+                }
+                session.st_mut()[class].bases.push(base.into());
+            }
+            session.st_mut()[class].is_typed_dict = kind == SpecialClassKind::TypedDict;
+            let mut field_args: generics::TypeArgs = vec![];
+            let mut has_unknown_field = false;
+            for field in fields.iter() {
+                let variable = session.st_mut().add_new_variable(class, &field.name, field.range);
+                if let Some(annotation) = field.annotation {
+                    let mut deps = vec![vec![]; required_dependencies.len()];
+                    let (evaluations, field_diagnostics) = Evaluation::eval_annotation(
+                        session,
+                        annotation,
+                        SymbolKey::Class(class),
+                        &field.range.start(),
+                        &mut deps,
+                    );
+                    diagnostics.extend(field_diagnostics);
+                    for (index, level) in deps.into_iter().enumerate() {
+                        if let Some(target) = required_dependencies.get_mut(index) {
+                            target.extend(level);
+                        }
+                    }
+                    if evaluations.is_empty() {
+                        has_unknown_field = true;
+                    }
+                    session.st_mut()[variable].evaluations = evaluations;
+                } else {
+                    has_unknown_field = true;
+                }
+                let field_type = session.st()[variable]
+                    .evaluations
+                    .iter()
+                    .map(|eval| eval.symbol.get_symbol_ptr().clone())
+                    .collect();
+                let field_type = generics::annotated_union(session, field_type);
+                field_args.push(field_type);
+            }
+            if kind != SpecialClassKind::TypedDict && !has_unknown_field {
+                let tuple = session.sync_odoo.get_ts_tuple();
+                session.st_mut()[class].generics = Some(Box::new(generics::ClassGenerics {
+                    params: vec![],
+                    base_args: vec![(tuple, field_args)],
+                }));
+            }
+            if kind != SpecialClassKind::TypedDict {
+                let first_default = fields.len().saturating_sub(namedtuple_defaults.unwrap_or(0));
+                session.st_mut()[class].constructor = Some(Box::new(ClassConstructor {
+                    kind: ConstructorKind::NamedTuple,
+                    fields: fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| ConstructorField::positional(&field.name, index >= first_default))
+                        .collect(),
+                    unsure: namedtuple_defaults.is_none(),
+                    ..Default::default()
+                }));
+            }
+        }
+        let mut eval = Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(class), Some(false));
+        eval.range = Some(call.range());
+        Some(vec![eval])
+    }
+
+    /// The declared types of the field `key` of a `TypedDict` class.
+    fn typed_dict_field_evaluations(
+        session: &mut SessionInfo,
+        class: ClassKey,
+        key: &str,
+        parent: SymbolKey,
+    ) -> Option<Vec<Evaluation>> {
+        let module = session.st().find_module(parent);
+        let (members, _) = SymbolTable::get_member_symbol(
+            session,
+            SymbolKey::Class(class),
+            key,
+            module,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        let variable = members.into_iter().find_map(|member| match member {
+            SymbolKey::Variable(variable) => Some(variable),
+            _ => None,
+        })?;
+        Some(session.st()[variable].evaluations.clone())
+    }
+
+    /// `typed_dict.get("key")`: the type of the field and `None`, or that of the given default, instead of the value
+    /// type of the mapping. Nothing when the type of the default is not known.
+    fn typed_dict_get_results(
+        session: &mut SessionInfo,
+        base_eval_ptrs: &[EvaluationSymbolPtr],
+        call: &ruff_python_ast::ExprCall,
+        parent: SymbolKey,
+        max_infer: &TextSize,
+        context: &mut Context,
+        required_dependencies: &mut Vec<Vec<SourceFileKey>>,
+    ) -> Option<Vec<Evaluation>> {
+        let [EvaluationSymbolPtr::WEAK(weak)] = base_eval_ptrs else { return None };
+        let Some(SymbolKey::Function(function)) = weak.weak.upgrade(session.st()) else { return None };
+        if session.st()[function].name != "get" {
+            return None;
+        }
+        let Some(ContextValue::SYMBOL(receiver)) = weak.context.get(ContextKey::BaseAttr) else { return None };
+        let receiver = receiver.upgrade(session.st())?;
+        let SymbolKey::Class(class) = receiver else { return None };
+        if !generics::is_typed_dict(session, class.into())
+            || weak.context.get(ContextKey::IsAttrOfInstance).map(|value| value.as_bool()) != Some(true)
+        {
+            return None;
+        }
+        let argument = |index: usize, name: &str| {
+            call.arguments.args.get(index).or_else(|| {
+                call.arguments
+                    .keywords
+                    .iter()
+                    .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg.id == name))
+                    .map(|keyword| &keyword.value)
+            })
+        };
+        let Some(Expr::StringLiteral(key)) = argument(0, "key") else { return None };
+        let mut results = Evaluation::typed_dict_field_evaluations(session, class, key.value.to_str(), parent)?;
+        let Some(default) = argument(1, "default") else {
+            results.push(Evaluation::new_none());
+            return Some(results);
+        };
+        let defaults =
+            Evaluation::argument_types(session, default, None, parent, max_infer, context, required_dependencies);
+        let known = |default: &EvaluationSymbolPtr| {
+            !SymbolTable::follow_ref(default, session, None, false, false, None, None)
+                .iter()
+                .any(|followed| matches!(followed.upgrade_weak(session.st()), Some(SymbolKey::Variable(_))) || matches!(followed, EvaluationSymbolPtr::ANY))
+        };
+        if defaults.is_empty() || results.is_empty() || !defaults.iter().all(known) {
+            return Some(vec![]);
+        }
+        let mut types: Vec<EvaluationSymbolPtr> =
+            results.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+        for default in defaults {
+            if !types.contains(&default) {
+                types.push(default);
+            }
+        }
+        Some(generics::annotated_union(session, types).iter().map(Evaluation::eval_from_ptr).collect())
+    }
+
+    /// Checks the arguments of a class call against its constructor, see `constructors`.
+    fn validate_constructor_call(
+        session: &mut SessionInfo,
+        class: ClassKey,
+        expression: &ExprCall,
+        module: Option<ModuleKey>,
+        parent: SymbolKey,
+    ) -> Vec<Diag> {
+        match constructors::parameters(session, class) {
+            None => vec![],
+            Some(ClassParameters::Fields(fields)) => constructors::check_fields(session, &fields, false, expression),
+            Some(ClassParameters::Keywords) => constructors::check_fields(session, &[], true, expression),
+            Some(ClassParameters::Function(init)) => Evaluation::validate_call_arguments(
+                session,
+                init,
+                init,
+                expression,
+                Wk::from(SymbolKey::Class(class)),
+                module,
+                Some(true),
+                true,
+                Some(parent),
+                &mut false,
+                true,
+            ),
+        }
     }
 
     /// Whether a returned type is only the receiver (`Self`, `list[Self]`, with no other type variable):
@@ -3690,6 +4074,19 @@ impl Evaluation {
                 if base_evals.is_empty() {
                     return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                 }
+                if let Some(kind) = Evaluation::special_class_call_kind(session, &base_evals)
+                    && let Some(results) = Evaluation::synthesize_special_class(
+                        session,
+                        kind,
+                        expr,
+                        parent,
+                        required_dependencies,
+                        &mut diagnostics,
+                    )
+                {
+                    evals.extend(results);
+                    return AnalyzeAstResult { evaluations: evals, diagnostics };
+                }
                 let base_eval_ptrs: Vec<EvaluationSymbolPtr> = base_evals.iter().flat_map(|base_eval| {
                     let base_sym_weak_eval_base = base_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, None);
                     SymbolTable::follow_ref(&base_sym_weak_eval_base, session, Some(context), true, false, None, None)
@@ -3697,6 +4094,13 @@ impl Evaluation {
                     EvaluationSymbolPtr::SELF(weak) => EvaluationSymbolPtr::WEAK(weak),
                     other => other,
                 }).collect();
+                if let Some(results) = Evaluation::typed_dict_get_results(session, &base_eval_ptrs, expr, parent, max_infer, context, required_dependencies) {
+                    for mut eval in results {
+                        eval.range = Some(expr.range());
+                        evals.push(eval);
+                    }
+                    return AnalyzeAstResult { evaluations: evals, diagnostics };
+                }
                 // `ItemId = NewType("ItemId", Item)`: the type is the base type, a subtype of it.
                 if !base_eval_ptrs.is_empty()
                     && base_eval_ptrs
@@ -3782,6 +4186,7 @@ impl Evaluation {
                 let unfit_candidates = Evaluation::unfit_function_candidates(session, &base_eval_ptrs, expr, &shadowed_candidates);
                 let overridden_candidates = Evaluation::overridden_model_methods(session, &base_eval_ptrs);
                 let mut call_argument_diagnostics = Vec::new();
+                let mut constructor_diagnostics: Vec<Vec<Diag>> = Vec::new();
                 for (candidate_index, base_eval_ptr) in base_eval_ptrs.iter().enumerate() {
                     call_argument_diagnostics.push(Vec::new()); //one list per evaluation
                     let EvaluationSymbolPtr::WEAK(base_sym_weak_eval) = base_eval_ptr else {continue};
@@ -3976,6 +4381,17 @@ impl Evaluation {
                                     }*/
                                 }
                                 if !found_hook {
+                                    if is_in_validation
+                                        && let SymbolKey::Class(class_key) = base_sym
+                                    {
+                                        constructor_diagnostics.push(Evaluation::validate_constructor_call(
+                                            session,
+                                            class_key,
+                                            expr,
+                                            module,
+                                            parent,
+                                        ));
+                                    }
                                     // `Box[Item]()`: an instance with the type arguments of the class.
                                     let mut instance_context = Context::default();
                                     if let Some(args) = generics::type_args(base_eval_ptr) {
@@ -4389,6 +4805,12 @@ impl Evaluation {
                     call_argument_diagnostics.clear();
                 }
                 diagnostics.extend(Evaluation::process_argument_diagnostics(session, expr, call_argument_diagnostics, base_eval_ptrs.len()));
+                // one of several classes (`klass = A`, `if x: klass = B`): wrong only when the arguments fit none
+                if constructor_diagnostics.len() == base_eval_ptrs.len()
+                    && constructor_diagnostics.iter().all(|diags| !diags.is_empty())
+                {
+                    diagnostics.extend(constructor_diagnostics.into_iter().next().unwrap_or_default());
+                }
             },
             ExprOrIdent::Expr(Expr::Attribute(expr)) => {
                 let (base_evals, diags) = Evaluation::eval_from_context(session, &expr.value, parent, max_infer, false, required_dependencies, context);
@@ -4885,6 +5307,21 @@ impl Evaluation {
                         break 'subscript;
                     }
                 let bases = SymbolTable::follow_ref(base, session, None, false, false, None, None);
+                // `movie["key"]` where `movie` is annotated with a `TypedDict` and initialized with a dict literal:
+                // its declared keys say the type, not the open item types of the initializer.
+                let is_typed_dict_base = |base: &EvaluationSymbolPtr| {
+                    base.has_weak()
+                        && base.get_weak().instance == Some(true)
+                        && base.upgrade_weak(session.st())
+                            .is_some_and(|symbol| generics::is_typed_dict(session, symbol))
+                };
+                let bases: Vec<EvaluationSymbolPtr> = if matches!(sub.slice.as_ref(), Expr::StringLiteral(_))
+                    && bases.iter().any(is_typed_dict_base)
+                {
+                    bases.into_iter().filter(is_typed_dict_base).collect()
+                } else {
+                    bases
+                };
                 let mut type_args: Option<generics::TypeArgs> = None;
                 let first_item = evals.len();
                 let all_parameterized_classes = !bases.is_empty()
@@ -4982,10 +5419,30 @@ impl Evaluation {
                     if !base.has_weak() {
                         continue;
                     }
+                    let base_is_instance = base.has_weak() && base.get_weak().instance == Some(true);
                     let base_args = generics::type_args(base).cloned();
                     let base = base.upgrade_weak(session.st()).unwrap();
+                    // `movie["key"]`: the type of a `TypedDict` field.
+                    if let SymbolKey::Class(class) = base
+                        && base_is_instance
+                        && generics::is_typed_dict(session, class.into())
+                        && let Expr::StringLiteral(key) = sub.slice.as_ref()
+                        && let Some(evaluations) = Evaluation::typed_dict_field_evaluations(
+                            session,
+                            class,
+                            key.value.to_str(),
+                            parent,
+                        )
+                    {
+                        for mut eval in evaluations {
+                            eval.range = Some(sub.range());
+                            evals.push(eval);
+                        }
+                        continue;
+                    }
+                    let tuple_args = generics::tuple_type_args(session, base, base_args.as_ref());
                     // `tuple[A, B][1]`: the item at an integer literal index.
-                    if let Some(items) = generics::tuple_item(session, base, base_args.as_ref(), &sub.slice) {
+                    if let Some(items) = generics::tuple_item(session, tuple_args.as_ref(), &sub.slice) {
                         for item in items {
                             let mut item_eval = Evaluation::eval_from_ptr(&item);
                             item_eval.range = Some(sub.range());
@@ -5785,6 +6242,27 @@ impl Evaluation {
         let function = &session.st()[function_key];
         if function.is_property {
             return vec![];
+        }
+        // `super().__new__(cls, a, b)` of a named tuple: its fields, not what `tuple` or `object` take
+        if session.st()[function_key].name.as_str() == "__new__"
+            && let Some(SymbolKey::Class(receiver)) = on_object.upgrade(session.st())
+            && constructors::is_named_tuple(session, receiver)
+        {
+            return vec![];
+        }
+        if object_instance == Some(true)
+            && let Some(receiver) = on_object.upgrade(session.st())
+        {
+            // `klass.__new__(klass)` with `klass: type` is the `__new__` of the class it holds, not `type.__new__`
+            if matches!(function.name.as_str(), "__new__" | "__init__")
+                && session.sync_odoo.match_tree_from_any_entry(receiver, (&["builtins"], &["type"]))
+            {
+                return vec![];
+            }
+            // `typed_dict.update(key=value)`: the stub only has the form with a mapping
+            if function.name.as_str() == "update" && generics::is_typed_dict(session, receiver) {
+                return vec![];
+            }
         }
         if !check_overloaded && FunctionSymbol::is_func_overloaded(session.st(), function_key) {
             // A `@overload` stub: the call is wrong only when no overload accepts it. In a Python source file

@@ -165,3 +165,44 @@ pub fn test_external_self_methods(mut session: SessionInfo) {
     let expected = common::get_diagnostics_test_comments(&mut session, &path);
     common::verify_diagnostics_against_doc(&diagnostics, &expected);
 }
+
+
+/// `NamedTuple` as a tuple of its fields, functional `NamedTuple()`/`namedtuple()`, and `TypedDict` keys.
+pub fn test_namedtuple_and_typeddict(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/namedtuple_typeddict.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+
+/// Calls that are right at run time and look wrong at first sight: `Concatenate`, functional named tuples, overloads
+/// with literals, bound decorator objects, `match`, `type(x) is C`, `NoReturn`, `TypedDict`.
+pub fn test_call_boundaries(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/call_boundaries.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+/// Constructor arguments: explicit `__init__` and signatures synthesized from fields.
+pub fn test_constructor_arguments(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/constructor_arguments.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+
+/// Constructor calls that are right and look wrong: inherited fields, options, metaclasses, `__new__`, private names of
+/// attrs, a class among several.
+pub fn test_constructor_boundaries(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/constructor_boundaries.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+}
+

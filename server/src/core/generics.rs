@@ -725,6 +725,30 @@ pub fn may_bind(session: &SessionInfo, receiver: SymbolKey, owner: SymbolKey, ha
     has_args || generics_of(session, receiver).is_some() || generics_of(session, owner).is_some()
 }
 
+/// The module among `modules` whose symbol named `name` (a special form, a class or a function, reached through
+/// `from ... import ... as ...` aliases) `ptr` is.
+pub fn imported_symbol_module(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr, name: &str, modules: &[&'static str]) -> Option<&'static str> {
+    // a class or a function is what it is: only a variable (an import, an alias) leads elsewhere
+    if let Some(symbol @ (SymbolKey::Class(_) | SymbolKey::Function(_))) = ptr.upgrade_weak(session.st())
+        && session.st().name(symbol) != name
+    {
+        return None;
+    }
+    let followed = SymbolTable::follow_imported_ref(ptr, session, None);
+    for followed in followed {
+        let Some(symbol) = followed.upgrade_weak(session.st()) else { continue };
+        if session.st().name(symbol) != name {
+            continue;
+        }
+        for &module in modules {
+            if session.sync_odoo.match_tree_from_any_entry(symbol, (&[module], &[name])) {
+                return Some(module);
+            }
+        }
+    }
+    None
+}
+
 /// Whether `class` is `builtins.tuple`.
 pub fn is_tuple(session: &SessionInfo, class: SymbolKey) -> bool {
     matches!(class, SymbolKey::Class(_))
@@ -752,13 +776,109 @@ pub fn is_ellipsis(session: &SessionInfo, alternatives: &[EvaluationSymbolPtr]) 
         })
 }
 
+/// Whether `class` is a `TypedDict` class (a class whose base was `TypedDict`, directly or through a base, or a
+/// functional `TypedDict(...)`).
+pub fn is_typed_dict(session: &SessionInfo, class: SymbolKey) -> bool {
+    fn check(session: &SessionInfo, class: SymbolKey, seen: &mut HashSet<SymbolKey>) -> bool {
+        let SymbolKey::Class(c) = class else { return false };
+        if !seen.insert(class) { return false; }
+        if session.st()[c].is_typed_dict { return true; }
+        session.st()[c].bases.iter().filter_map(|b| b.upgrade(session.st())).any(|b| check(session, b.into(), seen))
+    }
+    check(session, class, &mut HashSet::default())
+}
+
+/// Whether `target` is a base of `class`, at any depth: told without binding the type variables on the way.
+fn reaches_base(session: &SessionInfo, class: SymbolKey, target: SymbolKey) -> bool {
+    let mut stack = vec![class];
+    let mut visited = HashSet::default();
+    while let Some(class) = stack.pop() {
+        if class == target {
+            return true;
+        }
+        let SymbolKey::Class(c) = class else { continue };
+        if !visited.insert(class) {
+            continue;
+        }
+        if let Some(generics) = generics_of(session, class) {
+            stack.extend(generics.base_args.iter().filter_map(|(base, _)| base.upgrade(session.st())));
+        }
+        stack.extend(session.st()[c].bases.iter().filter_map(|base| base.upgrade(session.st())).map(SymbolKey::from));
+    }
+    false
+}
+
+/// The type arguments `receiver` with `args` gives to its base `target`, through the bases and their type
+/// arguments (`class Pair(NamedTuple)` gives `tuple[int, Probe]` to `tuple`).
+pub fn type_args_for_base(session: &SessionInfo, receiver: SymbolKey, args: Option<&TypeArgs>, target: SymbolKey) -> Option<TypeArgs> {
+    let params_of = |class: SymbolKey| generics_of(session, class).map(|g| g.params.clone()).unwrap_or_default();
+    let receiver_args = args.cloned().unwrap_or_default();
+    if receiver == target {
+        return Some(receiver_args);
+    }
+    if !reaches_base(session, receiver, target) {
+        return None;
+    }
+    let first = bind_args(session, receiver, params_of(receiver), receiver_args.clone());
+    let mut queue = std::collections::VecDeque::from([(receiver, receiver_args, first)]);
+    let mut visited = HashSet::default();
+    while let Some((class, class_args, env)) = queue.pop_front() {
+        if class == target {
+            return Some(class_args);
+        }
+        if !visited.insert(class) {
+            continue;
+        }
+        let SymbolKey::Class(c) = class else { continue };
+        let mut with_args = HashSet::default();
+        if let Some(generics) = generics_of(session, class) {
+            for (base, base_args) in generics.base_args.iter() {
+                let Some(base) = base.upgrade(session.st()) else { continue };
+                with_args.insert(base);
+                let substituted: TypeArgs = base_args.iter().map(|alts| substitute_all(session, alts, &env)).collect();
+                let base_env = bind_args(session, base, params_of(base), substituted.clone());
+                queue.push_back((base, substituted, base_env));
+            }
+        }
+        for base in session.st()[c].bases.iter().filter_map(|b| b.upgrade(session.st())) {
+            let base: SymbolKey = base.into();
+            if !with_args.contains(&base) {
+                let base_env = bind_args(session, base, params_of(base), vec![]);
+                queue.push_back((base, vec![], base_env));
+            }
+        }
+    }
+    None
+}
+
+/// The type arguments of `tuple` for an object of `class` with `args`: `tuple[A, B]` itself, or a `NamedTuple`
+/// class that gives its fields to `tuple`.
+pub fn tuple_type_args(session: &mut SessionInfo, class: SymbolKey, args: Option<&TypeArgs>) -> Option<TypeArgs> {
+    if is_tuple(session, class) {
+        return args.cloned();
+    }
+    let tuple = session.sync_odoo.get_ts_tuple().upgrade(session.st())?;
+    if class == tuple {
+        return args.cloned();
+    }
+    let result = type_args_for_base(session, class, args, tuple)?;
+    // a subclass with its own `__iter__` or `__getitem__` decides what its items are
+    for method in ["__iter__", "__getitem__"] {
+        let (members, _) = SymbolTable::get_member_symbol(session, class, method, None, true, false, true, false, false);
+        if members.first().is_some_and(|&member| owner_class(session, member) != Some(tuple)) {
+            return None;
+        }
+    }
+    Some(result)
+}
+
 /// The item at index `index` (an integer literal, negative from the end; any other expression is the union
 /// of the element types) of a tuple of several types (`tuple[A, B]`): its alternatives, empty when unknown.
-/// `None` when `class` is not such a tuple or `index` is a slice.
-pub fn tuple_item(session: &SessionInfo, class: SymbolKey, args: Option<&TypeArgs>, index: &ruff_python_ast::Expr) -> Option<Vec<EvaluationSymbolPtr>> {
+/// `None` when `args` is not such a tuple or `index` is a slice.
+pub fn tuple_item(session: &SessionInfo, args: Option<&TypeArgs>, index: &ruff_python_ast::Expr) -> Option<Vec<EvaluationSymbolPtr>> {
     use ruff_python_ast::{Expr, UnaryOp};
     let args = args?;
-    if args.len() < 2 || !is_tuple(session, class) || (args.len() == 2 && is_ellipsis(session, &args[1])) {
+    if args.len() < 2 || (args.len() == 2 && is_ellipsis(session, &args[1])) {
         return None;
     }
     let literal = |expr: &Expr| match expr {
@@ -1500,6 +1620,14 @@ pub fn union_of(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -
         }
         ptr
     }).collect()
+}
+
+/// `union_of` for the types of an annotation, when they are several (`None` aside).
+pub fn annotated_union(session: &SessionInfo, types: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
+    if types.iter().filter(|ptr| !matches!(ptr, EvaluationSymbolPtr::NONE)).count() > 1 {
+        return union_of(session, types);
+    }
+    types
 }
 
 /// `typing.NewType` or `typing_extensions.NewType`.

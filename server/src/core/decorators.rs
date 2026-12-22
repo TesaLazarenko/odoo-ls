@@ -22,6 +22,7 @@
 use ruff_python_ast::{Expr, StmtFunctionDef};
 
 use crate::constants::BuildSteps;
+use crate::core::constructors::{self, ConstructorKind};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
 use crate::core::generics::{self, CallableParams};
 use crate::core::odoo::SyncOdoo;
@@ -114,9 +115,117 @@ pub fn apply_decorators(session: &mut SessionInfo, func_stmt: &StmtFunctionDef, 
 /// class (`tagged`, `dataclass`, `def register(cls: type[Base]) -> type[Base]`) leaves the class; one that is
 /// something else (an instance, a function) is what the name means (`decorated_value`); one that says nothing makes
 /// the name uncertain (`uncertain_decorators`).
+fn decorator_callee(expr: &ruff_python_ast::Expr) -> (&ruff_python_ast::Expr, Option<&ruff_python_ast::Arguments>) {
+    match expr {
+        ruff_python_ast::Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
+        other => (other, None),
+    }
+}
+
+fn decorator_terminal_name(expr: &ruff_python_ast::Expr) -> Option<&str> {
+    match expr {
+        ruff_python_ast::Expr::Name(name) => Some(name.id.as_str()),
+        ruff_python_ast::Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+        _ => None,
+    }
+}
+
+fn decorator_module_name(expr: &ruff_python_ast::Expr) -> Option<&str> {
+    match expr {
+        ruff_python_ast::Expr::Name(name) => Some(name.id.as_str()),
+        ruff_python_ast::Expr::Attribute(attribute) => match attribute.value.as_ref() {
+            ruff_python_ast::Expr::Name(module) => Some(module.id.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn constructor_decorator_kind(session: &SessionInfo, symbol: crate::core::symbols::symbol_keys::SymbolKey) -> Option<ConstructorKind> {
+    if session.sync_odoo.match_tree_from_any_entry(symbol, (&["dataclasses"], &["dataclass"])) {
+        Some(ConstructorKind::Dataclass)
+    } else if matches!(session.st().name(symbol).as_str(), "s" | "attrs" | "define" | "frozen" | "mutable")
+        && symbol_in_attr_package(session, symbol)
+    {
+        Some(ConstructorKind::Attrs { next_gen: !matches!(session.st().name(symbol).as_str(), "s" | "attrs") })
+    } else {
+        None
+    }
+}
+
+fn symbol_in_attr_package(session: &SessionInfo, symbol: crate::core::symbols::symbol_keys::SymbolKey) -> bool {
+    session.st().get_file(symbol).is_some_and(|file| {
+        let path = session.st().file_path(file);
+        path.contains("/attr/") || path.contains("/attrs/") || path.ends_with("/attr.py") || path.ends_with("/attrs.py")
+    })
+}
+
+/// Keeps what the decorator `expression` makes of the constructor (`@dataclass`, attrs).
+#[allow(clippy::too_many_arguments)]
+fn record_constructor_decorator(
+    session: &mut SessionInfo,
+    class: crate::core::symbols::symbol_keys::ClassKey,
+    expression: &ruff_python_ast::Expr,
+    callees: &[EvaluationSymbolPtr],
+    alone: bool,
+    parent: SymbolKey,
+    position: ruff_text_size::TextSize,
+    file: SourceFileKey,
+    step: BuildSteps,
+) {
+    let mut kind = None;
+    for ptr in callees {
+        if let Some(symbol) = ptr.upgrade_weak(session.st())
+            && let Some(found) = constructor_decorator_kind(session, symbol)
+        {
+            kind = Some(found);
+        }
+    }
+    let (callee, arguments) = decorator_callee(expression);
+    if kind.is_none() && matches!(expression, ruff_python_ast::Expr::Call(_)) {
+        let mut dependencies = vec![vec![], vec![]];
+        let (evaluations, _) = Evaluation::eval_from_ast(session, callee, parent, &position, false, &mut dependencies);
+        session.st_mut().insert_dependencies(file, &dependencies, step);
+        for evaluation in evaluations {
+            if evaluation.symbol.get_symbol_hook.is_some() {
+                continue;
+            }
+            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for followed in SymbolTable::follow_ref(&ptr, session, None, true, false, None, None) {
+                if let Some(symbol) = followed.upgrade_weak(session.st())
+                    && let Some(found) = constructor_decorator_kind(session, symbol)
+                {
+                    kind = Some(found);
+                }
+            }
+        }
+    }
+    let terminal = decorator_terminal_name(callee);
+    let module = decorator_module_name(callee);
+    if kind.is_none()
+        && let Some(name) = terminal
+    {
+        match name {
+            "dataclass" if module == Some("dataclasses") => kind = Some(ConstructorKind::Dataclass),
+            "s" | "attrs" | "define" | "frozen" | "mutable" if matches!(module, Some("attr") | Some("attrs")) => {
+                kind = Some(ConstructorKind::Attrs { next_gen: !matches!(name, "s" | "attrs") })
+            }
+            _ => {}
+        }
+    }
+    if let Some(kind) = kind {
+        let mut constructor = constructors::from_decorator(kind, arguments);
+        // another decorator beside it may change the class
+        constructor.unsure |= !alone;
+        session.st_mut()[class].constructor = Some(Box::new(constructor));
+    }
+}
+
 pub fn apply_class_decorators(session: &mut SessionInfo, class_stmt: &ruff_python_ast::StmtClassDef, class: crate::core::symbols::symbol_keys::ClassKey, file: SourceFileKey, step: BuildSteps, file_mode: bool) {
     session.st_mut()[class].decorated_value = None;
     session.st_mut()[class].uncertain_decorators = false;
+    session.st_mut()[class].has_decorators = !class_stmt.decorator_list.is_empty();
+    session.st_mut()[class].constructor = None;
     if class_stmt.decorator_list.is_empty() {
         return;
     }
@@ -136,6 +245,17 @@ pub fn apply_class_decorators(session: &mut SessionInfo, class_stmt: &ruff_pytho
             let ptr = eval.symbol.get_symbol(session, None, &mut vec![], None);
             callees.extend(SymbolTable::follow_ref(&ptr, session, None, true, false, None, None));
         }
+        record_constructor_decorator(
+            session,
+            class,
+            &decorator.expression,
+            &callees,
+            class_stmt.decorator_list.len() == 1,
+            parent,
+            class_stmt.range.start(),
+            file,
+            step,
+        );
         if callees.is_empty() {
             continue; // an unresolved decorator: nothing is known of it, as for functions
         }

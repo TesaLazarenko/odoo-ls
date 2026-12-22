@@ -143,6 +143,21 @@ impl SymbolTable {
         class_key
     }
 
+    /// The entry of `add_new_unnamed_class` among the names of its parent, which no Python name can be.
+    pub fn unnamed_class_entry(name: &str) -> String {
+        format!("<{name}>")
+    }
+
+    /// A class that an expression makes (`namedtuple("Coord", "x y")`): it has a name, but gives it to nothing in
+    /// `parent`, where another class or function may be called the same.
+    pub fn add_new_unnamed_class(&mut self, parent: SymbolKey, name: &str, range: TextRange, body_start: TextSize) -> ClassKey {
+        let is_external = self.is_external(parent);
+        let parent = FileContentParent::try_from(parent).expect("parent should be FileContentParent");
+        let class_key = self.classes.insert(ClassSymbol::new(name, parent, range, body_start, is_external));
+        parent.add_child(self, &Self::unnamed_class_entry(name), class_key.into(), range.start().to_u32());
+        class_key
+    }
+
     pub fn add_new_xml_file(&mut self, parent: ModuleKey, name: &str, path: &str) -> Result<XmlFileKey, NameTakenError> {
         self.drop_member_index();
         self.check_data_symbol_path_vacant(parent, path)?;

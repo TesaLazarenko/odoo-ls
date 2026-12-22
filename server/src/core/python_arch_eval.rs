@@ -34,6 +34,7 @@ use super::evaluation::{EvaluationSymbolPtr, EvaluationSymbolWeak};
 use super::file_mgr::{FileInfo, FileMgr};
 use super::import_resolver::ImportResult;
 use super::python_arch_eval_hooks::PythonArchEvalHooks;
+use super::constructors::{self, ConstructorKind};
 use super::python_odoo_builder::PythonOdooBuilder;
 use super::python_utils::{Assign, AssignTargetType};
 use super::symbols::function_symbol::FunctionSymbol;
@@ -1229,6 +1230,7 @@ impl PythonArchEval {
         }
         let (base_evaluations, _) = Evaluation::eval_from_ast(session, &attr_expr.value, scope, &attr_expr.range.start(), false, &mut deps);
         let targets = SymbolTable::evaluated_ext_targets(session, &base_evaluations);
+        self.replaces_constructor(session, attr_expr, &targets, scope);
         if targets.is_empty() {
             return None;
         }
@@ -1287,6 +1289,27 @@ impl PythonArchEval {
             evaluations,
             is_instance_attribute: through_instance && plain_functions,
         })
+    }
+
+    /// `X.__init__ = f`, `X.__new__.__defaults__ = (None,) * 2`: the calls of `X` are not checked any more.
+    fn replaces_constructor(&self, session: &mut SessionInfo, attr_expr: &ExprAttribute, targets: &[SymbolKey], scope: SymbolKey) {
+        let is_constructor = |name: &str| matches!(name, "__init__" | "__new__");
+        let classes: Vec<SymbolKey> = if is_constructor(attr_expr.attr.as_str()) {
+            targets.to_vec()
+        } else if matches!(attr_expr.attr.as_str(), "__defaults__" | "__kwdefaults__" | "__code__")
+            && let Expr::Attribute(method) = attr_expr.value.as_ref()
+            && is_constructor(method.attr.as_str())
+        {
+            let (evaluations, _) = Evaluation::eval_from_ast(session, &method.value, scope, &attr_expr.range.start(), false, &mut vec![vec![], vec![]]);
+            SymbolTable::evaluated_ext_targets(session, &evaluations)
+        } else {
+            return;
+        };
+        for class in classes {
+            if let SymbolKey::Class(class) = class {
+                session.st_mut()[class].constructor.get_or_insert_default().unsure = true;
+            }
+        }
     }
 
     /// The symbols of an attribute assignment evaluated by `eval_attribute_ext_symbol`.
@@ -1558,13 +1581,15 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 if !followed.has_weak() || followed.get_weak().instance != Some(true) {
                     continue;
                 }
-                let (index, len) = match generics::type_args(&followed) {
+                let tuple_args = followed
+                    .upgrade_weak(session.st())
+                    .and_then(|class| generics::tuple_type_args(session, class, generics::type_args(&followed)));
+                let (index, len) = match tuple_args.as_ref() {
                     // only a tuple of fixed length counts from the end (a list, `tuple[X, ...]` and other iterables
                     // keep the position)
                     Some(args)
                         if after_star
                             && args.len() + 1 >= len
-                            && followed.upgrade_weak(session.st()) == session.sync_odoo.get_ts_tuple().upgrade(session.st())
                             && !(args.len() == 2
                                 && args[1].iter().all(|a| {
                                     a.upgrade_weak(session.st())
@@ -1614,7 +1639,6 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
     ) -> Vec<Evaluation> {
         let mut items: Vec<Evaluation> = vec![];
         let mut known = !evaluations.is_empty();
-        let tuple = session.sync_odoo.get_ts_tuple();
         let ellipsis = session.sync_odoo.get_ts_ellipsis();
         for evaluation in evaluations {
             let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
@@ -1623,9 +1647,11 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                     known = false;
                     continue;
                 }
-                let args = generics::type_args(&followed).cloned();
+                let args = followed
+                    .upgrade_weak(session.st())
+                    .and_then(|class| generics::tuple_type_args(session, class, generics::type_args(&followed)));
                 match args {
-                    Some(args) if followed.upgrade_weak(session.st()) == tuple.upgrade(session.st()) => {
+                    Some(args) => {
                         let is_ellipsis = |alternatives: &Vec<EvaluationSymbolPtr>| {
                             alternatives.iter().all(|a| a.upgrade_weak(session.st()) == ellipsis.upgrade(session.st()))
                         };
@@ -1703,9 +1729,9 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             .upgrade_weak(session.st())
             .filter(|symbol| matches!(symbol, SymbolKey::Class(_)))?;
         let iterable_args = generics::type_args(iterable).cloned();
+        let tuple_args = generics::tuple_type_args(session, symbol_type, iterable_args.as_ref());
         // `for x in pair()` on a mixed `tuple[A, B]`: x is the union of the element types.
-        if generics::is_tuple(session, symbol_type)
-            && let Some(args) = iterable_args.as_ref()
+        if let Some(args) = tuple_args.as_ref()
             && !args.is_empty()
             && !(args.len() == 2 && generics::is_ellipsis(session, &args[1]))
         {
@@ -1763,13 +1789,12 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
     /// or of any length with one type (`tuple[Item, ...]`).
     fn tuple_element(session: &mut SessionInfo, item: &Evaluation, index: usize, len: usize) -> Vec<Evaluation> {
         let ptr = item.symbol.get_symbol_ptr();
-        let Some(args) = generics::type_args(ptr) else {
+        let Some(class) = ptr.upgrade_weak(session.st()) else {
             return vec![];
         };
-        let tuple = session.sync_odoo.get_ts_tuple();
-        if ptr.upgrade_weak(session.st()) != tuple.upgrade(session.st()) {
+        let Some(args) = generics::tuple_type_args(session, class, generics::type_args(ptr)) else {
             return vec![];
-        }
+        };
         let ellipsis = session.sync_odoo.get_ts_ellipsis();
         let is_ellipsis = |alternatives: &Vec<EvaluationSymbolPtr>| {
             alternatives
@@ -1894,12 +1919,25 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             .is_empty()
     }
 
+    /// Whether an annotation is `ClassVar[...]` (a class attribute of a `NamedTuple`, not a field).
+    fn is_class_var_annotation(annotation: &Expr) -> bool {
+        match annotation {
+            Expr::Subscript(subscript) => Self::is_class_var_annotation(&subscript.value),
+            Expr::Name(name) => name.id == "ClassVar",
+            Expr::Attribute(attribute) => attribute.attr.as_str() == "ClassVar",
+            _ => false,
+        }
+    }
+
     fn load_base_classes(&mut self, session: &mut SessionInfo, loc_sym: ClassKey, class_stmt: &StmtClassDef) {
         session.st_mut()[loc_sym].bases.clear();
         session.st_mut()[loc_sym].uncertain_bases = false;
         session.st_mut()[loc_sym].unknown_bases = false;
         session.st_mut()[loc_sym].other_bases.clear();
         session.st_mut()[loc_sym].is_protocol = false;
+        session.st_mut()[loc_sym].is_typed_dict = false;
+        session.st_mut()[loc_sym].is_named_tuple = false;
+        session.st_mut()[loc_sym].metaclass = None;
         session.st_mut()[loc_sym].generics = None;
         // `class C[T](Base[T])`: the bases see the type parameters, declared in the class.
         let pep695 = Self::pep695_type_params(session, loc_sym.into(), class_stmt.type_params.as_deref());
@@ -1913,6 +1951,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             .unwrap_or(class_stmt.range().start());
         let mut declared_params: Option<Vec<Wk<SymbolKey>>> = pep695.as_ref().map(|(params, _)| params.clone());
         let mut base_args: Vec<(Wk<SymbolKey>, generics::TypeArgs)> = vec![];
+        let mut is_named_tuple = false;
         for base in class_stmt.bases() {
             if self.names_protocol(session, base, base_position) {
                 session.st_mut()[loc_sym].is_protocol = true;
@@ -1928,6 +1967,60 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             session.st_mut().insert_dependencies(self.file, &deps, BuildSteps::ARCH_EVAL);
             self.diagnostics.extend(eval_base.1);
             let eval_base = eval_base.0;
+            // `class Movie(TypedDict)`: a dict with typed keys, not a class whose base is the `_SpecialForm` object.
+            if let Some(module) = eval_base.first().and_then(|eval| {
+                generics::imported_symbol_module(
+                    session,
+                    eval.symbol.get_symbol_ptr(),
+                    "TypedDict",
+                    &["typing", "typing_extensions"],
+                )
+            }) && eval_base.iter().all(|eval| {
+                generics::imported_symbol_module(
+                    session,
+                    eval.symbol.get_symbol_ptr(),
+                    "TypedDict",
+                    &["typing", "typing_extensions"],
+                )
+                .is_some()
+            })
+            {
+                let typed_dict = session
+                    .sync_odoo
+                    .get_symbol("", (&[module], &["_TypedDict"]), u32::MAX)
+                    .into_iter()
+                    .find_map(|symbol| match symbol {
+                        SymbolKey::Class(class) => Some(class),
+                        _ => None,
+                    });
+                if let Some(class) = typed_dict {
+                    if let Some(file) = session.st().get_file(class.into()) {
+                        if session.st().build_status(file.into(), BuildSteps::ARCH_EVAL) != BuildStatus::DONE {
+                            BuildScheduler::build_now(session, file, BuildSteps::ARCH_EVAL);
+                        }
+                        if self.file != file {
+                            session.st_mut().add_dependency(self.file, file, self.current_step, BuildSteps::ARCH_EVAL);
+                        }
+                    }
+                    session.st_mut()[loc_sym].bases.push(class.into());
+                    session.st_mut()[loc_sym].is_typed_dict = true;
+                } else {
+                    session.st_mut()[loc_sym].unknown_bases = true;
+                }
+                continue;
+            }
+            if eval_base.iter().any(|eval| {
+                generics::imported_symbol_module(
+                    session,
+                    eval.symbol.get_symbol_ptr(),
+                    "NamedTuple",
+                    &["typing", "typing_extensions"],
+                )
+                .is_some()
+            }) {
+                is_named_tuple = true;
+                session.st_mut()[loc_sym].is_named_tuple = true;
+            }
             if eval_base.is_empty() {
                 //TODO build tree for not_found_path
                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01001, &[&AstUtils::flatten_expr(base)], base.range()));
@@ -1996,6 +2089,72 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         if pep695.is_some() {
             self.sym_stack.pop();
         }
+        // `class WithMeta(metaclass=Meta)`: a custom metaclass can decide how the class is called.
+        if let Some(arguments) = &class_stmt.arguments
+            && let Some(keyword) = arguments
+                .keywords
+                .iter()
+                .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg.id == "metaclass"))
+        {
+            let mut deps = vec![vec![], vec![]];
+            if !self.file_mode {
+                deps.push(vec![]);
+            }
+            let scope = *self.sym_stack.last().unwrap();
+            let (evaluations, _) = Evaluation::eval_from_ast(
+                session,
+                &keyword.value,
+                scope,
+                &base_position,
+                false,
+                &mut deps,
+            );
+            session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+            let mut metaclass: Option<Wk<SymbolKey>> = None;
+            'metaclass: for evaluation in evaluations.iter() {
+                let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+                for followed in SymbolTable::follow_ref(&ptr, session, None, true, false, None, None) {
+                    if let Some(SymbolKey::Class(meta)) = followed.upgrade_weak(session.st()) {
+                        let symbol = SymbolKey::Class(meta);
+                        if !session.sync_odoo.match_tree_from_any_entry(symbol, (&["builtins"], &["type"])) {
+                            metaclass = Some(Wk::from(symbol));
+                            break 'metaclass;
+                        }
+                    }
+                }
+            }
+            session.st_mut()[loc_sym].metaclass = metaclass;
+        }
+        // `class Pair(NamedTuple): a: int; b: Probe` is a `tuple[int, Probe]` with the field names: its annotated
+        // fields become the type arguments of `tuple`.
+        if is_named_tuple {
+            let mut field_args: generics::TypeArgs = vec![];
+            for stmt in class_stmt.body.iter() {
+                let Stmt::AnnAssign(annotation) = stmt else { continue };
+                let Expr::Name(_) = annotation.target.as_ref() else { continue };
+                if Self::is_class_var_annotation(&annotation.annotation) {
+                    continue;
+                }
+                let mut deps = vec![vec![], vec![]];
+                if !self.file_mode {
+                    deps.push(vec![]);
+                }
+                let (evaluations, _) = Evaluation::eval_annotation(
+                    session,
+                    &annotation.annotation,
+                    SymbolKey::Class(loc_sym),
+                    &annotation.range.start(),
+                    &mut deps,
+                );
+                session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
+                let types = evaluations.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+                field_args.push(generics::annotated_union(session, types));
+            }
+            if !field_args.is_empty() {
+                let tuple = session.sync_odoo.get_ts_tuple();
+                base_args.push((tuple, field_args));
+            }
+        }
         // PEP 484: without `Generic[...]`, the type variables of the bases' arguments, in order.
         let params = declared_params.unwrap_or_else(|| {
             let mut params = vec![];
@@ -2058,6 +2217,21 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         self.sym_stack.pop();
         crate::core::decorators::apply_class_decorators(
             session, class_stmt, c, self.file, self.current_step, self.file_mode);
+        if !session.st().is_external(class_key) {
+            let mut constructor = session.st_mut()[c].constructor.take().map(|constructor| *constructor).unwrap_or_default();
+            if session.st()[c].is_named_tuple {
+                constructor.kind = ConstructorKind::NamedTuple;
+            }
+            constructors::read_body(&mut constructor, class_stmt);
+            // a metaclass that could not be told
+            constructor.unsure |= session.st()[c].metaclass.is_none()
+                && class_stmt.arguments.as_ref().is_some_and(|arguments| {
+                    arguments.keywords.iter().any(|keyword| keyword.arg.as_ref().is_none_or(|arg| arg.id == "metaclass"))
+                });
+            if constructor.unsure || constructor.kind != ConstructorKind::Plain {
+                session.st_mut()[c].constructor = Some(Box::new(constructor));
+            }
+        }
         if !session.st().is_external(self.sym_stack[0]) && session.ep_mgr()[session.st().get_entry(self.sym_stack[0])].typ() == EntryPointType::MAIN {
             if session.st().get_in_parents(class_key, &[SymType::FUNCTION], true).is_some() {
                 // only a model is not supported in a function, any other class is

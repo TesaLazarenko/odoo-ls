@@ -33,6 +33,16 @@ pub struct ClassSymbol {
     pub other_bases: Vec<Wk<SymbolKey>>,
     /// A `typing.Protocol` (a base `Protocol` or `Protocol[T]`): an `isinstance` check against it is structural.
     pub is_protocol: bool,
+    /// A `typing.TypedDict` class (class or functional form): a key gives the type of its field.
+    pub is_typed_dict: bool,
+    /// The class has decorators (a decorator may change how it is called), saved to skip unsafe constructor checks.
+    pub has_decorators: bool,
+    /// What its body and its decorator say about its constructor, when that is more than its `__init__`.
+    pub constructor: Option<Box<crate::core::constructors::ClassConstructor>>,
+    /// `class X(NamedTuple)`: the tuple fields are its constructor parameters.
+    pub is_named_tuple: bool,
+    /// The class of `class X(metaclass=M)`: a custom metaclass `__call__` decides how the class is called.
+    pub metaclass: Option<Wk<SymbolKey>>,
     /// For a class overriding `create` or `write`: the keys of values it takes out of them itself.
     pub values_keys: Option<Box<crate::core::values_keys::ValuesKeys>>,
     /// What its decorators made of the name when not a class: an instance, a function (`@to_factory`), see
@@ -77,6 +87,11 @@ impl ClassSymbol {
             unknown_bases: false,
             other_bases: vec![],
             is_protocol: false,
+            is_typed_dict: false,
+            has_decorators: false,
+            constructor: None,
+            is_named_tuple: false,
+            metaclass: None,
             values_keys: None,
             decorated_value: None,
             uncertain_decorators: false,
