@@ -34,6 +34,7 @@ mod test_auto_install_deps;
 mod test_operand_guards;
 mod test_init_file_models;
 mod test_model_prefix_edit;
+mod test_model_declaration_edit;
 mod test_inherited_parameters_edit;
 mod test_model_load_order;
 mod test_reference_index;

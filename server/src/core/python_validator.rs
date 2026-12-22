@@ -555,6 +555,13 @@ impl PythonValidator {
         if self.current_module.is_none() {
             return;
         }
+        // the classes that extend the model change its members: the file that declares it is validated again, as those
+        // that extend it are (see `_check_module_dependency`)
+        if session.st().in_workspace(self.file.into())
+            && let Some(model_key) = session.model_mgr().get_model_key(&model_name)
+        {
+            session.model_mgr_mut()[model_key].add_dependent(self.file);
+        }
         let maybe_from_module = session.st().find_module(class);
         // Check fields, check related and comodel arguments
         for symbol in session.st().all_symbols(class.into()) {
