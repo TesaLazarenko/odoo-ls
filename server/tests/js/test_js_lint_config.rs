@@ -480,6 +480,128 @@ fn test_js_lint_order_of_overrides() {
     assert_eq!(found("repo/static/src/sub/again.js"), [("no-debugger".to_string(), Severity::Warning), unused]);
 }
 
+/// Odoo's profile runs the rules oxc does not enable by default (search 07: `odoo_rules.js`), and the server
+/// checks `PrivateIdentifier` itself: the same lines as ESLint with Odoo's configuration.
+#[test]
+fn test_js_lint_odoo_rules() {
+    const ODOO_RULES: &str = "/** @odoo-module **/
+import { a } from \"./not_in_odoo_config\";
+import { b } from \"./not_in_odoo_config\";
+// rules of Odoo's configuration that the server does not run
+export function curlyMissing(x) {
+    if (x) return a;
+    let neverReassigned = b;
+    return neverReassigned;
+}
+export function undefinedGlobal() {
+    return someUndeclaredGlobal + 1;
+}
+export function restrictedGlobal() {
+    return event.target;
+}
+export function caseDeclaration(k) {
+    switch (k) {
+        case 1:
+            const value = 2;
+            return value;
+    }
+    return 0;
+}
+export function prototypeBuiltin(o) {
+    return o.hasOwnProperty(\"x\");
+}
+export function emptyBlock(x) {
+    if (x) {
+    }
+}
+";
+    const PRIVATE_AND_DUPE: &str = "/** @odoo-module **/
+// Odoo: \"no-restricted-syntax\": [\"error\", \"PrivateIdentifier\"]; \"no-dupe-args\"
+export class Counter {
+    #count = 0;
+    increment() {
+        this.#count++;
+        return this.#count;
+    }
+}
+";
+    let root = TempDir::new().unwrap();
+    let js_lint = JsLint::new(None, Some(odoo_path()));
+    let rules_file = write(&root, "mod/static/src/odoo_rules.js", ODOO_RULES);
+    assert_eq!(
+        lint_with_severity(&js_lint, &rules_file, ODOO_RULES),
+        [
+            (3, "no-duplicate-imports".to_string(), Severity::Warning),
+            (6, "curly".to_string(), Severity::Warning),
+            (7, "prefer-const".to_string(), Severity::Warning),
+            (11, "no-undef".to_string(), Severity::Warning),
+            (14, "no-restricted-globals".to_string(), Severity::Warning),
+            (19, "no-case-declarations".to_string(), Severity::Warning),
+            (25, "no-prototype-builtins".to_string(), Severity::Warning),
+            (28, "no-empty".to_string(), Severity::Warning),
+        ],
+        "{:?}",
+        lint_with_severity(&js_lint, &rules_file, ODOO_RULES)
+    );
+    let private_file = write(&root, "mod/static/src/private_and_dupe.js", PRIVATE_AND_DUPE);
+    assert_eq!(
+        lint(&js_lint, &private_file, PRIVATE_AND_DUPE),
+        [
+            (4, "no-restricted-syntax".to_string()),
+            (6, "no-restricted-syntax".to_string()),
+            (7, "no-restricted-syntax".to_string()),
+        ]
+    );
+
+    // `/* global ... */` comments declare names; `off` leaves one undefined, and browser/Odoo globals are from env.
+    let globals = "/** @odoo-module **/
+/* global owl, Stripe: readonly */
+/* globals Symbol: false, WeakMap: false */
+/* global disabled: off -- see the docs */
+export function useGlobals() {
+    return [owl.x, Stripe, Symbol, WeakMap, window, odoo, disabled];
+}
+";
+    let globals_file = write(&root, "mod/static/src/globals.js", globals);
+    assert_eq!(lint(&js_lint, &globals_file, globals), [(6, "no-undef".to_string())]);
+
+    // names separated by spaces, spaces around the colon, and the globals of workers, which are not in `browser`
+    let spaced = "/** @odoo-module **/
+/* global first second : readonly, third:off fourth */
+export function useSpaced() {
+    return [first, second, fourth, registerProcessor];
+}
+export function useOff() {
+    return third;
+}
+";
+    let spaced_file = write(&root, "mod/static/src/spaced.js", spaced);
+    assert_eq!(lint(&js_lint, &spaced_file, spaced), [(7, "no-undef".to_string())]);
+
+    // the comments of ESLint turn off the check of the server as they do a rule of oxc
+    let disabled = "/** @odoo-module **/
+export class Disabled {
+    #reported = 0;
+    #line = 0; // eslint-disable-line no-restricted-syntax
+    // eslint-disable-next-line no-restricted-syntax -- needed
+    #next = 0;
+    // eslint-disable-next-line no-undef
+    #otherRule = 0;
+    /* eslint-disable no-restricted-syntax */
+    #block = 0;
+    /* eslint-enable no-restricted-syntax */
+    #after = 0;
+}
+";
+    let disabled_file = write(&root, "mod/static/src/disabled.js", disabled);
+    let private_lines: Vec<_> = lint(&js_lint, &disabled_file, disabled)
+        .into_iter()
+        .filter(|(_, rule)| rule == "no-restricted-syntax")
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(private_lines, [3, 8, 12]);
+}
+
 /// Vendored and generated files are not linted: a `lib/` directory anywhere under `static/` (`static/src/lib/`, a test
 /// helper's `test/lib/`, as `markerclusterer.js` and `mocha.js` in Odoo), and, under Odoo's profile, the generated
 /// `o_spreadsheet.js` that Odoo's `_eslintignore` excludes. The files next to them still are.
@@ -506,6 +628,7 @@ fn test_js_lint_skips_vendored_and_generated_files() {
 fn test_js_lint_unknown_severity() {
     let root = TempDir::new().unwrap();
     root.child("eslint/.eslintrc.json").write_str(r#"{"root": true, "extends": "eslint:recommended",
+        "env": {"browser": true},
         "rules": {"no-console": "error", "no-alert": "Error", "no-debugger": "OFF", "no-var": true}}"#).unwrap();
     root.child("native/.oxlintrc.json").write_str(r#"{
         "rules": {"no-console": "error", "no-alert": "Error", "no-var": true, "no-debugger": "off"}}"#).unwrap();

@@ -6,10 +6,11 @@
 //! 2. the project's config nearest to the file, walking up its directories: `.oxlintrc.json`
 //!    natively (oxlint: the nearest one wins, rules on top of oxc's default set), else
 //!    `.eslintrc.json` / `.eslintrc` (JSON) translated, cascading up to `"root": true` like ESLint 8;
-//! 3. Odoo's profile, `<odoo_path>/addons/web/tooling/_eslintrc.json` translated, limited to the
-//!    rules oxc runs by default (the server ran nothing else before: the other rules of the profile,
-//!    `curly`, `prefer-const`, `no-empty`..., are left for later) and kept at warning severity; it
-//!    ignores the generated `o_spreadsheet.js`, as Odoo's `_eslintignore` does;
+//! 3. Odoo's profile, `<odoo_path>/addons/web/tooling/_eslintrc.json` translated, keeping every
+//!    rule oxc can run (also `curly`, `prefer-const`, `no-undef`, `no-empty`...) at warning severity;
+//!    it ignores the generated `o_spreadsheet.js`, as Odoo's `_eslintignore` does. `/* global ... */`
+//!    comments are read for `no-undef`, and `no-restricted-syntax`'s `PrivateIdentifier` is checked
+//!    by the server;
 //! 4. oxc's default set (correctness rules), when there is no Odoo profile either.
 //!
 //! The files of a `lib/` directory under `static/` (`static/lib/`, `static/src/**/lib/`) are never linted, whatever
@@ -22,11 +23,9 @@
 //! (with the files and directories that start with a dot, and `node_modules`). Everything else is ignored:
 //! shared configs in `extends` (`plugin:x/y`, `eslint-config-x`, `eslint:all`), `parser`,
 //! `parserOptions`, `settings`, `.eslintignore`, `package.json#eslintConfig`. A rule oxc does not
-//! have (`no-dupe-args`, `no-restricted-syntax`, `prettier/prettier`...), or whose options it
-//! rejects, is skipped with a log line; so is `no-undef`, which oxc runs without the
-//! `/* global x */` comments ESLint reads (false reports). Configs that are code or YAML
-//! (`.eslintrc.js`, `.eslintrc.cjs`, `.eslintrc.yaml`, `.eslintrc.yml`, `eslint.config.*`) are not
-//! read: the file falls back to Odoo's profile.
+//! have (`no-dupe-args`, `prettier/prettier`...), or whose options it rejects, is skipped with a
+//! log line. Configs that are code or YAML (`.eslintrc.js`, `.eslintrc.cjs`, `.eslintrc.yaml`,
+//! `.eslintrc.yml`, `eslint.config.*`) are not read: the file falls back to Odoo's profile.
 //!
 //! A linter is built once per config (cached by the config files it comes from) and, for an ESLint config, per set
 //! of `overrides` that hold for a file; the config of a directory is looked up once. [`JsLint::clear`] forgets all when
@@ -37,6 +36,7 @@ use crate::core::minimatch::{IgnorePatterns, Minimatch};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use oxc::diagnostics::Severity;
 use oxc_linter::{
     ConfigStore, ConfigStoreBuilder, ExternalPluginStore, LintIgnoreMatcher, LintOptions, LintPlugins, Linter, Oxlintrc,
 };
@@ -126,8 +126,6 @@ const PRETTIER_OFF: &[&str] = &[
 /// Those `plugin:prettier/recommended` turns off besides.
 const PRETTIER_PLUGIN_OFF: &[&str] = &["arrow-body-style", "prefer-arrow-callback"];
 
-/// ESLint rules the server does not run from an ESLint config, and why.
-const SKIPPED_ESLINT_RULES: &[(&str, &str)] = &[("no-undef", "oxc does not read `/* global x */` comments")];
 
 /// ESLint 8 reads these config files in a directory, in this order; the first found is that directory's config.
 const ESLINTRC_FILES: &[&str] = &[
@@ -179,6 +177,13 @@ pub fn watch_glob() -> String {
     format!("**/{{{}}}", names.join(","))
 }
 
+/// The parts of an ESLint rule that the server runs itself, because oxc has no such rule.
+#[derive(Clone, Copy, Default)]
+struct ServerRules {
+    /// The severity of `no-restricted-syntax` for `PrivateIdentifier`, when configured.
+    private_identifier: Option<Severity>,
+}
+
 /// The linter of one config, with the files it ignores.
 pub struct JsLintSetup {
     linter: Linter,
@@ -190,6 +195,7 @@ pub struct JsLintSetup {
     inline_config: bool,
     /// `eslint-disable` comments are respected: unless `noInlineConfig`.
     pub disable_directives: bool,
+    server_rules: ServerRules,
 }
 
 impl JsLintSetup {
@@ -204,6 +210,11 @@ impl JsLintSetup {
 
     pub fn linter(&self) -> &Linter {
         &self.linter
+    }
+
+    /// The severity of `no-restricted-syntax` for `PrivateIdentifier` in this config.
+    pub fn private_identifier(&self) -> Option<Severity> {
+        self.server_rules.private_identifier
     }
 
     /// The config's `ignorePatterns` exclude `path` from linting.
@@ -596,6 +607,7 @@ fn oxc_default() -> JsLintSetup {
         source: "oxc's default rules".to_string(),
         inline_config: true,
         disable_directives: true,
+        server_rules: ServerRules::default(),
     }
 }
 
@@ -698,7 +710,7 @@ fn common_ancestor(a: &Path, b: &Path) -> PathBuf {
         .collect()
 }
 
-/// Odoo's `_eslintrc.json`, translated, limited to the rules of oxc's default set, at warning severity, ignoring
+/// Odoo's `_eslintrc.json`, translated, keeping every rule oxc can run at warning severity, ignoring
 /// [`ODOO_PROFILE_IGNORES`] under `odoo_path`.
 fn build_odoo_profile(file: &Path, odoo_path: &Path, read: &mut HashSet<PathBuf>) -> Option<EslintConfig> {
     let json = read_eslintrc(file)?;
@@ -707,7 +719,7 @@ fn build_odoo_profile(file: &Path, odoo_path: &Path, read: &mut HashSet<PathBuf>
         odoo_path.to_path_buf(),
         format!("Odoo's profile {}", file.display()),
     );
-    config.limited_to = Some(default_rule_ids());
+    config.profile = true;
     config.ignored = ODOO_PROFILE_IGNORES.iter().map(|pattern| pattern.to_string()).collect();
     config.read(&json, file, file.parent().unwrap_or(Path::new("")), &[], 0);
     read.extend(std::mem::take(&mut config.files));
@@ -747,6 +759,7 @@ fn build_setup(json: &Value, path: &Path, start_empty: bool, ignores: Ignores, s
         // those that start from no rule are translated from ESLint
         inline_config: start_empty,
         disable_directives: true,
+        server_rules: ServerRules::default(),
     })
 }
 
@@ -785,21 +798,6 @@ fn drop_unreadable_overrides(json: &mut Value, path: &Path) {
         }
         keep
     });
-}
-
-/// The (plugin, rule) of every rule in oxc's default set.
-fn default_rule_ids() -> HashSet<(&'static str, &'static str)> {
-    let mut store = ExternalPluginStore::default();
-    ConfigStoreBuilder::default()
-        .build(&mut store)
-        .map(|config| {
-            config
-                .rules()
-                .iter()
-                .map(|(rule, _)| (rule.plugin_name(), rule.name()))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// The (plugin, rule) oxc runs for `name` with the options of `value`; `Ok(None)`: a rule of a plugin that is
@@ -910,8 +908,8 @@ struct EslintConfig {
     /// The files extended.
     files: Vec<PathBuf>,
     source: String,
-    /// Odoo's profile: only these rules, at warning severity.
-    limited_to: Option<HashSet<(&'static str, &'static str)>>,
+    /// Odoo's profile: its rules are kept at warning severity.
+    profile: bool,
     skipped: Vec<String>,
     /// The linters of the sets of elements asked so far.
     built: Mutex<HashMap<Vec<usize>, Arc<JsLintSetup>>>,
@@ -933,7 +931,7 @@ impl EslintConfig {
             ignored: vec![],
             files: vec![],
             source,
-            limited_to: None,
+            profile: false,
             skipped: vec![],
             built: Mutex::default(),
             runnable: Mutex::default(),
@@ -1058,10 +1056,10 @@ impl EslintConfig {
 
     fn build(&self, elements: &[usize]) -> Option<JsLintSetup> {
         let elements: Vec<&Element> = elements.iter().map(|index| &self.elements[*index]).collect();
-        let json = self.oxlintrc(&elements, &mut vec![]);
+        let (json, server_rules) = self.oxlintrc(&elements, &mut vec![]);
         let of_config = elements
             .iter()
-            .filter(|_| self.limited_to.is_none())
+            .filter(|_| !self.profile)
             .flat_map(|element| &element.ignore_patterns);
         let patterns = IgnorePatterns::new(self.ignored.iter().chain(of_config).map(String::as_str));
         let no_inline_config = elements
@@ -1082,13 +1080,14 @@ impl EslintConfig {
         .map(|setup| JsLintSetup {
             inline_config: !no_inline_config,
             disable_directives: !no_inline_config,
+            server_rules,
             ..setup
         })
     }
 
     /// The oxlint config of `elements`: ESLint's rule semantics made explicit, the rules oxc cannot run dropped and
-    /// noted in `skipped`.
-    fn oxlintrc(&self, elements: &[&Element], skipped: &mut Vec<String>) -> Value {
+    /// noted in `skipped`; with the rules the server runs itself.
+    fn oxlintrc(&self, elements: &[&Element], skipped: &mut Vec<String>) -> (Value, ServerRules) {
         let (mut rules, mut env, mut globals) = (Map::new(), Map::new(), Map::new());
         let mut plugins: Vec<Value> = ["unicorn", "typescript", "oxc"].iter().map(|p| json!(p)).collect();
         for element in elements {
@@ -1104,49 +1103,64 @@ impl EslintConfig {
             }
         }
         let plugins = Value::Array(plugins);
-        for (rule, reason) in SKIPPED_ESLINT_RULES {
-            if rules
-                .remove(*rule)
-                .is_some_and(|v| severity(&v).is_some_and(|s| s != "off"))
-            {
-                skipped.push(format!("{rule} ({reason})"));
-            }
-        }
         for value in rules.values_mut() {
             normalize_severity(value);
         }
         if let Some(value) = rules.get_mut("no-unused-vars") {
             eslint8_no_unused_vars(value);
         }
+        let mut server_rules = ServerRules::default();
+        if let Some(value) = rules.remove("no-restricted-syntax")
+            && let Some(sev) = severity(&value)
+            && sev != "off"
+            && restricts_private_identifier(&value)
+        {
+            // Odoo's profile keeps every rule at warning severity.
+            let sev = if self.profile { "warn" } else { sev };
+            server_rules.private_identifier = Some(match sev {
+                "error" => Severity::Error,
+                _ => Severity::Warning,
+            });
+        }
         rules.retain(|name, value| {
             let enabled = severity(value).is_some_and(|s| s != "off");
-            match &self.limited_to {
-                Some(limited_to) => {
-                    let keep = enabled
-                        && rule_identity(name, value, Some(&plugins))
-                            .ok()
-                            .flatten()
-                            .is_some_and(|id| limited_to.contains(&id));
-                    if keep {
-                        set_severity(value, "warn");
-                    } else if enabled {
-                        skipped.push(format!("{name} (not in oxc's default set)"));
-                    }
-                    keep
-                }
-                None => {
-                    let mut runnable = self.runnable.lock().unwrap();
-                    let keep = *runnable
-                        .entry(format!("{name} {value} {plugins}"))
-                        .or_insert_with(|| rule_identity(name, value, Some(&plugins)).is_ok());
-                    if !keep {
-                        skipped.push(name.clone());
-                    }
-                    keep
-                }
+            if !enabled {
+                return false;
             }
+            let mut runnable = self.runnable.lock().unwrap();
+            let keep = *runnable
+                .entry(format!("{name} {value} {plugins}"))
+                .or_insert_with(|| rule_identity(name, value, Some(&plugins)).is_ok());
+            if keep {
+                if self.profile {
+                    set_severity(value, "warn");
+                }
+            } else {
+                skipped.push(name.clone());
+            }
+            keep
         });
-        json!({ "plugins": plugins, "env": env, "globals": globals, "rules": rules })
+        (json!({ "plugins": plugins, "env": env, "globals": globals, "rules": rules }), server_rules)
+    }
+}
+
+/// Whether the options of `no-restricted-syntax` include the `PrivateIdentifier` selector.
+fn restricts_private_identifier(value: &Value) -> bool {
+    let selects = |option: &Value| match option {
+        Value::String(selector) => selector.trim() == "PrivateIdentifier",
+        Value::Object(map) => map
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_some_and(|selector| selector.trim() == "PrivateIdentifier"),
+        _ => false,
+    };
+    match value {
+        Value::Array(options) => options.iter().skip(1).any(selects),
+        Value::Object(map) => map
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_some_and(|selector| selector.trim() == "PrivateIdentifier"),
+        _ => false,
     }
 }
 

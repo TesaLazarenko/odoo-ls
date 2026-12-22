@@ -1,4 +1,7 @@
-use oxc::diagnostics::{LabeledSpan, OxcDiagnostic};
+use oxc::ast::ast::{PrivateIdentifier, Program};
+use oxc::ast_visit::Visit;
+use oxc::diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
+use oxc::span::Span;
 use ruff_text_size::TextRange;
 
 use crate::core::diagnostics::Diag;
@@ -69,6 +72,42 @@ pub fn disables_at_start(content: &str, is_block: bool, start: u32, text: &str, 
     applies && (rules.is_empty() || rules.iter().any(|name| name == rule))
 }
 
+/// Where the `eslint-disable`, `-enable`, `-line` and `-next-line` comments (text, whether a block, its span) turn off
+/// `rule`, which the server checks itself: the ranges of `text`.
+pub fn disabled_ranges<'t>(comments: impl Iterator<Item = (&'t str, bool, Span)>, text: &str, rule: &str) -> Vec<(u32, u32)> {
+    let is_break = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+    let line_start = |at: u32| text[..at as usize].rfind(is_break).map_or(0, |at| at + 1);
+    let line_end = |at: usize| text[at..].find(is_break).map_or(text.len(), |length| at + length);
+    let mut ranges = vec![];
+    let mut open: Option<u32> = None;
+    for (content, is_block, span) in comments {
+        let value = without_description(content).trim_matches(is_js_space);
+        let (directive, rest) = value.split_once(is_js_space).unwrap_or((value, ""));
+        let mut names = rest
+            .split(',')
+            .map(|name| name.trim_matches(is_js_space).trim_matches(['"', '\'']))
+            .filter(|name| !name.is_empty())
+            .peekable();
+        if names.peek().is_some() && !names.any(|name| name == rule) {
+            continue;
+        }
+        match directive {
+            "eslint-disable" if is_block => _ = open.get_or_insert(span.start),
+            "eslint-enable" if is_block => ranges.extend(open.take().map(|from| (from, span.start))),
+            "eslint-disable-line" => ranges.push((line_start(span.start) as u32, line_end(span.end as usize) as u32)),
+            "eslint-disable-next-line" => {
+                let end = line_end(span.end as usize);
+                // `\r\n` is one line break
+                let next = end + if text[end..].starts_with("\r\n") { 2 } else { text[end..].chars().next().map_or(0, char::len_utf8) };
+                ranges.push((next as u32, line_end(next) as u32));
+            }
+            _ => {}
+        }
+    }
+    ranges.extend(open.map(|from| (from, text.len() as u32)));
+    ranges
+}
+
 /// A space as `\s` and `trim()` of JavaScript read it: that of Unicode but U+0085, and the byte order mark.
 fn is_js_space(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
@@ -87,6 +126,95 @@ fn without_description(value: &str) -> &str {
         }
     }
     value
+}
+
+/// The names declared by the `/* global ... */` and `/* globals ... */` comments of a file, as ESLint reads
+/// them: `name`, `name: writable|readonly|...`; `name: off` leaves the name undefined.
+pub fn declared_globals<'t>(comments: impl Iterator<Item = &'t str>) -> crate::utils::HashSet<String> {
+    let mut globals = crate::utils::HashSet::default();
+    for comment in comments {
+        let value = without_description(comment).trim_matches(is_js_space);
+        let Some(rest) = value
+            .strip_prefix("globals")
+            .or_else(|| value.strip_prefix("global"))
+            .filter(|rest| rest.starts_with(is_js_space))
+        else {
+            continue;
+        };
+        // the names are separated by commas or by spaces, with spaces around a `:` or none (`a: off b, c`)
+        let mut tight = String::with_capacity(rest.len());
+        for c in rest.chars() {
+            if matches!(c, ':' | ',') {
+                tight.truncate(tight.trim_end_matches(is_js_space).len());
+                tight.push(c);
+            } else if !(is_js_space(c) && tight.ends_with([':', ','])) {
+                tight.push(c);
+            }
+        }
+        for entry in tight.split(|c| c == ',' || is_js_space(c)) {
+            let (name, setting) = match entry.split_once(':') {
+                Some((name, setting)) => (name, Some(setting)),
+                None => (entry, None),
+            };
+            if name.is_empty() {
+                continue;
+            }
+            if setting.is_some_and(|setting| setting.eq_ignore_ascii_case("off")) {
+                globals.remove(name);
+            } else {
+                globals.insert(name.to_string());
+            }
+        }
+    }
+    globals
+}
+
+/// Whether `diag` is the `no-undef` report of a name that a `/* global ... */` comment declares.
+pub fn is_declared_global(diag: &OxcDiagnostic, source: &str, globals: &crate::utils::HashSet<String>) -> bool {
+    if diag.code.number.as_deref() != Some("no-undef") {
+        return false;
+    }
+    let Some(label) = diag.labels.first() else {
+        return false;
+    };
+    let start = label.offset() as usize;
+    let end = start + label.len() as usize;
+    source.get(start..end).is_some_and(|name| globals.contains(name) || WORKER_GLOBALS.contains(&name))
+}
+
+/// The globals of workers and audio worklets, where the `browser` environment is configured too: a file that runs there
+/// does not declare them.
+const WORKER_GLOBALS: [&str; 4] = ["AudioWorkletProcessor", "registerProcessor", "importScripts", "onconnect"];
+
+struct PrivateIdentifiers(Vec<Span>);
+
+impl<'a> Visit<'a> for PrivateIdentifiers {
+    fn visit_private_identifier(&mut self, it: &PrivateIdentifier<'a>) {
+        self.0.push(it.span);
+    }
+}
+
+/// Every private identifier (`#x`) of a program.
+pub fn private_identifiers(program: &Program) -> Vec<Span> {
+    let mut finder = PrivateIdentifiers(vec![]);
+    finder.visit_program(program);
+    finder.0
+}
+
+/// The `no-restricted-syntax` reports for `PrivateIdentifier`, which oxc does not have: ESLint's message.
+pub fn private_identifier_diagnostics(spans: &[Span], severity: Severity) -> Vec<OxcDiagnostic> {
+    let message = "Using 'PrivateIdentifier' is not allowed.";
+    spans
+        .iter()
+        .map(|&span| {
+            let diag = if severity == Severity::Error {
+                OxcDiagnostic::error(message)
+            } else {
+                OxcDiagnostic::warn(message)
+            };
+            diag.with_error_code("eslint", "no-restricted-syntax").with_label(span)
+        })
+        .collect()
 }
 
 pub fn is_rule_off(diag: &OxcDiagnostic, off: &crate::utils::HashSet<String>) -> bool {

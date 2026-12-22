@@ -1,4 +1,4 @@
-use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, semantic::{Semantic, SemanticBuilder}, span::SourceType};
+use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, semantic::{Semantic, SemanticBuilder}, span::{SourceType, Span}};
 use oxc_linter::{ContextSubHost, ContextSubHostOptions, Message, ModuleRecord};
 use crate::core::js_lint::{JsLint, JsLintSetup};
 use oxc::syntax::module_record::{ExportExportName, ExportImportName, ImportImportName, ModuleRecord as JsModuleRecord};
@@ -256,11 +256,25 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     interface.syntax_error = !syntax_diagnostics.is_empty();
 
     let program = allocator.alloc(ret.program);
-    let config_comments: Vec<&str> = program.comments.iter()
+    let block_comments: Vec<&str> = program.comments.iter()
         .filter(|comment| comment.is_block())
         .map(|comment| comment.content_span().source_text(contents))
+        .collect();
+    let config_comments: Vec<&str> = block_comments.iter()
+        .copied()
         .filter(|comment| comment.trim_start().starts_with("eslint"))
         .collect();
+    let declared_globals = js_utils::declared_globals(block_comments.iter().copied());
+    let private_identifiers = js_utils::private_identifiers(program);
+    let private_identifiers_off = if private_identifiers.is_empty() {
+        vec![]
+    } else {
+        js_utils::disabled_ranges(
+            program.comments.iter().map(|comment| (comment.content_span().source_text(contents), comment.is_block(), comment.span)),
+            contents,
+            "no-restricted-syntax",
+        )
+    };
     // a report about the mark is at the start of the file: a comment there turns it off
     let mark_report_off = program.comments.iter().any(|comment| js_utils::disables_at_start(
         comment.content_span().source_text(contents), comment.is_block(), comment.span.start, contents, "unicode-bom"));
@@ -313,10 +327,25 @@ pub fn parse_js_inner(contents: &str, path: &str, lint: &JsLint) -> ParsedJs {
     if mark_report_off && setup.disable_directives {
         messages.retain(|message| message.error.code.number.as_deref() != Some("unicode-bom"));
     }
-    let lint_diagnostics = messages.into_iter().map(|m| m.error)
+    let mut lint_diagnostics: Vec<OxcDiagnostic> = messages.into_iter().map(|m| m.error)
         .filter(|diagnostic| !js_utils::is_rule_off(diagnostic, &rules_off))
+        .filter(|diagnostic| !js_utils::is_declared_global(diagnostic, contents, &declared_globals))
         .filter(|diagnostic| !js_utils::copies_live_collection(diagnostic, contents) && !js_utils::constructor_returns_object(diagnostic, contents))
         .collect();
+    if let Some(severity) = setup.private_identifier() {
+        let reported: Vec<Span> = private_identifiers
+            .into_iter()
+            .filter(|span| {
+                !setup.disable_directives
+                    || !private_identifiers_off.iter().any(|&(from, to)| from <= span.start && span.start < to)
+            })
+            .collect();
+        lint_diagnostics.extend(
+            js_utils::private_identifier_diagnostics(&reported, severity)
+                .into_iter()
+                .filter(|diagnostic| !js_utils::is_rule_off(diagnostic, &rules_off)),
+        );
+    }
 
     ParsedJs { component_descriptors, foreign_maps, decls, inline_templates, imports, reexports, has_exports, syntax_diagnostics, lint_diagnostics, interface, fatal, registry, patches, components }
 }
