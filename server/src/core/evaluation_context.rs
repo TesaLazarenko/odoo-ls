@@ -66,6 +66,11 @@ pub enum ContextKey {
     SearchArgRange,
     Selection,
     SelectionArgRange,
+    /// The model class of an `odoo.tests.Form` instance (`Form(env['res.partner'])`), see `Evaluation::form_attributes`.
+    FormModel,
+    /// A type obtained from a dynamic construct (`__getattr__`, a metaclass `__call__`): hover and completion
+    /// only, no diagnostic is checked against it.
+    Dynamic,
     /// Type arguments of a parameterized type (`list[Item]` -> `[[Item]]`), see `generics`.
     TypeArgs,
     /// Values of the type variables of the class a member was found on, see `generics`.
@@ -142,6 +147,8 @@ impl ContextKey {
             | ContextKey::Required
             | ContextKey::Search
             | ContextKey::Selection
+            | ContextKey::FormModel
+            | ContextKey::Dynamic
             | ContextKey::TypeArgs
             | ContextKey::TypeBindings
             | ContextKey::ReceiverTypeArgs

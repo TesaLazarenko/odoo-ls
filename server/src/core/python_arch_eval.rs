@@ -1229,7 +1229,14 @@ impl PythonArchEval {
             deps.push(vec![]);
         }
         let (base_evaluations, _) = Evaluation::eval_from_ast(session, &attr_expr.value, scope, &attr_expr.range.start(), false, &mut deps);
-        let targets = SymbolTable::evaluated_ext_targets(session, &base_evaluations);
+        let mut targets = SymbolTable::evaluated_ext_targets(session, &base_evaluations);
+        // `form.product_id = product` sets the field of the record, not an attribute that every `Form` would have
+        // `t = object.__new__(cls); t.name = ...`: the object is of a class we do not know; on `object` every class would
+        // have the attribute
+        targets.retain(|target| {
+            !matches!(target, SymbolKey::Class(class) if Evaluation::is_form_class(session, *class))
+                && !session.sync_odoo.match_tree_from_any_entry(*target, (&["builtins"], &["object"]))
+        });
         self.replaces_constructor(session, attr_expr, &targets, scope);
         if targets.is_empty() {
             return None;
@@ -2022,6 +2029,12 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 session.st_mut()[loc_sym].is_named_tuple = true;
             }
             if eval_base.is_empty() {
+                // A base made by a call whose result is unknown (`type.__new__(...)`, `TypedDict(...)`): the class
+                // has unknown bases, not a misspelled one.
+                if matches!(base, Expr::Call(_)) {
+                    session.st_mut()[loc_sym].unknown_bases = true;
+                    continue;
+                }
                 //TODO build tree for not_found_path
                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01001, &[&AstUtils::flatten_expr(base)], base.range()));
                 session.st_mut()[loc_sym].unknown_bases = true;

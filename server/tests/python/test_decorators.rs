@@ -206,3 +206,44 @@ pub fn test_constructor_boundaries(mut session: SessionInfo) {
     common::verify_diagnostics_against_doc(&diagnostics, &expected);
 }
 
+/// Dynamic attributes (`__getattr__`, metaclass `__getattr__`/`__call__`) give their type for hover and
+/// completion only, and a base built by a call with an unknown result is not reported as not found.
+pub fn test_dynamic_attributes(mut session: SessionInfo) {
+    let path = env::current_dir().unwrap().join("tests/data/python/diagnostics/dynamic_attributes.py").sanitize();
+    common::prepare_custom_entry_point(&mut session, path.as_str());
+    let diagnostics = common::get_diagnostics_for_path(&mut session, &path);
+    let expected = common::get_diagnostics_test_comments(&mut session, &path);
+    common::verify_diagnostics_against_doc(&diagnostics, &expected);
+    let file_info = session.file_mgr().get_file_info(&path).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, std::path::Path::new(&path)).unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    let hover_at = |session: &mut SessionInfo, line_needle: &str, word: &str, occurrence: usize| -> String {
+        let (line, text) = lines.iter().enumerate().find(|(_, l)| l.contains(line_needle)).unwrap();
+        let character = text.match_indices(word).nth(occurrence).unwrap().0 as u32 + 1;
+        common::get_hover_markdown(session, file_symbol, file_info, line as u32, character).unwrap_or_default()
+    };
+    for (needle, word, occurrence, want) in [
+        ("lazy.anything.m(1)", "anything", 0, "Probe"),
+        ("WithMeta.dynamic", "dynamic", 0, "Probe"),
+        ("made = WithMeta(1, 2, 3)", "made", 0, "Probe"),
+    ] {
+        let shown = hover_at(&mut session, needle, word, occurrence);
+        assert!(shown.contains(want), "hover on `{needle}` should show {want}: {shown}");
+    }
+    // completion after `lazy.anything.` lists the members of the result of `__getattr__`
+    let (line, text) = lines.iter().enumerate().find(|(_, l)| l.contains("lazy.anything.m(1)")).unwrap();
+    let character = (text.find(".m(1)").unwrap() + 1) as u32;
+    let items = match odoo_ls_server::features::completion::CompletionFeature::autocomplete(
+        &mut session,
+        file_symbol,
+        file_info,
+        None,
+        line as u32,
+        character,
+    ) {
+        Some(lsp_types::CompletionResponse::List(list)) => list.items.into_iter().map(|item| item.label).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    assert!(items.contains(&"m".to_string()), "completion of `lazy.anything.`: {items:?}");
+}

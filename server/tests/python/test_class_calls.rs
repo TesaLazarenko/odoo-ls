@@ -55,7 +55,7 @@ pub fn test_class_calls_give_the_class(mut session: SessionInfo) {
         ("by_type = type(self)(2)", "by_type", "(variable) by_type: Item"),
         ("by_class = self.__class__(3)", "by_class", "(variable) by_class: Item"),
         ("return self.__class__", "__class__", "(class) Item"),
-        ("return cls.__class__", "__class__", "(class) Item"),
+        ("return cls.__class__", "__class__", "(class) type"),
         ("kind = type(value)", "kind", "(variable) kind: type[int]"),
         ("constructed = kind()", "constructed", "(variable) constructed: int"),
     ];

@@ -949,7 +949,15 @@ fn complete_attribut(session: &mut SessionInfo, file: SourceFileKey, attr: &Expr
                 let parent_sym_types = SymbolTable::follow_ref(&parent_sym_eval, session, None, false, false, None, None);
                 for parent_sym_type in parent_sym_types.iter() {
                     let Some(parent_sym) = parent_sym_type.upgrade_weak(session.st()) else {continue};
-                    add_model_attributes(session, &mut items, from_module, parent_sym, parent_sym_eval.get_weak().is_super, false, false, attr.attr.id.as_str(), &None)
+                    add_model_attributes(session, &mut items, from_module, parent_sym, parent_sym_eval.get_weak().is_super, false, false, attr.attr.id.as_str(), &None);
+                    // `Form(record).field`: the fields of the model being edited
+                    if let SymbolKey::Class(class) = parent_sym
+                        && Evaluation::is_form_class(session, class)
+                        && let Some(model) = Evaluation::form_model_of(session, parent_sym_type)
+                            .or_else(|| Evaluation::form_model_of(session, &parent_eval.symbol.get_symbol_ptr().clone()))
+                    {
+                        add_form_fields(session, &mut items, from_module, SymbolKey::Class(model), attr.attr.id.as_str());
+                    }
                 }
             }
         }
@@ -1378,6 +1386,33 @@ pub(crate) fn add_model_attributes(
     attribute_name: &str,
     specific_field_type: &Option<OYarn>,
 ){
+    let context = Context::from_iter([(ContextKey::BaseAttr, ContextValue::SYMBOL(parent_sym.into()))]);
+    add_attributes(session, items, from_module, parent_sym, is_super, only_fields, only_methods, attribute_name, specific_field_type, &context);
+}
+
+/// The fields of the model of a `Form`, with the types they have on a record.
+fn add_form_fields(session: &mut SessionInfo, items: &mut Vec<CompletionItem>, from_module: Option<ModuleKey>, model: SymbolKey, typed: &str) {
+    let context = Context::from_iter([
+        (ContextKey::BaseAttr, ContextValue::SYMBOL(model.into())),
+        (ContextKey::BaseIsSelf, ContextValue::BOOLEAN(false)),
+        (ContextKey::IsAttrOfInstance, ContextValue::BOOLEAN(true)),
+    ]);
+    add_attributes(session, items, from_module, model, false, true, false, typed, &None, &context);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_attributes(
+    session: &mut SessionInfo,
+    items: &mut Vec<CompletionItem>,
+    from_module: Option<ModuleKey>,
+    parent_sym: SymbolKey,
+    is_super: bool,
+    only_fields: bool,
+    only_methods: bool,
+    attribute_name: &str,
+    specific_field_type: &Option<OYarn>,
+    context: &Context,
+){
     let all_symbols = SymbolTable::all_members(
         parent_sym,
         session,
@@ -1398,8 +1433,7 @@ pub(crate) fn add_model_attributes(
             continue;
         }
         if symbol_name.starts_with(attribute_name) {
-            let context_of_symbol = Context::from_iter([(ContextKey::BaseAttr, ContextValue::SYMBOL(parent_sym.into()))]);
-            items.push(build_completion_item_from_symbols(session, vec![*final_sym], &symbol_name, context_of_symbol));
+            items.push(build_completion_item_from_symbols(session, vec![*final_sym], &symbol_name, context.clone()));
         }
     }
 }
@@ -1417,8 +1451,13 @@ fn build_completion_item_from_symbols(session: &mut SessionInfo, symbols: Vec<Sy
             let r#type = symbol.typ();
             // the name of an import shows the class, not `type[...]`, as hover does
             let is_import = matches!(symbol, SymbolKey::Variable(v) if session.st()[v].is_import_variable);
+            let mut weak = EvaluationSymbolWeak::new(symbol, None, false);
+            // an attribute of an instance: a field gives its value, not itself
+            if context_of_symbol.get(ContextKey::IsAttrOfInstance).is_some() {
+                weak.context = context_of_symbol.clone();
+            }
             let evaluations = SymbolTable::follow_ref(
-                &EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak::new(symbol, None, false)),
+                &EvaluationSymbolPtr::WEAK(weak),
                 session,
                 None,
                 false,

@@ -3324,6 +3324,254 @@ impl Evaluation {
         }
     }
 
+    /// Whether `class` is `odoo.tests.form.Form` (17.0–20.0): its instances expose the fields of the record it edits
+    /// through `__getattr__`, for hover and completion only.
+    pub(crate) fn is_form_class(session: &SessionInfo, class: ClassKey) -> bool {
+        session.sync_odoo.match_tree_from_any_entry(
+            SymbolKey::Class(class),
+            (&["odoo", "tests", "form"], &["Form"]),
+        )
+    }
+
+    /// The model class of an `odoo.tests.Form` instance, when it was constructed from a record of a known model.
+    pub(crate) fn form_model_of(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> Option<ClassKey> {
+        if !ptr.has_weak() {
+            return None;
+        }
+        let ContextValue::SYMBOL(model) = ptr.get_weak().context.get(ContextKey::FormModel)? else {
+            return None;
+        };
+        match model.upgrade(session.st())? {
+            SymbolKey::Class(class) => Some(class),
+            _ => None,
+        }
+    }
+
+    /// The model class of the first argument of a `Form(...)` call when it is a record of one known model.
+    fn form_model_from_call(
+        session: &mut SessionInfo,
+        call: &ExprCall,
+        parent: SymbolKey,
+        max_infer: &TextSize,
+        context: &Context,
+        required_dependencies: &mut Vec<Vec<SourceFileKey>>,
+    ) -> Option<ClassKey> {
+        let arg = call
+            .arguments
+            .args
+            .first()
+            .or_else(|| {
+                call.arguments
+                    .keywords
+                    .iter()
+                    .find(|keyword| keyword.arg.as_ref().is_some_and(|name| name.id == "record"))
+                    .map(|keyword| &keyword.value)
+            })?;
+        let (arg_evals, _) = Evaluation::eval_from_context(
+            session,
+            arg,
+            parent,
+            max_infer,
+            false,
+            required_dependencies,
+            context,
+        );
+        let mut found: Option<ClassKey> = None;
+        for eval in arg_evals.iter() {
+            let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(parent));
+            for followed in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
+                if followed.has_weak()
+                    && followed.get_weak().instance == Some(true)
+                    && let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st())
+                    && session.st()[class]._model.is_some()
+                {
+                    match found {
+                        None => found = Some(class),
+                        Some(previous) if previous != class => return None,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The proxy class of an x2many field of an `odoo.tests.Form` (`O2MProxy`/`M2MProxy`), in the module of `Form`.
+    fn form_proxy_class(session: &mut SessionInfo, form_class: ClassKey, name: &str) -> Option<ClassKey> {
+        let file = session.st().get_file(SymbolKey::Class(form_class))?;
+        let symbols = session.st().get_sub_symbol(file.into(), name, u32::MAX).symbols;
+        symbols.into_iter().find_map(|symbol| match symbol {
+            SymbolKey::Class(class) => Some(class),
+            _ => None,
+        })
+    }
+
+    /// What a field of the model of a `Form` gives on the form: the type a record field has, a record for a
+    /// `Many2one`, a proxy for an x2many.
+    fn form_field_results(
+        session: &mut SessionInfo,
+        form_class: ClassKey,
+        model: ClassKey,
+        name: &str,
+        module: Option<ModuleKey>,
+    ) -> Vec<EvaluationSymbolPtr> {
+        let (fields, _) = SymbolTable::get_member_symbol(
+            session,
+            SymbolKey::Class(model),
+            name,
+            module,
+            false,
+            true,
+            false,
+            true,
+            false,
+        );
+        let mut results = vec![];
+        for field in fields {
+            if SymbolTable::is_specific_field(session, field, &["One2many"])
+                && let Some(proxy) = Evaluation::form_proxy_class(session, form_class, "O2MProxy")
+            {
+                results.push(generics::weak(SymbolKey::Class(proxy), Some(true)));
+                continue;
+            }
+            if SymbolTable::is_specific_field(session, field, &["Many2many"])
+                && let Some(proxy) = Evaluation::form_proxy_class(session, form_class, "M2MProxy")
+            {
+                results.push(generics::weak(SymbolKey::Class(proxy), Some(true)));
+                continue;
+            }
+            // A record-style field access: the field descriptor gives its value type (`str`, a `Many2one` record).
+            let mut ptr = generics::weak(field, None);
+            if let EvaluationSymbolPtr::WEAK(weak) = &mut ptr {
+                weak.context.insert(ContextKey::BaseAttr, ContextValue::SYMBOL(Wk::from(SymbolKey::Class(model))));
+                weak.context.insert(ContextKey::BaseIsSelf, ContextValue::BOOLEAN(false));
+                weak.context.insert(ContextKey::IsAttrOfInstance, ContextValue::BOOLEAN(true));
+            }
+            results.push(ptr);
+        }
+        results
+    }
+
+    /// The first custom metaclass of `class` (its own or one of its bases).
+    fn metaclass_of(session: &SessionInfo, class: ClassKey) -> Option<ClassKey> {
+        let mut seen: HashSet<ClassKey> = HashSet::default();
+        let mut stack = vec![class];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if let Some(metaclass) = session.st()[current].metaclass
+                && let Some(SymbolKey::Class(meta)) = metaclass.upgrade(session.st())
+            {
+                return Some(meta);
+            }
+            stack.extend(session.st()[current].bases.iter().filter_map(|base| base.upgrade(session.st())));
+        }
+        None
+    }
+
+    /// The result of calling a class through a custom metaclass `__call__` (`Meta.__call__ -> Probe`).
+    fn metaclass_call_results(
+        session: &mut SessionInfo,
+        class: ClassKey,
+        metaclass: ClassKey,
+    ) -> Vec<EvaluationSymbolPtr> {
+        let (members, _) = SymbolTable::get_member_symbol(
+            session,
+            SymbolKey::Class(metaclass),
+            "__call__",
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        let Some(&SymbolKey::Function(call)) = members.first() else { return vec![] };
+        let meta_object = generics::weak(SymbolKey::Class(metaclass), Some(false));
+        let results = decorators::method_results(session, &meta_object, SymbolKey::Class(metaclass), call, &[]);
+        results
+            .into_iter()
+            .map(|result| match result {
+                EvaluationSymbolPtr::SELF(_) => generics::weak(SymbolKey::Class(class), Some(false)),
+                other => other,
+            })
+            .filter(|result| decorators::is_informative(session, result))
+            .map(Evaluation::mark_dynamic)
+            .collect()
+    }
+
+    fn mark_dynamic(mut ptr: EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+        if ptr.has_weak() {
+            ptr.get_mut_weak().context.insert(ContextKey::Dynamic, ContextValue::BOOLEAN(true));
+        }
+        ptr
+    }
+
+    /// What an unknown attribute of a class with `__getattr__` (or of its metaclass, on the class object) gives,
+    /// for hover and completion only — never used while validating a file, so it cannot add diagnostics.
+    fn dynamic_getattr_results(
+        session: &mut SessionInfo,
+        receiver: &EvaluationSymbolPtr,
+        class: ClassKey,
+    ) -> Vec<EvaluationSymbolPtr> {
+        if !receiver.has_weak() {
+            return vec![];
+        }
+        if receiver.get_weak().instance == Some(true) {
+            let (members, _) = SymbolTable::get_member_symbol(
+                session,
+                SymbolKey::Class(class),
+                "__getattr__",
+                None,
+                false,
+                false,
+                true,
+                false,
+                false,
+            );
+            let Some(&SymbolKey::Function(method)) = members.first() else { return vec![] };
+            let results = decorators::method_results(session, receiver, SymbolKey::Class(class), method, &[]);
+            return results
+                .into_iter()
+                .map(|result| match result {
+                    EvaluationSymbolPtr::SELF(_) => receiver.clone(),
+                    other => other,
+                })
+                .filter(|result| decorators::is_informative(session, result))
+                .map(Evaluation::mark_dynamic)
+                .collect();
+        }
+        if receiver.get_weak().instance == Some(false)
+            && let Some(metaclass) = Evaluation::metaclass_of(session, class)
+        {
+            let (members, _) = SymbolTable::get_member_symbol(
+                session,
+                SymbolKey::Class(metaclass),
+                "__getattr__",
+                None,
+                false,
+                false,
+                true,
+                false,
+                false,
+            );
+            let Some(&SymbolKey::Function(method)) = members.first() else { return vec![] };
+            let meta_object = generics::weak(SymbolKey::Class(metaclass), Some(false));
+            let results = decorators::method_results(session, &meta_object, SymbolKey::Class(metaclass), method, &[]);
+            return results
+                .into_iter()
+                .map(|result| match result {
+                    EvaluationSymbolPtr::SELF(_) => generics::weak(SymbolKey::Class(class), Some(false)),
+                    other => other,
+                })
+                .filter(|result| decorators::is_informative(session, result))
+                .map(Evaluation::mark_dynamic)
+                .collect();
+        }
+        vec![]
+    }
+
     /// Whether a returned type is only the receiver (`Self`, `list[Self]`, with no other type variable):
     /// a method of an external generic class still gives the object it is called on, without bindings.
     fn returns_only_receiver(session: &mut SessionInfo, function: FunctionKey) -> bool {
@@ -4147,7 +4395,10 @@ impl Evaluation {
                     for arg_eval in arg_evals.iter() {
                         let ptr = arg_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, None);
                         for followed in SymbolTable::follow_ref(&ptr, session, Some(context), true, false, None, None) {
-                            if let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st()) {
+                            // the type of a class is its metaclass
+                            if let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st())
+                                && followed.get_weak().instance == Some(true)
+                            {
                                 classes.push(class);
                             }
                         }
@@ -4329,6 +4580,21 @@ impl Evaluation {
                                     });
                                 }
                             } else {
+                                // `class X(metaclass=Meta)`: a custom metaclass `__call__` gives the result.
+                                if !is_in_validation
+                                    && let SymbolKey::Class(class_key) = base_sym
+                                    && let Some(metaclass) = Evaluation::metaclass_of(session, class_key)
+                                {
+                                    let results = Evaluation::metaclass_call_results(session, class_key, metaclass);
+                                    if !results.is_empty() {
+                                        for result in results {
+                                            let mut eval = Evaluation::eval_from_ptr(&result);
+                                            eval.range = Some(expr.range());
+                                            evals.push(eval);
+                                        }
+                                        continue;
+                                    }
+                                }
                                 //let be sure that the class file has been loaded, and add dependency to it
                                 if required_dependencies.len() >= 2 {
                                     let class_file = session.st().get_file(base_sym).unwrap();
@@ -4410,6 +4676,24 @@ impl Evaluation {
                                         // `enumerate(items())`, `Box(Item())`: the type arguments from the
                                         // constructor's arguments.
                                         instance_context.insert(ContextKey::TypeArgs, ContextValue::TypeArgs(args));
+                                    }
+                                    // `Form(env['res.partner'])`: the form exposes the fields of the record's model.
+                                    if !is_in_validation
+                                        && let SymbolKey::Class(class_key) = base_sym
+                                        && Evaluation::is_form_class(session, class_key)
+                                        && let Some(model) = Evaluation::form_model_from_call(
+                                            session,
+                                            expr,
+                                            parent,
+                                            max_infer,
+                                            context,
+                                            required_dependencies,
+                                        )
+                                    {
+                                        instance_context.insert(
+                                            ContextKey::FormModel,
+                                            ContextValue::SYMBOL(Wk::from(SymbolKey::Class(model))),
+                                        );
                                     }
                                     evals.push(Evaluation{
                                         symbol: EvaluationSymbol {
@@ -4561,7 +4845,7 @@ impl Evaluation {
                                 );
                                 diagnostics.extend(checks.into_iter().filter(|diag| !Evaluation::is_arity_diag(diag)));
                             }
-                        } else if is_in_validation {
+                        } else if is_in_validation && !base_sym_weak_eval.context.contains_key(&ContextKey::Dynamic) {
                             let on_instance = base_sym_weak_eval.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool());
                             call_argument_diagnostics.last_mut().unwrap().extend(Evaluation::validate_call_arguments(session,
                                 wrapper.unwrap_or(f),
@@ -4765,10 +5049,45 @@ impl Evaluation {
                             if is_generic_call || overloaded {
                                 call_results = generics::merge_alternatives(session, call_results);
                             }
-                            for eval_ptr in call_results {
+                            let receiver_form_model = if !is_in_validation {
+                                match base_sym_weak_eval.context.get(ContextKey::FormModel) {
+                                    Some(ContextValue::SYMBOL(model)) => model.upgrade(session.st()).and_then(|symbol| match symbol {
+                                        SymbolKey::Class(class) => Some(class),
+                                        _ => None,
+                                    }),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(model) = receiver_form_model
+                                && session.st()[f].name.as_str() == "save"
+                                && generics::owner_class(session, f.into())
+                                    .is_some_and(|owner| matches!(owner, SymbolKey::Class(class) if Evaluation::is_form_class(session, class)))
+                            {
+                                // `Form.save()` returns the record being edited.
+                                call_results = vec![generics::weak(SymbolKey::Class(model), Some(true))];
+                            }
+                            for mut eval_ptr in call_results {
                                 // A type variable left unbound says nothing about the result.
                                 if generics::type_var_of(session, &eval_ptr).is_some() {
                                     continue;
+                                }
+                                if let Some(model) = receiver_form_model
+                                    && eval_ptr.has_weak()
+                                    && let Some(SymbolKey::Class(result_class)) = eval_ptr.upgrade_weak(session.st())
+                                    && Evaluation::is_form_class(session, result_class)
+                                {
+                                    let form_model = ContextValue::SYMBOL(Wk::from(SymbolKey::Class(model)));
+                                    if let EvaluationSymbolPtr::WEAK(weak) = &mut eval_ptr {
+                                        weak.context.insert(ContextKey::FormModel, form_model);
+                                        weak.instance = Some(true);
+                                    } else if let EvaluationSymbolPtr::SELF(weak) = &eval_ptr {
+                                        let mut weak = weak.clone();
+                                        weak.context.insert(ContextKey::FormModel, form_model);
+                                        weak.instance = Some(true);
+                                        eval_ptr = EvaluationSymbolPtr::WEAK(weak);
+                                    }
                                 }
                                 // A result of the wrapper that says nothing (`return func(*args)`): that of `f`.
                                 if is_wrapper_candidate
@@ -4873,9 +5192,38 @@ impl Evaluation {
                             let is_super = ibase.has_weak() && ibase.get_weak().is_super;
                             // `x.__class__`: the class of the instance, as a class object
                             if expr.attr.as_str() == "__class__"
-                                && let SymbolKey::Class(_) = base_loc
+                                && let SymbolKey::Class(class) = base_loc
                             {
-                                let mut eval = Evaluation::eval_from_symbol(session.st(), base_loc, Some(false));
+                                // of a class, its metaclass
+                                let class_object = if ibase.get_weak().instance == Some(true) {
+                                    Some(base_loc)
+                                } else {
+                                    Evaluation::metaclass_of(session, class).map(SymbolKey::Class).or_else(|| {
+                                        session.sync_odoo.get_symbol("", (&["builtins"], &["type"]), u32::MAX).last().copied()
+                                    })
+                                };
+                                if let Some(class_object) = class_object {
+                                    let mut eval = Evaluation::eval_from_symbol(session.st(), class_object, Some(false));
+                                    eval.range = Some(expr.range());
+                                    evals.push(eval);
+                                }
+                                continue;
+                            }
+                            let form_model = if ibase.has_weak()
+                                && ibase.get_weak().instance == Some(true)
+                                && let SymbolKey::Class(class) = base_loc
+                                && Evaluation::is_form_class(session, class)
+                            {
+                                Evaluation::form_model_of(session, ibase)
+                            } else {
+                                None
+                            };
+                            // `Form(record).record` gives the record being edited
+                            if !is_in_validation
+                                && let Some(model) = form_model
+                                && expr.attr.as_str() == "record"
+                            {
+                                let mut eval = Evaluation::eval_from_symbol(session.st(), SymbolKey::Class(model), Some(true));
                                 eval.range = Some(expr.range());
                                 evals.push(eval);
                                 continue;
@@ -4894,6 +5242,32 @@ impl Evaluation {
                                 diagnostic.set_range(expr.range());
                             }
                             diagnostics.extend(attributes_diagnostics);
+                            if attributes.is_empty()
+                                && !is_in_validation
+                                && session.sync_odoo.evaluation_search.is_none()
+                            {
+                                let mut results: Vec<EvaluationSymbolPtr> = vec![];
+                                if let (Some(model), SymbolKey::Class(form_class)) = (form_model, base_loc) {
+                                    results = Evaluation::form_field_results(
+                                        session,
+                                        form_class,
+                                        model,
+                                        expr.attr.as_str(),
+                                        module,
+                                    );
+                                }
+                                if results.is_empty()
+                                    && let SymbolKey::Class(class) = base_loc
+                                    && !Evaluation::is_form_class(session, class)
+                                {
+                                    results = Evaluation::dynamic_getattr_results(session, ibase, class);
+                                }
+                                for result in results {
+                                    let mut eval = Evaluation::eval_from_ptr(&result);
+                                    eval.range = Some(expr.range());
+                                    evals.push(eval);
+                                }
+                            }
                             if !attributes.is_empty() {
                                 let base_is_instance = ibase.get_weak().instance.unwrap_or(false);
                                 let receiver_args = generics::type_args(ibase).cloned();
@@ -4920,6 +5294,13 @@ impl Evaluation {
                                         weak.context.insert(ContextKey::BaseAttr, ContextValue::SYMBOL(base_loc.into()));
                                         weak.context.insert(ContextKey::BaseIsSelf, ContextValue::BOOLEAN(base_is_self));
                                         weak.context.insert(ContextKey::IsAttrOfInstance, ContextValue::BOOLEAN(is_instance));
+                                        // the model of a `Form` instance follows its methods (`save`, `__enter__`)
+                                        if let Some(ContextValue::SYMBOL(model)) = ibase.get_weak().context.get(ContextKey::FormModel) {
+                                            weak.context.insert(ContextKey::FormModel, ContextValue::SYMBOL(*model));
+                                        }
+                                        if let Some(dynamic) = ibase.get_weak().context.get(ContextKey::Dynamic) {
+                                            weak.context.insert(ContextKey::Dynamic, dynamic.clone());
+                                        }
                                         // a member of one type of a union is one alternative too
                                         let alternative = ibase.get_weak().context.get(ContextKey::UnionAlternative);
                                         if let Some(alternative) = alternative.cloned() {
