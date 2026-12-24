@@ -144,6 +144,8 @@ struct Scope {
     star_import: bool,
     /// names a function binds anywhere (assigned, `def`, parameter, import): they shadow outer names everywhere
     prospective_bindings: HashSet<String>,
+    /// the names of `except ... as name` in a function. Each has the scope of its handler, but `nonlocal` finds it here
+    handler_names: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -277,7 +279,8 @@ impl PythonScopes {
     fn lookup(&self, mut current: usize, name: &str, mut sees_class: bool) -> Option<usize> {
         loop {
             let scope = &self.scopes[current];
-            if scope.globals.contains(name) {
+            // `global` in the body of a class does not reach its methods
+            if scope.globals.contains(name) && (scope.kind != ScopeKind::Class || sees_class) {
                 return Some(Self::MODULE);
             }
             if scope.names.contains(name) && !scope.nonlocals.contains(name) && (scope.kind != ScopeKind::Class || sees_class) {
@@ -336,6 +339,27 @@ impl PythonScopes {
             }
         }
         read
+    }
+
+    /// The names read from inside a function or a comprehension that does not bind them itself: they may be read while an `except ... as name`
+    /// elsewhere holds them. `also` and `declared` as in `read_names`.
+    pub fn names_read_through_a_function(&self, also: &HashSet<TextSize>, declared: &HashSet<TextSize>) -> HashSet<&str> {
+        self.occurrences.iter()
+            .filter(|occurrence| !occurrence.attribute && (!occurrence.binds || also.contains(&occurrence.range.start())) && !declared.contains(&occurrence.range.start()))
+            .filter(|occurrence| {
+                let binding = self.binding(occurrence);
+                let mut current = Some(occurrence.scope);
+                while let Some(scope) = current && Some(scope) != binding {
+                    // a generator too runs later
+                    if matches!(self.scopes[scope].kind, ScopeKind::Function | ScopeKind::Comprehension) {
+                        return true;
+                    }
+                    current = self.scopes[scope].parent;
+                }
+                false
+            })
+            .map(|occurrence| occurrence.name.as_str())
+            .collect()
     }
 
     /// The function, class or module whose body runs the code where the name is written.
@@ -529,6 +553,7 @@ impl Builder<'_> {
             non_typing_modules: HashSet::default(),
             star_import: false,
             prospective_bindings: HashSet::default(),
+            handler_names: HashSet::default(),
         });
         self.current = self.scopes.len() - 1;
         previous
@@ -543,27 +568,28 @@ impl Builder<'_> {
         body
     }
 
-    /// The enclosing function scope a `nonlocal` declaration of `name` in `from` targets.
+    /// The enclosing function scope a `nonlocal` declaration of `name` in `from` targets: the nearest that binds it. While
+    /// none does (Python refuses that) it is the nearest one, and not a name of the module.
     fn nonlocal_target(&self, from: usize, name: &str) -> Option<usize> {
+        let mut nearest = None;
         let mut current = self.scopes[from].parent;
         while let Some(scope) = current {
             let current_scope = &self.scopes[scope];
-            match current_scope.kind {
-                ScopeKind::Module => return None,
-                ScopeKind::Function => {
-                    if current_scope.globals.contains(name) {
-                        return None;
-                    }
-                    if !current_scope.nonlocals.contains(name) {
+            // classes, comprehensions, type parameter scopes and handlers are skipped by `nonlocal`
+            if current_scope.kind == ScopeKind::Function {
+                if current_scope.globals.contains(name) {
+                    break;
+                }
+                if !current_scope.nonlocals.contains(name) {
+                    if [&current_scope.names, &current_scope.prospective_bindings, &current_scope.handler_names].iter().any(|names| names.contains(name)) {
                         return Some(scope);
                     }
-                },
-                // classes, comprehensions, type parameter scopes and handlers are skipped by `nonlocal`
-                _ => {},
+                    nearest = nearest.or(Some(scope));
+                }
             }
             current = current_scope.parent;
         }
-        None
+        nearest
     }
 
     /// The scope a binding of `name` writes: `global` goes to the module, `nonlocal` to its enclosing function,
@@ -1672,7 +1698,7 @@ impl Builder<'_> {
             let mut visitor = NamedBindings { names };
             visitor.visit_expr(expr);
         }
-        fn walk(stmts: &[Stmt], names: &mut HashSet<String>) {
+        fn walk(stmts: &[Stmt], names: &mut HashSet<String>, handlers: &mut HashSet<String>) {
             for stmt in stmts {
                 match stmt {
                     Stmt::FunctionDef(def) => {
@@ -1766,22 +1792,22 @@ impl Builder<'_> {
                         expr_names(&stmt.iter, names);
                         target(&stmt.target, names);
                         expr_names(&stmt.target, names);
-                        walk(&stmt.body, names);
-                        walk(&stmt.orelse, names);
+                        walk(&stmt.body, names, handlers);
+                        walk(&stmt.orelse, names, handlers);
                     },
                     Stmt::While(stmt) => {
                         expr_names(&stmt.test, names);
-                        walk(&stmt.body, names);
-                        walk(&stmt.orelse, names);
+                        walk(&stmt.body, names, handlers);
+                        walk(&stmt.orelse, names, handlers);
                     },
                     Stmt::If(stmt) => {
                         expr_names(&stmt.test, names);
-                        walk(&stmt.body, names);
+                        walk(&stmt.body, names, handlers);
                         for clause in stmt.elif_else_clauses.iter() {
                             if let Some(test) = clause.test.as_ref() {
                                 expr_names(test, names);
                             }
-                            walk(&clause.body, names);
+                            walk(&clause.body, names, handlers);
                         }
                     },
                     Stmt::With(stmt) => {
@@ -1792,25 +1818,26 @@ impl Builder<'_> {
                                 expr_names(vars, names);
                             }
                         }
-                        walk(&stmt.body, names);
+                        walk(&stmt.body, names, handlers);
                     },
                     Stmt::Try(stmt) => {
-                        walk(&stmt.body, names);
+                        walk(&stmt.body, names, handlers);
                         for handler in stmt.handlers.iter() {
                             let ExceptHandler::ExceptHandler(handler) = handler;
                             if let Some(type_) = handler.type_.as_ref() {
                                 expr_names(type_, names);
                             }
                             let mut handler_names: HashSet<String> = HashSet::default();
-                            walk(&handler.body, &mut handler_names);
+                            walk(&handler.body, &mut handler_names, handlers);
                             if let Some(name) = handler.name.as_ref() {
                                 // the exception name is bound by the handler scope, not the function
                                 handler_names.remove(name.id.as_str());
+                                handlers.insert(name.id.to_string());
                             }
                             names.extend(handler_names);
                         }
-                        walk(&stmt.orelse, names);
-                        walk(&stmt.finalbody, names);
+                        walk(&stmt.orelse, names, handlers);
+                        walk(&stmt.finalbody, names, handlers);
                     },
                     Stmt::Match(stmt) => {
                         expr_names(&stmt.subject, names);
@@ -1819,7 +1846,7 @@ impl Builder<'_> {
                             if let Some(guard) = case.guard.as_deref() {
                                 expr_names(guard, names);
                             }
-                            walk(&case.body, names);
+                            walk(&case.body, names, handlers);
                         }
                     },
                     Stmt::Import(import) => {
@@ -1845,7 +1872,8 @@ impl Builder<'_> {
             }
         }
         let mut names = HashSet::default();
-        walk(stmts, &mut names);
+        let mut handlers = HashSet::default();
+        walk(stmts, &mut names, &mut handlers);
         let scope = self.current;
         for name in self.scopes[scope].globals.iter() {
             names.remove(name);
@@ -1854,6 +1882,7 @@ impl Builder<'_> {
             names.remove(name);
         }
         self.scopes[scope].prospective_bindings.extend(names);
+        self.scopes[scope].handler_names.extend(handlers);
     }
 
     /// Whether `test` is a statically known `TYPE_CHECKING` branch at the current position.
@@ -2714,6 +2743,35 @@ mod tests {
         assert_eq!(same(text, "x for", 0), ["4:9", "4:15"]);
         assert_eq!(same(text, "a, b", 0), ["2:6", "3:8", "4:25"]);
         assert_eq!(same(text, "a: (", 0), ["8:18", "8:22"]);
+    }
+
+    /// `nonlocal` means the nearest enclosing function that binds the name, not one that only reads it.
+    #[test]
+    fn test_nonlocal_through_a_function() {
+        let text = "def f():\n    import json\n    def g():\n        def h():\n            nonlocal json\n            json = 2\n        h()\n        return json\n    return g()\n";
+        for nth in 0..4 {
+            assert_eq!(same(text, "json", nth), ["2:11", "5:21", "6:12", "8:15"]);
+        }
+        // the function between binds the name, further down
+        let text = "def f():\n    x = 0\n    def g():\n        def h():\n            nonlocal x\n            x = 2\n        x = 1\n    return x\n";
+        assert_eq!(same(text, "x = 0", 0), ["2:4", "8:11"]);
+        assert_eq!(same(text, "x = 2", 0), ["5:21", "6:12", "7:8"]);
+        // the function binds it only by a handler
+        let text = "e = 5\ndef f():\n    try: g()\n    except E as e: pass\n    def h():\n        nonlocal e\n        e = 1\n    h()\n    return e\n";
+        assert_eq!(same(text, "e = 5", 0), ["1:0"]);
+        assert_eq!(same(text, "e = 1", 0), ["6:17", "7:8", "9:11"]);
+        // no function binds it
+        let text = "x = 5\ndef f():\n    def h():\n        nonlocal x\n        x = 1\n";
+        assert_eq!(same(text, "x = 5", 0), ["1:0"]);
+    }
+
+    /// `global` in the body of a class is about that body only: its methods see the name of the function around.
+    #[test]
+    fn test_global_in_a_class() {
+        let text = "string = 0\ndef f():\n    import string\n    class A:\n        global string\n        string = 2\n        def m(self): return string\n    return A\n";
+        assert_eq!(same(text, "string", 0), ["1:0", "5:15", "6:8"]);
+        assert_eq!(same(text, "string", 1), ["3:11", "7:28"]);
+        assert_eq!(same(text, "string", 4), ["3:11", "7:28"]);
     }
 
     #[test]
