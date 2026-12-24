@@ -223,6 +223,30 @@ impl Session {
     }
 }
 
+/// The answer times over their limit. A small excess is what a loaded machine gives: it is kept, so that the checks after
+/// it still run, and fails the test at its end with `[time limit]`, which the final check runs again alone. An answer
+/// that takes more than twice the limit fails at once.
+#[derive(Default)]
+struct TimeLimits(Vec<String>);
+
+impl TimeLimits {
+    fn check(&mut self, took: Duration, limit: Duration, what: &str) {
+        if took < limit {
+            return;
+        }
+        let message = format!("{what}: {took:?}, the limit is {limit:?}");
+        assert!(took <= limit * 2, "{message}");
+        self.0.push(message);
+    }
+
+    fn finish(self) {
+        assert!(self.0.is_empty(), "[time limit] {}", self.0.join("; "));
+    }
+}
+
+/// How long after a message an answer may come
+const ANSWER_LIMIT: Duration = Duration::from_millis(1500);
+
 /// The locations of an uninterrupted request on a server of its own (once per run of the tests).
 fn baseline() -> &'static Vec<Place> {
     static BASELINE: std::sync::OnceLock<Vec<Place>> = std::sync::OnceLock::new();
@@ -268,6 +292,7 @@ fn test_refs_yield_cancel_answers_request_cancelled_and_rerun_gives_same_locatio
     let _serial = serial();
     let mut session = Session::start();
     let expected = baseline().clone();
+    let mut limits = TimeLimits::default();
     for delay_ms in [0u64, 300, 1500] {
         let params = session.references_params();
         let id = session.send_request("textDocument/references", params);
@@ -279,7 +304,7 @@ fn test_refs_yield_cancel_answers_request_cancelled_and_rerun_gives_same_locatio
         assert_eq!(error_code(&response), Some(-32800), "cancel after {delay_ms} ms: RequestCancelled expected, got {response}");
         // within one step of the loading, the rebuild or the visit, not after the whole work
         let late = answered_at.saturating_duration_since(cancelled_at);
-        assert!(late < Duration::from_millis(1500), "cancel after {delay_ms} ms: answered {late:?} after the cancel");
+        limits.check(late, ANSWER_LIMIT, &format!("cancel after {delay_ms} ms, answered after the cancel"));
     }
     // what the aborted requests did stays usable: the same request gives the same locations
     let again = session.references();
@@ -287,6 +312,7 @@ fn test_refs_yield_cancel_answers_request_cancelled_and_rerun_gives_same_locatio
     let third = session.references();
     assert_eq!(session.places(&third), expected, "and once more, on the state it left");
     session.stop();
+    limits.finish();
 }
 
 /// U1 = (b), X11: a change of text sent during the request aborts it with ContentModified; the
@@ -309,11 +335,13 @@ fn test_refs_yield_text_change_aborts_with_content_modified() {
     let (answered_at, response) = session.answer(id, Duration::from_secs(300));
     assert_eq!(error_code(&response), Some(-32801), "ContentModified expected, got {response}");
     let late = answered_at.saturating_duration_since(changed_at);
-    assert!(late < Duration::from_millis(1500), "answered {late:?} after the change");
+    let mut limits = TimeLimits::default();
+    limits.check(late, ANSWER_LIMIT, "answered after the change");
     // the change is applied (a hover sees the new text, the request sent again runs on it)
     let again = session.references();
     assert_eq!(session.places(&again), expected, "the request sent again after the change");
     session.stop();
+    limits.finish();
 }
 
 /// A change that arrives while the request has loaded modules, rebuilt and is visiting files
@@ -353,6 +381,7 @@ fn test_refs_yield_hover_is_answered_during_the_request() {
 
     let references_params = session.references_params();
     let references_id = session.send_request("textDocument/references", references_params);
+    let mut limits = TimeLimits::default();
     for (i, delay_ms) in [300u64, 700, 1000].into_iter().enumerate() {
         std::thread::sleep(Duration::from_millis(delay_ms));
         session.still_running(references_id, &format!("hover {i}"));
@@ -364,12 +393,13 @@ fn test_refs_yield_hover_is_answered_during_the_request() {
             "hover {i}: answered only after the references request ended ({:?} after it was sent)",
             answered_at.saturating_duration_since(sent)
         );
-        assert!(answered_at.saturating_duration_since(sent) < Duration::from_millis(1500), "hover {i}: answered {:?} after it was sent", answered_at.saturating_duration_since(sent));
+        limits.check(answered_at.saturating_duration_since(sent), ANSWER_LIMIT, &format!("hover {i}, answered after it was sent"));
         assert_eq!(hover["result"], idle["result"], "hover {i}: not the idle content");
     }
     let (_, response) = session.answer(references_id, Duration::from_secs(300));
     assert_eq!(session.places(&response), expected, "the request with injected hovers");
     session.stop();
+    limits.finish();
 }
 
 /// T4b (PLAN, notes after T4): `textDocument/didSave` and `workspace/didChangeWatchedFiles`
@@ -401,6 +431,7 @@ fn test_refs_yield_did_save_and_watched_files_do_not_stop_inline_serving() {
     session.notify("workspace/didChangeWatchedFiles", json!({"changes": [{"uri": watched, "type": 2}]}));
     session.still_running(references_id, "the hover");
 
+    let mut limits = TimeLimits::default();
     for i in 0..2 {
         let sent = Instant::now();
         let hover_id = session.send_request("textDocument/hover", hover.clone());
@@ -410,7 +441,7 @@ fn test_refs_yield_did_save_and_watched_files_do_not_stop_inline_serving() {
             "hover {i} after didSave and didChangeWatchedFiles: answered only after the references request ended ({:?} after it was sent)",
             answered_at.saturating_duration_since(sent)
         );
-        assert!(answered_at.saturating_duration_since(sent) < Duration::from_millis(1500), "hover {i}: answered {:?} after it was sent", answered_at.saturating_duration_since(sent));
+        limits.check(answered_at.saturating_duration_since(sent), ANSWER_LIMIT, &format!("hover {i}, answered after it was sent"));
         assert_eq!(answer["result"], idle["result"], "hover {i}: not the idle content");
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -424,6 +455,7 @@ fn test_refs_yield_did_save_and_watched_files_do_not_stop_inline_serving() {
     let again = session.references();
     assert_eq!(session.places(&again), expected, "references after the buffered notifications");
     session.stop();
+    limits.finish();
 }
 
 /// Shutdown during Find References: the client sends `shutdown` and `exit` while the request still
@@ -452,5 +484,7 @@ fn test_refs_yield_shutdown_stops_a_running_references_request() {
     let _ = (shutdown_id, status);
     println!("the server exited {took:?} after the shutdown");
     // measured: ~0.2 s with the abort at the safe point, ~2.2 s without it (the request runs on)
-    assert!(took < Duration::from_millis(1000), "the server exited {took:?} after the shutdown: the request was not stopped");
+    let mut limits = TimeLimits::default();
+    limits.check(took, Duration::from_millis(1000), "the server exited after the shutdown, the request was not stopped");
+    limits.finish();
 }

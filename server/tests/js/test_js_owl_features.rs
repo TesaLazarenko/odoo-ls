@@ -213,6 +213,7 @@ fn test_owl2_props_typed_from_static_props(session: &mut SessionInfo, fixtures: 
 fn test_owl2_optional_prop(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { tally_card_js, .. } = fixtures;
     if session.sync_odoo.version.major >= 20 {
+        eprintln!("Skipping test_owl2_optional_prop: only Owl 2 (before 20.0) has it");
         return;
     }
     assert_hover(session, tally_card_js, "this.props.onPick(this.props.|total)", "total?: number");
@@ -223,6 +224,7 @@ fn test_owl2_optional_prop(session: &mut SessionInfo, fixtures: &Fixtures) {
 fn test_owl2_any_prop(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { tally_card_js, .. } = fixtures;
     if session.sync_odoo.version.major >= 20 {
+        eprintln!("Skipping test_owl2_any_prop: only Owl 2 (before 20.0) has it");
         return;
     }
     assert_hover(session, tally_card_js, "this.props.|size * ", "size: number");
@@ -245,6 +247,7 @@ fn test_owl2_props_not_a_literal(session: &mut SessionInfo, fixtures: &Fixtures)
 fn test_owl2_props_in_template(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { tally_card_xml, .. } = fixtures;
     if session.sync_odoo.version.major >= 20 {
+        eprintln!("Skipping test_owl2_props_in_template: only Owl 2 (before 20.0) has it");
         return;
     }
     assert_hover(session, tally_card_xml, "t-esc=\"props.|title\"", "title: string");
@@ -745,6 +748,7 @@ fn test_m1_loop_over_an_empty_object_or_number_keys(session: &mut SessionInfo, f
 fn test_m2_empty_value_owl2_offers_no_undefined_global(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { lab_xml, .. } = fixtures;
     if owl3(session) {
+        eprintln!("Skipping test_m2_empty_value_owl2_offers_no_undefined_global: only Owl 2 (before 20.0) has it");
         return;
     }
     let labels = offered_labels(session, lab_xml, "class=\"empty_out\" t-out=\"|\"");

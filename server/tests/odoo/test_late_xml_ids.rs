@@ -91,7 +91,7 @@ fn test_base_reports_find_web_templates() {
         file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
         file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
     }
-    let session = crate::common::create_init_session(&mut odoo, config);
+    let session = crate::common::create_init_session_full(&mut odoo, config);
     let odoo_path = Path::new(&std::env::var("COMMUNITY_PATH").unwrap()).to_path_buf();
     let report = odoo_path.join("odoo").join("addons").join("base").join("report").join("ir_module_report_templates.xml").sanitize();
     let info = session.file_mgr().get_file_info(&report).expect("the report of base is read");

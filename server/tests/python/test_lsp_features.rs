@@ -501,7 +501,7 @@ pub fn test_formatting(mut session: SessionInfo) {
     use odoo_ls_server::features::formatting::FormattingFeature;
 
     if std::process::Command::new("ruff").arg("--version").output().is_err() {
-        eprintln!("test_formatting skipped: ruff is not installed");
+        eprintln!("Skipping test_formatting: ruff is not installed");
         return;
     }
     let directory = assert_fs::TempDir::new().unwrap();

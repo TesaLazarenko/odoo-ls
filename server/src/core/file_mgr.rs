@@ -1948,6 +1948,11 @@ impl FileMgr {
         self.workspace_folders.remove(&(name, uri));
     }
 
+    /// The workspace folders of `other` instead of its own
+    pub fn take_workspace_folders(&mut self, other: FileMgr) {
+        self.workspace_folders = other.workspace_folders;
+    }
+
     pub fn get_workspace_folders(&self) -> &HashSet<(String, Uri)> {
         &self.workspace_folders
     }

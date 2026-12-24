@@ -43,9 +43,10 @@ fn test_core_imports() {
         let test_addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons");
         odoo.file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
         odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&root.sanitize()));
-        let mut session = crate::common::create_init_session(&mut odoo, config);
+        let mut session = crate::common::create_init_session_full(&mut odoo, config);
         if session.sync_odoo.version.major < 19 {
-            return; // no such import
+            eprintln!("Skipping test_core_imports: Odoo before 19.0 has no such import");
+            return;
         }
         assert_eq!(session.sync_odoo.modules.contains_key("bus"), with_bus, "no module is loaded for a file of Odoo");
         let common = Path::new(&std::env::var("COMMUNITY_PATH").unwrap()).join("odoo").join("tests").join("common.py").sanitize();

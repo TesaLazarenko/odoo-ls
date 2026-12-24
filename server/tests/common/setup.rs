@@ -1,11 +1,13 @@
 use odoo_ls_server::core::build_scheduler::BuildScheduler;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::{env, fs};
 use std::path::Path;
 use lsp_types::TextDocumentContentChangeEvent;
 use odoo_ls_server::S;
 use odoo_ls_server::core::file_mgr::FileMgr;
 use odoo_ls_server::utils::get_python_command;
-use odoo_ls_server::{core::{config::{ConfigKey, ConfigEntry}, entry_point::EntryPointMgr, odoo::SyncOdoo}, threads::{SessionInfo, ThreadMessage}, utils::PathSanitizer as _};
+use odoo_ls_server::{core::{config::{ConfigKey, ConfigEntry}, entry_point::EntryPointMgr, odoo::{CoreSource, SyncOdoo}}, threads::{SessionInfo, ThreadMessage}, utils::PathSanitizer as _};
 
 use tracing::{info, level_filters::LevelFilter};
 use tracing_subscriber::FmtSubscriber;
@@ -51,12 +53,154 @@ pub fn setup_server(with_odoo: bool) -> (SyncOdoo, ConfigEntry) {
     (server, config)
 }
 
-pub fn create_init_session<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry) -> SessionInfo<'a> {
+/// Where a session of the tests takes the core of the server from (the package `odoo`, see [`CoreSource`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreMode {
+    /// Loads it, as the real server does
+    Full,
+    /// A copy of the one that this process loaded once
+    Copy,
+}
+
+type CoreSlot = Arc<Mutex<Option<SyncOdoo>>>;
+
+/// The cores of this process, by the configuration they were loaded with
+static CORES: LazyLock<Mutex<HashMap<String, CoreSlot>>> = LazyLock::new(Default::default);
+
+/// The slot of a core, locked; a panic of the test that was filling it leaves it empty, not unusable.
+fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn core_slot(odoo: &SyncOdoo, config: &ConfigEntry, kind: &str) -> CoreSlot {
+    let key = format!("{kind}\nreference_index = {}\n{}", odoo.reference_index, config.fingerprint());
+    lock(&CORES).entry(key).or_default().clone()
+}
+
+/// Why the server cannot use the core of another one, whatever this core is
+fn needs_own_core(odoo: &SyncOdoo, config: &ConfigEntry) -> Option<&'static str> {
+    if config.odoo_path().is_none() {
+        Some("no Odoo is configured")
+    } else if !odoo.opened_files.is_empty() {
+        Some("a file is open before the start")
+    } else {
+        None
+    }
+}
+
+/// Whether a workspace folder of `odoo` and an entry point of `core` contain one another: the symbols of a core say
+/// whether they are in the workspace.
+fn workspace_meets_core(odoo: &SyncOdoo, core: &SyncOdoo) -> bool {
+    odoo.file_mgr.get_processed_workspace_folders().iter().any(|(_, folder)| {
+        core.entry_point_mgr.iter_all().any(|entry| {
+            let path = Path::new(core.entry_point_mgr[entry].path());
+            path.starts_with(folder) || Path::new(folder).starts_with(path)
+        })
+    })
+}
+
+fn init_session_with_core<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry, core: CoreSource) -> SessionInfo<'a> {
     let (s, r) = crossbeam_channel::unbounded();
     let mut session = SessionInfo::new_from_custom_channel(s.clone(), r.clone(), None, odoo);
     session.sync_odoo.test_mode = true;
-    SyncOdoo::init(&mut session, config);
+    SyncOdoo::init_with_core(&mut session, config, core);
     session
+}
+
+/// The first session with a configuration loads the core and leaves a copy of it; the next ones copy it. A session that
+/// cannot share loads its own. The lock is held only while the core is loaded or copied, not for the modules after it.
+fn create_shared_session<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry) -> SessionInfo<'a> {
+    if needs_own_core(odoo, &config).is_some() {
+        println!("OLS_CORE full env");
+        return init_session_with_core(odoo, config, CoreSource::Build);
+    }
+    let slot = core_slot(odoo, &config, "env");
+    let guard = lock(&slot);
+    if let Some(core) = guard.as_ref() {
+        if workspace_meets_core(odoo, core) {
+            drop(guard);
+            println!("OLS_CORE full env");
+            return init_session_with_core(odoo, config, CoreSource::Build);
+        }
+        let core = Box::new(core.clone());
+        drop(guard);
+        println!("OLS_CORE copy env");
+        return init_session_with_core(odoo, config, CoreSource::Copy(core));
+    }
+    let mut guard = Some(guard);
+    let mut said = "full";
+    let session = init_session_with_core(odoo, config, CoreSource::BuildAndKeep(&mut |core| {
+        if let Some(mut guard) = guard.take()
+            // a start whose Python could not be asked is that of one test, not of all
+            && core.has_valid_python
+            && !workspace_meets_core(&core, &core)
+        {
+            *guard = Some(core);
+            said = "built";
+        }
+    }));
+    println!("OLS_CORE {said} env");
+    session
+}
+
+/// The session of a test: with its own core, or with a shared one when `OLS_TEST_SHARED_CORE` is set (`1`, or `all`,
+/// which shares it with [`create_init_session_full`] too). Only the final check sets it.
+pub fn create_init_session<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry) -> SessionInfo<'a> {
+    match env::var("OLS_TEST_SHARED_CORE").as_deref() {
+        Ok("1" | "all") => create_shared_session(odoo, config),
+        Ok(other) if !other.is_empty() => panic!("OLS_TEST_SHARED_CORE is \"{other}\": 1 or all are known"),
+        _ => {
+            println!("OLS_CORE full env");
+            init_session_with_core(odoo, config, CoreSource::Build)
+        }
+    }
+}
+
+/// [`create_init_session`] for the tests of the start itself: the core is loaded, but with `OLS_TEST_SHARED_CORE=all`
+pub fn create_init_session_full<'a>(odoo: &'a mut SyncOdoo, config: ConfigEntry) -> SessionInfo<'a> {
+    if env::var("OLS_TEST_SHARED_CORE").is_ok_and(|value| value == "all") {
+        return create_shared_session(odoo, config);
+    }
+    println!("OLS_CORE full env");
+    init_session_with_core(odoo, config, CoreSource::Build)
+}
+
+/// A session with the core the test asks for, whatever the environment says. The core that is copied was loaded by a
+/// server of its own, with another workspace, other addons paths and other settings than those of any test.
+pub fn create_init_session_in<'a>(mode: CoreMode, odoo: &'a mut SyncOdoo, config: ConfigEntry) -> SessionInfo<'a> {
+    if mode == CoreMode::Full {
+        println!("OLS_CORE full explicit");
+        return init_session_with_core(odoo, config, CoreSource::Build);
+    }
+    if let Some(reason) = needs_own_core(odoo, &config) {
+        panic!("the core cannot be copied: {reason}");
+    }
+    let slot = core_slot(odoo, &config, "explicit");
+    let mut guard = lock(&slot);
+    if guard.is_none() {
+        let empty = assert_fs::TempDir::new().expect("temp dir for the server of the core");
+        let folder = fs::canonicalize(empty.path()).expect("the temp dir exists").sanitize();
+        let mut other = SyncOdoo::new();
+        other.load_odoo_addons = false;
+        other.module_index_cache_dir = None;
+        other.reference_index = odoo.reference_index;
+        other.file_mgr.add_workspace_folder(S!("core"), FileMgr::pathname2uri(&folder));
+        let mut other_config = config.clone();
+        other_config.set_string_list(ConfigKey::AddonsPaths, [folder]);
+        other_config.set_str(ConfigKey::ModulesScope, S!("all"));
+        let mut kept = None;
+        init_session_with_core(&mut other, other_config, CoreSource::BuildAndKeep(&mut |core| kept = Some(core)));
+        println!("OLS_CORE built explicit");
+        let kept: SyncOdoo = kept.expect("the core of Odoo is loaded");
+        assert!(kept.has_valid_python, "the core was loaded without its Python");
+        *guard = Some(kept);
+    }
+    let core = guard.as_ref().expect("filled above");
+    assert!(!workspace_meets_core(odoo, core), "the core cannot be copied: the workspace contains a part of it, or is in it");
+    let core = Box::new(core.clone());
+    drop(guard);
+    println!("OLS_CORE copy explicit");
+    init_session_with_core(odoo, config, CoreSource::Copy(core))
 }
 
 /// The command that starts TypeScript 7 for the JS suites: the `tsc` of TypeScript 7 (the server adds
@@ -108,6 +252,7 @@ pub fn create_init_session_with_typescript<'a>(odoo: &'a mut SyncOdoo, config: C
     let (sender_to_main, receiver_from_threads) = crossbeam_channel::unbounded();
     let mut session = SessionInfo::new_from_custom_channel(s.clone(), r.clone(), Some(sender_to_main), odoo);
     session.sync_odoo.test_mode = true;
+    println!("OLS_CORE full env");
     SyncOdoo::init(&mut session, config);
     (session, receiver_from_threads)
 }

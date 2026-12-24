@@ -11,6 +11,7 @@ fn test_werkzeug_urls_monkeypatch() {
     let (mut odoo, config) = setup_server(true);
     let mut session = create_init_session(&mut odoo, config);
     if session.sync_odoo.version >= (19, 0) {
+        eprintln!("Skipping test_werkzeug_urls_monkeypatch: from 19.0 the module is _monkeypatches/werkzeug.py");
         return;
     }
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

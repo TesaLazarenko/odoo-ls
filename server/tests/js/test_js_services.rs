@@ -522,6 +522,7 @@ fn case_odoo_services(session: &mut SessionInfo, w: &mut World) {
 /// 18 and later: Odoo types its categories. An undeclared name is `any`, a declared one keeps its type.
 fn case_categories(session: &mut SessionInfo, w: &mut World) {
     if w.major < 18 {
+        eprintln!("Skipping case_categories: Odoo types its categories from 18.0");
         return;
     }
     let mut r = Report::default();

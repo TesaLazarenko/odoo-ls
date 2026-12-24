@@ -71,7 +71,7 @@ fn test_auto_install_is_in_dependencies() {
             file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
             file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
         }
-        let mut session = crate::common::create_init_session(&mut odoo, config);
+        let mut session = crate::common::create_init_session_full(&mut odoo, config);
         let both = ws.join("ws_both").join("models.py").sanitize();
         let one = ws.join("ws_one").join("models.py").sanitize();
         let pay = ws.join("ws_pay").join("models.py").sanitize();
@@ -131,7 +131,7 @@ fn test_auto_install_manifest_forms() {
             file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
             file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
         }
-        let mut session = crate::common::create_init_session(&mut odoo, config);
+        let mut session = crate::common::create_init_session_full(&mut odoo, config);
         let models = ws.join("ws_forms").join("models.py").sanitize();
         let published = crate::common::get_diagnostics_for_paths(&mut session, std::slice::from_ref(&models));
         let found: Vec<u32> = published.get(&models).into_iter().flatten().map(|d| d.range.start.line + 1).collect();
@@ -162,7 +162,7 @@ fn test_auto_install_override_and_model_ids() {
         file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
         file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
     }
-    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
     let (models, data) = (ws.join("ws_call").join("models.py").sanitize(), ws.join("ws_call").join("data.xml").sanitize());
     let published = crate::common::get_diagnostics_for_paths(&mut session, &[models.clone(), data.clone()]);
     let codes = |path: &String| -> Vec<(u32, String)> {
@@ -224,7 +224,7 @@ class T(common.TransactionCase):
     let (mut odoo, mut config) = crate::common::setup_server(true);
     config.set_string_list(ConfigKey::AddonsPaths, [lib.sanitize(), ws.sanitize()]);
     odoo.file_mgr.add_workspace_folder(S!("ws"), FileMgr::pathname2uri(&ws.sanitize()));
-    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
     let tests = ws.join("ws_t/tests/test_x.py").sanitize();
     let manifest = ws.join("ws_t/__manifest__.py").sanitize();
     let published = crate::common::get_diagnostics_for_paths(&mut session, &[tests.clone(), manifest.clone()]);

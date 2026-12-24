@@ -104,6 +104,27 @@ impl ConfigEntry {
             .unwrap_or_default()
     }
 
+    /// The values that decide what the server loads before the addons paths are added, as a text: two configurations with
+    /// the same one can share it (`CoreSource::Copy`), unless an addons path is also a folder of `sys.path` or of the stubs.
+    pub fn fingerprint(&self) -> String {
+        let mut values: Vec<String> = self
+            .values
+            .iter()
+            .filter(|(key, _)| !matches!(key, ConfigKey::AddonsPaths | ConfigKey::AddonsMerge | ConfigKey::ModulesScope))
+            .map(|(key, value)| match value {
+                // a map has no order of its own
+                ConfigValue::DiagSettings(settings) => {
+                    let mut settings: Vec<String> = settings.iter().map(|(code, setting)| format!("{code:?}: {setting:?}")).collect();
+                    settings.sort();
+                    format!("{key:?} = {settings:?}")
+                }
+                value => format!("{key:?} = {value:?}"),
+            })
+            .collect();
+        values.sort();
+        values.join("\n")
+    }
+
     // --- Mutators (used by CLI arg reconciliation) ---
 
     pub fn set_str(&mut self, key: ConfigKey, value: String) {

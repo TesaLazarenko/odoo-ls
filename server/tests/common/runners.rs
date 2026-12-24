@@ -10,8 +10,9 @@ use super::create_init_session;
 /// A panic in a test case does not prevent the other cases to run.
 pub fn run_no_fail_fast<T>(cases: impl IntoIterator<Item = T>, mut call: impl FnMut(T)) {
     let mut failed = 0;
-    for case in cases {
+    for (number, case) in cases.into_iter().enumerate() {
         if catch_unwind(AssertUnwindSafe(|| call(case))).is_err() {
+            println!("CASE FAILED {number}");
             failed += 1;
         }
     }

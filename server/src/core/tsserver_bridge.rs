@@ -23,6 +23,8 @@ use crate::threads::{ThreadMessage, TsServerDiagnostics};
 const MEMBERS_PAUSE: Duration = Duration::from_millis(400);
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the end of a command that closed its input, and for the last lines of its stderr
+const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 /// TypeScript can take a while to boot on a cold start (Windows especially, where
 /// antivirus scanning is common), so the initial handshake gets a much longer budget
 /// than a regular request/response round-trip.
@@ -60,6 +62,8 @@ pub struct TsServerBridge {
     /// Notified by the reader thread every time a new response is inserted.
     response_notify: Arc<Condvar>,
     next_id: u64,
+    /// How long a request waits for its answer
+    response_timeout: Duration,
     /// Whether the child is the leader of its own process group (a Node shim that starts the native `tsc`):
     /// the whole group is killed with it. Cleared once the group has been killed (see [`Self::child_exited`]).
     own_group: bool,
@@ -344,6 +348,24 @@ fn position_params(file_path: &str, line: u32, character: u32) -> Value {
     })
 }
 
+/// The last lines that TypeScript wrote to its stderr, and the thread that reads them
+struct StderrDrain {
+    history: Arc<Mutex<Vec<String>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl StderrDrain {
+    /// What was read, once the process has ended: the thread may still have the last lines to read. A process that it
+    /// started can keep the pipe open, so the wait has a limit.
+    fn text(&self) -> String {
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        while self.thread.as_ref().is_some_and(|thread| !thread.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.history.lock().unwrap().join("\n")
+    }
+}
+
 impl TsServerBridge {
 
     /// The file `command` names (a path, or a name looked up in `PATH`, with the Windows shim extensions).
@@ -433,13 +455,13 @@ impl TsServerBridge {
     /// up and blocks the process. Everything is logged as it arrives, and the
     /// last few lines are kept around so a startup failure can be reported with
     /// the actual error text instead of a guess.
-    fn spawn_stderr_drain(child: &mut Child) -> Arc<Mutex<Vec<String>>> {
+    fn spawn_stderr_drain(child: &mut Child) -> StderrDrain {
         let history = Arc::new(Mutex::new(Vec::new()));
         let Some(stderr) = child.stderr.take() else {
-            return history;
+            return StderrDrain { history, thread: None };
         };
         let history_thread = Arc::clone(&history);
-        thread::spawn(move || {
+        let thread = thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -453,7 +475,7 @@ impl TsServerBridge {
                 line.clear();
             }
         });
-        history
+        StderrDrain { history, thread: Some(thread) }
     }
 
     /// Remove the project directories (`<pid>-<n>`) that older versions of the bridge left in the cache of
@@ -485,7 +507,7 @@ impl TsServerBridge {
         let (mut child, own_group) = TsServerBridge::cmd_spawn_tsserver(tsserver_path)?;
         info!("TypeScript process started (pid {:?})", child.id());
 
-        let stderr_history = TsServerBridge::spawn_stderr_drain(&mut child);
+        let stderr = TsServerBridge::spawn_stderr_drain(&mut child);
 
         let responses = Arc::new(Mutex::new(HashMap::default()));
         let response_notify = Arc::new(Condvar::new());
@@ -510,6 +532,7 @@ impl TsServerBridge {
             responses,
             response_notify,
             next_id: INITIALIZE_ID + 1,
+            response_timeout: RESPONSE_TIMEOUT,
             own_group,
             last_version: 0,
             opened_files: HashSet::default(),
@@ -555,7 +578,7 @@ impl TsServerBridge {
         };
 
         // On error, `bridge` is dropped: the process is killed.
-        bridge.handshake(tsserver_path, &stderr_history)?;
+        bridge.handshake(tsserver_path, &stderr)?;
         Ok(bridge)
     }
 
@@ -650,11 +673,11 @@ impl TsServerBridge {
     /// `STARTUP_TIMEOUT`); a command that fails immediately (e.g. `cmd.exe` reporting "not recognized", the
     /// `tsc` of TypeScript 6 refusing `--lsp`) is reported at once; one that runs but never speaks LSP (the
     /// `tsserver` of TypeScript 6) is given up on when the timeout is over.
-    fn handshake(&mut self, tsserver_path: &str, stderr_history: &Mutex<Vec<String>>) -> std::io::Result<()> {
+    fn handshake(&mut self, tsserver_path: &str, stderr: &StderrDrain) -> std::io::Result<()> {
         // TypeScript finds the project of a file by the config ancestors of the file (see `CONFIG_FILE_NAME`), not by
         // the workspace: the root of the file system is as good as any, and it holds nothing of ours.
         let project_uri = root_uri();
-        self.write_message(&json!({
+        let written = self.write_message(&json!({
             "jsonrpc": "2.0",
             "id": INITIALIZE_ID,
             "method": "initialize",
@@ -665,12 +688,22 @@ impl TsServerBridge {
                 "workspaceFolders": [{ "uri": project_uri, "name": "odoo-ls-project" }],
                 "capabilities": Self::client_capabilities(),
             },
-        }))?;
+        }));
+        if let Err(error) = written {
+            // a command that has already ended does not read: why it ended (below) says more than the broken pipe
+            let deadline = Instant::now() + EXIT_TIMEOUT;
+            while matches!(self.child_exited(), Ok(None)) {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let deadline = Instant::now() + STARTUP_TIMEOUT;
 
         loop {
             if let Some(status) = self.child_exited()? {
-                let message = stderr_history.lock().unwrap().join("\n");
+                let message = stderr.text();
                 return Err(std::io::Error::other(format!(
                     "process exited immediately ({status}) while trying to run \"{tsserver_path}\"{}",
                     if message.is_empty() { String::new() } else { format!(": {message}") }
@@ -1836,7 +1869,7 @@ impl TsServerBridge {
             Ok(started) => started,
             Err(err) => return self.give_up(&format!("TypeScript cannot be started again: {err}")),
         };
-        let stderr_history = Self::spawn_stderr_drain(&mut child);
+        let stderr = Self::spawn_stderr_drain(&mut child);
         let responses = Arc::new(Mutex::new(HashMap::default()));
         let response_notify = Arc::new(Condvar::new());
         let writer = match Self::start_reader_thread(&mut child, Arc::clone(&responses), Arc::clone(&response_notify), Arc::clone(&self.diagnostics)) {
@@ -1856,7 +1889,7 @@ impl TsServerBridge {
         self.diagnostics.versions.lock().unwrap().clear();
         self.diagnostics.latest_pulls.lock().unwrap().clear();
         let command = self.command.clone();
-        if let Err(err) = self.handshake(&command, &stderr_history) {
+        if let Err(err) = self.handshake(&command, &stderr) {
             let own_group = self.own_group;
             Self::kill_child(&mut self.child, own_group);
             return self.give_up(&format!("TypeScript cannot be started again: {err}"));
@@ -1890,6 +1923,10 @@ impl TsServerBridge {
         false
     }
 
+    pub fn set_response_timeout(&mut self, timeout: Duration) {
+        self.response_timeout = timeout;
+    }
+
     /// One try of [`Self::request`]
     fn request_once(&mut self, method: &str, params: Value) -> Option<Value> {
         self.flush_copies_for(method, &params);
@@ -1899,8 +1936,12 @@ impl TsServerBridge {
         self.request_was_pending = false;
         self.write_message(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).ok()?;
         self.request_was_pending = true;
+        let sent = Instant::now();
         let response = self.read_response_for_request(id)?;
         self.request_was_pending = false;
+        if sent.elapsed() > RESPONSE_TIMEOUT {
+            warn!("[slow answer] {} {:.1}", method, sent.elapsed().as_secs_f64());
+        }
         if let Some(error) = response.get("error") {
             debug!("TypeScript answered {} with an error: {}", method, error);
             return None;
@@ -1918,7 +1959,7 @@ impl TsServerBridge {
     }
 
     fn read_response_for_request(&mut self, id: u64) -> Option<Value> {
-        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        let deadline = Instant::now() + self.response_timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

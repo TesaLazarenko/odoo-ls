@@ -36,7 +36,7 @@ use crate::weak_collections::{WeakMap, WeakSet};
 use crate::utils::{HashMap, is_dir_cs, is_file_cs, range_to_text_range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use lsp_server::{ErrorCode, RequestId, ResponseError};
 use lsp_types::request::GotoDeclarationResponse;
 use lsp_types::*;
@@ -368,6 +368,17 @@ pub struct SyncOdoo {
 }
 
 unsafe impl Send for SyncOdoo {}
+
+/// Where [`SyncOdoo::init_with_core`] takes the core of the server from: the server once the package `odoo` is loaded,
+/// before the addons paths are added and the modules are loaded.
+pub enum CoreSource<'a> {
+    /// Loads it: what the real server does
+    Build,
+    /// Loads it, and gives a copy of it
+    BuildAndKeep(&'a mut dyn FnMut(SyncOdoo)),
+    /// A copy given before, from a configuration with the same Odoo, Python and stubs
+    Copy(Box<SyncOdoo>),
+}
 
 /// Deep copy for tests.
 impl Clone for SyncOdoo {
@@ -754,6 +765,125 @@ impl SyncOdoo {
     }
 
     pub fn init(session: &mut SessionInfo, config: ConfigEntry) {
+        Self::init_with_core(session, config, CoreSource::Build);
+    }
+
+    /// The server `fresh` with the core of another one: what belongs to the client, the configuration and the running
+    /// requests is of `fresh`, what was read from Odoo is of `core`. Every field is named, so that a new one does not
+    /// compile until its side is chosen.
+    fn take_core(fresh: SyncOdoo, mut core: SyncOdoo) -> SyncOdoo {
+        let SyncOdoo {
+            config,
+            config_file,
+            config_path,
+            selected_config,
+            js_lint,
+            load_odoo_addons,
+            module_index_cache_dir,
+            reference_index,
+            test_mode,
+            capabilities,
+            pull_diagnostics,
+            encoding,
+            opened_files,
+            progress,
+            progress_token,
+            interrupt_rebuild,
+            terminate_rebuild,
+            running_request_ids,
+            current_request_id,
+            request_yield,
+            request_abort,
+            message_inbox,
+            file_mgr,
+            version: _,
+            python_version: _,
+            python_platform: _,
+            python_ext_suffixes: _,
+            entry_point_mgr: _,
+            has_odoo_main_entry: _,
+            has_valid_python: _,
+            main_entry_tree: _,
+            stubs_dirs: _,
+            stdlib_dir: _,
+            modules: _,
+            model_mgr: _,
+            watched_file_updates: _,
+            build_scheduler: _,
+            state_init: _,
+            deleted_paths: _,
+            must_reload_paths: _,
+            need_rebuild: _,
+            import_cache: _,
+            diagnostics_refresh_pending: _,
+            symbol_table: _,
+            evaluation_search: _,
+            evaluation_locations: _,
+            evaluation_index: _,
+            evaluation_index_file: _,
+            evaluation_members: _,
+            tree_symbols: _,
+            typeshed_weak_cache: _,
+            functions_in_build: _,
+            member_cache: _,
+            languages_by_source: _,
+            language_dependents: _,
+            js_import_dependents: _,
+            js_import_targets: _,
+            js_defined: _,
+            pre_parse_cache: _,
+            tsserver_bridge: _,
+            js_templates: _,
+            component_mgr: _,
+            js_registry: _,
+            unloaded_keys: _,
+            key_users: _,
+            js_patches: _,
+            js_components: _,
+            component_users: _,
+            module_index: _,
+            modules_added_at_runtime: _,
+            auto_install_deferred: _,
+            requested_modules: _,
+            workspace_closure: _,
+            closure_may_shrink: _,
+            module_waiters: _,
+            unloadable_modules: _,
+            pending_modules: _,
+            references_loading_unfinished: _,
+            serving_inline: _,
+        } = fresh;
+        core.file_mgr.take_workspace_folders(file_mgr);
+        SyncOdoo {
+            config,
+            config_file,
+            config_path,
+            selected_config,
+            js_lint,
+            load_odoo_addons,
+            module_index_cache_dir,
+            reference_index,
+            test_mode,
+            capabilities,
+            pull_diagnostics,
+            encoding,
+            opened_files,
+            progress,
+            progress_token,
+            interrupt_rebuild,
+            terminate_rebuild,
+            running_request_ids,
+            current_request_id,
+            request_yield,
+            request_abort,
+            message_inbox,
+            ..core
+        }
+    }
+
+    /// [`Self::init`], with the core of the server loaded, loaded and kept, or copied (the tests of one process load
+    /// Odoo once).
+    pub fn init_with_core(session: &mut SessionInfo, config: ConfigEntry, core: CoreSource) {
         #[cfg(debug_assertions)]
         crate::constants::install_debug_ptr(&session.sync_odoo.symbol_table);
 
@@ -769,15 +899,26 @@ impl SyncOdoo {
             session.sync_odoo.config.js_lint_config().map(PathBuf::from),
             session.sync_odoo.config.odoo_path().map(PathBuf::from),
         ));
+        let (keep, copied) = match core {
+            CoreSource::Build => (None, false),
+            CoreSource::BuildAndKeep(keep) => (Some(keep), false),
+            CoreSource::Copy(core) => {
+                let fresh = std::mem::take(session.sync_odoo);
+                *session.sync_odoo = SyncOdoo::take_core(fresh, *core);
+                (None, true)
+            }
+        };
         SyncOdoo::set_lint_folders(session);
-        if session.sync_odoo.config.no_typeshed_stubs() {
-            session.sync_odoo.stubs_dirs.clear();
-        }
-        for stub in session.sync_odoo.config.additional_stubs().iter() {
-            session.sync_odoo.stubs_dirs.push(Path::new(stub).sanitize());
-        }
-        if !session.sync_odoo.config.stdlib().is_empty() {
-            session.sync_odoo.stdlib_dir = Path::new(&session.sync_odoo.config.stdlib()).sanitize();
+        if !copied {
+            if session.sync_odoo.config.no_typeshed_stubs() {
+                session.sync_odoo.stubs_dirs.clear();
+            }
+            for stub in session.sync_odoo.config.additional_stubs().iter() {
+                session.sync_odoo.stubs_dirs.push(Path::new(stub).sanitize());
+            }
+            if !session.sync_odoo.config.stdlib().is_empty() {
+                session.sync_odoo.stdlib_dir = Path::new(&session.sync_odoo.config.stdlib()).sanitize();
+            }
         }
         info!("Using stdlib path: {}", session.sync_odoo.stdlib_dir);
         for stub in session.sync_odoo.stubs_dirs.iter() {
@@ -789,6 +930,9 @@ impl SyncOdoo {
             info!("stub {:?} - {}", stub, found)
         }
         'python_check: {
+            if copied {
+                break 'python_check;
+            }
             EntryPointMgr::add_entry_to_builtins(session, session.sync_odoo.stdlib_dir.clone());
             for stub_dir in session.sync_odoo.stubs_dirs.clone().iter() {
                 EntryPointMgr::add_entry_to_public(session, stub_dir.clone());
@@ -885,17 +1029,18 @@ impl SyncOdoo {
                 let odoo_path = session.sync_odoo.config.odoo_path().clone();
                 let addons_paths = session.sync_odoo.config.addons_paths().to_vec();
                 let ts_check = session.sync_odoo.config.ts_check();
+                let test_mode = session.sync_odoo.test_mode;
                 std::thread::spawn(move || {
-                    let bridge = SyncOdoo::setup_and_start_tsserver(tsserver_cmd, sender, odoo_path, addons_paths, ts_check);
+                    let bridge = SyncOdoo::setup_and_start_tsserver(tsserver_cmd, sender, odoo_path, addons_paths, ts_check, test_mode);
                     let _ = send_notification_via(&client_sender, OdooNotification::JsLsStatus.into(), bridge.is_some());
                     bridge
                 })
             })
         };
         crate::memprof::phase("builtins");
-        if SyncOdoo::load_builtins(session) {
+        if copied || SyncOdoo::load_builtins(session) {
             session.sync_odoo.state_init = InitState::PYTHON_READY;
-            SyncOdoo::build_database(session);
+            SyncOdoo::build_database(session, copied, keep);
         }
         if let Some(handle) = tsserver_handle {
             if session.sync_odoo.config.typescript_command_is_old_key() && !session.sync_odoo.config.typescript_command().is_empty() {
@@ -963,6 +1108,7 @@ impl SyncOdoo {
         odoo_path: Option<String>,
         addons_paths: Vec<String>,
         ts_check: bool,
+        test_mode: bool,
     ) -> Option<TsServerBridge> {
         if tsserver_cmd.is_empty() {
             return None;
@@ -975,6 +1121,10 @@ impl SyncOdoo {
                 return None;
             }
         };
+        if test_mode {
+            // several tests load the machine at once: a slow answer is said in the log (`[slow answer]`), not lost
+            bridge.set_response_timeout(Duration::from_secs(60));
+        }
         let mut addon_dirs: Vec<PathBuf> = vec![];
         if let Some(ref odoo_path) = odoo_path {
             addon_dirs.push(Path::new(odoo_path).join("addons"));
@@ -1014,10 +1164,10 @@ impl SyncOdoo {
         BuildScheduler::process_rebuilds(session, false)
     }
 
-    pub fn build_database(session: &mut SessionInfo) {
+    fn build_database(session: &mut SessionInfo, core_is_loaded: bool, keep: Option<&mut dyn FnMut(SyncOdoo)>) {
         session.log_message(MessageType::INFO, String::from("Building Database"));
         crate::memprof::phase("base");
-        let result = SyncOdoo::build_base(session);
+        let result = SyncOdoo::build_base(session, core_is_loaded, keep);
         if result {
             SyncOdoo::build_modules(session);
             SyncOdoo::report_shadowed_modules(session);
@@ -1087,7 +1237,24 @@ impl SyncOdoo {
         version
     }
 
-    fn build_base(session: &mut SessionInfo) -> bool {
+    fn build_base(session: &mut SessionInfo, core_is_loaded: bool, keep: Option<&mut dyn FnMut(SyncOdoo)>) -> bool {
+        let addon_symbol = if core_is_loaded {
+            Some(session.sync_odoo.addons_namespace().expect("a core that is copied has the namespace odoo.addons"))
+        } else {
+            SyncOdoo::build_core(session)
+        };
+        let Some(addon_symbol) = addon_symbol else {
+            return false;
+        };
+        if let Some(keep) = keep {
+            keep(session.sync_odoo.clone());
+        }
+        SyncOdoo::add_addons_paths(session, addon_symbol);
+        true
+    }
+
+    /// Loads the package `odoo` without its addons; the namespace `odoo.addons`, `None` when Odoo cannot be used.
+    fn build_core(session: &mut SessionInfo) -> Option<NamespaceKey> {
         let odoo_path = session.sync_odoo.config.odoo_path().clone();
         let Some(odoo_path) = odoo_path.filter(|odoo_path| Path::new(odoo_path).exists()) else {
             // a path that is configured and wrong is an error of the user; no path at all is a choice
@@ -1098,25 +1265,24 @@ impl SyncOdoo {
                 },
                 None => info!("Odoo path not provided. Continuing in single file mode"),
             }
-            return false;
+            return None;
         };
         let odoo_sym = EntryPointMgr::set_main_entry(session, odoo_path.clone());
         let odoo_entry = session.sync_odoo.entry_point_mgr.main_entry_point().unwrap();
         session.sync_odoo.main_entry_tree = session.ep_mgr()[odoo_entry].tree().to_vec();
         let release_path = Path::new(&odoo_path).join("odoo/release.py");
-        let odoo_addon_path = Path::new(&odoo_path).join("addons");
         if !release_path.exists() {
             session.notify_user(MessageType::ERROR, format!("OdooLS: unable to find odoo/release.py in '{odoo_path}'. Check the odoo_path of your config. Odoo features are disabled."));
-            return false;
+            return None;
         }
         let version = SyncOdoo::read_version(session, &release_path);
         if version.major == 0 {
-            return false;
+            return None;
         }
         session.log_message(MessageType::INFO, format!("Odoo version: {}", version));
         if version.major < 14 {
             session.notify_user(MessageType::ERROR, format!("OdooLS: Odoo {version} is not supported (version 14 and above only). Odoo features are disabled."));
-            return false;
+            return None;
         }
         session.sync_odoo.version = version;
         //build base
@@ -1147,7 +1313,7 @@ impl SyncOdoo {
         }
         session.sync_odoo.has_odoo_main_entry = true; // set it now has we need it to parse base addons
         if !BuildScheduler::process_rebuilds(session, false) {
-            return false;
+            return None;
         }
         //search common odoo addons path
         let addon_symbols = session.sync_odoo.get_symbol(&odoo_path, (&["odoo", "addons"], &[]), u32::MAX);
@@ -1158,7 +1324,7 @@ impl SyncOdoo {
             if odoo.is_empty() {
                 session.notify_user(MessageType::WARNING, format!("OdooLS: Odoo not found in '{odoo_path}'. Check the odoo_path of your config. Odoo features are disabled."));
                 session.sync_odoo.has_odoo_main_entry = false;
-                return false;
+                return None;
             }
             //if we are > 18.1, odoo.addons is not imported automatically anymore. Let's try to import it manually
             let parent = odoo_odoo.try_into().expect("Expected odoo to be a package or namespace");
@@ -1168,9 +1334,18 @@ impl SyncOdoo {
             } else {
                 session.notify_user(MessageType::WARNING, format!("OdooLS: unable to find odoo/addons in '{odoo_path}'. Check the odoo_path of your config. Odoo features are disabled."));
                 session.sync_odoo.has_odoo_main_entry = false;
-                return false;
+                return None;
             }
         };
+        Some(addon_symbol)
+    }
+
+    /// The folders where the modules are looked for
+    fn add_addons_paths(session: &mut SessionInfo, addon_symbol: NamespaceKey) {
+        let Some(odoo_path) = session.sync_odoo.config.odoo_path() else {
+            return;
+        };
+        let odoo_addon_path = Path::new(&odoo_path).join("addons");
         // The order of `odoo.addons.__path__` (`initialize_sys_path`), where the first module of a
         // name wins: `odoo/addons` (the package itself), the addons paths of the configuration,
         // then the `addons` folder of Odoo if they do not list it.
@@ -1198,7 +1373,6 @@ impl SyncOdoo {
         } else {
             session.log_message(MessageType::WARNING, format!("Unable to find odoo addons path at {}. You can ignore this message if you use a nightly build or if your community addons are in another addon paths.", odoo_addon_path.sanitize_cow()));
         }
-        true
     }
 
     /// A module whose name an earlier addons path also has is not loaded by Odoo

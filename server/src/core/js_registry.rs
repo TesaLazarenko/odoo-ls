@@ -1468,7 +1468,7 @@ fn known_uncached(session: &SessionInfo, category: &str, key: &str, suffix: bool
 
 /// The files that were validated against a key, so that a change of the registrations validates again those whose answer
 /// changed (F-4), and nothing else
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct KeyUsers {
     /// `(registry generation, store generation)` at the last check
     stamp: (u64, u64),
@@ -1476,6 +1476,14 @@ pub struct KeyUsers {
     uses: HashMap<(OYarn, OYarn, bool), KeyUse>,
     /// The answers of [`known_now`] for one state of the registry
     memo: std::sync::Arc<std::sync::Mutex<(MemoStamp, KnownMemo)>>,
+}
+
+/// `memo` is not shared with the copy: it starts with an empty one.
+impl Clone for KeyUsers {
+    fn clone(&self) -> Self {
+        let Self { stamp, uses, memo: _ } = self;
+        Self { stamp: *stamp, uses: uses.clone(), memo: Default::default() }
+    }
 }
 
 type MemoStamp = (u64, u64, bool, usize);
@@ -1527,6 +1535,12 @@ mod tests {
     use oxc::span::SourceType;
 
     const HEAD: &str = "import { registry } from \"@web/core/registry\";\nimport { useService } from \"@web/core/utils/hooks\";\nimport { other } from \"@mod/other\";\nimport { shared } from \"./shared\";\n";
+
+    #[test]
+    fn a_copy_of_the_key_users_shares_no_memo() {
+        let one = KeyUsers::default();
+        assert!(!std::sync::Arc::ptr_eq(&one.memo, &one.clone().memo));
+    }
 
     fn imports_of(src: &str) -> HashMap<String, ImportSource> {
         let allocator = Allocator::default();

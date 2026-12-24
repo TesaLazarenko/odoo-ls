@@ -109,7 +109,7 @@ fn test_modules_scope_dependencies() {
     let (mut odoo, config) = server(&fx);
     // A file of lib_d is open in the editor before the indexing ends.
     odoo.opened_files.push(fx.lib.join("lib_d").join("models.py").sanitize());
-    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
 
     // Startup: the workspace module and its dependencies only, the module of the open file, and
     // the module of a model that the workspace code references.
@@ -762,7 +762,7 @@ fn test_modules_scope_own_modules_next_to_odoo() {
     let (mut odoo, config) = server(&fx);
     odoo.file_mgr.remove_workspace_folder(S!("ws"), FileMgr::pathname2uri(&fx.ws.sanitize()));
     odoo.file_mgr.add_workspace_folder(S!("all"), FileMgr::pathname2uri("/"));
-    let session = crate::common::create_init_session(&mut odoo, config);
+    let session = crate::common::create_init_session_full(&mut odoo, config);
     for name in ["ws_mod", "ws_other", "lib_a", "lib_b", "lib_c", "lib_d", "lib_e", "lib_ab", "base"] {
         assert!(loaded(&session, name), "{name} is an own module or one of their dependencies");
     }

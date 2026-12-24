@@ -674,6 +674,7 @@ fn test_c1_template_states_of_a_broken_xml(session: &mut SessionInfo, w: &mut Wo
 /// State 10: Owl 2 (Odoo 17-19) names the members bare; its fixture is `tally.xml`. Owl 3 has no bare names.
 fn test_c1_owl2_bare_names_of_a_broken_xml(session: &mut SessionInfo, w: &mut World) {
     if owl3(session) {
+        eprintln!("Skipping test_c1_owl2_bare_names_of_a_broken_xml: only Owl 2 (before 20.0) has bare names");
         return;
     }
     const ANCHOR: &str = "<span t-esc=\"state.count\"/>";

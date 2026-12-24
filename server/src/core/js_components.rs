@@ -557,7 +557,7 @@ pub enum Dep {
 /// The stamps of the modifiers of every class, and the generation they were made at
 type ModifierStamps = (u64, Arc<HashMap<ClassRef, u64>>);
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct JsComponentMgr {
     files: HashMap<String, JsComponentFile>,
     /// The files that have a modifier
@@ -571,6 +571,24 @@ pub struct JsComponentMgr {
     modifier_cache: Arc<Mutex<Option<ModifierStamps>>>,
     /// What `components_of` and `props_of` found for a class, with what they read, for one state of the facts
     info_cache: Arc<Mutex<InfoCache>>,
+}
+
+/// The caches behind a lock are not shared with the copy: it starts with empty ones. Every field is named, so that a new
+/// one does not compile until it is decided.
+impl Clone for JsComponentMgr {
+    fn clone(&self) -> Self {
+        let Self { files, modifier_files, generation, facts_generation, words: _, touched: _, modifier_cache: _, info_cache: _ } = self;
+        Self {
+            files: files.clone(),
+            modifier_files: modifier_files.clone(),
+            generation: *generation,
+            facts_generation: *facts_generation,
+            words: Default::default(),
+            touched: Default::default(),
+            modifier_cache: Default::default(),
+            info_cache: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1180,6 +1198,16 @@ mod tests {
     use oxc::allocator::Allocator;
     use oxc::parser::Parser;
     use oxc::span::SourceType;
+
+    #[test]
+    fn a_copy_shares_no_cache() {
+        let one = JsComponentMgr::default();
+        let two = one.clone();
+        assert!(!Arc::ptr_eq(&one.words, &two.words));
+        assert!(!Arc::ptr_eq(&one.touched, &two.touched));
+        assert!(!Arc::ptr_eq(&one.modifier_cache, &two.modifier_cache));
+        assert!(!Arc::ptr_eq(&one.info_cache, &two.info_cache));
+    }
 
     fn file_of(source: &str) -> JsComponentFile {
         let allocator = Allocator::default();

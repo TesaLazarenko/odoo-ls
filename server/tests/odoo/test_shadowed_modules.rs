@@ -52,7 +52,7 @@ fn test_shadowed_modules() {
             file_mgr.add_workspace_folder(S!("first"), FileMgr::pathname2uri(&first.sanitize()));
             file_mgr.add_workspace_folder(S!("second"), FileMgr::pathname2uri(&second.sanitize()));
         }
-        let mut session = crate::common::create_init_session(&mut odoo, config);
+        let mut session = crate::common::create_init_session_full(&mut odoo, config);
         let module_path = |session: &odoo_ls_server::threads::SessionInfo, name: &str| {
             let module = session.sync_odoo.modules.get(name).and_then(|m| m.upgrade(session.st())).unwrap_or_else(|| panic!("{name} is loaded ({scope})"));
             session.st()[module].path.clone()
@@ -112,7 +112,7 @@ fn test_symlinked_odoo_addons_listed() {
         file_mgr.remove_workspace_folder(S!("test_addons_path"), FileMgr::pathname2uri(&test_addons.sanitize()));
         file_mgr.add_workspace_folder(S!("addons"), FileMgr::pathname2uri(&addons.sanitize()));
     }
-    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
 
     assert!(session.sync_odoo.model_mgr.get_model("listed.model").is_some_and(|m| m.has_symbols(session.st())));
     let manifests = [addons.clone(), community.join("addons")]
@@ -155,7 +155,7 @@ fn test_shadowing_module_is_deleted() {
         file_mgr.add_workspace_folder(S!("first"), FileMgr::pathname2uri(&first.sanitize()));
         file_mgr.add_workspace_folder(S!("second"), FileMgr::pathname2uri(&second.sanitize()));
     }
-    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
     let shadowed = second.join("dup").join("__manifest__.py").sanitize();
     let codes = |session: &mut odoo_ls_server::threads::SessionInfo| -> Vec<String> {
         let published = crate::common::get_diagnostics_for_paths(session, std::slice::from_ref(&shadowed));
@@ -206,7 +206,7 @@ fn test_shadowing_module_is_deleted_and_restored() {
         file_mgr.add_workspace_folder(S!("first"), FileMgr::pathname2uri(&first.sanitize()));
         file_mgr.add_workspace_folder(S!("second"), FileMgr::pathname2uri(&second.sanitize()));
     }
-    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
     let manifests = [first.join("dup").join("__manifest__.py").sanitize(), second.join("dup").join("__manifest__.py").sanitize()];
     let loaded_path = |session: &odoo_ls_server::threads::SessionInfo, step: &str| -> String {
         let module = session.sync_odoo.modules.get("dup").and_then(|m| m.upgrade(session.st())).unwrap_or_else(|| panic!("`dup` is loaded ({step}, {scope}, needed {needed})"));
@@ -258,7 +258,7 @@ fn session_with_dups<'a>(odoo: &'a mut odoo_ls_server::core::odoo::SyncOdoo, mut
             file_mgr.add_workspace_folder(S!(*name), FileMgr::pathname2uri(&root.join(name).sanitize()));
         }
     }
-    crate::common::create_init_session(odoo, config)
+    crate::common::create_init_session_full(odoo, config)
 }
 
 /// R2-N5: three modules of a name, in `addons_a`, `addons_b`, `addons_c`. The first is deleted (the second is loaded)

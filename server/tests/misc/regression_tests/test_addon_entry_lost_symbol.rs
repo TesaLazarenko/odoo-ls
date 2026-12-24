@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::path::Path;
 
@@ -20,11 +19,10 @@ use odoo_ls_server::Sy;
 pub fn test_addon_entry_losing_its_symbol_does_not_panic(mut session: SessionInfo) {
     let _ = session.test_drain_restart_notifications(); // discard whatever init itself sent
 
-    let fixture_root = env::current_dir().unwrap().join("tests/data/addon_entry_lost_symbol").sanitize();
+    let temp = assert_fs::TempDir::new().unwrap();
+    let fixture_root = fs::canonicalize(temp.path()).unwrap().sanitize();
     let addons_dir = Path::new(&fixture_root).join("odoo").join("addons").sanitize();
 
-    // this test deletes and recreates the fixture, so build it fresh each run
-    let _ = fs::remove_dir_all(&fixture_root);
     fs::create_dir_all(&addons_dir).unwrap();
 
     // stand-in for the real "odoo" main entry point
@@ -103,6 +101,4 @@ pub fn test_addon_entry_losing_its_symbol_does_not_panic(mut session: SessionInf
         .unwrap_function_key();
     SyncOdoo::ensure_func_evaluations(&mut session, method);
     assert!(!session.st()[method].evaluations.is_empty(), "method should have been built successfully");
-
-    let _ = fs::remove_dir_all(&fixture_root);
 }
