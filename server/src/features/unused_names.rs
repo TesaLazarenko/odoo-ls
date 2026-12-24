@@ -1,12 +1,14 @@
-//! The imports of a Python file whose name nothing in the file reads (`OLS02003`).
+//! The names of a Python file that nothing in the file reads: imports (`OLS02003`) and variables of functions (`OLS02004`).
 //!
-//! The names and their scopes are those of [`PythonScopes`]; here is what it does not know: which statement imports a
+//! The names and their scopes are those of [`PythonScopes`]; here is what it does not know: which statement binds a
 //! name and where it stands, and the uses that are not written as a name (`__all__`, `locals()`, a doctest). Where it
 //! is not known whether a name is used, nothing is reported.
 
+use std::cell::LazyCell;
+
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Alias, ExceptHandler, Expr, ExprCall, ExprContext, Stmt};
+use ruff_python_ast::{Alias, ExceptHandler, Expr, ExprCall, ExprContext, Parameters, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::features::ast_utils::AstUtils;
@@ -14,15 +16,24 @@ use crate::features::python_scopes::{PythonScopes, ScopeKind};
 use crate::utils::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnusedImport {
-    /// `c`, `c as d` or `a.b` in the import
+pub struct UnusedName {
+    /// `c`, `c as d` or `a.b` in an import, the name of a variable
     pub range: TextRange,
     /// the name as the file would use it: the alias, else what is imported
     pub name: String,
-    /// where the import statement starts
+    /// where the import statement starts; of a variable, where its name does
     pub statement: TextSize,
     /// where the functions and classes around it start, for the `noqa` above them
     pub definitions: Vec<TextSize>,
+}
+
+/// The unused names of a file, each list in the order of the text.
+#[derive(Debug, Default)]
+pub struct UnusedNames {
+    pub imports: Vec<UnusedName>,
+    /// The names assigned in a function, and those of `except ... as name` anywhere, that nothing reads: one item for each
+    /// assignment. It is about the name, not about each value it gets.
+    pub variables: Vec<UnusedName>,
 }
 
 /// What kind of file the imports are of.
@@ -34,16 +45,18 @@ pub enum ImportsOf<'a> {
     OdooModule(&'a str),
 }
 
-/// The unused imports of a file, in the order of the text.
-pub fn unused_imports(stmts: &[Stmt], tokens: &Tokens, text: &str, of: ImportsOf) -> Vec<UnusedImport> {
-    let mut uses = Uses::default();
+/// `imports`: what kind of file the imports are of, `None` when they are not looked at. `variables`: whether the variables are.
+pub fn unused_names(stmts: &[Stmt], tokens: &Tokens, text: &str, imports: Option<ImportsOf>, variables: bool) -> UnusedNames {
+    let mut uses = Uses { with_variables: variables, ..Default::default() };
     uses.visit_body_with_docstring(stmts);
-    let is_checked = |import: &&Import| !import.expected_to_fail && !import.is_reexport() && import.is_of_interest(of);
-    if !uses.imports.iter().any(|import| is_checked(&import)) {
-        return vec![];
+    let is_checked = |import: &&Import| !import.expected_to_fail && !import.is_reexport() && imports.is_some_and(|of| import.is_of_interest(of));
+    if uses.assigned.is_empty() && !uses.imports.iter().any(|import| is_checked(&import)) {
+        return UnusedNames::default();
     }
     let scopes = PythonScopes::names_of(stmts, text);
-    let read = scopes.read_names(&uses.also_read, &uses.declared);
+    let mut read = scopes.read_names(&uses.also_read, &uses.declared);
+    read.extend(uses.read_by_super.iter().filter_map(|start| scopes.at(*start))
+        .filter_map(|parameter| Some((scopes.binding(parameter)?, parameter.name.as_str()))));
     let mut dynamic: HashSet<usize> = HashSet::default();
     for look in uses.namespace_looks.iter() {
         let Some(callee) = scopes.at(look.callee) else { continue };
@@ -76,7 +89,7 @@ pub fn unused_imports(stmts: &[Stmt], tokens: &Tokens, text: &str, of: ImportsOf
             Some(_) => None,
         })
         .collect();
-    let mut unused: Vec<UnusedImport> = uses.imports.iter()
+    let imports: Vec<UnusedName> = uses.imports.iter()
         .filter(is_checked)
         .filter(|import| {
             let Some(scope) = scope_of(import) else { return false };
@@ -88,16 +101,47 @@ pub fn unused_imports(stmts: &[Stmt], tokens: &Tokens, text: &str, of: ImportsOf
                     import.alias.name.as_str().strip_prefix(module.as_str()).is_some_and(|rest| rest.starts_with('.'))
                 }))
         })
-        .map(|import| UnusedImport {
+        .map(|import| UnusedName {
             range: import.alias.range(),
             name: import.alias.asname.as_ref().unwrap_or(&import.alias.name).to_string(),
             statement: import.statement,
-            definitions: import.definitions.clone(),
+            definitions: uses.definitions_from(import.definition),
         })
         .collect();
-    if !unused.is_empty() {
+    let mut unused = UnusedNames { imports, variables: vec![] };
+    if !uses.assigned.is_empty() {
+        // what `nonlocal` shares with a function inside; a `global` name is of the module and never looked at
+        let shared: HashSet<(usize, &str)> = uses.declared.iter()
+            .filter_map(|start| scopes.at(*start))
+            .filter_map(|occurrence| Some((scopes.binding(occurrence)?, occurrence.name.as_str())))
+            .collect();
+        // costs time, and few files have an `except ... as name` that is not read
+        let read_elsewhere = LazyCell::new(|| scopes.names_read_through_a_function(&uses.also_read, &uses.declared));
+        unused.variables = uses.assigned.iter()
+            .filter(|variable| {
+                let Some(occurrence) = scopes.at(variable.range.start()) else { return false };
+                let Some(scope) = scopes.binding(occurrence) else { return false };
+                let of_handler = scopes.kind(scope) == ScopeKind::Handler;
+                (of_handler || scopes.kind(scope) == ScopeKind::Function)
+                    // the name of a handler is one of the function around it for `locals()`
+                    && !dynamic.contains(&scopes.body_scope(occurrence))
+                    && !read.contains(&(scope, variable.name))
+                    && !shared.contains(&(scope, variable.name))
+                    && !uses.in_strings.contains(variable.name)
+                    && !(of_handler && read_elsewhere.contains(variable.name))
+            })
+            .map(|variable| UnusedName {
+                range: variable.range,
+                name: variable.name.to_string(),
+                statement: variable.range.start(),
+                definitions: uses.definitions_from(variable.definition),
+            })
+            .collect();
+    }
+    if !unused.imports.is_empty() || !unused.variables.is_empty() {
         let commented = names_in_type_comments(tokens, text);
-        unused.retain(|import| !commented.contains(import.name.split('.').next().unwrap_or_default()));
+        unused.imports.retain(|import| !commented.contains(import.name.split('.').next().unwrap_or_default()));
+        unused.variables.retain(|variable| !commented.contains(variable.name.as_str()));
     }
     unused
 }
@@ -109,7 +153,8 @@ struct Import<'a> {
     /// the module of `from module import`, with its level
     from: Option<(u32, &'a str)>,
     statement: TextSize,
-    definitions: Vec<TextSize>,
+    /// the innermost function or class around it, in `Uses::definitions`
+    definition: Option<usize>,
     /// in a `try` that handles that the module is missing: the import itself is the check
     expected_to_fail: bool,
 }
@@ -149,6 +194,21 @@ impl Import<'_> {
     }
 }
 
+/// A name that is assigned where it may be a variable of a function.
+struct Assigned<'a> {
+    name: &'a str,
+    range: TextRange,
+    /// as in `Import`
+    definition: Option<usize>,
+}
+
+/// A function or a class.
+struct Definition {
+    start: TextSize,
+    /// the innermost one around it
+    around: Option<usize>,
+}
+
 /// A call of a builtin that gives the names of a scope: `locals()`, `eval(code)`.
 struct NamespaceLook {
     callee: TextSize,
@@ -170,8 +230,19 @@ struct Uses<'a> {
     dynamic_all: bool,
     /// names read in types written as strings outside annotations, and in doctests
     in_strings: HashSet<String>,
-    definitions: Vec<TextSize>,
+    /// all functions and classes of the file
+    definitions: Vec<Definition>,
+    /// the innermost one around the code here
+    definition: Option<usize>,
     expected_to_fail: bool,
+    /// the first parameter of the function here, and those that a `super()` without arguments reads
+    first_parameter: Option<TextSize>,
+    read_by_super: HashSet<TextSize>,
+    /// whether `assigned` is collected
+    with_variables: bool,
+    assigned: Vec<Assigned<'a>>,
+    /// the code here runs in a function or a `lambda`, not in the body of a class or of the module
+    in_function: bool,
 }
 
 impl<'a> Uses<'a> {
@@ -182,9 +253,49 @@ impl<'a> Uses<'a> {
                 is_module: from.is_none(),
                 from,
                 statement,
-                definitions: self.definitions.clone(),
+                definition: self.definition,
                 expected_to_fail: self.expected_to_fail,
             });
+        }
+    }
+
+    /// The starts of the function or class `innermost` and of those around it, the outermost first.
+    fn definitions_from(&self, innermost: Option<usize>) -> Vec<TextSize> {
+        let mut starts: Vec<TextSize> = std::iter::successors(innermost, |index| self.definitions[*index].around)
+            .map(|index| self.definitions[index].start)
+            .collect();
+        starts.reverse();
+        starts
+    }
+
+    /// `parameters`: those of a function, `None` for a class.
+    fn visit_definition(&mut self, start: TextSize, parameters: Option<&'a Parameters>, body: &'a [Stmt]) {
+        self.definitions.push(Definition { start, around: self.definition });
+        let around = self.definition.replace(self.definitions.len() - 1);
+        self.visit_in_scope(parameters, parameters.is_some(), |uses| uses.visit_body_with_docstring(body));
+        self.definition = around;
+    }
+
+    fn visit_in_scope(&mut self, parameters: Option<&'a Parameters>, is_function: bool, visit: impl FnOnce(&mut Self)) {
+        let first = parameters.and_then(|parameters| parameters.posonlyargs.first().or(parameters.args.first()));
+        let first_parameter = std::mem::replace(&mut self.first_parameter, first.map(|first| first.parameter.name.start()));
+        let in_function = std::mem::replace(&mut self.in_function, is_function);
+        visit(self);
+        self.in_function = in_function;
+        self.first_parameter = first_parameter;
+    }
+
+    fn assign(&mut self, name: &'a str, range: TextRange) {
+        // Odoo looks for the language of a translation in the variable `context` of the function that translates
+        if self.with_variables && !name.starts_with('_') && name != "context" {
+            self.assigned.push(Assigned { name, range, definition: self.definition });
+        }
+    }
+
+    /// `target` gets a value by itself: a name unpacked from several is often there only for its neighbours.
+    fn assign_target(&mut self, target: &'a Expr) {
+        if self.in_function && let Expr::Name(name) = target {
+            self.assign(name.id.as_str(), name.range());
         }
     }
 
@@ -221,7 +332,7 @@ impl<'a> Uses<'a> {
 
     /// `__all__` at the level of the module
     fn is_all(&self, expr: &Expr) -> bool {
-        self.definitions.is_empty() && matches!(expr, Expr::Name(name) if name.id == "__all__")
+        self.definition.is_none() && matches!(expr, Expr::Name(name) if name.id == "__all__")
     }
 
     fn export(&mut self, value: &Expr) {
@@ -254,10 +365,18 @@ impl<'a> Uses<'a> {
                     "locals" => (true, false),
                     "globals" => (false, true),
                     "vars" | "dir" => (arguments.is_empty(), false),
-                    // with their own namespace they do not see the names here
-                    "eval" | "exec" => (arguments.len() == 1, arguments.len() == 1),
+                    // a namespace of their own hides the names here; `None` is not one, and without one of globals the
+                    // names of the module are seen whatever the one of locals is
+                    "eval" | "exec" => {
+                        let is_here = |name, position| arguments.find_argument_value(name, position).is_none_or(|value| value.is_none_literal_expr());
+                        let global = !arguments.is_empty() && is_here("globals", 1);
+                        (global && is_here("locals", 2), global)
+                    },
                     _ => (false, false),
                 };
+                if name.id == "super" && arguments.is_empty() {
+                    self.read_by_super.extend(self.first_parameter);
+                }
                 if local || global {
                     self.namespace_looks.push(NamespaceLook { callee: name.start(), local, global });
                 }
@@ -340,9 +459,7 @@ impl<'a> Visitor<'a> for Uses<'a> {
                 }
                 // it runs later, when nothing handles a missing module any more
                 let expected_to_fail = std::mem::take(&mut self.expected_to_fail);
-                self.definitions.push(def.start());
-                self.visit_body_with_docstring(&def.body);
-                self.definitions.pop();
+                self.visit_definition(def.start(), Some(&def.parameters), &def.body);
                 self.expected_to_fail = expected_to_fail;
             },
             Stmt::ClassDef(def) => {
@@ -352,9 +469,7 @@ impl<'a> Visitor<'a> for Uses<'a> {
                 if let Some(arguments) = def.arguments.as_ref() {
                     self.visit_arguments(arguments);
                 }
-                self.definitions.push(def.start());
-                self.visit_body_with_docstring(&def.body);
-                self.definitions.pop();
+                self.visit_definition(def.start(), None, &def.body);
             },
             Stmt::Try(statement) => {
                 let handled = statement.handlers.iter().any(|ExceptHandler::ExceptHandler(handler)| AstUtils::catches_import_error(handler.type_.as_deref()));
@@ -363,13 +478,22 @@ impl<'a> Visitor<'a> for Uses<'a> {
                     if let Some(type_) = handler.type_.as_ref() {
                         self.visit_expr(type_);
                     }
+                    // Python deletes the name at the end of the block, so no other file reads it even from a module or a class
+                    if let Some(name) = handler.name.as_ref() {
+                        self.assign(name.as_str(), name.range());
+                    }
                     self.visit_expecting_failure(&handler.body, AstUtils::catches_import_error(handler.type_.as_deref()));
                 }
                 self.visit_body(&statement.orelse);
                 self.visit_body(&statement.finalbody);
             },
             Stmt::With(statement) => {
-                statement.items.iter().for_each(|item| self.visit_with_item(item));
+                for item in statement.items.iter() {
+                    self.visit_with_item(item);
+                    if let Some(target) = item.optional_vars.as_deref() {
+                        self.assign_target(target);
+                    }
+                }
                 // `with suppress(ImportError):`
                 let handled = statement.items.iter().any(|item| matches!(&item.context_expr, Expr::Call(call)
                     if last_name(&call.func) == Some("suppress") && call.arguments.args.iter().any(|type_| AstUtils::catches_import_error(Some(type_)))));
@@ -378,6 +502,11 @@ impl<'a> Visitor<'a> for Uses<'a> {
             Stmt::Global(global) => self.declared.extend(global.names.iter().map(|name| name.start())),
             Stmt::Nonlocal(nonlocal) => self.declared.extend(nonlocal.names.iter().map(|name| name.start())),
             _ => {
+                match stmt {
+                    Stmt::Assign(assign) => assign.targets.iter().for_each(|target| self.assign_target(target)),
+                    Stmt::AnnAssign(assign) if assign.value.is_some() => self.assign_target(&assign.target),
+                    _ => {},
+                }
                 match stmt {
                     Stmt::Assign(assign) if assign.targets.iter().any(|target| matches!(target, Expr::Subscript(part) if self.is_all(&part.value))) => {
                         self.dynamic_all = true;
@@ -415,6 +544,15 @@ impl<'a> Visitor<'a> for Uses<'a> {
                 self.also_read.insert(name.start());
             },
             Expr::Call(call) => self.visit_call(call),
+            Expr::Named(named) => self.assign_target(&named.target),
+            Expr::Lambda(lambda) => {
+                // the defaults are evaluated outside
+                if let Some(parameters) = lambda.parameters.as_deref() {
+                    self.visit_parameters(parameters);
+                }
+                self.visit_in_scope(lambda.parameters.as_deref(), true, |uses| uses.visit_expr(&lambda.body));
+                return;
+            },
             // `Things = list['Thing']`
             Expr::Subscript(subscript) if last_name(&subscript.value).is_some_and(is_generic) => self.add_type_strings(&subscript.slice),
             _ => {},
@@ -461,9 +599,23 @@ fn names_in_type_comments<'t>(tokens: &Tokens, text: &'t str) -> HashSet<&'t str
 mod tests {
     use super::*;
 
-    fn find(text: &str, of: ImportsOf) -> Vec<UnusedImport> {
+    fn find(text: &str, of: ImportsOf) -> Vec<UnusedName> {
         let parsed = ruff_python_parser::parse_module(text).unwrap_or_else(|error| panic!("{error}: {text}"));
-        unused_imports(parsed.suite(), parsed.tokens(), text, of)
+        let found = unused_names(parsed.suite(), parsed.tokens(), text, Some(of), true);
+        assert_eq!(unused_names(parsed.suite(), parsed.tokens(), text, Some(of), false).imports, found.imports, "{text}");
+        found.imports
+    }
+
+    /// As `check`, for the variables
+    fn check_variables(cases: &[(&str, &str)]) {
+        let failures: Vec<String> = cases.iter().filter_map(|(text, expected)| {
+            let parsed = ruff_python_parser::parse_module(text).unwrap_or_else(|error| panic!("{error}: {text}"));
+            let found = unused_names(parsed.suite(), parsed.tokens(), text, None, true);
+            assert!(found.imports.is_empty());
+            let found: Vec<String> = found.variables.into_iter().map(|variable| variable.name).collect();
+            (found.join(" ") != *expected).then(|| format!("{found:?} instead of [{expected}] in\n{text}"))
+        }).collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
     }
 
     /// `(code, the names expected, separated by a space)`
@@ -515,6 +667,18 @@ mod tests {
             ("import json as j\nimport jsonx.tool\nj.tool", "jsonx.tool"),
             // the name is read, whichever object it is by then
             ("import os\nos = 1\nprint(os)", ""),
+            // `nonlocal` passes over a function that does not bind the name
+            ("def f():\n    import json\n    def g():\n        def h():\n            nonlocal json\n            json = 2\n        h()\n        return json\n    return g()", ""),
+            // `global` in a class does not reach its methods
+            ("def f():\n    import string\n    class A:\n        global string\n        def m(self): return string\n    return A", ""),
+            // `None` as a namespace means the names here
+            ("def f():\n    import copy\n    return eval('copy', None)", ""),
+            ("def f():\n    import copy\n    exec(code, None, None)", ""),
+            ("def f():\n    import copy\n    return eval('copy', {})", "copy"),
+            ("def f():\n    import copy\n    return eval('copy', None, {})", "copy"),
+            ("import copy\ndef f():\n    return eval('copy', None, {})", ""),
+            ("import copy\ndef f():\n    return eval('copy', locals={})", ""),
+            ("import copy\ndef f():\n    return eval('copy', {}, None)", "copy"),
         ]);
     }
 
@@ -586,6 +750,107 @@ mod tests {
     }
 
     #[test]
+    fn test_variables() {
+        check_variables(&[
+            ("def f():\n    x = 1", "x"),
+            ("def f():\n    x = 1\n    return x", ""),
+            ("def f():\n    x = 1\n    x = 2", "x x"),
+            ("def f():\n    x = y = 1\n    return y", "x"),
+            ("def f():\n    x: int = 1", "x"),
+            ("def f():\n    x: int", ""),
+            ("def f(p):\n    with open(p) as g: pass", "g"),
+            ("def f(p):\n    with p as (a, b): pass", ""),
+            ("def f():\n    if (n := g()): pass", "n"),
+            ("def f():\n    return [n := 1 for i in z]", "n"),
+            ("def f():\n    a, b = g()", ""),
+            ("def f():\n    for i in z: pass", ""),
+            ("def f(p):\n    match p:\n        case {'k': v}: pass", ""),
+            ("def f(a, *b, c=1, **d): pass", ""),
+            ("def f(p):\n    p = 1", "p"),
+            ("def f():\n    _ = g()\n    _lock = g()\n    __tracebackhide__ = True", ""),
+            ("x = 1\nclass A:\n    y = 1", ""),
+            ("def f():\n    class A:\n        y = 1", ""),
+            ("def f():\n    def g(): pass", ""),
+            ("def f():\n    import os", ""),
+            ("def f():\n    x = 1\n    def g(): return x", ""),
+            ("def f():\n    x = 1\n    def g(x): return x", "x"),
+            ("def f():\n    x = 1\n    return [x for x in z]", "x"),
+            ("def f():\n    x = 1\n    class A:\n        y = x", ""),
+            ("def f():\n    x = 1\n    class A:\n        x = x", ""),
+            ("def f():\n    x = []\n    x += [1]", ""),
+            ("def f():\n    x = 1\n    del x", ""),
+            ("def f():\n    x = 1\n    def g():\n        nonlocal x\n        x = 2", ""),
+            ("def f():\n    global x\n    x = 1", ""),
+            ("def f():\n    x = 1\n    return f'{x}'", ""),
+            ("async def f(a):\n    x = await a\n    async with a as b: pass", "x b"),
+            ("def f():\n    x = 1\n    class A:\n        global x\n        def g(self): return x", ""),
+            ("def f():\n    x = 1\n    def g():\n        global x\n        return x", "x"),
+            ("def f():\n    d = {}\n    [0 for d['k'] in z]", ""),
+            ("f = lambda: (x := 1)", "x"),
+            ("def f():\n    x = None\n    for x in z: g(x)", ""),
+            ("def f(p):\n    k = p\n    k.a = 1\n    k.a += 1", ""),
+            ("def f():\n    (x): int = 1", "x"),
+            ("def f():\n    x = yield", "x"),
+            ("def f(p):\n    x = 1\n    match p:\n        case A(b=x.c): pass", ""),
+            ("def f():\n    w = 5\n    return f'{1:{w}}'", ""),
+            ("def f():\n    x = 1\n    def g(a=x): return a", ""),
+            ("def f():\n    x = 1\n    class A:\n        x = 2\n        def g(self): return x", ""),
+            ("def f():\n    x = 1\n    def g():\n        def h():\n            nonlocal x\n            x = 2", ""),
+            ("def f():\n    x = 1\n    def g():\n        def h():\n            nonlocal x\n            x = 2\n        h()\n        return x\n    return g()", ""),
+        ]);
+    }
+
+    #[test]
+    fn test_variables_of_handlers() {
+        check_variables(&[
+            ("def f():\n    try: g()\n    except E as e: pass", "e"),
+            ("def f():\n    try: g()\n    except E as e: log(e)", ""),
+            ("def f():\n    try: g()\n    except E as e: pass\n    try: g()\n    except E as e: log(e)", "e"),
+            ("try: g()\nexcept E as e: pass", "e"),
+            ("def f():\n    e = 1\n    try: g()\n    except E as e: log(e)", "e"),
+            ("def f():\n    def log(): return e\n    try: g()\n    except E as e: log()", ""),
+            ("def log(): return e\ntry: g()\nexcept E as e: log()", ""),
+            ("def f():\n    try: g()\n    except E as e:\n        e = str(e)\n        return e", ""),
+            ("def f():\n    try: g()\n    except E as e:\n        global x\n        x = str(e)", ""),
+            ("def f():\n    x = 1\n    def g():\n        try: h()\n        except E as e:\n            nonlocal x\n            x = str(e)\n    return x", ""),
+            ("def f():\n    try: g()\n    except E as e: return '%(e)s' % locals()", ""),
+            ("try: g()\nexcept E as e: exec(code)", ""),
+            ("try: g()\nexcept E as e: print(globals())", ""),
+            ("def f():\n    global e\n    try: g()\n    except E as e: pass", ""),
+            ("def f():\n    last = None\n    try: g()\n    except E as last: pass\n    return last", "last"),
+            ("def f():\n    try: g()\n    except* E as e: pass", "e"),
+            ("def f():\n    try: g()\n    except E as e: pass\n    return locals()", ""),
+            ("def g():\n    class A:\n        z = e\ntry: h()\nexcept E as e: g()", ""),
+            ("try: g()\nexcept E as e: pass\nprint(e)", "e"),
+        ]);
+    }
+
+    #[test]
+    fn test_variables_seen_without_their_name() {
+        check_variables(&[
+            ("def f():\n    x = 1\n    return '%(x)s' % locals()", ""),
+            ("def f():\n    x = 1\n    def g(): return locals()", "x"),
+            ("def f():\n    x = 1\n    return eval('x')", ""),
+            ("def f():\n    x = 1\n    return eval('x', {})", "x"),
+            ("def f(self, lang):\n    context = {'lang': lang}\n    return _('Hello')", ""),
+            ("def f(self, lang):\n    context = {'lang': lang}\n    return str(LABEL)", ""),
+            ("def f(self):\n    total = 1\n    return _('Hello')", "total"),
+            ("def f(self):\n    user = 1\n    return self.env._('Hello')", "user"),
+            ("def f():\n    T = int\n    def g(a: 'T'): pass", ""),
+            ("def f():\n    x = 1\n    return eval('x', None)", ""),
+            ("def f():\n    x = 1\n    return [eval('x') for i in z]", ""),
+            ("def f():\n    x = 1\n    return lambda: eval('x')", "x"),
+            ("def f():\n    T = int\n    def g[U: T](a: U): pass", ""),
+            ("def f():\n    T = int\n    class A[U: T]: pass", ""),
+            ("def f():\n    T = int\n    def g[T](a: T): pass", "T"),
+            ("def f():\n    T = int\n    type X = list[T]", ""),
+            ("import typing\ndef f():\n    T = int\n    return typing.cast('T', y)", ""),
+            ("def f():\n    a = 1\n    def g(p: Literal['a']): pass", "a"),
+            ("def eval(c): pass\ndef f():\n    x = 1\n    return eval(1)", "x"),
+        ]);
+    }
+
+    #[test]
     fn test_ranges() {
         let text = "from a import b, c as d\nimport e.f\nclass A:\n    @x\n    def g(self):\n        from h import (\n            i,\n        )\n";
         let found = find(text, ImportsOf::File);
@@ -603,11 +868,40 @@ mod tests {
         assert_eq!(found, ["y", "SUPERUSER_ID", "csv"]);
     }
 
-    /// Compares with `ruff`: prints `path line start end name` of each unused import below the folder `UNUSED_ROOT`, and
-    /// the time it took. See `docs/work/unused-imports/compare.py`.
+    #[test]
+    fn test_variables_read_later() {
+        check_variables(&[
+            // `super()` reads the first parameter
+            ("class A(B):\n    def f(self, other):\n        self = other\n        return super().f()", ""),
+            ("class A(B):\n    def f(self, other):\n        self = other\n        return super(A, other).f()", "self"),
+            ("class A(B):\n    def f(self, other):\n        other = 1\n        return super().f()", "other"),
+            ("class A(B):\n    def f(self, other):\n        self = other\n        return lambda: super().f()", "self"),
+            // a generator runs when it is asked
+            ("names = (repr(e) for _ in z)\ntry: g()\nexcept E as e: print(list(names))", ""),
+            // `nonlocal` of the name of a handler
+            ("def f():\n    try: g()\n    except E as e: pass\n    def h():\n        nonlocal e\n        e = 1\n    h()\n    return e", "e"),
+        ]);
+    }
+
+    #[test]
+    fn test_places_of_variables() {
+        let text = "class A:\n    @x\n    def g(self):\n        with a as b, (c := d) as e:\n            f: int = 1\n        def h():\n            i = j = 2\n";
+        let parsed = ruff_python_parser::parse_module(text).unwrap();
+        let found = unused_names(parsed.suite(), parsed.tokens(), text, Some(ImportsOf::File), true).variables;
+        let written: Vec<&str> = found.iter().map(|variable| &text[variable.range]).collect();
+        assert_eq!(written, ["b", "c", "e", "f", "i", "j"]);
+        let around = |variable: &UnusedName| variable.definitions.iter().map(|start| &text[start.to_usize()..][..5]).collect::<Vec<_>>();
+        assert_eq!(around(&found[0]), ["class", "@x\n  "]);
+        assert_eq!(around(&found[5]), ["class", "@x\n  ", "def h"]);
+        assert!(found.iter().all(|variable| variable.statement == variable.range.start()));
+        assert!(unused_names(parsed.suite(), parsed.tokens(), text, Some(ImportsOf::File), false).variables.is_empty());
+    }
+
+    /// Compares with other tools: prints `code path line start end name` of each unused name below the folder `UNUSED_ROOT`,
+    /// and the least time of `UNUSED_ROUNDS` rounds, without the variables and with them.
     #[test]
     #[ignore = "needs UNUSED_ROOT"]
-    fn unused_imports_of_a_folder() {
+    fn unused_names_of_a_folder() {
         fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
             let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|entry| entry.path()).collect();
             entries.sort();
@@ -621,30 +915,36 @@ mod tests {
         }
         let mut files = vec![];
         walk(std::path::Path::new(&std::env::var("UNUSED_ROOT").unwrap()), &mut files);
-        let (mut total, mut most) = (std::time::Duration::ZERO, (std::time::Duration::ZERO, String::new()));
+        let rounds: usize = std::env::var("UNUSED_ROUNDS").map_or(1, |rounds| rounds.parse().unwrap());
+        let mut totals = vec![[std::time::Duration::ZERO; 2]; rounds];
         for path in files.iter() {
             let Ok(text) = std::fs::read_to_string(path) else { continue };
             let Ok(parsed) = ruff_python_parser::parse_module(&text) else { continue };
             let module = path.parent().filter(|dir| dir.join("__manifest__.py").is_file()).and_then(|dir| dir.file_name()?.to_str());
             let of = match (path.ends_with("__init__.py"), module) {
-                (false, _) => ImportsOf::File,
-                (true, Some(module)) => ImportsOf::OdooModule(module),
-                (true, None) => continue,
+                (false, _) => Some(ImportsOf::File),
+                (true, module) => module.map(ImportsOf::OdooModule),
             };
-            let start = std::time::Instant::now();
-            let found = unused_imports(parsed.suite(), parsed.tokens(), &text, of);
-            let took = start.elapsed();
-            total += took;
-            if took > most.0 {
-                most = (took, path.display().to_string());
+            let mut found = UnusedNames::default();
+            for (round, total) in totals.iter_mut().enumerate() {
+                // each goes first in turn: the second finds the file in the cache of the processor
+                for variables in [round % 2 == 1, round % 2 == 0] {
+                    let start = std::time::Instant::now();
+                    let names = unused_names(parsed.suite(), parsed.tokens(), &text, of, variables);
+                    total[variables as usize] += start.elapsed();
+                    if variables {
+                        found = names;
+                    }
+                }
             }
-            for import in found {
-                let before = &text[..import.range.start().to_usize()];
+            for (code, name) in found.imports.iter().map(|name| ("OLS02003", name)).chain(found.variables.iter().map(|name| ("OLS02004", name))) {
+                let before = &text[..name.range.start().to_usize()];
                 let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-                println!("UNUSED\t{}\t{}\t{column}\t{}\t{}", path.display(), before.matches('\n').count() + 1,
-                    column + text[import.range].chars().count(), import.name);
+                println!("UNUSED\t{code}\t{}\t{}\t{column}\t{}\t{}", path.display(), before.matches('\n').count() + 1,
+                    column + text[name.range].chars().count(), name.name);
             }
         }
-        println!("TIME\t{} files\t{total:?}\tmost {:?} {}", files.len(), most.0, most.1);
+        let least = |variables: usize| totals.iter().map(|total| total[variables]).min().unwrap();
+        println!("TIME\t{} files\timports {:?}\twith variables {:?}", files.len(), least(0), least(1));
     }
 }

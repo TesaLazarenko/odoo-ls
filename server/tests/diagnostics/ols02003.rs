@@ -1,4 +1,4 @@
-//! OLS02003: the imports a file never uses. The rules are tested in `features::unused_imports`; here is what the server
+//! OLS02003: the imports a file never uses. The rules are tested in `features::unused_names`; here is what the server
 //! makes of them: the report itself, `noqa`, the setting, and which files are looked at.
 
 use std::fs;

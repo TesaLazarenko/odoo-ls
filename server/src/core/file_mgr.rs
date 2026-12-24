@@ -2,7 +2,7 @@ use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, sema
 use oxc_linter::{ContextSubHost, ContextSubHostOptions, Message, ModuleRecord};
 use crate::core::js_lint::{JsLint, JsLintSetup};
 use oxc::syntax::module_record::{ExportExportName, ExportImportName, ImportImportName, ModuleRecord as JsModuleRecord};
-use ruff_python_ast::{Expr, ModModule, PySourceType, token::TokenKind};
+use ruff_python_ast::{Expr, ModModule, PySourceType, token::{TokenKind, Tokens}};
 use ruff_python_parser::Parsed;
 use lsp_types::{DiagnosticSeverity, MessageType, NumberOrString, Position, PublishDiagnosticsParams, Range, TextDocumentContentChangeEvent, Uri};
 use lsp_types::notification::{Notification, PublishDiagnostics};
@@ -47,13 +47,16 @@ pub enum NoqaInfo {
     Codes(Vec<String>),
 }
 
+/// The names other linters give to checks that are ours too: an unused import, an unused variable.
+const CODES_OF_LINTERS: [(&str, &str); 2] = [("F401", "OLS02003"), ("F841", "OLS02004")];
+
 impl NoqaInfo {
-    /// Whether it silences the reports of `code`. `F401` is the name other linters give to an unused import.
+    /// Whether it silences the reports of `code`, by that code or by the one other linters have for the check.
     pub fn silences(&self, code: &str) -> bool {
         match self {
             NoqaInfo::None => false,
             NoqaInfo::All => true,
-            NoqaInfo::Codes(codes) => codes.iter().any(|c| c == code || (c == "F401" && code == "OLS02003")),
+            NoqaInfo::Codes(codes) => codes.iter().any(|c| c == code || CODES_OF_LINTERS.contains(&(c.as_str(), code))),
         }
     }
 
@@ -66,13 +69,14 @@ impl NoqaInfo {
     }
 
     /// The directive of a comment that other linters read for the whole file: `# ruff: noqa: F401`, `# flake8: noqa`.
-    /// It is about their checks, of which only the unused imports are ours too.
+    /// It is about their checks, of which only the unused names are ours too.
     fn of_file_comment(comment: &str) -> Option<NoqaInfo> {
         let noqa = Self::directives(comment, |words| {
             words.strip_prefix("ruff").or_else(|| words.strip_prefix("flake8"))
                 .and_then(|rest| rest.trim_start().strip_prefix(':')).map_or("", str::trim_start)
         })?;
-        noqa.silences("OLS02003").then(|| NoqaInfo::Codes(vec![S!("F401")]))
+        let codes: Vec<String> = CODES_OF_LINTERS.iter().filter(|(_, ours)| noqa.silences(ours)).map(|(theirs, _)| theirs.to_string()).collect();
+        (!codes.is_empty()).then_some(NoqaInfo::Codes(codes))
     }
 
     /// `after_prefix` gives what must start with `noqa` in the lower case text of a part of the comment.
@@ -1293,9 +1297,9 @@ impl FileInfo {
         Self::publish_diagnostics(session, key);
     }
 
-    /// The reports of `code` the client shows for the file, where they are in its present text: those of the text before an
+    /// The reports of `codes` the client shows for the file, where they are in its present text: those of the text before an
     /// edit until the file is validated, and then its own.
-    pub fn shown_reports(session: &SessionInfo, key: FileInfoKey, code: DiagnosticCode) -> Vec<Diag> {
+    pub fn shown_reports(session: &SessionInfo, key: FileInfoKey, codes: &[DiagnosticCode]) -> Vec<Diag> {
         let file = &session.file_mgr()[key];
         let reports = match session.file_mgr().awaiting_validation.get(&key) {
             Some(kept) => Some(kept),
@@ -1303,25 +1307,32 @@ impl FileInfo {
             None if file.validated_hash == Some(file.file_info_ast.text_hash) => file.diagnostics.get(&DiagnosticSource::PY_VALIDATION),
             None => None,
         };
-        reports.into_iter().flatten().filter(|report| report.has_code(code)).cloned().collect()
+        reports.into_iter().flatten().filter(|report| codes.iter().any(|code| report.has_code(*code))).cloned().collect()
     }
 
-    /// Whether a `noqa` silences `code` on the line of `offset`, or on those it goes on with after a backslash, where no
-    /// comment can stand.
-    pub fn is_silenced_at(&self, offset: TextSize, code: DiagnosticCode, encoding: PositionEncoding) -> bool {
+    /// Whether a `noqa` silences `code` on the line of `offset`, or on those it goes on with after a backslash or in a
+    /// string of several lines, where no comment can stand. `tokens` are those of the text.
+    pub fn is_silenced_at(&self, offset: TextSize, code: DiagnosticCode, tokens: &Tokens, encoding: PositionEncoding) -> bool {
         if self.noqas_lines.is_empty() {
             return false;
         }
         let Some(text) = self.text_document() else { return false };
         let first = self.offset_to_position(offset.to_u32(), encoding).line;
         let code = code.to_string();
-        for (number, line) in (first..).zip(text.contents()[offset.to_usize()..].lines()) {
+        let mut end = offset.to_usize();
+        for (number, line) in (first..).zip(text.contents()[end..].split_inclusive('\n')) {
             if self.noqas_lines.get(&number).is_some_and(|noqa| noqa.silences(&code)) {
                 return true;
             }
-            if !line.ends_with('\\') {
+            let written = line.trim_end_matches(['\r', '\n']);
+            let line_break = TextSize::new((end + written.len()) as u32);
+            let next = tokens.partition_point(|token| token.end() <= line_break);
+            let in_string = tokens.get(next).is_some_and(|token| token.start() <= line_break
+                && matches!(token.kind(), TokenKind::String | TokenKind::FStringMiddle | TokenKind::TStringMiddle));
+            if !written.ends_with('\\') && !in_string {
                 break;
             }
+            end += line.len();
         }
         false
     }
@@ -2427,16 +2438,18 @@ mod noqa_tests {
         several.sort();
         assert_eq!(several, ["E501", "F401", "OLS02001"]);
         for (comment, expected) in [
-            ("# ruff: noqa", true),
-            ("# flake8: noqa", true),
-            ("# ruff: noqa: E402, F401", true),
-            ("# ruff: noqa: E402", false),
-            ("# noqa", false),
+            ("# ruff: noqa", codes(&["F401", "F841"])),
+            ("# flake8: noqa", codes(&["F401", "F841"])),
+            ("# ruff: noqa: E402, F401", codes(&["F401"])),
+            ("# ruff: noqa: F841", codes(&["F841"])),
+            ("# ruff: noqa: E402", None),
+            ("# noqa", None),
         ] {
-            assert_eq!(NoqaInfo::of_file_comment(comment).is_some(), expected, "{comment}");
+            assert_eq!(NoqaInfo::of_file_comment(comment), expected, "{comment}");
         }
-        let f401 = NoqaInfo::Codes(vec![S!("F401")]);
-        assert!(f401.silences("OLS02003") && !f401.silences("OLS02001"));
+        let [f401, f841] = ["F401", "F841"].map(|code| NoqaInfo::Codes(vec![code.to_string()]));
+        assert!(f401.silences("OLS02003") && !f401.silences("OLS02001") && !f401.silences("OLS02004"));
+        assert!(f841.silences("OLS02004") && !f841.silences("OLS02003"));
     }
 
     #[test]

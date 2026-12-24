@@ -13,6 +13,7 @@ use lsp_types::{Diagnostic, DidChangeTextDocumentParams, DidCloseTextDocumentPar
 use odoo_ls_server::S;
 use odoo_ls_server::core::build_scheduler::BuildScheduler;
 use odoo_ls_server::core::config::{ConfigEntry, ConfigKey};
+use odoo_ls_server::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
 use odoo_ls_server::core::file_mgr::FileMgr;
 use odoo_ls_server::core::odoo::{Odoo, SyncOdoo};
 use odoo_ls_server::features::pull_diagnostics::PullDiagnosticsFeature;
@@ -507,4 +508,33 @@ fn test_unused_import_while_typing() {
     let mut doc = Doc::open(&mut session, &script, "import os\n");
     doc.edit(&mut session, "\nimport os\n");
     assert_eq!(doc.published(&session).pop(), Some(vec![unused(1)]));
+}
+
+/// The mark of an unused variable while the file is edited
+#[test]
+fn test_unused_variable_while_typing() {
+    let fixture = Fixture::new();
+    let (mut odoo, mut config) = fixture.server();
+    config.set_diagnostic_setting(DiagnosticCode::OLS02004, DiagnosticSetting::Hint);
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let unused = |line: u32| (line, S!("OLS02004"));
+    let text = "import sys\n\n\ndef f():\n    x = 1\n";
+    let mut doc = Doc::open(&mut session, &fixture.path("ws/flick/user.py"), "y = 1\n");
+    doc.edit(&mut session, &format!("{text}    return sys\n"));
+    assert_eq!(doc.published(&session).pop(), Some(vec![unused(4)]));
+    doc.edit(&mut session, &format!("{text}    return sys, x\n"));
+    assert_eq!(doc.published(&session), [Reports::new()], "used");
+    doc.edit(&mut session, &format!("{text}    return sys\n"));
+    assert_eq!(doc.published(&session), [vec![unused(4)]], "unused again");
+    // the text cannot be parsed: the mark stays where it was, and there is no new one
+    for (above, line) in [("", 4), ("\n", 5)] {
+        doc.edit(&mut session, &format!("{above}{text}    z = 1\n    sys.\n"));
+        let published = doc.published(&session);
+        assert!(!published.is_empty());
+        for reports in published {
+            assert!(reports.iter().any(|(_, code)| code == SYNTAX), "{reports:?}");
+            assert_eq!(reports.into_iter().filter(|(_, code)| code != SYNTAX).collect::<Reports>(), [unused(line)]);
+        }
+    }
+    settled(&session);
 }

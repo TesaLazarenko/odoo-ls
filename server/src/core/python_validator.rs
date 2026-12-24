@@ -16,7 +16,7 @@ use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, Pyt
 use crate::{constants::*, oyarn};
 use crate::core::symbols::{ModuleSymbol};
 use crate::features::node_index_ast::IndexedModule;
-use crate::features::unused_imports::{ImportsOf, unused_imports};
+use crate::features::unused_names::{ImportsOf, unused_names};
 use crate::threads::SessionInfo;
 use crate::utils::{PathSanitizer as _};
 use crate::S;
@@ -116,7 +116,7 @@ impl PythonValidator {
                     FileInfo::prepare_ast(session, file_info_key);
                 }
                 // a dependency changed, or the file was edited: what is shown is kept if the text cannot be parsed
-                let shown_unused = FileInfo::shown_reports(session, file_info_key, DiagnosticCode::OLS02003);
+                let shown_unused = FileInfo::shown_reports(session, file_info_key, &[DiagnosticCode::OLS02003, DiagnosticCode::OLS02004]);
                 session.file_mgr_mut()[file_info_key].replace_diagnostics(DiagnosticSource::PY_VALIDATION, vec![]);
                 if session.file_mgr()[file_info_key].file_info_ast.text_hash != session.st().get_processed_text_hash(source_file_key) {
                     session.st_mut().set_build_status(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::INVALID);
@@ -126,7 +126,7 @@ impl PythonValidator {
                     let old_noqa = session.current_noqa.clone();
                     session.current_noqa = session.st().get_noqas(symbol);
                     self.validate_body(session, py_ast.get_stmts());
-                    self.report_unused_imports(session, file_info_key, &py_ast, shown_unused);
+                    self.report_unused_names(session, file_info_key, &py_ast, shown_unused);
                     session.current_noqa = old_noqa;
                 }
                 let symbol = self.sym_stack[0];
@@ -218,39 +218,48 @@ impl PythonValidator {
         }
     }
 
-    /// OLS02003. In a text that cannot be parsed the uses may be missing: only what was `shown` already is reported, if it
-    /// still looks unused.
-    fn report_unused_imports(&mut self, session: &mut SessionInfo, file_info: FileInfoKey, ast: &IndexedModule, shown: Vec<Diag>) {
-        const CODE: DiagnosticCode = DiagnosticCode::OLS02003;
+    /// OLS02003 and OLS02004. In a text that cannot be parsed the uses may be missing: only what was `shown` already is
+    /// reported, if it still looks unused.
+    fn report_unused_names(&mut self, session: &mut SessionInfo, file_info: FileInfoKey, ast: &IndexedModule, shown: Vec<Diag>) {
         let symbol = self.sym_stack[0];
-        if !session.st().in_workspace(symbol) || get_severity(CODE, session).is_none() {
+        if !session.st().in_workspace(symbol) {
             return;
         }
         let module_name;
-        let of = match symbol {
-            SymbolKey::File(_) => ImportsOf::File,
+        let imports = match symbol {
+            _ if get_severity(DiagnosticCode::OLS02003, session).is_none() => None,
+            SymbolKey::File(_) => Some(ImportsOf::File),
             SymbolKey::Module(_) => {
                 module_name = session.st().name(symbol).to_string();
-                ImportsOf::OdooModule(&module_name)
+                Some(ImportsOf::OdooModule(&module_name))
             },
-            _ => return,
+            // the `__init__.py` of a package: other files import the names from it
+            _ => None,
         };
-        let Some(text) = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string()) else { return };
-        let mut unused = unused_imports(ast.get_stmts(), ast.parsed.tokens(), &text, of);
-        let code = CODE.to_string();
-        let file = &session.file_mgr()[file_info];
-        let encoding = session.sync_odoo.encoding;
-        unused.retain(|import| !file.is_silenced_at(import.range.start(), CODE, encoding)
-            && !file.is_silenced_at(import.statement, CODE, encoding)
-            && !import.definitions.iter().any(|start| file.noqas_blocs.get(&start.to_u32()).is_some_and(|noqa| noqa.silences(&code))));
-        if !ast.parsed.errors().is_empty() {
-            self.diagnostics.extend(shown.into_iter().filter(|report| unused.iter().any(|import| import.range == report.range())));
+        let variables = get_severity(DiagnosticCode::OLS02004, session).is_some();
+        if imports.is_none() && !variables {
             return;
         }
-        for import in unused {
-            if let Some(mut report) = create_diag(session, CODE, &[&import.name], import.range) {
-                report.add_tag(DiagnosticTag::UNNECESSARY);
-                self.diagnostics.push(report);
+        let Some(text) = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string()) else { return };
+        let unused = unused_names(ast.get_stmts(), ast.parsed.tokens(), &text, imports, variables);
+        let encoding = session.sync_odoo.encoding;
+        for (code, mut names) in [(DiagnosticCode::OLS02003, unused.imports), (DiagnosticCode::OLS02004, unused.variables)] {
+            let written = code.to_string();
+            let file = &session.file_mgr()[file_info];
+            names.retain(|name| !file.is_silenced_at(name.range.start(), code, ast.parsed.tokens(), encoding)
+                && !file.is_silenced_at(name.statement, code, ast.parsed.tokens(), encoding)
+                && !name.definitions.iter().any(|start| file.noqas_blocs.get(&start.to_u32()).is_some_and(|noqa| noqa.silences(&written))));
+            if !ast.parsed.errors().is_empty() {
+                self.diagnostics.extend(shown.iter()
+                    .filter(|report| report.has_code(code) && names.iter().any(|name| name.range == report.range()))
+                    .cloned());
+                continue;
+            }
+            for name in names {
+                if let Some(mut report) = create_diag(session, code, &[&name.name], name.range) {
+                    report.add_tag(DiagnosticTag::UNNECESSARY);
+                    self.diagnostics.push(report);
+                }
             }
         }
     }

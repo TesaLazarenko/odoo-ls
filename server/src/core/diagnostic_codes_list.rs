@@ -7,7 +7,7 @@ Error codes for OdooLS diagnostics are in the format:
 OLS<Section><CodeNumber> (OLSXXYYY)
 Sections:
 - Python / Syntax 01
-- Import 02
+- Import, unused names 02
 - Odoo / inheritance, model dependency, missing dependencies ,modules... 03
     - 033XX: Deprecations
 - Manifest 04
@@ -82,6 +82,11 @@ OLS02002, DiagnosticSetting::Warning, "Failed to evaluate {0}",
 * An import that may fail (in a `try` that handles `ImportError`) is not reported, nor those of an `__init__.py`, except the imports of the `__init__.py` of an Odoo module that come from outside the module.
 */
 OLS02003, DiagnosticSetting::Hint, "'{0}' is imported but never used in this file",
+/**
+* A variable of a function that is assigned but never read, also by `with ... as name` and `:=`, or the name of an `except ... as name` anywhere: editors show it greyed out. Disabled by default, as PyCharm and Pylance have such a check of their own; `OLS02004 = "Hint"` in the `diagnostic_settings` of the configuration enables it.
+* Not reported: names that start with `_`, `context` (Odoo reads the language of a translation from it), parameters that get no other value, names unpacked from several values, the names of `for` and `match`. A variable that is needed all the same is kept with `# noqa: F841` or with a name that starts with `_`.
+*/
+OLS02004, DiagnosticSetting::Disabled, "'{0}' is assigned but never used",
 /**
 * With the Environment (often via self.env, or in @api.returns, you are trying to get a recordset of a model that is not defined in the current module or in the dependencies of the current module.
 * Even if it could work, this is strongly not recommended, as the model you are referring to could be not available on a live database.

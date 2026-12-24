@@ -48,6 +48,7 @@ pub mod ols01012;
 pub mod ols02001;
 pub mod ols02002;
 pub mod ols02003;
+pub mod ols02004;
 pub mod ols03000_1_to_23;
 pub mod ols03009_operators;
 pub mod ols03018_compute_sql;
