@@ -1,9 +1,10 @@
 use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use lsp_types::DiagnosticTag;
 use tracing::{trace, warn};
 use std::path::Path;
 use crate::core::build_scheduler::BuildScheduler;
-use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
+use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag, get_severity};
 use crate::core::entry_point::EntryPointKey;
 use crate::core::evaluation_context::{ContextKey, ContextValue};
 use crate::core::file_mgr::FileInfoKey;
@@ -14,6 +15,8 @@ use crate::core::odoo::{SyncOdoo, Unloaded};
 use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, PythonBuildableSymbolKey, SourceFileKey, SymbolKey};
 use crate::{constants::*, oyarn};
 use crate::core::symbols::{ModuleSymbol};
+use crate::features::node_index_ast::IndexedModule;
+use crate::features::unused_imports::{ImportsOf, unused_imports};
 use crate::threads::SessionInfo;
 use crate::utils::{PathSanitizer as _};
 use crate::S;
@@ -109,10 +112,12 @@ impl PythonValidator {
                     trace!("VALIDATION - PYTHON FILE {}", session.st().paths(symbol).first().unwrap_or(&S!("No path found")));
                 }
                 session.st_mut().set_build_status(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::IN_PROGRESS);
-                session.file_mgr_mut()[file_info_key].replace_diagnostics(DiagnosticSource::PY_VALIDATION, vec![]);
                 if !session.file_mgr()[file_info_key].file_info_ast.ast.is_built() {
                     FileInfo::prepare_ast(session, file_info_key);
                 }
+                // a dependency changed, or the file was edited: what is shown is kept if the text cannot be parsed
+                let shown_unused = FileInfo::shown_reports(session, file_info_key, DiagnosticCode::OLS02003);
+                session.file_mgr_mut()[file_info_key].replace_diagnostics(DiagnosticSource::PY_VALIDATION, vec![]);
                 if session.file_mgr()[file_info_key].file_info_ast.text_hash != session.st().get_processed_text_hash(source_file_key) {
                     session.st_mut().set_build_status(symbol.unwrap_buildable_key(), BuildSteps::VALIDATION, BuildStatus::INVALID);
                     return;
@@ -121,6 +126,7 @@ impl PythonValidator {
                     let old_noqa = session.current_noqa.clone();
                     session.current_noqa = session.st().get_noqas(symbol);
                     self.validate_body(session, py_ast.get_stmts());
+                    self.report_unused_imports(session, file_info_key, &py_ast, shown_unused);
                     session.current_noqa = old_noqa;
                 }
                 let symbol = self.sym_stack[0];
@@ -128,6 +134,8 @@ impl PythonValidator {
                     ModuleSymbol::validate_manifest(m, session);
                 }
                 session.file_mgr_mut()[file_info_key].replace_diagnostics(DiagnosticSource::PY_VALIDATION, self.diagnostics.clone());
+                let file_info = &mut session.file_mgr_mut()[file_info_key];
+                file_info.validated_hash = Some(file_info.file_info_ast.text_hash);
             },
             SymbolKey::Function(f) => {
                 if DEBUG_STEPS && (!DEBUG_STEPS_ONLY_INTERNAL || !session.st().is_external(symbol)) {
@@ -206,6 +214,43 @@ impl PythonValidator {
                     && ! session.file_mgr()[file].opened {
                         session.file_mgr_mut()[file].evict_ast();
                     }
+            }
+        }
+    }
+
+    /// OLS02003. In a text that cannot be parsed the uses may be missing: only what was `shown` already is reported, if it
+    /// still looks unused.
+    fn report_unused_imports(&mut self, session: &mut SessionInfo, file_info: FileInfoKey, ast: &IndexedModule, shown: Vec<Diag>) {
+        const CODE: DiagnosticCode = DiagnosticCode::OLS02003;
+        let symbol = self.sym_stack[0];
+        if !session.st().in_workspace(symbol) || get_severity(CODE, session).is_none() {
+            return;
+        }
+        let module_name;
+        let of = match symbol {
+            SymbolKey::File(_) => ImportsOf::File,
+            SymbolKey::Module(_) => {
+                module_name = session.st().name(symbol).to_string();
+                ImportsOf::OdooModule(&module_name)
+            },
+            _ => return,
+        };
+        let Some(text) = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string()) else { return };
+        let mut unused = unused_imports(ast.get_stmts(), ast.parsed.tokens(), &text, of);
+        let code = CODE.to_string();
+        let file = &session.file_mgr()[file_info];
+        let encoding = session.sync_odoo.encoding;
+        unused.retain(|import| !file.is_silenced_at(import.range.start(), CODE, encoding)
+            && !file.is_silenced_at(import.statement, CODE, encoding)
+            && !import.definitions.iter().any(|start| file.noqas_blocs.get(&start.to_u32()).is_some_and(|noqa| noqa.silences(&code))));
+        if !ast.parsed.errors().is_empty() {
+            self.diagnostics.extend(shown.into_iter().filter(|report| unused.iter().any(|import| import.range == report.range())));
+            return;
+        }
+        for import in unused {
+            if let Some(mut report) = create_diag(session, CODE, &[&import.name], import.range) {
+                report.add_tag(DiagnosticTag::UNNECESSARY);
+                self.diagnostics.push(report);
             }
         }
     }

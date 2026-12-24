@@ -19,7 +19,7 @@ use odoo_ls_server::features::pull_diagnostics::PullDiagnosticsFeature;
 use odoo_ls_server::threads::SessionInfo;
 use odoo_ls_server::utils::PathSanitizer;
 
-const MODEL: &str = "import missing_flick_ols
+const MODEL: &str = "import missing_flick_ols  # noqa: F401
 from odoo import models
 
 
@@ -56,8 +56,8 @@ impl Fixture {
             ("ws/flick/__manifest__.py", MANIFEST),
             ("ws/flick/__init__.py", "from . import model, user\n"),
             ("ws/flick/model.py", MODEL),
-            ("ws/flick/user.py", "from .model import Flick\nimport missing_user_ols\n"),
-            ("alone/script.py", "import missing_flick_ols\n"),
+            ("ws/flick/user.py", "from .model import Flick  # noqa: F401\nimport missing_user_ols  # noqa: F401\n"),
+            ("alone/script.py", "import missing_flick_ols  # noqa: F401\n"),
             ("lib/far/__manifest__.py", "{'name': 'far', 'depends': ['base']}\n"),
             ("lib/far/__init__.py", "from . import model\n"),
             ("lib/far/model.py", MODEL),
@@ -187,7 +187,7 @@ fn test_python_edit_publishes_the_reports_once() {
     let (mut odoo, config) = fixture.server();
     let mut session = crate::common::create_init_session(&mut odoo, config);
     let (mut doc, all) = open_model(&mut session, &fixture);
-    let user = Doc::open(&mut session, &fixture.path("ws/flick/user.py"), "from .model import Flick\nimport missing_user_ols\n");
+    let user = Doc::open(&mut session, &fixture.path("ws/flick/user.py"), "from .model import Flick  # noqa: F401\nimport missing_user_ols  # noqa: F401\n");
     doc.published(&session);
     for lines in 1..=3 {
         doc.edit(&mut session, &format!("{}{MODEL}", "\n".repeat(lines)));
@@ -212,9 +212,9 @@ fn test_python_edit_publishes_the_reports_once() {
         assert_eq!(doc.published(&session), [down(&all, lines)], "{text:?}");
     }
     // the last reports go: one empty list; a `noqa` hides them as well
-    doc.edit(&mut session, "from odoo import models\n");
+    doc.edit(&mut session, "from odoo import models\nmodels\n");
     assert_eq!(doc.published(&session), [Reports::new()], "no report left");
-    doc.edit(&mut session, "import missing_flick_ols\n");
+    doc.edit(&mut session, "import missing_flick_ols  # noqa: F401\n");
     assert_eq!(doc.published(&session), [vec![all[0].clone()]]);
     doc.edit(&mut session, "import missing_flick_ols  # noqa\n");
     assert_eq!(doc.published(&session), [Reports::new()], "noqa");
@@ -229,7 +229,7 @@ fn test_edited_file_is_validated_before_its_dependents() {
     fs::write(fixture.path("ws/flick/__init__.py"), format!("from . import {}, model\n", names.join(", "))).unwrap();
     for name in &names {
         // uses the model by its name: only its validation depends on the edited file, and is queued at once
-        fs::write(fixture.path(&format!("ws/flick/{name}.py")), format!("from odoo import models\nimport missing_user_ols\n\n\nclass User(models.Model):\n    _name = 'flick.{name}'\n    _description = 'User'\n\n    def call(self):\n        return self.env['flick.model'].use()\n")).unwrap();
+        fs::write(fixture.path(&format!("ws/flick/{name}.py")), format!("from odoo import models\nimport missing_user_ols  # noqa: F401\n\n\nclass User(models.Model):\n    _name = 'flick.{name}'\n    _description = 'User'\n\n    def call(self):\n        return self.env['flick.model'].use()\n")).unwrap();
     }
     let (mut odoo, config) = fixture.server();
     let mut session = crate::common::create_init_session(&mut odoo, config);
@@ -318,7 +318,7 @@ fn test_python_file_closed_or_not_validated_keeps_no_old_report() {
     // the server has to restart (too many files changed): what is known is published, nothing waits
     let mut doc = Doc::open(&mut session, Path::new(&path), &saved);
     doc.published(&session);
-    doc.edit_held(&mut session, "import missing_flick_ols\n");
+    doc.edit_held(&mut session, "import missing_flick_ols  # noqa: F401\n");
     session.sync_odoo.watched_file_updates = u32::MAX;
     assert!(!BuildScheduler::process_rebuilds(&mut session, false));
     settled(&session);
@@ -327,7 +327,7 @@ fn test_python_file_closed_or_not_validated_keeps_no_old_report() {
     rebuild(&mut session);
     assert_eq!(doc.published(&session), [all[..1].to_vec()], "rebuilt after all");
     // the same when the rebuild finds that it needs a restart
-    doc.edit_held(&mut session, "\nimport missing_flick_ols\n");
+    doc.edit_held(&mut session, "\nimport missing_flick_ols  # noqa: F401\n");
     session.sync_odoo.need_rebuild = true;
     BuildScheduler::process_rebuilds(&mut session, false);
     settled(&session);
@@ -347,11 +347,11 @@ fn test_python_file_closed_or_not_validated_keeps_no_old_report() {
 
     // a file of no workspace, that is its own entry while it is open
     let alone = fixture.path("alone/script.py");
-    let mut doc = Doc::open(&mut session, &alone, "import missing_flick_ols\n");
+    let mut doc = Doc::open(&mut session, &alone, "import missing_flick_ols  # noqa: F401\n");
     assert_eq!(doc.published(&session).last().map(Vec::len), Some(1), "a standalone file");
-    doc.edit(&mut session, "\nimport missing_flick_ols\n");
+    doc.edit(&mut session, "\nimport missing_flick_ols  # noqa: F401\n");
     assert_eq!(doc.published(&session), [down(&all[..1].to_vec(), 1)]);
-    let saved = "\n\nimport missing_flick_ols\n";
+    let saved = "\n\nimport missing_flick_ols  # noqa: F401\n";
     doc.edit_held(&mut session, saved);
     fs::write(&alone, saved).unwrap();
     let watch = Doc { path: doc.path.clone(), version: 0 };
@@ -359,9 +359,14 @@ fn test_python_file_closed_or_not_validated_keeps_no_old_report() {
     rebuild(&mut session);
     assert_eq!(watch.published(&session), [Reports::new()], "a standalone file closed before its validation");
 
+    // the comments count from the first text on
+    let silent = Doc::open(&mut session, &fixture.path("alone/silent.py"), "import missing_flick_ols  # noqa\n");
+    assert!(silent.published(&session).iter().all(Vec::is_empty), "noqa in a standalone file just opened");
+    silent.close(&mut session);
+
     // the files are dropped (a reset)
     let mut doc = Doc::open(&mut session, &alone, saved);
-    doc.edit(&mut session, "import missing_flick_ols\n");
+    doc.edit(&mut session, "import missing_flick_ols  # noqa: F401\n");
     assert_eq!(doc.published(&session).last().map(Vec::len), Some(1));
     doc.edit_held(&mut session, saved);
     FileMgr::clear(&mut session);
@@ -454,4 +459,52 @@ fn test_python_pull_before_the_validation() {
         ranges
     };
     assert_eq!(ranges(&before), ranges(&after), "the reports were moved to their places");
+}
+
+/// The mark of an unused import while the file is edited
+#[test]
+fn test_unused_import_while_typing() {
+    let fixture = Fixture::new();
+    let (mut odoo, config) = fixture.server();
+    let mut session = crate::common::create_init_session(&mut odoo, config);
+    let unused = |line: u32| (line, S!("OLS02003"));
+    let text = "import os\nimport sys\nsys.path\n";
+    let mut doc = Doc::open(&mut session, &fixture.path("ws/flick/user.py"), "x = 1\n");
+    doc.edit(&mut session, text);
+    assert_eq!(doc.published(&session).pop(), Some(vec![unused(0)]));
+    doc.edit(&mut session, &format!("\n{text}"));
+    assert_eq!(doc.published(&session), [vec![unused(1)]], "a line above");
+    doc.edit(&mut session, &format!("{text}os.getcwd()\n"));
+    assert_eq!(doc.published(&session), [Reports::new()], "used");
+    doc.edit(&mut session, text);
+    assert_eq!(doc.published(&session), [vec![unused(0)]], "unused again");
+    // the text cannot be parsed: the mark stays where it was, and there is no new one
+    let marks = |session: &SessionInfo, doc: &Doc, what: &str| -> Reports {
+        let published = doc.published(session);
+        assert!(!published.is_empty(), "{what}");
+        let marks: Vec<Reports> = published.into_iter().map(|reports| {
+            assert!(reports.iter().any(|(_, code)| code == SYNTAX), "{what}: {reports:?}");
+            reports.into_iter().filter(|(_, code)| code != SYNTAX).collect()
+        }).collect();
+        assert!(marks.iter().all(|reports| *reports == marks[0]), "{what}: {marks:?}");
+        marks[0].clone()
+    };
+    doc.edit(&mut session, "import os\nimport sys\nsys.path.(\n");
+    assert_eq!(marks(&session, &doc, "broken"), [unused(0)]);
+    doc.edit(&mut session, "\nimport os\nimport sys\nsys.path.(\n");
+    assert_eq!(marks(&session, &doc, "a line above, still broken"), [unused(1)]);
+    doc.edit(&mut session, "\nimport os\nimport sys\nos.path.(\n");
+    let published = doc.published(&session);
+    assert!(published.last().unwrap().iter().all(|(_, code)| code == SYNTAX), "used in the broken text: {published:?}");
+    doc.edit(&mut session, &format!("\n{text}"));
+    assert_eq!(doc.published(&session).pop(), Some(vec![unused(1)]), "fixed");
+    settled(&session);
+
+    // a script of the module that nothing imports is looked at once it is open
+    let script = fixture.path("ws/flick/migrations/18.0.1.0/pre-x.py");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "import os\n").unwrap();
+    let mut doc = Doc::open(&mut session, &script, "import os\n");
+    doc.edit(&mut session, "\nimport os\n");
+    assert_eq!(doc.published(&session).pop(), Some(vec![unused(1)]));
 }

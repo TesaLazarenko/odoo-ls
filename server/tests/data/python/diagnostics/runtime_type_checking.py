@@ -1,5 +1,5 @@
 # Run-time uses of names that exist only under TYPE_CHECKING: NameError when executed.
-import typing
+import typing  # noqa: F401
 from typing import TYPE_CHECKING, Annotated, Callable, List, Optional, Union, cast
 
 if TYPE_CHECKING:

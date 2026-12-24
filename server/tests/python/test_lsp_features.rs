@@ -392,7 +392,7 @@ pub fn test_pull_diagnostics(mut session: SessionInfo) {
     let codes: Vec<String> = full.full_document_diagnostic_report.items.iter()
         .filter_map(|d| match &d.code { Some(lsp_types::NumberOrString::String(c)) => Some(c.clone()), _ => None })
         .collect();
-    assert!(!codes.is_empty() && codes.iter().all(|c| c == "OLS02001"), "{codes:?}");
+    assert!(!codes.is_empty() && codes.iter().all(|c| c == "OLS02001" || c == "OLS02003"), "{codes:?}");
     let id = full.full_document_diagnostic_report.result_id.clone();
     assert!(matches!(pull(&mut session, id), Some(DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Unchanged(_)))));
     Odoo::handle_did_close(&mut session, DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri: uri.clone() } });
@@ -439,14 +439,14 @@ pub fn test_empty_diagnostics_are_pushed_once(mut session: SessionInfo) {
     });
     pushed(&mut session);
     Odoo::handle_did_open(&mut session, DidOpenTextDocumentParams {
-        text_document: TextDocumentItem { uri: uri.clone(), language_id: "python".to_string(), version: 1, text: "import os\n".to_string() },
+        text_document: TextDocumentItem { uri: uri.clone(), language_id: "python".to_string(), version: 1, text: "import os\nos.sep\n".to_string() },
     });
     assert_eq!(pushed(&mut session), Vec::<usize>::new(), "nothing to show, nothing to clear");
-    change(&mut session, 2, "import dscsqdcd\n");
+    change(&mut session, 2, "import dscsqdcd  # noqa: F401\n");
     assert_eq!(pushed(&mut session).last(), Some(&1), "the diagnostic is pushed");
-    change(&mut session, 3, "import os\n");
+    change(&mut session, 3, "import os\nos.sep\n");
     assert_eq!(pushed(&mut session), vec![0], "fixed: cleared once");
-    change(&mut session, 4, "import os\nimport sys\n");
+    change(&mut session, 4, "import os\nimport sys\nos.sep, sys.path\n");
     assert_eq!(pushed(&mut session), Vec::<usize>::new(), "still nothing to show");
     Odoo::handle_did_close(&mut session, DidCloseTextDocumentParams { text_document: TextDocumentIdentifier { uri: uri.clone() } });
     pushed(&mut session);

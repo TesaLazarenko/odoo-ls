@@ -1,5 +1,5 @@
-from odoo import api, fields, models, _, tools
-from odoo.tests.common import Form # OLS03301
+from odoo import api, fields, models, _, tools  # noqa: F401
+from odoo.tests.common import Form # OLS03301, OLS02003
 from odoo.tests import common
 
 class BaseTestModel(models.Model):
@@ -26,7 +26,7 @@ class A(common.Form): # OLS01001, OLS03301
         Form = common.Form # OLS03301
 
 
-from odoo.tools import ormcache, cache  # Ok up to 19.x, deprecated since 20.0
+from odoo.tools import ormcache, cache  # Ok up to 19.x, deprecated since 20.0  # noqa: F401
 
 
 class ArchEvalReferenceAdd(models.Model):

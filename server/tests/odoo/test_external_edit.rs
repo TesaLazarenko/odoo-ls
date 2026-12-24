@@ -642,7 +642,7 @@ fn test_cycle_of_two_star_imports_edited() {
         ("ws/g10/__init__.py", "from . import a, b, c\n"),
         ("ws/g10/a.py", a_text),
         ("ws/g10/b.py", "from .a import *\nZ = 1\n"),
-        ("ws/g10/c.py", "from .b import helper, Z\n"),
+        ("ws/g10/c.py", "from .b import helper, Z  # noqa: F401\n"),
     ]);
     let (mut odoo, mut config) = crate::common::setup_server(true);
     config.set_string_list(ConfigKey::AddonsPaths, [root.join("ws").sanitize()]);

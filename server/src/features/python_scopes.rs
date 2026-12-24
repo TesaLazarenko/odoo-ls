@@ -127,6 +127,9 @@ struct Scope {
     parent: Option<usize>,
     /// the name of the `def` or `class`
     owner: Option<TextRange>,
+    /// every name the scope binds, in any branch: `bound` forgets those of a branch that does not run
+    /// (`if TYPE_CHECKING:`), which are still names of the scope
+    names: HashSet<String>,
     bound: HashSet<String>,
     /// names whose only binding here is a module/class annotation without a value: they are declarations of
     /// this scope for symbols, but do not assign a runtime value (so they do not shadow outer typing state)
@@ -201,11 +204,20 @@ impl PythonScopes {
         Self::built(Builder::new(text, None), stmts)
     }
 
+    /// The names and their scopes, for a caller that does not ask how the names of `typing` are used: much faster on a
+    /// large file. A string that is an annotation in some branch counts as one.
+    pub fn names_of(stmts: &[Stmt], text: &str) -> Self {
+        let mut builder = Builder::new(text, None);
+        builder.names_only = true;
+        Self::built(builder, stmts)
+    }
+
     fn built(mut builder: Builder, stmts: &[Stmt]) -> Self {
         // The final module-level typing aliases and shadows, as they are once the whole module has run: the body of
         // a function or a lambda executes then, so it sees those and not the state at its `def` in the file.
         let text = builder.text;
         let mut prepass = Builder::new(text, None);
+        prepass.names_only = builder.names_only;
         for stmt in stmts {
             prepass.visit_stmt_for_bindings(stmt);
         }
@@ -257,16 +269,18 @@ impl PythonScopes {
         if occurrence.attribute {
             return None;
         }
-        let name = occurrence.name.as_str();
-        let mut current = occurrence.scope;
-        // the names of a class are those of its own body
-        let mut sees_class = true;
+        self.lookup(occurrence.scope, &occurrence.name, true)
+    }
+
+    /// The scope that binds `name` for code of the scope `current`. `sees_class`: whether that code sees the names of
+    /// a class it stands in, which are those of its own body only.
+    fn lookup(&self, mut current: usize, name: &str, mut sees_class: bool) -> Option<usize> {
         loop {
             let scope = &self.scopes[current];
             if scope.globals.contains(name) {
                 return Some(Self::MODULE);
             }
-            if scope.bound.contains(name) && !scope.nonlocals.contains(name) && (scope.kind != ScopeKind::Class || sees_class) {
+            if scope.names.contains(name) && !scope.nonlocals.contains(name) && (scope.kind != ScopeKind::Class || sees_class) {
                 return Some(current);
             }
             sees_class &= matches!(scope.kind, ScopeKind::TypeParams | ScopeKind::Handler);
@@ -295,6 +309,44 @@ impl PythonScopes {
             && !self.bound_to(body, &occurrence.name).any(|other| other.binds
                 && matches!(other.kind, NameKind::ImportFrom | NameKind::Import | NameKind::ImportAlias)
                 && other.range.end() <= occurrence.range.start())
+    }
+
+    /// The names that are read, each with the scope that binds it. `also` are the starts of names that are read although
+    /// they are bound (`n += 1`, `del n`), `declared` of those that are not read although they do not bind (`global n`).
+    pub fn read_names(&self, also: &HashSet<TextSize>, declared: &HashSet<TextSize>) -> HashSet<(usize, &str)> {
+        let mut read = HashSet::default();
+        for occurrence in self.occurrences.iter().filter(|occurrence| !occurrence.attribute) {
+            let start = occurrence.range.start();
+            if (occurrence.binds && !also.contains(&start)) || declared.contains(&start) {
+                continue;
+            }
+            let name = occurrence.name.as_str();
+            let Some(scope) = self.binding(occurrence) else { continue };
+            read.insert((scope, name));
+            // the body of a class reads the name of outside until it has bound its own (`k = staticmethod(k)`): that of the
+            // module, whatever the functions around the class bind
+            if self.scopes[scope].kind == ScopeKind::Class
+                && let Some(parent) = self.scopes[scope].parent
+                && let Some(outside) = self.lookup(parent, name, false)
+            {
+                read.insert((outside, name));
+                if self.scopes[Self::MODULE].names.contains(name) {
+                    read.insert((Self::MODULE, name));
+                }
+            }
+        }
+        read
+    }
+
+    /// The function, class or module whose body runs the code where the name is written.
+    pub fn body_scope(&self, occurrence: &Occurrence) -> usize {
+        let mut scope = occurrence.scope;
+        while matches!(self.scopes[scope].kind, ScopeKind::Handler | ScopeKind::Comprehension | ScopeKind::TypeParams)
+            && let Some(parent) = self.scopes[scope].parent
+        {
+            scope = parent;
+        }
+        scope
     }
 
     /// Whether a name the file binds may be one of a `from m import *` too.
@@ -394,6 +446,9 @@ struct Builder<'t> {
     text: &'t str,
     /// what is not there is passed over
     only: Option<TextSize>,
+    /// only the names and their scopes are asked for: the state of the typing names is not followed through each branch,
+    /// which copies all the names known so far; a name that was one of `typing` in some branch stays one
+    names_only: bool,
     scopes: Vec<Scope>,
     occurrences: Vec<Occurrence>,
     current: usize,
@@ -426,6 +481,7 @@ impl<'t> Builder<'t> {
         let mut builder = Builder {
             text,
             only,
+            names_only: false,
             scopes: vec![],
             occurrences: vec![],
             current: 0,
@@ -464,6 +520,7 @@ impl Builder<'_> {
             kind,
             parent: (!self.scopes.is_empty()).then_some(previous),
             owner,
+            names: HashSet::default(),
             bound: HashSet::default(),
             annotation_only: HashSet::default(),
             globals: HashSet::default(),
@@ -537,11 +594,14 @@ impl Builder<'_> {
     fn add(&mut self, name: &str, range: TextRange, kind: NameKind, binds: bool) {
         if binds {
             let binding = self.mutation_scope_for(name);
+            self.scopes[binding].names.insert(name.to_string());
             self.scopes[binding].bound.insert(name.to_string());
             self.scopes[binding].annotation_only.remove(name);
             // a binding that is not set again as a typing alias below shadows an earlier one of the same name
-            self.scopes[binding].typing_bindings.remove(name);
-            self.scopes[binding].non_typing_modules.remove(name);
+            if !self.names_only {
+                self.scopes[binding].typing_bindings.remove(name);
+                self.scopes[binding].non_typing_modules.remove(name);
+            }
         }
         if !self.bindings_pass && self.records_range(range) {
             let scope = self.current;
@@ -583,6 +643,9 @@ impl Builder<'_> {
 
     fn set_module_import(&mut self, name: &str) {
         let scope = self.mutation_scope_for(name);
+        if self.names_only && self.scopes[scope].typing_bindings.contains_key(name) {
+            return;
+        }
         self.scopes[scope].non_typing_modules.insert(name.to_string());
         self.scopes[scope].typing_bindings.remove(name);
         self.scopes[scope].annotation_only.remove(name);
@@ -610,6 +673,9 @@ impl Builder<'_> {
 
     fn snapshot_typing(&self) -> TypingSnapshot {
         let mut scopes = vec![];
+        if self.names_only {
+            return TypingSnapshot { scopes };
+        }
         let mut current = Some(self.current);
         while let Some(index) = current {
             let scope = &self.scopes[index];
@@ -639,6 +705,9 @@ impl Builder<'_> {
 
     fn snapshot_bound(&self) -> Vec<(usize, HashSet<String>)> {
         let mut bound = vec![];
+        if self.names_only {
+            return bound;
+        }
         let mut current = Some(self.current);
         while let Some(index) = current {
             let scope = &self.scopes[index];
@@ -1099,6 +1168,7 @@ impl Builder<'_> {
         self.cast_alias_names.insert("cast".to_string());
         let module = &mut self.scopes[PythonScopes::MODULE];
         for (name, binding) in TYPING_STAR.iter() {
+            module.names.insert((*name).to_string());
             module.bound.insert((*name).to_string());
             module.annotation_only.remove(*name);
             module.typing_bindings.insert((*name).to_string(), *binding);
@@ -1486,6 +1556,7 @@ impl Builder<'_> {
                         {
                             self.push(ScopeKind::Handler, None);
                             let scope = self.current;
+                            self.scopes[scope].names.insert(name.id.to_string());
                             self.scopes[scope].bound.insert(name.id.to_string());
                         }
                         self.add(&name.id, name.range(), NameKind::Plain, true);
@@ -2348,6 +2419,7 @@ impl<'a> Visitor<'a> for Builder<'_> {
                         {
                             self.push(ScopeKind::Handler, None);
                             let scope = self.current;
+                            self.scopes[scope].names.insert(name.id.to_string());
                             self.scopes[scope].bound.insert(name.id.to_string());
                         }
                         self.add(&name.id, name.range(), NameKind::Plain, true);
@@ -2590,6 +2662,7 @@ impl<'a> Visitor<'a> for Builder<'_> {
         if !self.scopes[body].globals.contains(name.id.as_str()) && !self.scopes[body].nonlocals.contains(name.id.as_str()) {
             self.push(ScopeKind::Handler, None);
             let scope = self.current;
+            self.scopes[scope].names.insert(name.id.to_string());
             self.scopes[scope].bound.insert(name.id.to_string());
         }
         self.add(&name.id, name.range(), NameKind::Plain, true);
@@ -2649,6 +2722,20 @@ mod tests {
         assert_eq!(same(text, "y", 0), ["1:0", "4:9", "6:15", "7:8", "8:15"]);
         assert_eq!(same(text, "y = y", 0), ["3:4", "3:8", "4:20"]);
         assert_eq!(same(text, "C:", 0), ["2:6", "5:20", "5:33"]);
+    }
+
+    #[test]
+    fn test_type_checking_branch() {
+        let text = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from a import X as Y\nelse:\n    Z = 1\ndef f(y: 'Y', z: Y): return Z\n";
+        let expected = ["3:23", "6:10", "6:17"];
+        for nth in 0..3 {
+            let start = ["Y\n", "Y'", "Y)"][nth];
+            assert_eq!(same(text, start, 0), expected, "{start:?}");
+        }
+        assert_eq!(same(text, "Z =", 0), ["5:4", "6:28"]);
+        // in a function
+        let text = "import typing\ndef g():\n    if typing.TYPE_CHECKING:\n        from a import X\n    x: 'X' = 1\n";
+        assert_eq!(same(text, "X\n", 0), ["4:22", "5:8"]);
     }
 
     #[test]

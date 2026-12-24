@@ -17,6 +17,6 @@ try:
 except:  # noqa: E722
     module_two_models = None
 try:
-    import odoo.addons.module_1.models as unsafe_models
+    import odoo.addons.module_1.models as unsafe_models  # noqa: F401
 except KeyError:
     unsafe_models = None

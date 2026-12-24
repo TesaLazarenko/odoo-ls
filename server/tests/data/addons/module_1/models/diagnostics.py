@@ -1,5 +1,5 @@
-from odoo import api, fields, models, _, tools
-from odoo.addons.module_2.models import base_test_models # OLS03003
+from odoo import api, fields, models, _, tools  # noqa: F401
+from odoo.addons.module_2.models import base_test_models # OLS03003, OLS02003
 
 class ModelWithDiagnostics(models.Model):
     _name = "module_1.diagnostics_model"
@@ -180,4 +180,4 @@ class ConcreteO2mLine(models.Model):
 
     record_id = fields.Many2one("module_1.concrete_o2m_parent")
 
-import odoo.addons.module_2.models.base_test_models # OLS03003
+import odoo.addons.module_2.models.base_test_models # OLS03003, OLS02003

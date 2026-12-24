@@ -3,7 +3,7 @@
 import contextlib
 import enum
 import sys
-from typing import Callable, Generic, Iterator, Protocol, Self, TypeVar
+from typing import Callable, Generic, Iterator, Protocol, Self, TypeVar  # noqa: F401
 from unittest import TestCase
 
 T = TypeVar("T")

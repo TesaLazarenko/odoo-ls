@@ -1,6 +1,6 @@
 import typing
 from typing import Self
-from typing_extensions import Self as ExtSelf
+from typing_extensions import Self as ExtSelf  # noqa: F401
 
 from .compat import cast as compat_cast
 from .compat import ext_cast as compat_ext_cast

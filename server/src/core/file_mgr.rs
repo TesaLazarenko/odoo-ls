@@ -2,7 +2,7 @@ use oxc::{allocator::Allocator, diagnostics::OxcDiagnostic, parser::Parser, sema
 use oxc_linter::{ContextSubHost, ContextSubHostOptions, Message, ModuleRecord};
 use crate::core::js_lint::{JsLint, JsLintSetup};
 use oxc::syntax::module_record::{ExportExportName, ExportImportName, ImportImportName, ModuleRecord as JsModuleRecord};
-use ruff_python_ast::{Expr, ModModule, PySourceType, token::{Token, TokenKind}};
+use ruff_python_ast::{Expr, ModModule, PySourceType, token::TokenKind};
 use ruff_python_parser::Parsed;
 use lsp_types::{DiagnosticSeverity, MessageType, NumberOrString, Position, PublishDiagnosticsParams, Range, TextDocumentContentChangeEvent, Uri};
 use lsp_types::notification::{Notification, PublishDiagnostics};
@@ -45,6 +45,56 @@ pub enum NoqaInfo {
     None,
     All,
     Codes(Vec<String>),
+}
+
+impl NoqaInfo {
+    /// Whether it silences the reports of `code`. `F401` is the name other linters give to an unused import.
+    pub fn silences(&self, code: &str) -> bool {
+        match self {
+            NoqaInfo::None => false,
+            NoqaInfo::All => true,
+            NoqaInfo::Codes(codes) => codes.iter().any(|c| c == code || (c == "F401" && code == "OLS02003")),
+        }
+    }
+
+    /// The directive of a comment of a line: `# noqa`, `# noqa: F401, E501 - why`, `# type: ignore # NOQA`,
+    /// `# odools: noqa`. The codes are the words of capital letters followed by digits; without any, all is silenced.
+    fn of_comment(comment: &str) -> Option<NoqaInfo> {
+        Self::directives(comment, |words| {
+            words.strip_prefix("odools").and_then(|rest| rest.trim_start().strip_prefix(':')).map_or(words, str::trim_start)
+        })
+    }
+
+    /// The directive of a comment that other linters read for the whole file: `# ruff: noqa: F401`, `# flake8: noqa`.
+    /// It is about their checks, of which only the unused imports are ours too.
+    fn of_file_comment(comment: &str) -> Option<NoqaInfo> {
+        let noqa = Self::directives(comment, |words| {
+            words.strip_prefix("ruff").or_else(|| words.strip_prefix("flake8"))
+                .and_then(|rest| rest.trim_start().strip_prefix(':')).map_or("", str::trim_start)
+        })?;
+        noqa.silences("OLS02003").then(|| NoqaInfo::Codes(vec![S!("F401")]))
+    }
+
+    /// `after_prefix` gives what must start with `noqa` in the lower case text of a part of the comment.
+    fn directives(comment: &str, after_prefix: impl Fn(&str) -> &str) -> Option<NoqaInfo> {
+        let found: Vec<NoqaInfo> = comment.split('#').filter_map(|part| {
+            let lower = part.trim_start().to_ascii_lowercase();
+            let rest = after_prefix(&lower).strip_prefix("noqa")?;
+            if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                return None;
+            }
+            let codes: Vec<String> = part[part.len() - rest.len()..]
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| {
+                    let digits = word.trim_start_matches(|c: char| c.is_ascii_uppercase());
+                    digits.len() < word.len() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+                })
+                .map(str::to_string)
+                .collect();
+            Some(if codes.is_empty() { NoqaInfo::All } else { NoqaInfo::Codes(codes) })
+        }).collect();
+        (!found.is_empty()).then(|| combine_noqa_info(&found))
+    }
 }
 
 pub fn combine_noqa_info(noqas: &[NoqaInfo]) -> NoqaInfo {
@@ -504,6 +554,8 @@ pub struct FileInfo {
     diagnostics: HashMap<DiagnosticSource, Vec<Diag>>,
     pub noqas_blocs: HashMap<u32, NoqaInfo>,
     noqas_lines: HashMap<u32, NoqaInfo>,
+    /// the hash of the text its validation diagnostics are of
+    pub validated_hash: Option<u64>,
     diagnostic_filters: Vec<DiagnosticFilter>,
 
     pub diag_test_comments: Vec<(u32, Vec<String>)>, //for tests: line and list of codes
@@ -550,6 +602,7 @@ impl FileInfo {
             diagnostics: HashMap::default(),
             noqas_blocs: HashMap::default(),
             noqas_lines: HashMap::default(),
+            validated_hash: None,
             diagnostic_filters: Vec::new(),
             diag_test_comments: vec![],
             last_used: Cell::new(0),
@@ -1040,7 +1093,7 @@ impl FileInfo {
         // guards see that the AST no longer matches the symbols, and the next update of the file
         // still sees a change (see `update`).
         file.file_info_ast.text_hash = text_hash;
-        let is_external = session.ep_mgr().is_public_only_path(&session.file_mgr()[key].uri);
+        let is_external = !session.file_mgr()[key].opened && session.ep_mgr().is_public_only_path(&session.file_mgr()[key].uri);
         FileInfo::_build_ast(session, key, is_external, None);
     }
 
@@ -1064,61 +1117,69 @@ impl FileInfo {
         let mut lines: HashMap<u32, NoqaInfo> = HashMap::default();
         let mut test_comments: Vec<(u32, Vec<String>)> = Vec::new();
         let mut is_first_expr: bool = true;
-        let mut noqa_to_add = None;
-        let mut previous_token: Option<&Token> = None;
+        // the directive of a line of its own, for the function or class right below it
+        let mut noqa_to_add: Option<NoqaInfo> = None;
+        // where that function or class starts: at its first decorator, if any
+        let mut definition: Option<u32> = None;
+        // the last token that is no comment and no empty line
+        let mut previous: Option<TokenKind> = None;
+        let mut open_brackets: usize = 0;
         for token in parsed_module.tokens().iter() {
-            match token.kind() {
+            let kind = token.kind();
+            match kind {
                 TokenKind::Comment => {
                     let text = &source[token.range()];
-                    if text.starts_with("#noqa") || text.starts_with("# noqa") || text.starts_with("# odools: noqa") {
-                        let after_noqa = text.split("noqa").nth(1);
-                        if let Some(after_noqa) = after_noqa {
-                            let mut codes = vec![];
-                            for code in after_noqa.split(|c: char| c == ',' || c.is_whitespace() || c == ':') {
-                                let code = code.trim();
-                                if !code.is_empty() {
-                                    codes.push(code.to_string());
-                                }
-                            }
-                            if !codes.is_empty() {
-                                noqa_to_add = Some(NoqaInfo::Codes(codes));
-                            } else {
-                                noqa_to_add = Some(NoqaInfo::All);
-                            }
-                            let source_location = text_document.index().source_location(token.start(), text_document.contents(), encoding);
-                            if let Some(previous_token) = previous_token {
-                                let prev_location = text_document.index().source_location(previous_token.start(), text_document.contents(), encoding);
-                                if prev_location.line == source_location.line {
-                                    lines.insert(source_location.line.to_zero_indexed() as u32, noqa_to_add.unwrap());
-                                    noqa_to_add = None;
-                                    continue;
-                                }
-                            }
-                            if is_first_expr {
-                                add_noqa_bloc(&mut blocs, 0, noqa_to_add.unwrap());
-                                noqa_to_add = None;
-                            }
+                    let line_of = |offset| text_document.index().source_location(offset, text_document.contents(), encoding).line.to_zero_indexed() as u32;
+                    let start = token.start().to_usize();
+                    let own_line = source[..start].rsplit(['\n', '\r']).next().unwrap_or("").trim().is_empty();
+                    if let Some(noqa) = NoqaInfo::of_comment(text) {
+                        if !own_line {
+                            lines.insert(line_of(token.start()), noqa);
+                            continue;
                         }
+                        if is_first_expr {
+                            add_noqa_bloc(&mut blocs, 0, noqa);
+                        } else if open_brackets == 0 {
+                            noqa_to_add = Some(noqa);
+                        }
+                    }
+                    if own_line && let Some(noqa) = NoqaInfo::of_file_comment(text) {
+                        add_noqa_bloc(&mut blocs, 0, noqa);
                     }
                     if parse_test_comments
                         && (text.starts_with("#OLS") || text.starts_with("# OLS")) {
                             let codes = text.split(",").map(|s| s.trim().trim_start_matches('#').trim().to_string()).collect::<Vec<String>>();
-                            let source_location = text_document.index().source_location(token.start(), text_document.contents(), encoding);
-                            test_comments.push((source_location.line.to_zero_indexed() as u32, codes));
+                            test_comments.push((line_of(token.start()), codes));
                         }
+                    continue;
                 },
-                TokenKind::Class | TokenKind::Def => {
-                    if noqa_to_add.is_some() {
-                        add_noqa_bloc(&mut blocs, token.range().start().to_u32(), noqa_to_add.unwrap());
-                        noqa_to_add = None;
-                    }
-                }
-                TokenKind::NonLogicalNewline => {}
-                _ => {
-                    is_first_expr = false
-                }
+                TokenKind::NonLogicalNewline => continue,
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => open_brackets += 1,
+                // it is never inside of brackets: one left open while typing ends here
+                TokenKind::Newline => open_brackets = 0,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => open_brackets = open_brackets.saturating_sub(1),
+                _ => {},
             }
-            previous_token = Some(token);
+            is_first_expr = false;
+            let starts_statement = !matches!(kind, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent)
+                && matches!(previous, None | Some(TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent | TokenKind::Semi));
+            if starts_statement {
+                if matches!(kind, TokenKind::At | TokenKind::Async | TokenKind::Def | TokenKind::Class) {
+                    definition.get_or_insert(token.start().to_u32());
+                } else {
+                    (definition, noqa_to_add) = (None, None);
+                }
+            } else if previous == Some(TokenKind::Async) && kind != TokenKind::Def {
+                // `async with`, `async for`
+                (definition, noqa_to_add) = (None, None);
+            }
+            if matches!(kind, TokenKind::Def | TokenKind::Class)
+                && let Some(start) = definition.take()
+                && let Some(noqa) = noqa_to_add.take()
+            {
+                add_noqa_bloc(&mut blocs, start, noqa);
+            }
+            previous = Some(kind);
         }
         NoqaScan { blocs, lines, test_comments }
     }
@@ -1232,6 +1293,39 @@ impl FileInfo {
         Self::publish_diagnostics(session, key);
     }
 
+    /// The reports of `code` the client shows for the file, where they are in its present text: those of the text before an
+    /// edit until the file is validated, and then its own.
+    pub fn shown_reports(session: &SessionInfo, key: FileInfoKey, code: DiagnosticCode) -> Vec<Diag> {
+        let file = &session.file_mgr()[key];
+        let reports = match session.file_mgr().awaiting_validation.get(&key) {
+            Some(kept) => Some(kept),
+            // the offsets are those of the text that was validated
+            None if file.validated_hash == Some(file.file_info_ast.text_hash) => file.diagnostics.get(&DiagnosticSource::PY_VALIDATION),
+            None => None,
+        };
+        reports.into_iter().flatten().filter(|report| report.has_code(code)).cloned().collect()
+    }
+
+    /// Whether a `noqa` silences `code` on the line of `offset`, or on those it goes on with after a backslash, where no
+    /// comment can stand.
+    pub fn is_silenced_at(&self, offset: TextSize, code: DiagnosticCode, encoding: PositionEncoding) -> bool {
+        if self.noqas_lines.is_empty() {
+            return false;
+        }
+        let Some(text) = self.text_document() else { return false };
+        let first = self.offset_to_position(offset.to_u32(), encoding).line;
+        let code = code.to_string();
+        for (number, line) in (first..).zip(text.contents()[offset.to_usize()..].lines()) {
+            if self.noqas_lines.get(&number).is_some_and(|noqa| noqa.silences(&code)) {
+                return true;
+            }
+            if !line.ends_with('\\') {
+                break;
+            }
+        }
+        false
+    }
+
     /// Releases every file that still waits for its validation: a rebuild ended, and nothing would validate them.
     pub fn release_all_diagnostics(session: &mut SessionInfo) {
         let keys: Vec<FileInfoKey> = session.file_mgr().awaiting_validation.keys().copied().collect();
@@ -1337,26 +1431,13 @@ impl FileInfo {
             let lsp_diag = d.into_lsp(&uri, text_range_to_lsp_range);
             let updated_line = lsp_diag.range.start.line;
             if let Some(noqa_line) = file.noqas_lines.get(&updated_line) {
-                match noqa_line {
-                    NoqaInfo::None => {},
-                    NoqaInfo::All => {
-                        continue;
-                    }
-                    NoqaInfo::Codes(codes) => {
-                        match &lsp_diag.code {
-                            None => {continue;},
-                            Some(NumberOrString::Number(n)) => {
-                                if codes.contains(&n.to_string()) {
-                                    continue;
-                                }
-                            },
-                            Some(NumberOrString::String(s)) => {
-                                if codes.contains(s) {
-                                    continue;
-                                }
-                            }
-                        }
-                    }
+                let silenced = match &lsp_diag.code {
+                    None => *noqa_line != NoqaInfo::None,
+                    Some(NumberOrString::Number(n)) => noqa_line.silences(&n.to_string()),
+                    Some(NumberOrString::String(code)) => noqa_line.silences(code),
+                };
+                if silenced {
+                    continue;
                 }
             }
             for filter in file.diagnostic_filters.iter() {
@@ -1811,7 +1892,9 @@ impl FileMgr {
         //Do not modify the file if a version is not given but the file is opened
         let mut updated: bool = false;
         if (version.is_some() && version.unwrap() != -100) || !session.file_mgr()[file_key].opened || force {
-            let is_external = session.ep_mgr().is_public_only_path(uri);
+            // a file on its own becomes an entry once the editor has opened it: after this
+            let is_from_editor = content.is_some();
+            let is_external = !is_from_editor && session.ep_mgr().is_public_only_path(uri);
             updated = FileInfo::update(session, file_key, uri, content, version, is_external, force, is_untitled);
         }
         (updated, file_key)
@@ -2306,5 +2389,83 @@ export class Counter extends Component {
         let parsed = parse_js_inner(&redeclared, "/mod/static/src/lib/x.js", &JsLint::default());
         assert_eq!((parsed.syntax_diagnostics.len(), parsed.lint_diagnostics.len()), (1, 0));
         assert!(!parse_js_inner(&unused, "/mod/static/src/library/x.js", &JsLint::default()).lint_diagnostics.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod noqa_tests {
+    use super::*;
+
+    fn parsed(text: &str) -> ParsedPython {
+        parse_python(&TextDocument::new(text.to_string(), 0), PySourceType::Python, PositionEncoding::Utf16, false, false)
+    }
+
+    fn codes(codes: &[&str]) -> Option<NoqaInfo> {
+        Some(NoqaInfo::Codes(codes.iter().map(|code| code.to_string()).collect()))
+    }
+
+    #[test]
+    fn test_noqa_comments() {
+        for (comment, expected) in [
+            ("# noqa", Some(NoqaInfo::All)),
+            ("#noqa", Some(NoqaInfo::All)),
+            ("# NOQA", Some(NoqaInfo::All)),
+            ("# odools: noqa", Some(NoqaInfo::All)),
+            ("# noqa - why it is so", Some(NoqaInfo::All)),
+            ("# noqa: F401", codes(&["F401"])),
+            ("# noqa:OLS02001", codes(&["OLS02001"])),
+            ("# type: ignore # NOQA:F401", codes(&["F401"])),
+            ("# pylint: disable=x # noqa", Some(NoqaInfo::All)),
+            ("# see noqa", None),
+            ("# noqaish", None),
+            ("# ruff: noqa", None),
+            ("# type: ignore", None),
+        ] {
+            assert_eq!(NoqaInfo::of_comment(comment), expected, "{comment}");
+        }
+        let Some(NoqaInfo::Codes(mut several)) = NoqaInfo::of_comment("# noqa: E501, OLS02001 F401 - reason") else { panic!() };
+        several.sort();
+        assert_eq!(several, ["E501", "F401", "OLS02001"]);
+        for (comment, expected) in [
+            ("# ruff: noqa", true),
+            ("# flake8: noqa", true),
+            ("# ruff: noqa: E402, F401", true),
+            ("# ruff: noqa: E402", false),
+            ("# noqa", false),
+        ] {
+            assert_eq!(NoqaInfo::of_file_comment(comment).is_some(), expected, "{comment}");
+        }
+        let f401 = NoqaInfo::Codes(vec![S!("F401")]);
+        assert!(f401.silences("OLS02003") && !f401.silences("OLS02001"));
+    }
+
+    #[test]
+    fn test_noqa_places() {
+        // (text, the offsets of the blocks it silences as the text that follows them, its lines)
+        for (text, blocs, lines) in [
+            ("import a  # noqa\n", &[][..], &[0][..]),
+            ("# noqa\nimport a\n", &["# noqa"], &[]),
+            ("x = 1\n# noqa\ndef f(): ...\n", &["def f"], &[]),
+            ("x = 1\n# noqa\n@a\n@b(1)\ndef f(): ...\n", &["@a"], &[]),
+            ("x = 1\n@a\n# noqa\nclass C: ...\n", &["@a"], &[]),
+            ("x = 1\n# noqa\nasync def f(): ...\n", &["async def"], &[]),
+            ("class C:\n    # noqa\n    def f(self): ...\n", &["def f"], &[]),
+            // only what is right below it
+            ("x = 1\n# noqa\ny = 2\ndef f(): ...\n", &[], &[]),
+            ("x = 1\nf(\n    # noqa\n    1)\ndef f(): ...\n", &[], &[]),
+            ("x = 1\n# noqa\nasync with a: ...\ndef f(): ...\n", &[], &[]),
+            ("import a\n# flake8: noqa\n", &["import a"], &[]),
+            // a bracket left open while typing
+            ("x = foo(\n# noqa\ndef f(): ...\n# noqa\ndef g(): ...\n", &["def f", "def g"], &[]),
+        ] {
+            let parsed = parsed(text);
+            let mut found: Vec<u32> = parsed.noqas_blocs.keys().copied().collect();
+            found.sort();
+            let expected: Vec<u32> = blocs.iter().map(|start| text.find(start).unwrap() as u32).collect();
+            assert_eq!(found, expected, "{text}");
+            let mut found: Vec<u32> = parsed.noqas_lines.keys().copied().collect();
+            found.sort();
+            assert_eq!(found, lines, "{text}");
+        }
     }
 }

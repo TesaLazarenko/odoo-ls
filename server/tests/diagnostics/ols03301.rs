@@ -11,7 +11,7 @@ pub fn test_ols03301(mut session: SessionInfo) {
     let path = env::current_dir().unwrap().join("tests/data/addons/module_2/models/base_test_models.py").sanitize();
     let diagnostics = get_diagnostics_for_path(&mut session, &path);
     let doc_diags = if session.sync_odoo.version.major >= 20 {
-        vec![(1, vec![S!("OLS02001")]), (22, vec![S!("OLS01001")]), (28, vec![S!("OLS03304")])]
+        vec![(1, vec![S!("OLS02001"), S!("OLS02003")]), (22, vec![S!("OLS01001")]), (28, vec![S!("OLS03304")])]
     } else {
         get_diagnostics_test_comments(&mut session, &path)
     };

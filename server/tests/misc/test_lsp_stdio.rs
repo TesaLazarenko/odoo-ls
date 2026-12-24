@@ -187,7 +187,7 @@ fn test_lsp_over_stdio() {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
     let file = workspace.join("script.py");
-    let text = "import missing_mod_ols\nimport os\n\n\nclass Greeter:\n    def hello(self, name):\n        x=[1,2]\n        return os.path.join(name, str(x))\n";
+    let text = "import missing_mod_ols  # noqa: F401\nimport os\n\n\nclass Greeter:\n    def hello(self, name):\n        x=[1,2]\n        return os.path.join(name, str(x))\n";
     std::fs::write(&file, text).unwrap();
     let uri = format!("file://{}", file.display());
     let logs = temp.path().join("logs");
@@ -236,7 +236,7 @@ fn test_lsp_over_stdio() {
     let refreshes = client.refreshes();
     client.notify("textDocument/didChange", json!({
         "textDocument": {"uri": uri, "version": 2},
-        "contentChanges": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "text": "import missing_two_ols\n"}],
+        "contentChanges": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "text": "import missing_two_ols  # noqa: F401\n"}],
     }));
     let start = Instant::now();
     while client.refreshes() == refreshes && start.elapsed() < Duration::from_secs(60) {
@@ -361,7 +361,7 @@ fn test_python_reports_do_not_vanish_between_edits() {
     let workspace = std::fs::canonicalize(temp.path()).unwrap().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("odools.toml"), "[[config]]\nname = \"default\"\n").unwrap();
-    let text = "import missing_mod_ols\nimport os\n";
+    let text = "import missing_mod_ols  # noqa: F401\nimport os\nos.sep\n";
     std::fs::write(workspace.join("script.py"), text).unwrap();
     let uri = format!("file://{}", workspace.join("script.py").display());
     let logs = temp.path().join("logs");

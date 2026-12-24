@@ -4,7 +4,7 @@ import typing
 
 from odoo import api, fields, models
 
-from .alias_const import alias_func as appelé
+from .alias_const import alias_func as appelé  # noqa: F401
 
 
 class SearchUnicode(models.Model):

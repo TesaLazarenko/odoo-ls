@@ -9,7 +9,7 @@ fn test_safe_imports() {
         ("from odoo.addons.module_1 import models as module_one_models", None),
         ("import odoo.addons.module_2 as module_two", None),
         ("import odoo.addons.module_2.models as module_two_models", None),
-        ("import odoo.addons.module_1.models as unsafe_models", Some(("OLS03003", "odoo.addons.module_1.models as unsafe_models"))),
+        ("import odoo.addons.module_1.models as unsafe_models  # noqa: F401", Some(("OLS03003", "odoo.addons.module_1.models as unsafe_models"))),
     ];
     let failures = case_failures("safe_imports.py", cases);
     assert!(failures.is_empty(), "safe imports:\n{}", failures.join("\n"));

@@ -1,4 +1,4 @@
-import dataclasses
+import dataclasses  # noqa: F401
 from dataclasses import dataclass, field, InitVar, KW_ONLY
 from typing import NamedTuple
 from enum import Enum

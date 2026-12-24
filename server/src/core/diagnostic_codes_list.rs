@@ -78,6 +78,11 @@ OLS02001, DiagnosticSetting::Warning, "{0} not found",
 */
 OLS02002, DiagnosticSetting::Warning, "Failed to evaluate {0}",
 /**
+* An import whose name is never used in the file: editors show it greyed out. An import that is needed all the same (another file imports the name from this one, or importing the module has an effect) is kept with `# noqa: F401`, with `import name as name` or with the name in `__all__`.
+* An import that may fail (in a `try` that handles `ImportError`) is not reported, nor those of an `__init__.py`, except the imports of the `__init__.py` of an Odoo module that come from outside the module.
+*/
+OLS02003, DiagnosticSetting::Hint, "'{0}' is imported but never used in this file",
+/**
 * With the Environment (often via self.env, or in @api.returns, you are trying to get a recordset of a model that is not defined in the current module or in the dependencies of the current module.
 * Even if it could work, this is strongly not recommended, as the model you are referring to could be not available on a live database.
 * Do not forget that even if your model is in an auto-installed module, it can be uninstalled by a user.

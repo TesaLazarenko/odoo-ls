@@ -2,7 +2,7 @@
 import functools
 import types
 from collections import namedtuple
-from typing import Any, Callable, Concatenate, Literal, NamedTuple, NoReturn, ParamSpec, TypedDict, TypeVar, overload
+from typing import Any, Callable, Concatenate, Literal, NamedTuple, NoReturn, ParamSpec, TypedDict, TypeVar, overload  # noqa: F401
 
 from lxml import etree
 

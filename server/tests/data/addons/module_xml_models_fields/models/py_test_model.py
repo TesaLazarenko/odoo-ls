@@ -1,4 +1,4 @@
-from odoo import api, fields, models, _, Command
+from odoo import api, fields, models, _, Command  # noqa: F401
 
 class DemoModel(models.Model):
     _name = 'x_test_model' # OLS03303

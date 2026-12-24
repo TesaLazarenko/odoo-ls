@@ -5192,7 +5192,7 @@ impl Odoo {
         if Odoo::is_recognized_extension(session, extension) || Odoo::is_po_extension(extension) || Odoo::is_config_workspace_file(session, Path::new(path)){
             session.log_message(MessageType::INFO, format!("File Change Event: {}, version {}", path, version));
             // only a file of the workspace is validated, once the server is ready
-            let before = (is_edit && extension == "py" && session.sync_odoo.state_init != InitState::NOT_READY && SyncOdoo::is_in_workspace_or_entry(session, path))
+            let before = (is_edit && matches!(extension, "py" | "pyi") && session.sync_odoo.state_init != InitState::NOT_READY && SyncOdoo::is_in_workspace_or_entry(session, path))
                 .then(|| session.file_mgr().get_file_info(path).map(|file_info| FileInfo::diagnostics_before_edit(session, file_info)).unwrap_or_default());
             let (file_updated, file_info) = FileMgr::update_file_info(session, path, content, Some(version), false);
             let valid = !session.file_mgr()[file_info].opened || version >= 0;

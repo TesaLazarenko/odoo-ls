@@ -1,6 +1,6 @@
-import dscsqdcd # OLS02001
-import os
-import sys
+import dscsqdcd # OLS02001, OLS02003
+import os  # noqa: F401
+import sys  # noqa: F401
 
-from trucmuche import MachinChose # OLS02001
-from os import path
+from trucmuche import MachinChose # OLS02001, OLS02003
+from os import path  # noqa: F401

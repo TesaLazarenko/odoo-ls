@@ -3,7 +3,7 @@ import abc
 import dataclasses
 import functools
 from collections import namedtuple
-from dataclasses import dataclass, field, KW_ONLY, InitVar
+from dataclasses import dataclass, field, KW_ONLY, InitVar  # noqa: F401
 from enum import Enum
 from typing import NamedTuple, ClassVar, Generic, TypeVar
 import attr

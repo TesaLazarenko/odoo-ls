@@ -4,7 +4,7 @@ use ruff_text_size::TextRange;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{constants::EXTENSION_NAME, core::file_mgr::NoqaInfo};
+use crate::constants::EXTENSION_NAME;
 
 /// A simplified version of lsp_types::Diagnostic, with important differences:
 /// - range is stored as byte offsets (so, encoding-agnostic)
@@ -76,6 +76,10 @@ impl Diag {
     pub fn with_severity(mut self, severity: DiagnosticSeverity) -> Self {
         self.severity = severity;
         self
+    }
+
+    pub fn range(&self) -> TextRange {
+        self.range
     }
 
     pub fn code(&self) -> &str {
@@ -250,10 +254,8 @@ pub fn create_diag(
     range: TextRange,
 ) -> Option<Diag> {
     let code_string = code.to_string();
-    match &session.current_noqa {
-        NoqaInfo::All => return None,
-        NoqaInfo::Codes(codes) => if codes.contains(&code_string) {return None},
-        NoqaInfo::None => {}
+    if session.current_noqa.silences(&code_string) {
+        return None;
     }
     let severity = get_severity(code, session)?;
     Some(Diag {
