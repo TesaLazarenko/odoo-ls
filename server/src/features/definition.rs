@@ -99,7 +99,7 @@ impl DefinitionFeature {
         for loc in &raw {
             let place = match crate::core::js_patches::real_location(session, loc) {
                 Some(place) => place,
-                // A props doc (`this.props` itself, a prop `static props` does not name) is internal.
+                // A generated document is internal.
                 None => (!owl_virtual::is_owl_artifact_path(&loc.0)).then(|| loc.clone()),
             };
             // the members document and the copy say the same place; two modules that add the name give both places

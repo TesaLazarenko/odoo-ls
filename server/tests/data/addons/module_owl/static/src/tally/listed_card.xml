@@ -1,0 +1,5 @@
+<templates>
+    <t t-name="module_owl.ListedCard">
+        <span t-esc="props.label"/>
+    </t>
+</templates>

@@ -235,6 +235,12 @@ pub(crate) fn stage_for_js_symbol(
             definitions = bridge.get_definition(copy, copy_line, copy_character);
         }
     }
+    // a prop that an array names is declared in the props doc: its string is the place, and the file of the class an anchor
+    for place in &mut definitions {
+        if crate::features::owl_props::is_props_doc_path(&place.0) && let Some(real) = crate::features::owl_props::real_place(session, place) {
+            *place = real;
+        }
+    }
     // the members that patches add are declared in the members document: the references are asked there, and the class of
     // the patch is where the callers are looked for
     let mut extra_anchors: Vec<TsLocation> = vec![];

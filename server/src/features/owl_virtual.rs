@@ -1968,7 +1968,7 @@ fn shim_module_specifier(real_js_path: &str) -> String {
 
 /// Read the real component `.js`, preferring the in-memory buffer (the content the
 /// descriptors — and thus `class_name_byte` — were computed from) over disk.
-pub(crate) fn read_real_js(session: &mut SessionInfo, file_path: &str) -> Option<String> {
+pub(crate) fn read_real_js(session: &SessionInfo, file_path: &str) -> Option<String> {
     let file_info = session.file_mgr().get_file_info(file_path);
     if let Some(file_info) = file_info
         && let Some(td) = session.file_mgr()[file_info].text_document() {

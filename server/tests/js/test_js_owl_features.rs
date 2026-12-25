@@ -16,6 +16,7 @@ use crate::common::run_no_fail_fast;
 use crate::js_owl_helpers::fixture::*;
 use crate::js_owl_helpers::requests::*;
 use crate::js_owl_helpers::asserts::*;
+use crate::js_owl_helpers::edit::*;
 
 #[test]
 /// Test suite with a single server setup.
@@ -54,6 +55,10 @@ fn test_js_owl_features() {
             test_owl2_any_prop,
             test_owl2_props_not_a_literal,
             test_owl2_props_in_template,
+            test_owl2_props_from_an_array_of_names,
+            test_owl2_props_from_an_array_in_other_classes,
+            test_owl2_props_from_an_array_in_template,
+            test_owl2_props_from_an_array_follow_the_edits,
             test_owl2_props_with_a_ts_check_file,
 
             // Definition
@@ -233,13 +238,170 @@ fn test_owl2_any_prop(session: &mut SessionInfo, fixtures: &Fixtures) {
     assert!(found.iter().all(|(path, _)| !path.contains("__ols_")), "an internal path leaked: {found:?}");
 }
 
-/// `static props` that is no object literal (an array of names, a variable) types nothing.
+/// `static props` types a prop only from an object literal: an array of names tells no type, a variable nothing at all.
 fn test_owl2_props_not_a_literal(session: &mut SessionInfo, fixtures: &Fixtures) {
     let Fixtures { tally_card_js, .. } = fixtures;
     for snippet in ["caption() {\n        return this.props.|label;", "legend() {\n        return this.props.|label;"] {
         let hover = hover(session, tally_card_js, snippet);
         assert!(!hover.contains("label: string"), "hover at {snippet:?} is {hover:?}, expected no type from `static props`");
     }
+    let shared = hover(session, tally_card_js, "legend() {\n        return this.props.|label;");
+    assert!(!shared.contains("label: any"), "a variable names no prop, got {shared:?}");
+}
+
+/// A file of `module_owl/static/src/tally`, next to `tally_card.js`.
+fn beside_tally_card(fixtures: &Fixtures, name: &str) -> String {
+    std::path::Path::new(&fixtures.tally_card_js.path).with_file_name(name).to_str().unwrap().to_string()
+}
+
+/// The names that a completion at `snippet` offers as properties (a word of the file is offered too, as a text).
+fn offered_props(session: &mut SessionInfo, doc: &Doc, snippet: &str) -> Vec<String> {
+    let mut names: Vec<String> = completions_at(session, doc, doc.at(snippet)).into_iter()
+        .filter(|item| item.kind == Some(CompletionItemKind::PROPERTY))
+        .map(|item| item.label)
+        .collect();
+    names.sort();
+    names
+}
+
+/// The declaration at `snippet`, as `(path, line, character)`.
+fn declarations(session: &mut SessionInfo, doc: &Doc, snippet: &str) -> Vec<(String, u32, u32)> {
+    let response = odoo_ls_server::core::odoo::Odoo::handle_goto_declaration(session, lsp_types::GotoDefinitionParams {
+        text_document_position_params: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: odoo_ls_server::core::file_mgr::FileMgr::pathname2uri(&doc.path) },
+            position: doc.at(snippet),
+        },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }).expect("declaration request failed");
+    match response {
+        Some(lsp_types::request::GotoDeclarationResponse::Array(found)) => found.into_iter()
+            .map(|l| (odoo_ls_server::core::file_mgr::FileMgr::uri2pathname(l.uri.as_str()), l.range.start.line, l.range.start.character))
+            .collect(),
+        None => vec![],
+        other => panic!("unexpected declaration {other:?}"),
+    }
+}
+
+/// Owl 2: the names of `static props = ["label", "hint?"]` are the members of `this.props`, of type `any`; the definition of
+/// one is its string in the array of its own class. Owl 3 (20) is unchanged.
+fn test_owl2_props_from_an_array_of_names(session: &mut SessionInfo, fixtures: &Fixtures) {
+    let mut doc = Doc::open(session, &beside_tally_card(fixtures, "listed_card.js"));
+    let label = "return this.props.|label + this.props.hint";
+    let hint = "this.props.label + this.props.|hint +";
+    if session.sync_odoo.version.major >= 20 {
+        assert!(!session.sync_odoo.tsserver_bridge.as_ref().unwrap().has_props_doc(&doc.path), "Owl 3: no props doc");
+        let hover = hover_at(session, &doc, doc.at(label)).unwrap_or_default();
+        assert!(!hover.contains("label: any"), "Owl 3: `static props` names nothing, got {hover:?}");
+        doc.close(session);
+        return;
+    }
+    expect_hover(session, &doc, doc.at(label), "(property) label: any");
+    expect_hover(session, &doc, doc.at(hint), "(property) hint?: any");
+    // the optional ones without their `?`, no `*`, nothing of an array (`length`, `push`)
+    assert_eq!(offered_props(session, &doc, label), vec!["data-x", "hint", "label", "readonly"]);
+    let string = "[|\"label\", \"hint?\"";
+    expect_definition(session, &doc, doc.at(label), &doc, string);
+    let (path, line, character) = doc.site(string);
+    assert_eq!(declarations(session, &doc, label), vec![(path, line, character + 1)], "the name in the string");
+    // a name the array does not have is `any`, without a definition or a diagnostic
+    let other = "this.props.hint + this.props.|other.deep()";
+    let hover = hover_at(session, &doc, doc.at(other)).unwrap_or_default();
+    assert!(hover.contains("any"), "{hover:?}");
+    for snippet in [other, "return this.|props.label + this"] {
+        assert_eq!(definitions_at(session, &doc, doc.at(snippet)), vec![], "{snippet}: the props doc is internal");
+        assert_eq!(declarations(session, &doc, snippet), vec![], "{snippet}: the props doc is internal");
+    }
+    let reported: Vec<_> = diagnostics_of(session, &doc.path).into_iter().filter(|diagnostic| diagnostic.source.as_deref() != Some("OdooLS")).collect();
+    assert!(reported.is_empty(), "{reported:?}");
+    // the uses in the class and in the one that inherits the props, the template, and the string
+    let found = references_at(session, &doc, doc.at(hint));
+    let mut expected = vec![doc.site(hint), doc.site("get plain() {\n        return this.props.|hint"), doc.site("[\"label\", \"|hint?\"")];
+    expected.sort();
+    assert_eq!(found, expected);
+    // a prop is not renamed, nor the key of a pattern, which is the prop too
+    let text = doc.original().replace("get caption() {", "get caption() {\n        const { hint: tip } = this.props;");
+    doc.set_text(session, &text);
+    for snippet in ["this.props.label + this.props.|hint +", "const { |hint: tip }"] {
+        let (_, edits) = rename_at(session, &doc, doc.at(snippet), "renamed");
+        assert_eq!(edits, None, "{snippet}");
+    }
+    doc.close(session);
+}
+
+/// Owl 2: each class has the names of its own array (`static props`, `Class.props = [...]`), or those it inherits.
+fn test_owl2_props_from_an_array_in_other_classes(session: &mut SessionInfo, fixtures: &Fixtures) {
+    if session.sync_odoo.version.major >= 20 {
+        eprintln!("Skipping test_owl2_props_from_an_array_in_other_classes: only Owl 2 (before 20.0) has it");
+        return;
+    }
+    let mut doc = Doc::open(session, &beside_tally_card(fixtures, "listed_card.js"));
+    let second = "get second() {\n        return this.props.|label";
+    assert_eq!(offered_props(session, &doc, second), vec!["label"]);
+    let expected = (doc.path.clone(), doc.line("[|\"label\"];"));
+    assert_eq!(definitions_at(session, &doc, doc.at(second)), vec![expected.clone()], "the string of its own class");
+    expect_hover(session, &doc, doc.at("this.props.|tardy"), "(property) tardy: any");
+    expect_definition(session, &doc, doc.at("this.props.|tardy"), &doc, "LateCard.props = [|\"tardy\"]");
+    let plain = "get plain() {\n        return this.props.|hint";
+    assert_eq!(offered_props(session, &doc, plain), vec!["data-x", "hint", "label", "readonly"]);
+    expect_definition(session, &doc, doc.at(plain), &doc, "\"label\", |\"hint?\"");
+    // the base has `title: String`; Owl reads the array only
+    assert_eq!(offered_props(session, &doc, "return this.props.|own +"), vec!["own"]);
+    let hover = hover_at(session, &doc, doc.at("this.props.|title")).unwrap_or_default();
+    assert!(!hover.contains("title: string"), "{hover:?}");
+    assert_eq!(offered_props(session, &doc, "get empty() {\n        return this.props.|label"), Vec::<String>::new());
+    // the array with a spread adds no names of its own, and hides none
+    let spread = "this.props.added + this.props.|label";
+    assert_eq!(offered_props(session, &doc, spread), vec!["label"]);
+    assert_eq!(definitions_at(session, &doc, doc.at(spread)), vec![expected]);
+    let hover = hover_at(session, &doc, doc.at("return this.props.|added")).unwrap_or_default();
+    assert!(hover.contains("any") && !hover.contains("added: any"), "{hover:?}");
+    doc.close(session);
+}
+
+/// Owl 2: the template of a component sees the names of the array, whether the component's file is open or not.
+fn test_owl2_props_from_an_array_in_template(session: &mut SessionInfo, fixtures: &Fixtures) {
+    if session.sync_odoo.version.major >= 20 {
+        eprintln!("Skipping test_owl2_props_from_an_array_in_template: only Owl 2 (before 20.0) has it");
+        return;
+    }
+    let mut xml = Doc::open(session, &beside_tally_card(fixtures, "listed_card.xml"));
+    let mut js = Doc::unopened(&beside_tally_card(fixtures, "listed_card.js"));
+    for _ in 0..2 {
+        let at = "t-esc=\"props.|label\"";
+        expect_hover(session, &xml, xml.at(at), "(property) label: any");
+        assert_eq!(definitions_at(session, &xml, xml.at(at)), vec![(js.path.clone(), js.line("[|\"label\", \"hint?\""))]);
+        // `data-x` takes `props["data-x"]`, an edit that a template is not given
+        assert_eq!(offered_props(session, &xml, at), vec!["hint", "label", "readonly"]);
+        if !js.open {
+            js = Doc::open(session, &js.path.clone());
+        }
+    }
+    js.close(session);
+    xml.close(session);
+}
+
+/// Owl 2: the names are those of the text in the editor; a text that does not parse keeps the last ones.
+fn test_owl2_props_from_an_array_follow_the_edits(session: &mut SessionInfo, fixtures: &Fixtures) {
+    if session.sync_odoo.version.major >= 20 {
+        eprintln!("Skipping test_owl2_props_from_an_array_follow_the_edits: only Owl 2 (before 20.0) has it");
+        return;
+    }
+    let mut doc = Doc::open(session, &beside_tally_card(fixtures, "listed_card.js"));
+    let second = "get second() {\n        return this.props.|label";
+    let edited = format!("// a line more\n{}", doc.original().replace("static props = [\"label\"];", "static props = [\"tone\", \"label\"];"));
+    doc.set_text(session, &edited);
+    assert_eq!(offered_props(session, &doc, second), vec!["label", "tone"]);
+    expect_definition(session, &doc, doc.at(second), &doc, "\"tone\", |\"label\"");
+    doc.set_text(session, &format!("{edited}\nexport class Broken {{\n"));
+    assert_eq!(offered_props(session, &doc, second), vec!["label", "tone"]);
+    // no names while a `// @ts-check` file is open
+    doc.set_text(session, &format!("// @ts-check\n{edited}"));
+    let hover = hover_at(session, &doc, doc.at(second)).unwrap_or_default();
+    assert!(!hover.contains("label: any"), "{hover:?}");
+    doc.reset(session);
+    assert_eq!(offered_props(session, &doc, second), vec!["label"]);
+    doc.close(session);
 }
 
 /// Owl 2: a template sees the props of its component, whether the component's file is open

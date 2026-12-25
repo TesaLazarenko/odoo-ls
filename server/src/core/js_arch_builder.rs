@@ -445,11 +445,12 @@ fn class_static_templates(class: &Class) -> Vec<String> {
 }
 
 /// The name of a prop written as a string, `"label"` or `"size?"`: the name and the range of it between the quotes.
-fn prop_name_of(value: &Expression) -> Option<(OYarn, TextRange)> {
+/// `"*"` is no name: it allows any other prop.
+pub(crate) fn prop_name_of(value: &Expression) -> Option<(OYarn, TextRange)> {
     let Expression::StringLiteral(lit) = value else { return None };
     let text = lit.value.as_str()?;
     let name = text.strip_suffix('?').unwrap_or(text);
-    if name.is_empty() {
+    if name.is_empty() || name == "*" {
         return None;
     }
     let start = lit.span.start + 1;
@@ -709,7 +710,7 @@ mod tests {
 
     #[test]
     fn prop_names_maps_and_static_templates_are_indexed() {
-        let src = "class A { static props = [\"a\", \"b?\"]; static components = { X, Y: Z, ...B.components }; static rows = \"m.Rows\"; }\nclass B { setup() { useProps.static(\"s\", t.string()); } }\nObject.assign(B.components, { W });\nB.props = [\"p\"];";
+        let src = "class A { static props = [\"a\", \"b?\", \"*\"]; static components = { X, Y: Z, ...B.components }; static rows = \"m.Rows\"; }\nclass B { setup() { useProps.static(\"s\", t.string()); } }\nObject.assign(B.components, { W });\nB.props = [\"p\"];";
         let descs = descriptors_of(src, &[]);
         let (a, b) = (&descs[0], &descs[1]);
         let names = |d: &ComponentDescriptor| d.prop_names.iter().map(|(n, r)| (n.to_string(), src[usize::from(r.start())..usize::from(r.end())].to_string())).collect::<Vec<_>>();

@@ -41,11 +41,14 @@ impl DeclarationFeature {
         let file_path = session.file_mgr()[file_info].uri.clone();
         let locs: Vec<Location> = if let Some(bridge) = session.sync_odoo.tsserver_bridge.as_mut() {
             //declaration is not available in javascript, so let's call definition if this route is called for js files.
-            bridge.get_definition(&file_path, line, character)
-                .iter()
-                // A props doc (`this.props` itself, a prop `static props` does not name) is internal.
-                .filter(|loc| !owl_virtual::is_owl_artifact_path(&loc.0))
-                .map(tsserver_bridge::ts_to_lsp_location)
+            let raw = bridge.get_definition(&file_path, line, character);
+            raw.iter()
+                .filter_map(|loc| match crate::core::js_patches::real_location(session, loc) {
+                    Some(place) => place,
+                    // A generated document is internal.
+                    None => (!owl_virtual::is_owl_artifact_path(&loc.0)).then(|| loc.clone()),
+                })
+                .map(|loc| tsserver_bridge::ts_to_lsp_location(&loc))
                 .collect()
         } else {
             vec![]

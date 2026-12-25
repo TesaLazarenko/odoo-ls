@@ -1201,7 +1201,8 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn quoted(name: &str) -> String {
+/// `name` as the key of an object type: in quotes only if it is no identifier
+pub(crate) fn quoted(name: &str) -> String {
     let plain = !name.is_empty()
         && name.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit() || c == '_' || c == '$')
         && !name.starts_with(|c: char| c.is_ascii_digit());
@@ -1290,8 +1291,8 @@ pub fn sync(session: &mut SessionInfo) {
     }
 }
 
-/// Where a place of a generated document is in the real files. `None`: it is no document of the patches. `Some(None)`:
-/// it is one, and the place is nowhere in a real file. A class copy has the real text at the same positions.
+/// Where a place of a generated document is in the real files. `None`: it is no document of the patches or of the props
+/// (`owl_props`). `Some(None)`: it is one, and the place is nowhere in a real file. A class copy has the real text at the same positions.
 pub fn real_location(session: &SessionInfo, loc: &crate::core::tsserver_bridge::TsLocation) -> Option<Option<crate::core::tsserver_bridge::TsLocation>> {
     let (path, sl, sc, el, ec) = (loc.0.as_str(), loc.1, loc.2, loc.3, loc.4);
     if let Some(real) = real_path_of_copy(path) {
@@ -1326,6 +1327,9 @@ pub fn real_location(session: &SessionInfo, loc: &crate::core::tsserver_bridge::
         };
         let range = crate::features::owl_virtual::byte_range_to_lsp_range(&text, member.range.start().to_usize()..member.range.end().to_usize(), ruff_source_file::PositionEncoding::Utf16);
         return Some(Some((file.to_string(), range.start.line, range.start.character, range.end.line, range.end.character)));
+    }
+    if crate::features::owl_props::is_props_doc_path(path) {
+        return Some(crate::features::owl_props::real_place(session, loc));
     }
     None
 }

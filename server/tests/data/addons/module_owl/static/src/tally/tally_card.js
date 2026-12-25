@@ -28,7 +28,7 @@ export class LooseTally extends Component {
     }
 }
 
-/** Its props are an array of names: no types. */
+/** Its props are an array of names: they are known, their types are not. */
 export class ListedTally extends Component {
     static props = ["label"];
 

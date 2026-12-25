@@ -242,7 +242,7 @@ export class Shared extends Component {
     add("listed.js", component(owl3, "", "useProps", "",
         "export class Listed extends Component {
     static template = \"module_tags.Listed\";
-    static props = [\"caption\", \"size?\"];
+    static props = [\"caption\", \"size?\", \"*\"];
 }",
         "export class Listed extends Component {
     static template = \"module_tags.Listed\";
@@ -1136,7 +1136,7 @@ fn test_tags_prop_name_completion() {
     r.check("array of names: both names, the optional one without its `?`", || {
         let (items, _) = complete(&mut session, &mut scratch, "            <Listed |/>");
         offers(&items, &["caption", "size"]);
-        offers_not(&items, &["size?"]);
+        offers_not(&items, &["size?", "*"]);
         clean(&items);
     });
     r.check("array of names: definition goes to the string", || {
