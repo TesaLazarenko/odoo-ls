@@ -4,7 +4,7 @@ use std::{path::Path, sync::atomic::Ordering};
 use lsp_types::MessageType;
 use tracing::{error, info, trace};
 
-use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification, Yield}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet, PathSanitizer}};
+use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification, Yield}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, runtime_fields::RuntimeFields, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet, PathSanitizer}};
 
 #[derive(Debug, Clone)]
 pub struct BuildScheduler {
@@ -93,7 +93,7 @@ impl BuildScheduler {
         if !validation {
             return false;
         }
-        if Self::build_one_function(session) {
+        if Self::build_one_function(session) || RuntimeFields::settle(session) {
             return true;
         }
         if let Some(symbol) = bs!(session).rebuild_validation.pop_front_valid(&session.sync_odoo.symbol_table) {
@@ -417,6 +417,10 @@ impl BuildScheduler {
         loop {
             // nothing is being built here: apply the invalidations requested by the previous build
             SymbolTable::apply_pending_invalidations(session);
+            // the file that added fields may be gone, with nothing left to build
+            if !no_validation && !Self::has_work(session) && RuntimeFields::settle(session) {
+                continue;
+            }
             // modules_scope = "dependencies", once everything is built: rebuild the files that waited
             // for a module, load the modules referenced by the workspace code and the `auto_install`
             // modules triggered by the modules created by this rebuild (a new dependency...), in the
@@ -495,6 +499,9 @@ impl BuildScheduler {
             if no_validation {
                 session.request_delayed_rebuild();
                 break;
+            }
+            if RuntimeFields::settle(session) {
+                continue;
             }
             let edited = edited.get_or_insert_with(|| Self::edited_files_to_validate(session).into_iter());
             let sym = edited.find(|symbol| session.st().is_key_valid(*symbol) && bs!(session).rebuild_validation.remove(symbol))

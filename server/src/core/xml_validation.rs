@@ -346,7 +346,7 @@ impl XmlValidator {
                 }
             } else {
                 let (record_model, field_range) = (session.st()[xml_data_record].model.0.clone(), field.range);
-                if has_translation || crate::core::odoo::is_manual_field_of(session, &record_model, field_name) {
+                if has_translation || crate::core::odoo::may_be_added_field_of(session, &record_model, field_name) {
                     continue;
                 }
                 diagnostics.extend(create_diag(session, DiagnosticCode::OLS05057, &[field_name, &record_model], field_range));

@@ -38,3 +38,4 @@ class InitPackageUnknownModels(models.Model):
         return self.env['init.unknown.env'] # OLS03002
 from . import inherited_computes
 from . import retried_attributes
+from . import setattr_fields

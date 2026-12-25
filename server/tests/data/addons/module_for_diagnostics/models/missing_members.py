@@ -56,3 +56,9 @@ class MissingMembersOfPartner(models.Model):
         for child in self.child_ids:
             typo_on_child = child.zipp
         return typo_on_parent, typo_on_child
+
+    def added_with_setattr(self):
+        of_added = self.env["setattr_fields.demo"].titel
+        of_literal = self.env["setattr_fields.literal"].literal_title
+        of_typo = self.env["setattr_fields.literal"].literal_titel
+        return of_added, of_literal, of_typo

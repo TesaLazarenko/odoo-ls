@@ -62,6 +62,7 @@ pub mod ols03034;
 pub mod ols03028;
 pub mod ols03029;
 pub mod rec_name;
+pub mod setattr_fields;
 pub mod werkzeug_urls;
 pub mod ols03301;
 pub mod ols03302;

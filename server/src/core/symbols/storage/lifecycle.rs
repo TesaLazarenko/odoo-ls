@@ -294,9 +294,12 @@ impl SymbolTable {
     }
 
     /// The owner is evaluated again: the ext symbols it injected are not found any more, and those it injects
-    /// again keep their key (see `ExtSymbolStore::retired`).
+    /// again keep their key (see `ExtSymbolStore::retired`). The calls that add fields are read again too.
     pub(in crate::core::symbols) fn retire_ext_symbols(&mut self, owner: SymbolKey) {
         self.drop_member_index();
+        if let Some(file) = owner.as_source_file_key() {
+            self.runtime_fields.read_again(file);
+        }
         for variable in self.ext_symbols.retire_owned(owner) {
             self.remove(variable.into());
         }
@@ -691,6 +694,9 @@ impl SymbolTable {
         }
         for ext_var in self.ext_symbols.remove(key) {
             self.remove(ext_var.into());
+        }
+        if let Some(file) = key.as_source_file_key() {
+            self.runtime_fields.remove(file);
         }
         match key {
             SymbolKey::Root(k) => { self.roots.remove(k); }

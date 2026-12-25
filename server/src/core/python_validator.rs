@@ -638,7 +638,7 @@ impl PythonValidator {
                             };
                             let syms = PythonArchEval::get_nested_sub_field(session, related_field_name, class, maybe_from_module);
                             if syms.is_empty() {
-                                if crate::core::odoo::path_has_manual_field(session, class, related_field_name, maybe_from_module) {
+                                if crate::core::odoo::path_has_added_field(session, class, related_field_name, maybe_from_module) {
                                     break 'related_check;
                                 }
                                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03014, &[related_field_name, &model_name], special_arg_range));
@@ -795,7 +795,7 @@ impl PythonValidator {
                         if valid_xml_field_found {
                             continue;
                         }
-                        if symbols.is_empty() && !crate::core::odoo::is_manual_field_of(session, comodel_name, inverse_name) {
+                        if symbols.is_empty() && !crate::core::odoo::may_be_added_field_of(session, comodel_name, inverse_name) {
                             let Some(arg_range) = eval_weak.get_weak().context.get(ContextKey::InverseNameArgRange).map(|ctx_val| ctx_val.as_text_range()) else {
                                 continue;
                             };

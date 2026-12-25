@@ -1,7 +1,7 @@
 use crate::constants::{BuildSteps, OYarn, SymType};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::model_names::{self, ModelNames};
-use crate::core::odoo::{SyncOdoo, Unloaded, is_manual_field};
+use crate::core::odoo::{SyncOdoo, Unloaded, may_be_added_field};
 use crate::core::python_arch_eval_hooks::get_base_model_symbol;
 use crate::core::python_validator::value_types::{Access, check_field_value};
 use crate::core::symbols::SymbolTable;
@@ -62,7 +62,7 @@ pub(crate) fn validate_record_values_arg(
             if is_empty
                 && !taken_by_override(session, model, from_module, method, name)
                 && !guarded_field(session, model, from_module, call, Some(method), name, offset)
-                && !is_manual_field(session, model.into(), name)
+                && !may_be_added_field(session, model.into(), name)
                 && let Some(diagnostic) = create_diag(session, DiagnosticCode::OLS03014, &[], field_name.range())
             {
                 let fields = SymbolTable::all_fields(model.into(), session, from_module)

@@ -46,6 +46,7 @@ pub mod python_arch_eval_hooks;
 pub mod python_odoo_builder;
 pub mod python_validator;
 pub mod python_utils;
+pub mod runtime_fields;
 pub mod static_condition;
 pub mod symbols;
 pub mod test_guards;

@@ -84,7 +84,7 @@ impl CsvValidator {
                 );
                 if member_symbols.is_empty() {
                     header_is_xml[idx] = false;
-                    if crate::core::odoo::is_manual_field(session, model_main_class_sym.into(), field_name) {
+                    if crate::core::odoo::may_be_added_field(session, model_main_class_sym.into(), field_name) {
                         continue;
                     }
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS05057, &[h, model_name], range));

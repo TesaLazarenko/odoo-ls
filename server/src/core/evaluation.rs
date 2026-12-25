@@ -15,6 +15,7 @@ use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, KeyValidator, Mod
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::FunctionSymbol;
 use crate::core::python_validator::{self, CallSite};
+use crate::core::runtime_fields::RuntimeFields;
 use crate::features::features_utils::SpecialArg;
 use crate::features::references::ReferenceTarget;
 use crate::threads::SessionInfo;
@@ -1306,6 +1307,10 @@ impl Evaluation {
                     return None;
                 }
             }
+        }
+        // a field that `setattr` and `__set_name__` add to a class of the model
+        if RuntimeFields::may_give(session, class, name) {
+            return None;
         }
         let model_key = session.model_mgr().get_model_key(&model_name)?;
         let mut walker = crate::core::model::ModelClassesWalker::new(model_key);
@@ -7425,7 +7430,7 @@ impl Evaluation {
                 let field_symbols =
                     deep_field_walker.get_model_fields(session, base_symbol, field_name);
                 if field_symbols.is_empty() {
-                    if crate::core::odoo::is_manual_field(session, base_symbol, field_name)
+                    if crate::core::odoo::may_be_added_field(session, base_symbol, field_name)
                         || crate::core::odoo::is_field_of_some_model(session, base_symbol, field_name)
                         // a field of an optional module, used behind a runtime check of that module
                         // or the records are of another model, from which the path goes elsewhere

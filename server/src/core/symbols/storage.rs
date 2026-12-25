@@ -85,6 +85,8 @@ pub struct SymbolTable {
     /// The classes with an f-string `_name` (`_name = f'export.{name}'` in a loop), with its literal prefix: the models
     /// they declare exist, under names the server does not evaluate. A class that is gone declares none.
     pub(crate) dynamic_model_prefixes: Vec<(Wk<ClassKey>, OYarn)>,
+    /// The fields that code adds to the classes with `setattr` and `__set_name__`.
+    pub(crate) runtime_fields: crate::core::runtime_fields::RuntimeFields,
     /// The order in which the files began their first build, by path: that of the imports a fresh server follows.
     /// A rebuild of the files of a cycle of `*` imports starts where the imports entered it (`BuildScheduler::pop_item`).
     arch_orders: crate::utils::HashMap<String, u32>,
@@ -137,6 +139,7 @@ impl SymbolTable {
             installed_with_cache: Default::default(),
             dynamic_xml_ids: Default::default(),
             dynamic_model_prefixes: vec![],
+            runtime_fields: Default::default(),
             arch_orders: Default::default(),
             import_closure: Default::default(),
         }

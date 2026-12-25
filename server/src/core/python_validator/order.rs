@@ -3,7 +3,7 @@ use ruff_text_size::Ranged;
 
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation_utils::DeepFieldEvalWalker;
-use crate::core::odoo::{is_field_of_some_model, is_manual_field};
+use crate::core::odoo::{is_field_of_some_model, may_be_added_field};
 use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, SymbolKey};
 use crate::features::ast_utils::AstUtils;
 use crate::features::features_utils::OrderItem;
@@ -64,7 +64,7 @@ pub(super) fn validate_rec_name(
         return vec![]; // as none: Odoo checks a name only
     }
     let mut walker = DeepFieldEvalWalker::new(class.into(), maybe_from_module);
-    if !walker.get_model_fields(session, class.into(), name).is_empty() || is_manual_field(session, class.into(), name) {
+    if !walker.get_model_fields(session, class.into(), name).is_empty() || may_be_added_field(session, class.into(), name) {
         return vec![];
     }
     if !fields_are_known(session, class) {
@@ -192,7 +192,7 @@ fn check_order_item(
     }
     let mut walker = DeepFieldEvalWalker::new(class.into(), maybe_from_module);
     let symbols = walker.get_model_fields(session, class.into(), field_name);
-    if symbols.is_empty() && !is_manual_field(session, class.into(), field_name) {
+    if symbols.is_empty() && !may_be_added_field(session, class.into(), field_name) {
         if fields_are_known(session, class) {
             push_order_diagnostic(
                 session,
@@ -527,7 +527,7 @@ impl SortedKey<'_> {
         if !walker.get_model_fields(session, class.into(), name).is_empty() {
             return Some(walker);
         }
-        let may_be_field = is_manual_field(session, class.into(), name)
+        let may_be_field = may_be_added_field(session, class.into(), name)
             || is_field_of_some_model(session, class.into(), name)
             || guarded_field(session, model, self.from_module, self.call, None, name, self.key.range().start());
         if !may_be_field {

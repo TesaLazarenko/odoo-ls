@@ -3,6 +3,7 @@ use crate::core::build_scheduler::BuildScheduler;
 use crate::core::component_mgr::ComponentMgr;
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
+use crate::core::evaluation_utils::DeepFieldEvalWalker;
 use crate::core::file_mgr::{AstKind, FileInfo, PreloadedFile};
 use crate::core::js_declarations;
 use crate::core::js_module_scope;
@@ -10,6 +11,7 @@ use crate::core::dynamic_xml_ids::DynamicXmlIds;
 use crate::core::js_lint::JsLint;
 use crate::core::module_load_order::{drop_loaded_dependencies, sort_by_load_order};
 use crate::core::pre_parser::{PreParseCache, PreParser};
+use crate::core::runtime_fields::RuntimeFields;
 use crate::core::symbols::{ClassSymbol, ModuleSymbol};
 use crate::core::symbols::storage::{FileSystemSymbolParent, JsFileParent, SymbolTable};
 use crate::core::symbols::storage::metrics::{log_slotmap_capacities, log_symbol_counts, log_memory_usage};
@@ -517,11 +519,15 @@ fn may_be_model(session: &mut SessionInfo, class: ClassKey) -> bool {
     session.st()[class].bases.is_empty() || ClassSymbol::inherits(session, class, base_model, &mut None)
 }
 
-/// A field `x_...` that no module declares on the model of class `model`: the database may add it. Only on a model
-/// with Python classes, as a model declared in XML data (`ir.model`) declares its fields there too.
-pub fn is_manual_field(session: &mut SessionInfo, model: SymbolKey, name: &str) -> bool {
+/// A field that no class body declares on the model of class `model`: code may add it to the class
+/// ([`RuntimeFields`]), or the database, when it is named `x_...`. Only on a model with Python classes, as a model
+/// declared in XML data (`ir.model`) declares its fields there too.
+pub fn may_be_added_field(session: &mut SessionInfo, model: SymbolKey, name: &str) -> bool {
+    let SymbolKey::Class(class) = model else { return false };
+    if RuntimeFields::may_give(session, class, name) {
+        return true;
+    }
     is_manual_name(name)
-        && matches!(model, SymbolKey::Class(_))
         && SymbolTable::get_member_symbol(session, model, name, None, false, true, false, true, false)
             .0
             .is_empty()
@@ -548,43 +554,48 @@ pub fn is_field_of_some_model(session: &mut SessionInfo, class: SymbolKey, name:
     })
 }
 
-/// [`is_manual_field`] on the model named `model_name`.
-pub fn is_manual_field_of(session: &mut SessionInfo, model_name: &str, name: &str) -> bool {
-    if !is_manual_name(name) {
-        return false;
-    }
+/// [`may_be_added_field`] on the model named `model_name`.
+pub fn may_be_added_field_of(session: &mut SessionInfo, model_name: &str, name: &str) -> bool {
     let Some(model) = session.model_mgr().get_model_key(model_name) else {
         return false;
     };
+    if RuntimeFields::may_give_to_model(session, model, name) {
+        return true;
+    }
+    if !is_manual_name(name) {
+        return false;
+    }
     let class = session.model_mgr()[model]
         .get_main_symbols(session, None)
         .find_map(|symbol| symbol.as_class_key());
-    class.is_some_and(|class| is_manual_field(session, class.into(), name))
+    class.is_some_and(|class| may_be_added_field(session, class.into(), name))
 }
 
-/// A dotted path of fields of the model of `class` that a manual field makes unknown: its first segment that is not
-/// known is one.
-pub fn path_has_manual_field(
+/// A dotted path of fields of the model of `class` that an added field makes unknown: its first segment that is not
+/// known may be one ([`may_be_added_field`]).
+pub fn path_has_added_field(
     session: &mut SessionInfo,
     class: ClassKey,
     path: &str,
     from_module: Option<ModuleKey>,
 ) -> bool {
-    let mut known = String::new();
-    for segment in path.split('.') {
-        let is_first = known.is_empty();
-        if !is_first {
-            known.push('.');
-        }
-        known.push_str(segment);
-        if crate::core::python_arch_eval::PythonArchEval::get_nested_sub_field(session, &known, class, from_module)
-            .is_empty()
-        {
-            return if is_first {
-                is_manual_field(session, class.into(), segment)
-            } else {
-                is_manual_name(segment)
-            };
+    let mut walker = DeepFieldEvalWalker::new(class.into(), from_module);
+    for (index, segment) in path.split('.').enumerate() {
+        let Some(model) = walker.get_model_symbol(session) else {
+            return false;
+        };
+        if walker.get_model_fields(session, model, segment).is_empty() {
+            let is_added = index > 0 && is_manual_name(segment) || may_be_added_field(session, model, segment);
+            // code may be found later that adds it: the file is validated again then (`RuntimeFields::settle`)
+            if !is_added
+                && let Some(file) = session.st().get_file(class.into())
+                && let SymbolKey::Class(model) = model
+                && let Some(name) = session.st()[model]._model.as_ref().map(|model| model.name.clone())
+                && let Some(model) = session.model_mgr().get_model_key(&name)
+            {
+                session.model_mgr_mut()[model].add_dependent(file);
+            }
+            return is_added;
         }
     }
     false

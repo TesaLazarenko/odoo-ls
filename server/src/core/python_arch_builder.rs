@@ -151,6 +151,7 @@ impl PythonArchBuilder {
         if self.file_mode {
             session.st_mut().note_arch_order(&path);
             SymbolTable::unload_content(session, symbol);
+            session.st_mut().runtime_fields.clear_calls(self.file);
             let in_workspace = session.st().parent(self.file)
                 .is_some_and(|parent| session.st().in_workspace(parent)) ||
                 SyncOdoo::is_in_workspace_or_entry(session, &path);
@@ -645,6 +646,9 @@ impl PythonArchBuilder {
                     self.visit_while(session, while_stmt);
                 },
                 Stmt::Expr(stmt_expression) => {
+                    if self.file_mode && let Expr::Call(call) = stmt_expression.value.as_ref() {
+                        session.st_mut().runtime_fields.note_call(self.file, &self.sym_stack, call);
+                    }
                     self.visit_expr(session, &stmt_expression.value);
                 },
                 Stmt::Return(return_stmt) => {
