@@ -80,6 +80,9 @@ pub struct FunctionSymbol {
     /// Not annotated, its body returns a value (`return x`): a result of `None` alone may then
     /// stand for what could not be told. Read by signatures.
     pub none_may_be_unknown: bool,
+    /// The check of a field it only returns (`return 'x' in self.env['m']._fields`): a condition that calls it is that
+    /// check. Read by `core::test_guards`.
+    pub returned_check: Option<Box<Expr>>,
     /// Where its return annotation is written.
     pub returns_range: Option<TextRange>,
     pub noqas: NoqaInfo,
@@ -126,6 +129,7 @@ impl FunctionSymbol {
             decorated_value: None,
             returned_params: vec![],
             none_may_be_unknown: false,
+            returned_check: None,
             returns_range: None,
             noqas: NoqaInfo::None,
         };

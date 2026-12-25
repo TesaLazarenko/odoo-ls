@@ -32,6 +32,7 @@ use crate::core::symbols::symbol_keys::ClassKey;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::storage::variable_symbol::VariableSymbol;
 use crate::utils::{HashMap, HashSet};
+use crate::core::test_guards;
 use crate::core::type_narrowing::{self, loop_exit_anchor, match_narrowing_checks, narrowing_anchor_after, narrowing_range, Ending, IsinstanceCheck};
 use crate::core::symbols::Buildable;
 use crate::core::symbols::symbol_keys::{FunctionKey, PythonBuildableSymbolKey, SourceFileKey, SymbolKey, Wk, VariableKey};
@@ -1536,6 +1537,7 @@ impl PythonArchBuilder {
         let func_sym = &mut session.st_mut()[function_key];
         func_sym.node_index.set(func_def.node_index.load());
         func_sym.returns_range = func_def.returns.as_ref().map(|returns| returns.range());
+        func_sym.returned_check = test_guards::returned_check(func_def, matches!(enclosing_scope, SymbolKey::Class(_))).map(Box::new);
         for decorator in func_def.decorator_list.iter() {
             if let Some(name) = decorator.expression.as_name_expr() {
                 match name.id.as_str() {

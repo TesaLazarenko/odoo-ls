@@ -31,6 +31,7 @@ pub mod js_lint;
 pub mod js_module_scope;
 pub mod js_utils;
 pub mod js_validator;
+pub mod known_value;
 pub mod minimatch;
 pub mod model;
 pub mod model_names;

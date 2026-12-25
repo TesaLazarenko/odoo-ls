@@ -4,7 +4,7 @@ use std::{path::Path, sync::atomic::Ordering};
 use lsp_types::MessageType;
 use tracing::{error, info, trace};
 
-use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification, Yield}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, runtime_fields::RuntimeFields, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet, PathSanitizer}};
+use crate::{S, constants::{BuildStatus, BuildSteps, DEBUG_REBUILD_NOW, DEBUG_STEPS, DEBUG_THREADS, MAX_WATCHED_FILES_UPDATES_BEFORE_RESTART}, core::{csv_validation::CsvValidator, entry_point::EntryPointKey, import_resolver::ImportCache, js_validator::JsValidator, odoo::{InitState, OdooNotification, Yield}, python_arch_builder::PythonArchBuilder, python_arch_eval::PythonArchEval, python_validator::PythonValidator, runtime_fields::RuntimeFields, symbols::{SymbolTable, symbol_keys::{BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, SymbolKey}, symbol_table_impl::{CreateError, PendingInvalidations}}, test_guards::CheckMethods, xml_validation::XmlValidator}, fifo_ptr_weak_hash_set::FifoWeakHashSet, progress_reporter::ProgressReporterRemaining, threads::SessionInfo, tree::Tree, utils::{HashMap, HashSet, PathSanitizer}};
 
 #[derive(Debug, Clone)]
 pub struct BuildScheduler {
@@ -200,8 +200,12 @@ impl BuildScheduler {
     }
 
     fn has_work(session: &SessionInfo) -> bool {
-        !bs!(session).rebuild_arch.is_empty() || !bs!(session).rebuild_arch_eval.is_empty()
-        || Self::functions_queue_len(session) > 0 || !bs!(session).rebuild_validation.is_empty()
+        Self::has_builds(session) || !bs!(session).rebuild_validation.is_empty()
+    }
+
+    /// Queued work before the validations: files or functions to build.
+    fn has_builds(session: &SessionInfo) -> bool {
+        !bs!(session).rebuild_arch.is_empty() || !bs!(session).rebuild_arch_eval.is_empty() || Self::functions_queue_len(session) > 0
     }
 
     /// Queued work, or modules created and not built yet (`pending_modules`).
@@ -417,6 +421,10 @@ impl BuildScheduler {
         loop {
             // nothing is being built here: apply the invalidations requested by the previous build
             SymbolTable::apply_pending_invalidations(session);
+            // the classes are built: before the validations, the files that call a method overridden now
+            if !no_validation && !Self::has_builds(session) && CheckMethods::revalidate_users(session) {
+                continue;
+            }
             // the file that added fields may be gone, with nothing left to build
             if !no_validation && !Self::has_work(session) && RuntimeFields::settle(session) {
                 continue;

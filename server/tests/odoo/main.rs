@@ -32,6 +32,7 @@ mod test_env_class_edit;
 mod test_shadowed_modules;
 mod test_auto_install_deps;
 mod test_operand_guards;
+mod test_guard_methods;
 mod test_init_file_models;
 mod test_model_prefix_edit;
 mod test_model_declaration_edit;

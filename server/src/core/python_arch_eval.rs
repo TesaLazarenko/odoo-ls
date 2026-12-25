@@ -1977,6 +1977,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         session.st_mut()[loc_sym].bases.clear();
         session.st_mut()[loc_sym].uncertain_bases = false;
         session.st_mut()[loc_sym].unknown_bases = false;
+        session.st_mut()[loc_sym].unsure_base_at = None;
         session.st_mut()[loc_sym].other_bases.clear();
         session.st_mut()[loc_sym].is_protocol = false;
         session.st_mut()[loc_sym].is_typed_dict = false;
@@ -2050,6 +2051,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                     session.st_mut()[loc_sym].is_typed_dict = true;
                 } else {
                     session.st_mut()[loc_sym].unknown_bases = true;
+                    session.st_mut()[loc_sym].next_base_is_unsure();
                 }
                 continue;
             }
@@ -2070,11 +2072,13 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 // has unknown bases, not a misspelled one.
                 if matches!(base, Expr::Call(_)) {
                     session.st_mut()[loc_sym].unknown_bases = true;
+                    session.st_mut()[loc_sym].next_base_is_unsure();
                     continue;
                 }
                 //TODO build tree for not_found_path
                 self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS01001, &[&AstUtils::flatten_expr(base)], base.range()));
                 session.st_mut()[loc_sym].unknown_bases = true;
+                session.st_mut()[loc_sym].next_base_is_unsure();
                 continue;
             }
             // Several definitions of the base (`try: from a import X` / `except ImportError: from b import X`,
@@ -2094,6 +2098,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                             None => chosen = Some((symbol, eval_type_args.clone())),
                             Some((first, _)) if *first != symbol => {
                                 session.st_mut()[loc_sym].uncertain_bases = true;
+                                session.st_mut()[loc_sym].next_base_is_unsure();
                                 session.st_mut()[loc_sym].other_bases.push(symbol.into());
                             }
                             Some(_) => {}
@@ -2104,15 +2109,22 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 }
             }
             let (symbol, eval_type_args) = match (chosen, not_class) {
-                (Some(chosen), _) => chosen,
+                (Some(chosen), not_class) => {
+                    if not_class.is_some() {
+                        session.st_mut()[loc_sym].next_base_is_unsure();
+                    }
+                    chosen
+                }
                 (None, Some(symbol)) => (symbol, None),
                 (None, None) => {
                     session.st_mut()[loc_sym].unknown_bases = true;
+                    session.st_mut()[loc_sym].next_base_is_unsure();
                     continue;
                 }
             };
             if !matches!(symbol, SymbolKey::Class(_)) {
                 session.st_mut()[loc_sym].unknown_bases = true;
+                session.st_mut()[loc_sym].next_base_is_unsure();
                 // `models.Model` read while `odoo/models/__init__.py` is still being evaluated (a type needed inside
                 // a function led here): the base is known once that is done
                 self.bases_in_progress |= session.st().get_file(symbol).is_some_and(|file| {
@@ -3525,7 +3537,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
     }
 
     /// Whether `class` inherits `BaseModel`. No Odoo, no model.
-    fn is_model_class(session: &mut SessionInfo, class: ClassKey) -> bool {
+    pub(crate) fn is_model_class(session: &mut SessionInfo, class: ClassKey) -> bool {
         if session.sync_odoo.config.odoo_path().is_none() {
             return false;
         }

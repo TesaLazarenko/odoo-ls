@@ -31,7 +31,7 @@ enum Outcome {
 }
 
 /// The method of a binary operator, and its reflected one.
-fn methods(op: Operator) -> (&'static str, &'static str) {
+pub(crate) fn methods(op: Operator) -> (&'static str, &'static str) {
     match op {
         Operator::Add => ("__add__", "__radd__"),
         Operator::Sub => ("__sub__", "__rsub__"),
@@ -50,7 +50,7 @@ fn methods(op: Operator) -> (&'static str, &'static str) {
 }
 
 /// The method of `x op= y`.
-fn in_place_method(op: Operator) -> &'static str {
+pub(crate) fn in_place_method(op: Operator) -> &'static str {
     match op {
         Operator::Add => "__iadd__",
         Operator::Sub => "__isub__",

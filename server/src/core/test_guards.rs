@@ -13,10 +13,12 @@
 //! proves it only with its state: compared with `installed`/`to upgrade`, or in the domain; Odoo
 //! lists the modules that are not installed too. A module the server does not know (not in the
 //! addons paths) proves nothing. Variables assigned before are followed
-//! (`m = env['ir.module.module']._get('x')`, then `if m.state == 'installed'`).
+//! (`m = env['ir.module.module']._get('x')`, then `if m.state == 'installed'`). A call of a method or a function that only
+//! returns a check of a field (`def _uses_x(self): return 'x' in self.env['m']._fields`) is that check ([`returned_check`]),
+//! unless another class overrides it ([`CheckMethods`]) or it may be called on something unknown ([`known_value`]).
 //!
 //! - Everywhere: in an `if` (or `while`) on such a check, in the `elif`/`else` of an `if` whose
-//!   test proves it when false, after an `if` on it that returns, raises or continues, after
+//!   test proves it when false, after an `if` on it that returns, raises or continues, after an `assert` of it, after
 //!   `if <not installed>: <module>.button_immediate_install()` (Odoo swaps the registry of the
 //!   environment).
 //! - In the tests of a module also: after `ensure_installed('x')`, after a `skipTest`/`raise
@@ -27,10 +29,12 @@
 //!   without the module ([`Failure`]).
 
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Int, ModModule, Number, PySourceType, Stmt, UnaryOp};
+use ruff_python_ast::{BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Int, ModModule, Number, PySourceType, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_python_parser::Parsed;
-use ruff_text_size::{Ranged, TextSize};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use crate::constants::{BuildSteps, OYarn};
+use crate::core::evaluation::Evaluation;
 use crate::core::file_mgr::FileMgr;
 use crate::core::flow_checks::{fact_at, leaves, test_after, FlowCheck};
 use std::path::Path;
@@ -38,10 +42,14 @@ use std::path::Path;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::core::symbols::ModuleSymbol;
-use crate::core::symbols::symbol_keys::{ModuleKey, SourceFileKey, SymbolKey};
+use crate::core::generics;
+use crate::core::known_value;
+use crate::core::odoo::{SyncOdoo, Unloaded};
+use crate::core::symbols::{ClassSymbol, ModuleSymbol, SymbolTable};
+use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, KeyValidator, ModuleKey, SourceFileKey, SymbolKey};
 use crate::threads::SessionInfo;
 use crate::utils::HashMap;
+use crate::weak_collections::WeakSet;
 
 /// The states of a module that mean it is installed, and the others.
 const INSTALLED_STATES: [&str; 2] = ["installed", "to upgrade"];
@@ -143,11 +151,342 @@ fn guarded(
     let Some(ast) = session.file_mgr()[file_info].file_info_ast.ast.as_py_ast().cloned() else {
         return false;
     };
-    let session: &SessionInfo = session;
     let own = session.st()[from_module].dir_name.to_string();
-    let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()), unknown };
     let mut callers = HelperCalls { from_module, failure, files: None, known: HashMap::default() };
-    guarded_in_ast(&proof, &mut callers, in_tests, ast.get_stmts(), offset)
+    let mut calls = CheckCalls::default();
+    // what a call returns is only told between two looks at the conditions: they borrow the session
+    loop {
+        let proof = Proof { session, own: &own, optional, subject, cache: RefCell::new(HashMap::default()), unknown };
+        if guarded_in_ast(&proof, &mut callers, &calls, in_tests, ast.get_stmts(), offset) {
+            return true;
+        }
+        if !calls.follow_asked(session, file, &callers) {
+            return false;
+        }
+        // told without the checks found now
+        callers.known.clear();
+    }
+}
+
+/// The check of a field that a method or a function only returns, for the conditions that call it:
+/// `def _uses_x(self): return 'x' in self.env['m']._fields`, also with `not`. `None` with another statement than a
+/// docstring, a parameter besides `self`, or a decorator that may change the result.
+pub fn returned_check(func_def: &StmtFunctionDef, in_class: bool) -> Option<Expr> {
+    let is_named = |decorator: &Decorator, name: &str| matches!(&decorator.expression, Expr::Name(n) if n.id == name);
+    let keeps_result = |decorator: &Decorator| is_named(decorator, "staticmethod") || is_named(decorator, "classmethod")
+        || matches!(&decorator.expression, Expr::Attribute(a) if matches!(a.attr.id.as_str(), "model" | "private" | "readonly")
+            && matches!(&*a.value, Expr::Name(n) if n.id == "api"));
+    let has_self = in_class && !func_def.decorator_list.iter().any(|d| is_named(d, "staticmethod"));
+    let parameters = &func_def.parameters;
+    if func_def.is_async
+        || !func_def.decorator_list.iter().all(keeps_result)
+        || parameters.len() != usize::from(has_self)
+        || parameters.posonlyargs.len() + parameters.args.len() != parameters.len()
+    {
+        return None;
+    }
+    let returned = match func_def.body.as_slice() {
+        [Stmt::Return(returned)] => returned,
+        [Stmt::Expr(doc), Stmt::Return(returned)] if doc.value.is_string_literal_expr() => returned,
+        _ => return None,
+    };
+    let value = returned.value.as_deref()?;
+    let mut check = value;
+    while let Expr::UnaryOp(not) = check
+        && not.op == UnaryOp::Not
+    {
+        check = &not.operand;
+    }
+    let is_check = matches!(check, Expr::Compare(c) if matches!(&*c.ops, [CmpOp::In | CmpOp::NotIn])
+        && c.first_operand().is_string_literal_expr()
+        && matches!(&c.comparators()[0], Expr::Attribute(a) if a.attr.id == "_fields"));
+    is_check.then(|| value.clone())
+}
+
+/// Where a condition is read: in the file asked about (`None`), or in one of the tests of its module
+/// (its index in `HelperCalls::files`).
+type ReadIn = Option<usize>;
+
+/// The calls without arguments in the conditions, for one check: the check each returns (`returned_check`).
+#[derive(Default)]
+struct CheckCalls {
+    known: HashMap<(ReadIn, TextRange), Option<Expr>>,
+    /// Met in a condition and not known yet.
+    asked: RefCell<Vec<(ReadIn, ExprCall)>>,
+}
+
+impl CheckCalls {
+    /// Tells what the calls asked for return; whether one of them returns a check.
+    fn follow_asked(&mut self, session: &mut SessionInfo, file: SourceFileKey, callers: &HelperCalls) -> bool {
+        // The files whose calls are being followed. The receiver of a call is evaluated, which may ask for the guards
+        // of the receiver: in a `setUp`, these are its own conditions again.
+        thread_local! {
+            static FOLLOWED: RefCell<Vec<SourceFileKey>> = const { RefCell::new(vec![]) };
+        }
+        if FOLLOWED.with_borrow(|files| files.contains(&file)) {
+            return false;
+        }
+        FOLLOWED.with_borrow_mut(|files| files.push(file));
+        let mut found = false;
+        for (read_in, call) in self.asked.take() {
+            let check = self.known.entry((read_in, call.range())).or_insert_with(|| {
+                let called_in = match read_in {
+                    None => file,
+                    // not loaded (`tests/__init__.py` does not import it): not followed
+                    Some(index) => SyncOdoo::symbol_of_file(session, Path::new(&callers.files.as_ref()?[index].path), false)?,
+                };
+                check_of_call(session, file, called_in, &call)
+            });
+            found |= check.is_some();
+        }
+        FOLLOWED.with_borrow_mut(|files| files.pop());
+        found
+    }
+}
+
+/// The check that the only definition `call` (of `called_in`) can call returns. `file`, whose diagnostic depends on it,
+/// is validated again when that changes.
+fn check_of_call(session: &mut SessionInfo, file: SourceFileKey, called_in: SourceFileKey, call: &ExprCall) -> Option<Expr> {
+    let position = call.range().start();
+    let scope = session.st().get_scope_symbol(called_in, position.to_u32(), false);
+    let mut deps = vec![vec![], vec![], vec![]];
+    // its diagnostics are those of the condition, reported there
+    let (evaluations, _) = Evaluation::eval_from_ast(session, &call.func, scope, &position, false, &mut deps);
+    session.st_mut().insert_dependencies(file, &deps, BuildSteps::VALIDATION);
+    let mut called = vec![];
+    for evaluation in evaluations {
+        let symbol = evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st())?;
+        called.push(generics::resolve_imports(session, symbol));
+    }
+    // the same one of several objects: `(records if x else records.sudo())._uses_x()`
+    called.dedup();
+    let [SymbolKey::Function(function)] = called[..] else {
+        return None;
+    };
+    // also when it is no check: it may become one (and `CheckMethods` forgets the methods of a file built again)
+    let defined_in = session.st().get_file(function.into())?;
+    session.st_mut().add_dependency(file, defined_in, BuildSteps::VALIDATION, BuildSteps::ARCH);
+    let check = session.st()[function].returned_check.as_deref().cloned()?;
+    // another function under this name: `global uses_x`, a decorator that replaces the class
+    let owner = session.st().parent(function)?;
+    if known_value::is_bound_at_run_time(session, defined_in, owner, &session.st()[function].name)
+        || matches!(&*call.func, Expr::Name(name) if known_value::is_name_bound_at_run_time(session, called_in, name))
+        || matches!(owner, SymbolKey::Class(owner) if session.st()[owner].has_decorators)
+    {
+        return None;
+    }
+    // the evaluation above drops the methods of an object it does not know: `(tool if x else other)._uses_x()`
+    if let Expr::Attribute(method) = &*call.func
+        && !known_value::is_attribute_of_known(session, file, called_in, method)
+    {
+        return None;
+    }
+    let overridden = match session.sync_odoo.check_methods.known(session.st(), function) {
+        Some(overridden) => overridden,
+        None => is_overridden(session, function),
+    };
+    session.sync_odoo.check_methods.methods.entry(function)
+        .or_insert_with(|| CheckMethod { overridden, users: WeakSet::new() })
+        .users.insert(file);
+    if overridden {
+        return None;
+    }
+    // by a module that is not loaded: it is loaded, and this file validated again
+    if let SymbolKey::Class(owner) = owner {
+        let name = session.st()[function].name.clone();
+        let model = model_of(session, owner);
+        let module = session.st().find_module(function).map(|module| session.st()[module].dir_name.clone());
+        let overriding = match (&model, &module) {
+            (Some(model), _) => Some(Unloaded::Override { model, name: &name }),
+            (None, Some(module)) => Some(Unloaded::Subclass { module, name: &name }),
+            (None, None) => None,
+        };
+        if let Some(overriding) = overriding {
+            SyncOdoo::defer_to_unloaded(session, overriding, file, BuildSteps::ARCH_EVAL);
+        }
+    }
+    Some(check)
+}
+
+fn model_of(session: &SessionInfo, class: ClassKey) -> Option<OYarn> {
+    session.st()[class]._model.as_ref().map(|model| model.name.clone())
+}
+
+/// Whether another loaded class gives `function` another definition: a class of the same model, of any module, a class
+/// or a model that inherits its class, or a parent that one of these puts first ([`is_put_first`]). Also one that is assigned:
+/// `self._uses_x = ...`, `Model._uses_x = ...`.
+fn is_overridden(session: &mut SessionInfo, function: FunctionKey) -> bool {
+    let Some(SymbolKey::Class(owner)) = session.st().parent(function) else {
+        return false;
+    };
+    let model = model_of(session, owner);
+    let st = session.st();
+    let name = &st[function].name;
+    if !st.get_ext_symbol(owner.into(), name).is_empty() {
+        return true;
+    }
+    let declaring: Vec<ClassKey> = st
+        .iter_all_classes()
+        .filter(|class| *class != owner)
+        .filter(|class| !st.get_symbol(SymbolKey::Class(*class), (&[] as &[&str], &[name.as_str()]), u32::MAX).is_empty()
+            || !st.get_ext_symbol(SymbolKey::Class(*class), name).is_empty())
+        .collect();
+    declaring.iter().any(|class| {
+        (model.is_some() && model_of(session, *class) == model) || ClassSymbol::inherits(session, *class, owner, &mut None)
+    }) || is_put_first(session, owner, declaring)
+}
+
+/// Whether a class that inherits `owner`, or extends its model, looks for a member in one of `declaring` first, or in a
+/// parent that is not known and may have it, because of the order of its parents: `_inherit = ['a.mixin', 'the.model']`,
+/// `class Sub(Mixin, Owner)`. Each class is looked at alone: where another one makes Odoo look in `owner` first all the
+/// same, this is still true, and the method is no check.
+fn is_put_first(session: &mut SessionInfo, owner: ClassKey, mut declaring: Vec<ClassKey>) -> bool {
+    let model = model_of(session, owner);
+    // what `owner` inherits itself comes after it, wherever another class puts it, and `base` comes after every model
+    let own_models = parent_models(session, owner);
+    let base = model.as_ref().map(|_| OYarn::from("base"));
+    let own = own_models.iter().cloned().chain(base).filter(|name| Some(name) != model.as_ref());
+    let own_bases = bases_of(session, owner);
+    let own: Vec<ClassKey> = own.flat_map(|name| classes_of(session, &name)).chain(own_bases.iter().copied()).collect();
+    let mut unknown_models: HashMap<OYarn, bool> = HashMap::default();
+    let mut classes = vec![];
+    for class in session.st().iter_all_classes().filter(|class| *class != owner) {
+        let symbol = &session.st()[class];
+        let mut parents = 0;
+        let mut is_unsure = symbol.unsure_base_at.is_some();
+        for name in symbol._model.iter().flat_map(|model| &model.inherit).filter(|name| *name != "base") {
+            parents += 1;
+            is_unsure |= match unknown_models.get(name) {
+                Some(unknown) => *unknown,
+                None => *unknown_models.entry(name.clone()).or_insert(is_unknown_model(session, name)),
+            };
+        }
+        // what inherits something unknown may have the member of it
+        if is_unsure {
+            declaring.push(class);
+        }
+        // most classes have one parent, and a base that `owner` has too (`models.Model`), which comes after it
+        let has_own_base = symbol.bases.first().is_none_or(|base| base.upgrade(session.st()).is_some_and(|base| own_bases.contains(&base)));
+        if is_unsure || parents > 1 || !has_own_base {
+            classes.push(class);
+        }
+    }
+    let is_unknown = |name: &OYarn| unknown_models.get(name).is_some_and(|unknown| *unknown);
+    declaring.retain(|class| !leads_to(session, &own, *class));
+    classes.into_iter().any(|class| {
+        let names = parent_models(session, class);
+        // one has nothing before it
+        let models: Vec<Vec<ClassKey>> = if names.len() < 2 { vec![] } else { names.iter().map(|name| classes_of(session, name)).collect() };
+        if let Some(last) = models.iter().rposition(|parent| leads_to(session, parent, owner))
+            && (names[..last].iter().any(|name| !own_models.contains(name) && is_unknown(name))
+                || gives_another(session, &models[..last], owner, &declaring))
+        {
+            return true;
+        }
+        let unsure_at = session.st()[class].unsure_base_at;
+        let bases: Vec<Vec<ClassKey>> = bases_of(session, class).into_iter().map(|base| vec![base]).collect();
+        if let Some(last) = bases.iter().rposition(|parent| leads_to(session, parent, owner)) {
+            return unsure_at.is_some_and(|unsure| unsure <= last) || gives_another(session, &bases[..last], owner, &declaring);
+        }
+        if !(model.is_some() && model_of(session, class) == model) && !ClassSymbol::inherits(session, class, owner, &mut None) {
+            return false;
+        }
+        // a class of a model: the registry puts `owner` after its bases, but before the first they share (`models.Model`)
+        let shared = bases.iter().position(|parent| leads_to(session, &[owner], parent[0])).unwrap_or(bases.len());
+        unsure_at.is_some_and(|unsure| unsure <= shared) || gives_another(session, &bases[..shared], owner, &declaring)
+    })
+}
+
+/// Whether no module the server knows declares the model `name`, loaded or not: one outside the addons paths.
+fn is_unknown_model(session: &SessionInfo, name: &str) -> bool {
+    session.model_mgr().get_model(name).is_none_or(|model| model.get_main_symbols(session, None).next().is_none())
+        && session.sync_odoo.module_index.as_ref().is_none_or(|index| index.modules_declaring_model(name).is_empty())
+}
+
+/// Whether one of `parents` gives a member of one of `declaring` and does not inherit `owner`.
+fn gives_another(session: &mut SessionInfo, parents: &[Vec<ClassKey>], owner: ClassKey, declaring: &[ClassKey]) -> bool {
+    parents.iter().any(|parent| !leads_to(session, parent, owner) && declaring.iter().any(|class| leads_to(session, parent, *class)))
+}
+
+/// Whether one of `classes` is `target` or inherits it.
+fn leads_to(session: &mut SessionInfo, classes: &[ClassKey], target: ClassKey) -> bool {
+    classes.contains(&target) || classes.iter().any(|class| ClassSymbol::inherits(session, *class, target, &mut None))
+}
+
+/// The names in the `_inherit` of `class`, in order, without the `base` that ends each.
+fn parent_models(session: &SessionInfo, class: ClassKey) -> Vec<OYarn> {
+    session.st()[class]._model.iter().flat_map(|model| &model.inherit).filter(|name| *name != "base").cloned().collect()
+}
+
+fn classes_of(session: &SessionInfo, model: &str) -> Vec<ClassKey> {
+    session.model_mgr().get_model(model).map(|model| model.get_python_symbols(session.st()).collect()).unwrap_or_default()
+}
+
+fn bases_of(session: &SessionInfo, class: ClassKey) -> Vec<ClassKey> {
+    session.st()[class].bases.iter().filter_map(|base| base.upgrade(session.st())).collect()
+}
+
+/// The methods followed as a check, with the files whose conditions call them. Nothing else links such a file to a class
+/// that starts to override the method, or to inherit its class: it may be of a module outside the dependencies.
+#[derive(Debug, Default, Clone)]
+pub struct CheckMethods {
+    /// `SymbolTable::member_index_drops` when the answers were last looked at.
+    seen: u64,
+    methods: HashMap<FunctionKey, CheckMethod>,
+}
+
+#[derive(Debug, Clone)]
+struct CheckMethod {
+    /// `is_overridden`, as its users were told.
+    overridden: bool,
+    users: WeakSet<SourceFileKey>,
+}
+
+impl CheckMethods {
+    /// `is_overridden`, when no class was built since it was last looked at.
+    fn known(&self, st: &SymbolTable, function: FunctionKey) -> Option<bool> {
+        self.methods.get(&function).filter(|_| self.seen == st.member_index_drops).map(|method| method.overridden)
+    }
+
+    /// Validates again the files that call a method which is overridden now, or not anymore. Whether there are some. To
+    /// ask once the classes are built, before the validations.
+    pub fn revalidate_users(session: &mut SessionInfo) -> bool {
+        let built = session.st().member_index_drops;
+        if session.sync_odoo.check_methods.methods.is_empty() || session.sync_odoo.check_methods.seen == built {
+            return false;
+        }
+        let mut methods = std::mem::take(&mut session.sync_odoo.check_methods.methods);
+        let mut users = vec![];
+        methods.retain(|function, method| {
+            // of a file built again: its users are validated again, and ask for the new one
+            if !session.st().is_key_valid(*function) {
+                return false;
+            }
+            let overridden = is_overridden(session, *function);
+            if overridden != method.overridden {
+                method.overridden = overridden;
+                users.extend(method.users.iter_valid(session.st()));
+            }
+            true
+        });
+        session.sync_odoo.check_methods = CheckMethods { seen: built, methods };
+        Self::revalidate(session, users)
+    }
+
+    /// The same for the methods that a module which is not loaded may override now: its files changed on disk.
+    pub fn revalidate_users_of_unloaded(session: &mut SessionInfo) {
+        // it may declare a model that was unknown, with no class built
+        session.sync_odoo.check_methods.seen = u64::MAX;
+        let users = session.sync_odoo.check_methods.methods.values().flat_map(|method| method.users.iter_valid(session.st())).collect();
+        Self::revalidate(session, users);
+    }
+
+    fn revalidate(session: &mut SessionInfo, users: Vec<SourceFileKey>) -> bool {
+        for file in &users {
+            SymbolTable::invalidate(session, *file, BuildSteps::VALIDATION);
+        }
+        !users.is_empty()
+    }
 }
 
 /// The calls of the helpers of the tests of a module, for one check.
@@ -161,24 +500,25 @@ struct HelperCalls {
 }
 
 struct TestFile {
+    path: String,
     text: String,
     parsed: Option<Rc<Parsed<ModModule>>>,
 }
 
 /// The direct check at `offset`, else interprocedural: inside a helper method of the tests of a module, when every call
 /// of the helper is guarded (a `skipTest`/`ensure_installed` or a check before the call).
-fn guarded_in_ast(proof: &Proof, callers: &mut HelperCalls, in_tests: bool, stmts: &[Stmt], offset: TextSize) -> bool {
-    let guards = Guards { proof, in_tests, failure: callers.failure, assigned: RefCell::new(vec![]) };
+fn guarded_in_ast(proof: &Proof, callers: &mut HelperCalls, calls: &CheckCalls, in_tests: bool, stmts: &[Stmt], offset: TextSize) -> bool {
+    let guards = Guards { proof, in_tests, failure: callers.failure, assigned: RefCell::new(vec![]), calls: Some((calls, None)) };
     if fact_at(&guards, stmts, offset, false) {
         return true;
     }
     in_tests
         && enclosing_function_name(stmts, offset)
-            .is_some_and(|helper| helper_is_guarded(proof, callers, &helper).unwrap_or(false))
+            .is_some_and(|helper| helper_is_guarded(proof, callers, calls, &helper).unwrap_or(false))
 }
 
 /// Whether `helper` is called, and only where the check holds. `None` inside itself: that call says nothing.
-fn helper_is_guarded(proof: &Proof, callers: &mut HelperCalls, helper: &str) -> Option<bool> {
+fn helper_is_guarded(proof: &Proof, callers: &mut HelperCalls, check_calls: &CheckCalls, helper: &str) -> Option<bool> {
     if let Some(known) = callers.known.get(helper) {
         return *known;
     }
@@ -201,9 +541,9 @@ fn helper_is_guarded(proof: &Proof, callers: &mut HelperCalls, helper: &str) -> 
         visitor::walk_body(&mut finder, stmts);
         for call in finder.calls {
             let offset = call.range().start();
-            let guards = Guards { proof, in_tests: true, failure: callers.failure, assigned: RefCell::new(vec![]) };
+            let guards = Guards { proof, in_tests: true, failure: callers.failure, assigned: RefCell::new(vec![]), calls: Some((check_calls, Some(index))) };
             let holds = fact_at(&guards, stmts, offset, false).then_some(true).or_else(|| {
-                enclosing_function_name(stmts, offset).map_or(Some(false), |caller| helper_is_guarded(proof, callers, &caller))
+                enclosing_function_name(stmts, offset).map_or(Some(false), |caller| helper_is_guarded(proof, callers, check_calls, &caller))
             });
             match holds {
                 Some(true) => calls += 1,
@@ -241,7 +581,7 @@ impl HelperCalls {
                         .get_file_info(&path)
                         .and_then(|info| session.file_mgr()[info].text_document().map(|document| document.contents().to_string()))
                         .or_else(|| crate::utils::read_source(&path).ok())?;
-                    Some(TestFile { text, parsed: None })
+                    Some(TestFile { path, text, parsed: None })
                 })
                 .collect()
         })
@@ -424,8 +764,24 @@ impl Proof<'_, '_> {
     }
 }
 
+/// The operand that `test` compares with `True` or `False` (`x is True`, `False != x`), and its value when `test` holds.
+fn compared_with_bool(test: &Expr) -> Option<(&Expr, bool)> {
+    let Expr::Compare(c) = test else {
+        return None;
+    };
+    let same = match &*c.ops {
+        [CmpOp::Eq | CmpOp::Is] => true,
+        [CmpOp::NotEq | CmpOp::IsNot] => false,
+        _ => return None,
+    };
+    match (c.first_operand(), &c.comparators()[0]) {
+        (other, Expr::BooleanLiteral(b)) | (Expr::BooleanLiteral(b), other) => Some((other, b.value == same)),
+        _ => None,
+    }
+}
+
 /// `self.env`, `cls.env`, `record.env`, `env`.
-fn is_env(expr: &Expr) -> bool {
+pub(crate) fn is_env(expr: &Expr) -> bool {
     match expr {
         Expr::Attribute(a) => a.attr.id == "env",
         Expr::Name(n) => n.id == "env",
@@ -486,6 +842,8 @@ struct Guards<'p, 's, 'a> {
     /// The simple assignments met before the code (`name = value`), for the conditions on a
     /// variable.
     assigned: RefCell<Vec<(String, Expr)>>,
+    /// What the calls return, and the file read. `None` in a check that a call returns: its own calls are not followed.
+    calls: Option<(&'p CheckCalls, ReadIn)>,
 }
 
 /// Whether the module is installed where the code runs.
@@ -527,7 +885,7 @@ impl FlowCheck for Guards<'_, '_, '_> {
 
 impl Guards<'_, '_, '_> {
     /// A statement after which the code only runs when the optional module is installed: an `if`
-    /// on a check (false) that returns, raises or continues, or that installs the module at once;
+    /// on a check (false) that returns, raises or continues, or that installs the module at once, an `assert` of a check;
     /// in the tests also one that skips, a skip, `ensure_installed` of a module that installs it, a
     /// `try` whose body fails without it and whose `except` catches that and skips.
     fn stops_unless_installed(&self, stmt: &Stmt) -> bool {
@@ -537,6 +895,7 @@ impl Guards<'_, '_, '_> {
                     || (i.elif_else_clauses.is_empty() && self.installs_at_once(body));
                 test_after(i, stops).is_some_and(|holds| self.implies(&i.test, holds))
             },
+            Stmt::Assert(assert) => self.implies(&assert.test, true),
             Stmt::Expr(e) if self.in_tests => match &*e.value {
                 Expr::Call(call) => match &*call.func {
                     Expr::Attribute(a) if a.attr.id == "skipTest" => true,
@@ -677,6 +1036,12 @@ impl Guards<'_, '_, '_> {
         if depth > MAX_DEPTH {
             return false;
         }
+        // `self._uses_x() is True`, `(not <check>) == False`
+        if let Some((condition, value)) = compared_with_bool(test)
+            && self.is_bool(condition, depth)
+        {
+            return self.implies_at(condition, holds == value, depth);
+        }
         match test {
             Expr::BoolOp(b) => {
                 // `a and b` holds: both hold, one is enough; it does not: one of them does not, all are needed
@@ -737,8 +1102,40 @@ impl Guards<'_, '_, '_> {
                 }
                 holds != negated && self.mentions(test, with_state, depth)
             },
+            // `bool(<check>)`
+            Expr::Call(call) if matches!((&*call.func, &*call.arguments.args), (Expr::Name(f), [_]) if f.id == "bool")
+                && self.implies_at(&call.arguments.args[0], holds, depth) => true,
+            Expr::Call(call) if self.returned_by(call).is_some_and(|check| {
+                // read where it is returned: a name there is not a variable of here
+                Guards { proof: self.proof, in_tests: self.in_tests, failure: self.failure, assigned: RefCell::new(vec![]), calls: None }
+                    .implies_at(&check, holds, 0)
+            }) => true,
             other => holds && self.mentions(other, false, depth),
         }
+    }
+
+    /// Whether `expr` is told to be a bool: a condition, a call that returns a check, or a variable assigned one before.
+    fn is_bool(&self, expr: &Expr, depth: u32) -> bool {
+        match expr {
+            Expr::Compare(_) => true,
+            Expr::UnaryOp(u) => u.op == UnaryOp::Not,
+            Expr::Call(call) => self.returned_by(call).is_some(),
+            Expr::Name(n) => depth < MAX_DEPTH && self.assigned_value(n.id.as_str()).is_some_and(|value| self.is_bool(&value, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// The check that `call` returns, asked for when it is not known yet.
+    fn returned_by(&self, call: &ExprCall) -> Option<Expr> {
+        let (calls, read_in) = self.calls?;
+        if !call.arguments.is_empty() || !matches!(&*call.func, Expr::Name(_) | Expr::Attribute(_)) {
+            return None;
+        }
+        let known = calls.known.get(&(read_in, call.range()));
+        if known.is_none() {
+            calls.asked.borrow_mut().push((read_in, call.clone()));
+        }
+        known.cloned().flatten()
     }
 
     /// Whether an expression holds a string that proves the module installed (also through the

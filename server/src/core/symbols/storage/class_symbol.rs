@@ -29,6 +29,9 @@ pub struct ClassSymbol {
     /// A base is not known: not found, not a class, or a compiled class whose members are not loaded. The
     /// members of the class are not all known then.
     pub unknown_bases: bool,
+    /// How many of `bases` come before the first one that may be another class at run time, or is not known (as in
+    /// `uncertain_bases` and `unknown_bases`; also of an import that is not found, `except ImportError: Base = object`).
+    pub unsure_base_at: Option<usize>,
     /// The classes the bases may be at run time instead of those taken.
     pub other_bases: Vec<Wk<SymbolKey>>,
     /// A `typing.Protocol` (a base `Protocol` or `Protocol[T]`): an `isinstance` check against it is structural.
@@ -71,6 +74,10 @@ pub struct ClassSymbol {
 }
 
 impl ClassSymbol {
+    /// The next of the `bases` may be another class at run time, or is not known.
+    pub fn next_base_is_unsure(&mut self) {
+        self.unsure_base_at.get_or_insert(self.bases.len());
+    }
 
     pub fn new(name: &str, parent: FileContentParent, range: TextRange, body_start: TextSize, is_external: bool) -> Self {
         let mut res = Self {
@@ -85,6 +92,7 @@ impl ClassSymbol {
             bases: vec![],
             uncertain_bases: false,
             unknown_bases: false,
+            unsure_base_at: None,
             other_bases: vec![],
             is_protocol: false,
             is_typed_dict: false,

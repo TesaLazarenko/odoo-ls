@@ -498,6 +498,86 @@ impl ModuleIndex {
         modules
     }
 
+    /// Modules that have a model class defining `member` for `model` or for a model that inherits it (`base`: every
+    /// model), loaded or not, and those whose classes make such a model inherit it. Also those that define it for another
+    /// parent of such a model, and link this parent; a parent that no module declares may define it. Sorted. A superset
+    /// of what the loaded symbols would resolve, as in `modules_adding_member`: `_inherits` counts as `_inherit`, and the
+    /// order of the parents is not known.
+    pub fn modules_overriding_member(&self, model: &str, member: &str) -> Vec<String> {
+        let parts_of = |m: &str| self.parts.get(m).into_iter().flatten();
+        let mut heirs: HashSet<&str> = HashSet::from([model]);
+        if model == "base" {
+            heirs.extend(self.parts.keys().map(String::as_str));
+        }
+        loop {
+            let more: Vec<&str> = self
+                .parts
+                .iter()
+                .filter(|(m, parts)| {
+                    !heirs.contains(m.as_str()) && parts.iter().any(|p| p.parents.iter().any(|q| heirs.contains(q.as_str())))
+                })
+                .map(|(m, _)| m.as_str())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            heirs.extend(more);
+        }
+        // the other models that have it (not `base`: every model comes before it), and those that are not known
+        let parents = self.parts.values().flatten().flat_map(|p| &p.parents).map(String::as_str);
+        let mut others: HashSet<&str> = parents.filter(|q| *q != "base" && self.modules_declaring_model(q).is_empty()).collect();
+        loop {
+            let more: Vec<&str> = self
+                .parts
+                .iter()
+                .filter(|(m, _)| *m != "base" && !heirs.contains(m.as_str()) && !others.contains(m.as_str()))
+                .filter(|(_, parts)| parts.iter().any(|p| p.members.contains(member) || p.parents.iter().any(|q| others.contains(q.as_str()))))
+                .map(|(m, _)| m.as_str())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            others.extend(more);
+        }
+        // the heirs that define it or have such a parent, and what they inherit `model` or the member through
+        let mut leading: HashSet<&str> = HashSet::new();
+        let mut queue: VecDeque<&str> = heirs
+            .iter()
+            .copied()
+            .filter(|m| parts_of(m).any(|p| p.members.contains(member) || p.parents.iter().any(|q| others.contains(q.as_str()))))
+            .collect();
+        while let Some(current) = queue.pop_front() {
+            if leading.insert(current) {
+                let parents = parts_of(current).flat_map(|p| &p.parents).map(String::as_str);
+                queue.extend(parents.filter(|q| heirs.contains(q) || others.contains(q)));
+            }
+        }
+        let mut modules: Vec<String> = leading
+            .iter()
+            .flat_map(|m| parts_of(m))
+            // (every model inherits `base` without a class that says it)
+            .filter(|p| p.members.contains(member) || (model != "base" && p.parents.iter().any(|q| leading.contains(q.as_str()))))
+            .map(|p| p.module.clone())
+            .collect();
+        modules.sort();
+        modules.dedup();
+        modules
+    }
+
+    /// Modules whose Python files import `module` (`odoo.addons.<module>`), or import a module that does.
+    pub fn modules_importing(&self, module: &str) -> Vec<String> {
+        let mut reached: Vec<&str> = vec![module];
+        let mut next = 0;
+        while next < reached.len() {
+            let current = reached[next];
+            next += 1;
+            let importing = self.by_name.values().filter(|e| e.imports.iter().any(|m| m == current)).map(|e| e.name.as_str());
+            let more: Vec<&str> = importing.filter(|name| !reached.contains(name)).collect();
+            reached.extend(more);
+        }
+        reached[1..].iter().map(|name| name.to_string()).collect()
+    }
+
     /// Modules whose XML files declare the template `name`, loaded or not.
     pub fn modules_declaring_template(&self, name: &str) -> &[String] {
         self.by_template.get(name).map(|v| v.as_slice()).unwrap_or(&[])
@@ -2091,6 +2171,24 @@ mod tests {
         );
         assert!(index.modules_adding_member("x.order", "nope").is_empty());
         assert_eq!(index.models_of_module("m_link"), ["x.order"]);
+        // the other way: the classes that define a member of a model again for it or its heirs
+        assert_eq!(index.modules_overriding_member("x.order", "ext"), ["m_ext"], "no other class defines it");
+        assert_eq!(index.modules_overriding_member("x.mixin", "ext"), ["m_ext", "m_link"], "an heir, and the class that makes it one");
+        assert_eq!(index.modules_overriding_member("x.order", "mixed"), ["m_link", "m_mixin"], "of a parent, which m_link may put first");
+        assert!(index.modules_overriding_member("x.order", "everywhere").is_empty(), "base comes after every model");
+        assert_eq!(index.modules_overriding_member("base", "ext"), ["m_ext"], "every model inherits base");
+        assert!(index.modules_overriding_member("x.mixin", "nope").is_empty());
+        // models that inherit each other
+        write("m_cycle", "class A(models.Model):\n    _name = 'x.a'\n    _inherit = ['x.b']\n    def turn(self): pass\n\nclass B(models.Model):\n    _name = 'x.b'\n    _inherit = ['x.a']\n");
+        write("m_grandkid", "from odoo.addons.m_cycle import models\n\nclass C(models.Model):\n    _name = 'x.c'\n    _inherit = 'x.b'\n    def turn(self): pass\n");
+        write("m_imports", "from odoo.addons.m_grandkid.models import C\n");
+        for module in ["m_cycle", "m_grandkid", "m_imports"] {
+            index.refresh_module(&addons.join(module));
+        }
+        assert_eq!(index.modules_overriding_member("x.a", "turn"), ["m_cycle", "m_grandkid"]);
+        assert!(index.modules_overriding_member("x.a", "mixed").is_empty(), "of a model that is no parent of its heirs");
+        assert_eq!(index.modules_importing("m_cycle"), ["m_grandkid", "m_imports"]);
+        assert!(index.modules_importing("m_imports").is_empty());
         // a module created while the server runs
         write(
             "m_late",

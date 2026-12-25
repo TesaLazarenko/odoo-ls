@@ -119,6 +119,10 @@ pub enum Unloaded<'a> {
     Model(&'a str),
     /// A member (field, method) of a model: `record.member`.
     Member { model: &'a str, name: &'a str },
+    /// Another definition of the method `name` of a model, in a class of it, of a model that inherits it, or of another parent of these.
+    Override { model: &'a str, name: &'a str },
+    /// Another definition of the method `name` of a class of `module` that is no model, in a class that inherits it.
+    Subclass { module: &'a str, name: &'a str },
     /// A template by name: `static template = "..."`, `t-call`.
     Template(&'a str),
 }
@@ -325,6 +329,8 @@ pub struct SyncOdoo {
     pub js_components: crate::core::js_components::JsComponentMgr,
     /// What the checks of the templates read, so that a change of it checks them again
     pub component_users: crate::core::js_component_users::ComponentUsers,
+    /// The methods that conditions call as a check, which another class may override ([`crate::core::test_guards`])
+    pub check_methods: crate::core::test_guards::CheckMethods,
     /// The lint configs of the JS files (`js_lint_config`, the project's, Odoo's profile).
     pub js_lint: Arc<JsLint>,
     /// Persistent index of all the modules of the addons paths (`modules_scope =
@@ -450,6 +456,7 @@ impl Clone for SyncOdoo {
             js_patches: self.js_patches.clone(),
             js_components: self.js_components.clone(),
             component_users: self.component_users.clone(),
+            check_methods: self.check_methods.clone(),
             js_lint: self.js_lint.clone(),
             module_index: self.module_index.clone(),
             modules_added_at_runtime: self.modules_added_at_runtime,
@@ -683,6 +690,7 @@ impl SyncOdoo {
             js_patches: Default::default(),
             js_components: Default::default(),
             component_users: Default::default(),
+            check_methods: Default::default(),
             js_lint: Arc::default(),
             module_index: None,
             modules_added_at_runtime: false,
@@ -729,6 +737,7 @@ impl SyncOdoo {
         session.sync_odoo.js_patches = Default::default();
         session.sync_odoo.js_components = Default::default();
         session.sync_odoo.component_users = Default::default();
+        session.sync_odoo.check_methods = Default::default();
         SyncOdoo::init(session, config);
     }
 
@@ -852,6 +861,7 @@ impl SyncOdoo {
             js_patches: _,
             js_components: _,
             component_users: _,
+            check_methods: _,
             module_index: _,
             modules_added_at_runtime: _,
             auto_install_deferred: _,
@@ -1741,6 +1751,13 @@ impl SyncOdoo {
             Unloaded::Module(name) => index.get(name).map(|e| vec![e.name.clone()]).unwrap_or_default(),
             Unloaded::Model(model) => index.modules_declaring_model(model).to_vec(),
             Unloaded::Member { model, name } => index.modules_adding_member(model, name),
+            Unloaded::Override { model, name } => index.modules_overriding_member(model, name),
+            // the index has no class that is no model: what imports its module and spells the method
+            Unloaded::Subclass { module, name } => {
+                let mut importing = index.modules_importing(module);
+                importing.retain(|m| SyncOdoo::can_still_load(session, addons, m));
+                index.modules_mentioning(&importing, &[name.to_string()], false, true)
+            }
             Unloaded::Template(name) => index.modules_declaring_template(name).to_vec(),
         };
         candidates
@@ -2363,12 +2380,14 @@ impl SyncOdoo {
         SyncOdoo::rebuild_waiters_of(session, &name);
     }
 
-    /// The files that miss one of the models or templates of the module `name` of the index look for it again.
+    /// The files that miss one of the models or templates of the module `name` of the index look for it again, and those
+    /// that rely on a method not being overridden.
     fn rebuild_waiters_of(session: &mut SessionInfo, name: &str) {
         let Some(index) = session.sync_odoo.module_index.as_ref() else {
             return;
         };
         let (models, templates) = (index.models_of_module(name), index.templates_of_module(name));
+        crate::core::test_guards::CheckMethods::revalidate_users_of_unloaded(session);
         let main_entry = session.sync_odoo.get_main_entry();
         for model in models {
             EntryPoint::search_rebuild_for_models(session, main_entry, OYarn::from(model));
@@ -2993,7 +3012,7 @@ impl SyncOdoo {
 
     /// The symbol of the file `path` in the entry that holds it. When none does, with `create`, the file is made its
     /// own entry, built at once: not from within a build.
-    fn symbol_of_file(session: &mut SessionInfo, path: &Path, create: bool) -> Option<SourceFileKey> {
+    pub(crate) fn symbol_of_file(session: &mut SessionInfo, path: &Path, create: bool) -> Option<SourceFileKey> {
         let path_str = path.sanitize_cow();
         // the URI of no file (`gitlens://...`)
         if !path.is_absolute() && !FileMgr::is_untitled(&path_str) {
