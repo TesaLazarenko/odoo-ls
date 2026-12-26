@@ -59,7 +59,7 @@ use super::config::{self, DEFAULT_PROFILE_NAME, get_configuration, ConfigEntry, 
 use super::entry_point::{EntryPoint, EntryPointMgr};
 use super::file_mgr::FileMgr;
 use super::import_resolver::ImportCache;
-use crate::core::model::{Model, ModelKey, ModelMgr};
+use crate::core::model::{Model, ModelKey, ModelMgr, ModelReader};
 use crate::core::python_arch_builder::PythonArchBuilder;
 use crate::utils::{PathSanitizer, ToFilePath as _, expand_language_code};
 use crate::S;
@@ -303,6 +303,7 @@ pub struct SyncOdoo {
     pub typeshed_weak_cache: TypeshedWeakReferences, //cache of weak references to important typeshed symbols, to avoid having to look for them in the graph for each evaluation
     pub functions_in_build: Vec<FunctionKey>, // functions whose ARCH or ARCH_EVAL is being built, innermost last
     pub member_cache: Option<MemberCache>, // enabled during read-only work, see `MemberCache`
+    pub model_reader: Option<ModelReader>, // set while a file is evaluated or validated, see `ModelReader`
     languages_by_source: WeakMap<SourceFileKey, HashSet<String>>,
     language_dependents: WeakSet<SymbolKey>,
     /// The JS files with an import diagnostic (OLS06002, OLS06003), validated again when a JS file changes.
@@ -440,6 +441,7 @@ impl Clone for SyncOdoo {
             typeshed_weak_cache: self.typeshed_weak_cache.clone(),
             functions_in_build: self.functions_in_build.clone(),
             member_cache: self.member_cache.clone(),
+            model_reader: self.model_reader.clone(),
             languages_by_source: self.languages_by_source.clone(),
             language_dependents: self.language_dependents.clone(),
             js_import_dependents: self.js_import_dependents.clone(),
@@ -678,6 +680,7 @@ impl SyncOdoo {
             js_defined: Default::default(),
             functions_in_build: vec![],
             member_cache: None,
+            model_reader: None,
             pre_parse_cache: None,
 
             test_mode: false,
@@ -846,6 +849,7 @@ impl SyncOdoo {
             typeshed_weak_cache: _,
             functions_in_build: _,
             member_cache: _,
+            model_reader: _,
             languages_by_source: _,
             language_dependents: _,
             js_import_dependents: _,
@@ -4706,8 +4710,11 @@ impl Odoo {
                                 return
                             }
                             let tree_path = path.to_tree_path();
-                            // the registry keys of a file outside the workspace are validated once the editor opens it
-                            if matches!(file_extension, "xml" | "js") && !SyncOdoo::is_in_workspace_or_entry(session, &sanitized_path)
+                            // the registry keys of a file outside the workspace are validated once the editor opens it, and so is
+                            // a file whose reports are out of date (see `Model::add_dependents_to_validation`)
+                            let outdated = !updated && session.file_mgr().get_file_info(&sanitized_path)
+                                .is_some_and(|info| session.file_mgr()[info].validated_hash.is_none());
+                            if (outdated || matches!(file_extension, "xml" | "js")) && !SyncOdoo::is_in_workspace_or_entry(session, &sanitized_path)
                                 && let Some(symbol) = SyncOdoo::symbol_of_file(session, &path, false)
                             {
                                 SymbolTable::invalidate(session, symbol, BuildSteps::VALIDATION);

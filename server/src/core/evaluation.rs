@@ -5372,6 +5372,7 @@ impl Evaluation {
                                         _ => false,
                                     };
                                     if !deferred && !guarded && let Some(dir_name) = indirect_module {
+                                        crate::core::model::ModelReader::note_out_of_dependencies(session, base_loc, expr.attr.as_str());
                                         let names = [expr.attr.as_str(), dir_name.as_str()];
                                         let diag = create_diag(session, DiagnosticCode::OLS03028, &names, expr.range());
                                         diagnostics.extend(diag);

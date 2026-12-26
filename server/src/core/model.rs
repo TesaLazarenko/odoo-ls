@@ -1,20 +1,24 @@
 use itertools::Itertools;
 use slotmap::SlotMap;
 use slotmap::new_key_type;
-use crate::constants::BuildSteps;
+use crate::constants::{BuildSteps, DiagnosticSource};
 use crate::utils::HashMap;
 use crate::utils::HashSet;
 use std::collections::VecDeque;
 
 use crate::constants::OYarn;
 use crate::core::symbols::symbol_table_impl::MemberCache;
+use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
+use crate::core::symbols::symbol_mgr::iter_symbol_keys;
 use crate::core::symbols::symbol_keys::ModelSymbolKey;
 use crate::core::symbols::symbol_keys::SourceFileKey;
 use crate::core::symbols::symbol_keys::SymbolKey;
 use crate::core::symbols::symbol_keys::XmlRecordKey;
 use crate::core::symbols::symbol_keys::{ClassKey, ClassWithModule, ModuleKey};
 use crate::core::symbols::storage::SymbolTable;
+use crate::oyarn;
 use crate::threads::SessionInfo;
+use crate::tree::OYarnExt;
 use crate::weak_collections::{WeakMap, WeakSet};
 
 use super::symbols::ModuleSymbol;
@@ -159,6 +163,64 @@ impl ModelData {
     }
 }
 
+/// The names of the members of a model: `None` for all of them.
+type MemberName = Option<OYarn>;
+
+/// The file whose code is being evaluated or validated. It is noted in each model it looks a member of up
+/// (`SymbolTable::get_member_symbol`), whatever leads to the records: the fields and the methods on the way may be of
+/// other files, that do not tell it of a change of the model.
+#[derive(Debug, Clone)]
+pub struct ModelReader {
+    file: SourceFileKey,
+    /// What it is noted for already, by the class or the record of the model
+    noted: HashSet<(ModelSymbolKey, MemberName)>,
+}
+
+impl ModelReader {
+    /// Runs `work`, that evaluates or validates the code of `file`. It may build another file in between, that is noted
+    /// on its own.
+    pub fn read(session: &mut SessionInfo, file: SourceFileKey, work: impl FnOnce(&mut SessionInfo)) {
+        let reader = ModelReader { file, noted: HashSet::default() };
+        let outer = session.sync_odoo.model_reader.replace(reader);
+        work(session);
+        session.sync_odoo.model_reader = outer;
+    }
+
+    /// The member `name` of `target` is looked up, all of them if there is none.
+    pub fn note(session: &mut SessionInfo, target: SymbolKey, name: Option<&str>) {
+        let Some(model_symbol) = target.as_model_symbol_key() else { return };
+        let Some(reader) = &mut session.sync_odoo.model_reader else { return };
+        let name = name.map(|name| oyarn!("{}", name));
+        if !reader.noted.insert((model_symbol, name.clone())) {
+            return;
+        }
+        let file = reader.file;
+        let Some(model) = Self::model_of(session, model_symbol) else { return };
+        let model = &mut session.model_mgr_mut()[model];
+        if !model.dependents.contains(&file) {
+            model.read_by.entry(file).or_default().insert(name);
+        }
+    }
+
+    /// The file reports that only a module out of its dependencies gives `name` to `target` (OLS03028).
+    pub fn note_out_of_dependencies(session: &mut SessionInfo, target: SymbolKey, name: &str) {
+        let Some(model_symbol) = target.as_model_symbol_key() else { return };
+        let Some(file) = session.sync_odoo.model_reader.as_ref().map(|reader| reader.file) else { return };
+        let Some(model) = Self::model_of(session, model_symbol) else { return };
+        let files = &mut session.model_mgr_mut()[model].reported_out_of_dependencies;
+        files.entry(file).or_default().insert(Some(oyarn!("{}", name)));
+    }
+
+    fn model_of(session: &SessionInfo, model_symbol: ModelSymbolKey) -> Option<ModelKey> {
+        match model_symbol {
+            ModelSymbolKey::Class(class) => {
+                session.st()[class]._model.as_ref().and_then(|data| session.model_mgr().get_model_key(&data.name))
+            }
+            ModelSymbolKey::XmlRecord(record) => SymbolTable::get_xml_defined_model(session, record),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
     name: OYarn,
@@ -167,7 +229,18 @@ pub struct Model {
     /// The XML records declaring the model
     xml_symbols: WeakSet<XmlRecordKey>,
     xml_field_symbols: WeakSet<XmlRecordKey>,
+    /// The files that use the model by its name, not those that use it through a model that inherits it
     pub dependents: WeakSet<SourceFileKey>,
+    /// The other files that look a member of the model up, found or not, and which (see [`ModelReader`]): they do it on the
+    /// records of a field. Apart from `dependents`, that Find References searches: its answer would grow with what was
+    /// evaluated before it.
+    read_by: WeakMap<SourceFileKey, HashSet<MemberName>>,
+    /// The files that report a member of a module out of their dependencies (OLS03028): that module asks them too, or
+    /// the report would stay when the member goes
+    reported_out_of_dependencies: WeakMap<SourceFileKey, HashSet<MemberName>>,
+    /// The models that had a class with this one in its `_inherit` or `_inherits`: the class may be gone or changed since.
+    /// Never filled for `base`, that every model has.
+    heirs: HashSet<ModelKey>,
 }
 
 /// A class of a model, with its module and the models it points to, resolved when the class is added to the model
@@ -206,6 +279,11 @@ impl ModelClass {
         }
     }
 
+    /// Whether the class gives its model the members of `model_key`
+    fn takes_from(&self, model_key: ModelKey) -> bool {
+        self.inherit.contains(&model_key) || self.inherits.contains(&model_key)
+    }
+
     fn is_visible_from(&self, symbol_table: &SymbolTable, from_module: Option<ModuleKey>) -> bool {
         match (from_module, &self.module) {
             (None, _) => true,
@@ -225,6 +303,9 @@ impl Model {
             xml_symbols: WeakSet::new(),
             xml_field_symbols: WeakSet::new(),
             dependents: WeakSet::new(),
+            read_by: WeakMap::new(),
+            reported_out_of_dependencies: WeakMap::new(),
+            heirs: HashSet::default(),
         }
     }
 
@@ -235,19 +316,36 @@ impl Model {
     pub fn add_symbol(session: &mut SessionInfo, model_key: ModelKey, symbol: impl Into<ModelSymbolKey>) {
         MemberCache::clear(session);
         let key = symbol.into();
-        let is_new = match key {
+        let members = match key {
             ModelSymbolKey::Class(class_key) => {
                 // set even if the class is already there, its `_inherit` and `_inherits` may have changed
                 let model_class = ModelClass::new(session, class_key);
-                session.model_mgr_mut()[model_key].classes.insert(class_key, model_class).is_none()
+                let model_mgr = session.model_mgr_mut();
+                for &parent in model_class.inherit.iter().chain(&model_class.inherits) {
+                    let parent = &mut model_mgr[parent];
+                    if parent.name != "base" {
+                        parent.heirs.insert(model_key);
+                    }
+                }
+                let (inherit, inherits) = (model_class.inherit.clone(), model_class.inherits.clone());
+                match model_mgr[model_key].classes.insert(class_key, model_class) {
+                    None => Self::members_given_by(session, key),
+                    // evaluated again after a change of another file, that names its parents or has a base of it: the members
+                    // that come and go are not its own
+                    Some(previous) if previous.inherit != inherit || previous.inherits != inherits
+                        || !Self::has_orm_bases_only(session, class_key) => None,
+                    Some(_) => return,
+                }
             },
-            ModelSymbolKey::XmlRecord(xml_key) => session.model_mgr_mut()[model_key].xml_symbols.insert(xml_key),
+            ModelSymbolKey::XmlRecord(xml_key) => {
+                if !session.model_mgr_mut()[model_key].xml_symbols.insert(xml_key) {
+                    return;
+                }
+                None
+            },
         };
-        if !is_new {
-            return;
-        }
         let from_module = session.sync_odoo.symbol_table.find_module(key);
-        Self::add_dependents_to_validation(session, model_key, from_module);
+        Self::add_dependents_to_validation(session, model_key, from_module, members);
 
         if let ModelSymbolKey::XmlRecord(xml_key) = key {
             let model_name = session.model_mgr()[model_key].name.clone();
@@ -271,7 +369,9 @@ impl Model {
         }
         model.xml_field_symbols.insert(xml_field_symbol);
         let from_module = session.sync_odoo.symbol_table.find_module(xml_field_symbol);
-        Self::add_dependents_to_validation(session, model_key, from_module);
+        let name = session.st()[xml_field_symbol].get_field_text(XmlFieldName::Name, session.st());
+        let members = name.map(|name| HashSet::from_iter([oyarn!("{}", name)]));
+        Self::add_dependents_to_validation(session, model_key, from_module, members);
     }
 
     pub fn remove_symbol(
@@ -291,7 +391,8 @@ impl Model {
             },
             ModelSymbolKey::XmlRecord(xml_key) => model.xml_symbols.remove(&xml_key),
         }
-        Self::add_dependents_to_validation(session, model_key, from_module);
+        let members = Self::members_given_by(session, key);
+        Self::add_dependents_to_validation(session, model_key, from_module, members);
     }
 
     /// Returns all XML defined fields' symbols
@@ -469,16 +570,100 @@ impl Model {
 
     pub fn add_dependent(&mut self, symbol: SourceFileKey) {
         self.dependents.insert(symbol);
+        // it is asked at any change
+        self.read_by.remove(&symbol);
     }
 
-    pub fn add_dependents_to_validation(session: &mut SessionInfo, model_key: ModelKey, module_change: Option<ModuleKey>) {
-        for dep in session.model_mgr()[model_key].dependents.iter_valid(session.st()) {
-            let st = session.st_mut();
-            let module = st.find_module(dep);
-            if module_change.is_none() || module.is_none() || ModuleSymbol::is_in_deps(st, module.unwrap(), &st[module_change.unwrap()].dir_name) {
-                SymbolTable::invalidate(session, dep, BuildSteps::VALIDATION);
+    /// The model, then those that have its members: they inherit it, at any depth of `_inherit` and `_inherits`.
+    fn with_heirs(session: &SessionInfo, model_key: ModelKey) -> Vec<ModelKey> {
+        let model_mgr = session.model_mgr();
+        let mut models = vec![model_key];
+        let mut visited = HashSet::from_iter([model_key]);
+        let mut next = 0;
+        while let Some(&parent) = models.get(next) {
+            next += 1;
+            for &heir in model_mgr[parent].heirs.iter() {
+                // one that lost the class that inherits `parent` is no heir: the change of this class was told on its own
+                if !visited.contains(&heir)
+                    && model_mgr[heir].classes.iter_valid(session.st()).any(|(_, model_class)| model_class.takes_from(parent))
+                {
+                    visited.insert(heir);
+                    models.push(heir);
+                }
             }
         }
+        models
+    }
+
+    /// The names of the members `symbol` gives to its model. `None` if they may be any: it declares the model, that comes and
+    /// goes with it, or it gives it those of another model or of a class of Python too.
+    pub fn members_given_by(session: &SessionInfo, symbol: ModelSymbolKey) -> Option<HashSet<OYarn>> {
+        let ModelSymbolKey::Class(class) = symbol else { return None };
+        let symbol = &session.st()[class];
+        let data = symbol._model.as_ref()?;
+        let extends = data.inherit.contains(&data.name) && data.inherits.is_empty()
+            && data.inherit.iter().all(|parent| *parent == data.name || parent == "base");
+        (extends && Self::has_orm_bases_only(session, class))
+            .then(|| iter_symbol_keys(symbol).map(|&member| session.st().name(member).clone()).collect())
+    }
+
+    /// Whether the bases of the class are those of the ORM (`models.Model`..): no class of Python gives it members.
+    pub fn has_orm_bases_only(session: &SessionInfo, class: ClassKey) -> bool {
+        let symbol = &session.st()[class];
+        !symbol.unknown_bases && !symbol.uncertain_bases && symbol.other_bases.is_empty()
+            && symbol.bases.iter().all(|base| base.upgrade(session.st()).is_some_and(|base| {
+                let tree = session.sync_odoo.get_main_entry_tree(base);
+                tree.0.starts_with_strs(&["odoo", "models"]) || tree.0.starts_with_strs(&["odoo", "orm", "models"])
+            }))
+    }
+
+    /// Members of the model change, in `module_change`: the files that use it, or a model that inherits it, are validated
+    /// again. `members`: the names of those that change, `None` for any.
+    pub fn add_dependents_to_validation(
+        session: &mut SessionInfo,
+        model_key: ModelKey,
+        module_change: Option<ModuleKey>,
+        members: Option<HashSet<OYarn>>,
+    ) {
+        let reads_them = |names: &HashSet<MemberName>| members.as_ref().is_none_or(|members| {
+            names.iter().any(|name| name.as_ref().is_none_or(|name| members.contains(name)))
+        });
+        let mut asked = HashSet::default();
+        for model in Self::with_heirs(session, model_key) {
+            let st = session.st();
+            let users = &session.model_mgr()[model];
+            // with whether it may wait
+            let mut files: Vec<(SourceFileKey, bool)> = users.dependents.iter_valid(st).map(|file| (file, model != model_key)).collect();
+            files.extend(users.read_by.iter_valid(st).filter(|(_, names)| reads_them(names)).map(|(file, _)| (file, true)));
+            files.retain(|&(file, _)| match (module_change, st.find_module(file)) {
+                (Some(changed), Some(module)) => ModuleSymbol::is_in_deps(st, module, &st[changed].dir_name),
+                _ => true,
+            });
+            files.extend(users.reported_out_of_dependencies.iter_valid(st).filter(|(_, names)| reads_them(names)).map(|(file, _)| (file, true)));
+            for (file, may_wait) in files {
+                if asked.insert(file) && !(may_wait && Self::left_until_opened(session, file)) {
+                    SymbolTable::invalidate(session, file, BuildSteps::VALIDATION);
+                }
+            }
+        }
+    }
+
+    /// The reports of a closed file out of the workspace are not shown. Hundreds of the files of Odoo use the heirs of a mixin
+    /// of `mail`: they are not validated at each edit of it, but when they are opened (see `Odoo::handle_did_open`). Returns
+    /// whether `file` is one of them, and notes that its reports are out of date.
+    fn left_until_opened(session: &mut SessionInfo, file: SourceFileKey) -> bool {
+        if session.st().in_workspace(file.into()) {
+            return false;
+        }
+        // a file that is not read is, when it is opened
+        let Some(info) = session.file_mgr().get_file_info(session.st().file_path(file)) else { return true };
+        let info = &mut session.file_mgr_mut()[info];
+        if !info.opened {
+            info.validated_hash = None;
+            // or they would be shown when it is opened, before those of the validation
+            info.replace_diagnostics(DiagnosticSource::PY_VALIDATION, vec![]);
+        }
+        !info.opened
     }
 
     // Checks inherits, only needs **python classes**

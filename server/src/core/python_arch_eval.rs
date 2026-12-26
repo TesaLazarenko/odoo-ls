@@ -9,7 +9,7 @@ use tracing::{debug, trace, warn};
 
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::entry_point::{EntryPointKey, EntryPointType};
-use crate::core::model::ModelKey;
+use crate::core::model::{ModelKey, ModelReader};
 use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::{ClassSymbol, ModuleSymbol, SymbolMgr};
@@ -77,8 +77,6 @@ pub struct PythonArchEval {
     sym_stack: Vec<SymbolKey>,
     diagnostics: Vec<Diag>,
     safe_import: Vec<bool>,
-    /// Re-typing of lambda parameters at validation: only those still without evaluations are typed.
-    retype_only: bool,
     /// The names declared `global` in the function last asked for, see `declares_global`.
     globals: Option<(FunctionKey, HashSet<String>)>,
     /// A class of the file has a base read from a file that was still being evaluated: the file is evaluated again.
@@ -97,43 +95,45 @@ impl PythonArchEval {
             sym_stack: vec![symbol.into()],
             diagnostics: Vec::new(),
             safe_import: vec![false],
-            retype_only: false,
             globals: None,
             bases_in_progress: false,
         })
     }
 
-    /// The lambda parameters of the calls in a value of a class body (`default=lambda self:
-    /// self.z_ids.filtered(lambda z: ...)`) that are still without evaluations are typed again: the first time
-    /// (ARCH_EVAL of the class body) the models of later files were not registered, so the receiver was unknown.
-    /// Called at validation, when every model is registered.
-    pub(crate) fn retype_lambda_parameters(session: &mut SessionInfo, entry_point: EntryPointKey, file: SourceFileKey, class: ClassKey, expr: &Expr) {
+    /// The lambdas in an expression of a class body (`default=lambda self: self.z_ids.filtered(lambda z: ...)`) are evaluated
+    /// again: the parameters of those inside, the names bound there, what they return. The first time (ARCH_EVAL of the class
+    /// body) the models of later files were not registered, and a model that changes only asks for the validation of the file.
+    /// Called there, when every model is registered. What the class body itself binds is left as it is.
+    pub(crate) fn eval_class_lambdas(session: &mut SessionInfo, entry_point: EntryPointKey, file: SourceFileKey, class: ClassKey, expr: &Expr) {
         use ruff_python_ast::visitor::{self, Visitor};
-        struct Retyper<'s, 'a, 'b> {
+        struct Lambdas<'s, 'a, 'b> {
             session: &'s mut SessionInfo<'a>,
             eval: &'b mut PythonArchEval,
         }
-        impl<'ast> Visitor<'ast> for Retyper<'_, '_, '_> {
+        impl<'ast> Visitor<'ast> for Lambdas<'_, '_, '_> {
             fn visit_expr(&mut self, expr: &'ast Expr) {
                 match expr {
                     Expr::Lambda(lambda) => {
-                        let scope = *self.eval.sym_stack.last().unwrap();
-                        for default in lambda.parameters.iter().flat_map(|parameters| parameters.iter()).filter_map(|parameter| parameter.default()) {
-                            self.visit_expr(default);
+                        let scope = self.eval.sym_stack[0];
+                        let Some(SymbolKey::Function(function)) = self.session.st().get_positioned_symbol(scope, LAMBDA_NAME, &lambda.range) else { return };
+                        let inner = self.session.st().iter_inner_functions(function.into());
+                        for function in std::iter::once(function).chain(inner) {
+                            if self.session.st().name(function) == LAMBDA_NAME {
+                                SymbolTable::reset_function(self.session, function);
+                            }
                         }
-                        let Some(lambda_sym) = self.session.st().get_positioned_symbol(scope, LAMBDA_NAME, &lambda.range) else { return };
-                        self.eval.sym_stack.push(lambda_sym);
-                        self.visit_expr(&lambda.body);
-                        self.eval.sym_stack.pop();
+                        self.eval.visit_expr(self.session, expr);
                     },
                     Expr::Call(call) => {
+                        self.visit_expr(&call.func);
                         self.eval.type_lambda_parameters(self.session, call);
-                        visitor::walk_expr(self, expr);
+                        self.visit_arguments(&call.arguments);
                     },
                     _ => visitor::walk_expr(self, expr),
                 }
             }
         }
+        // the diagnostics are those of the validation
         let mut eval = PythonArchEval {
             entry_point,
             file,
@@ -142,17 +142,16 @@ impl PythonArchEval {
             sym_stack: vec![SymbolKey::Class(class)],
             diagnostics: Vec::new(),
             safe_import: vec![false],
-            retype_only: true,
             globals: None,
             bases_in_progress: false,
         };
-        Retyper { session, eval: &mut eval }.visit_expr(expr);
+        Lambdas { session, eval: &mut eval }.visit_expr(expr);
     }
 
     pub fn eval_arch(&mut self, session: &mut SessionInfo) {
         // symbols change during the build: member lookups can not be cached
         let member_cache = MemberCache::suspend(session);
-        self.eval_arch_impl(session);
+        ModelReader::read(session, self.file, |session| self.eval_arch_impl(session));
         MemberCache::resume(session, member_cache);
     }
 
@@ -3140,9 +3139,9 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         session.st_mut().insert_dependencies(self.file, &deps, self.current_step);
         self.diagnostics.extend(diags);
         let evaluations = Self::one_type(session, evaluations, scope);
-        if let Some(items) = Self::items_of(session, &evaluations) {
-            self.assign_items(session, scope, &for_stmt.target, &items);
-        }
+        // of a function that is evaluated again, the target still has its former values: those of an unknown one go too
+        let items = Self::items_of(session, &evaluations).unwrap_or_default();
+        self.assign_items(session, scope, &for_stmt.target, &items);
     }
 
     fn _visit_try(&mut self, session: &mut SessionInfo, try_stmt: &StmtTry) {
@@ -3232,9 +3231,8 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         session
             .st_mut()
             .insert_dependencies(self.file, &deps, self.current_step);
-        if all_classes {
-            session.st_mut()[variable].evaluations = evaluations;
-        }
+        // of a function that is evaluated again, the name still has its former classes: they go too
+        session.st_mut()[variable].evaluations = if all_classes { evaluations } else { vec![] };
     }
 
     fn _visit_return(&mut self, session: &mut SessionInfo, return_stmt: &StmtReturn) {
@@ -3562,14 +3560,6 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             return;
         }
         let scope = *self.sym_stack.last().unwrap();
-        if self.retype_only
-            && lambda_args.iter().all(|lambda| {
-                Self::lambda_first_parameter(session, scope, lambda)
-                    .is_none_or(|first| Self::holds_a_type(session, first))
-            })
-        {
-            return;
-        }
         let position = call.range().start();
         let mut deps = self.new_deps();
         let mut followed_values = |session: &mut SessionInfo, expr: &Expr| -> Vec<EvaluationSymbolPtr> {
@@ -3641,26 +3631,10 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         session
             .st_mut()
             .insert_dependencies(self.file, &deps, self.current_step);
-        let (Some(lambda), false) = (lambda, types.is_empty()) else {
-            return;
-        };
+        let Some(lambda) = lambda else { return };
         let Some(first) = Self::lambda_first_parameter(session, scope, lambda) else { return };
-        if self.retype_only && Self::holds_a_type(session, first) {
-            return;
-        }
+        // when it is evaluated again, the parameter still has its former type: that of an unknown receiver goes too
         session.st_mut()[first].evaluations = types;
-    }
-
-    /// The parameter has a type that still resolves (a class that was rebuilt or removed leaves a dead reference).
-    fn holds_a_type(session: &SessionInfo, param: VariableKey) -> bool {
-        session.st()[param].evaluations.iter().any(|eval| {
-            eval.symbol.get_symbol_hook.is_some()
-                || match eval.symbol.get_symbol_ptr() {
-                    ptr @ (EvaluationSymbolPtr::WEAK(_) | EvaluationSymbolPtr::SELF(_)) => ptr.upgrade_weak(session.st()).is_some(),
-                    EvaluationSymbolPtr::ANY => false,
-                    _ => true,
-                }
-        })
     }
 
     /// The symbol of the first parameter of a lambda (not `lambda *items: ...`).

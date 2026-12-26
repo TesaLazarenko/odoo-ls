@@ -1,7 +1,7 @@
 use ruff_python_ast::Expr;
 use tracing::error;
 
-use crate::constants::OYarn;
+use crate::constants::{BuildSteps, OYarn};
 use crate::core::entry_point::EntryPoint;
 use crate::core::diagnostics::Diag;
 use crate::core::evaluation_context::ContextKey;
@@ -11,6 +11,7 @@ use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::symbol_keys::{ClassKey, SymbolKey, XmlId};
 use crate::threads::SessionInfo;
 use crate::tree::TreeStrSlice;
+use crate::utils::HashSet;
 use crate::{oyarn, Sy, S};
 
 use super::evaluation::{Evaluation, EvaluationSymbol, EvaluationSymbolPtr, EvaluationValue};
@@ -44,9 +45,10 @@ impl PythonOdooBuilder {
         if !self.is_symbol_model(session, &mut diagnostics) {
             return diagnostics;
         }
-        session.st_mut()[sym]._model = Some(ModelData::new());
+        let former = session.st_mut()[sym]._model.replace(ModelData::new());
         self._load_class_inherit(session, &mut diagnostics);
         self._load_class_name(session, &mut diagnostics);
+        self._leave_former_model(session, former);
         if session.st()[sym]._model.is_none() {
             return diagnostics;
         }
@@ -71,7 +73,43 @@ impl PythonOdooBuilder {
         let main_entry = session.sync_odoo.get_main_entry();
         EntryPoint::search_rebuild_for_models(session, main_entry, model_name);
         self.process_fields(session, sym);
+        self._depend_on_python_bases(session);
         diagnostics
+    }
+
+    /// The model has members of the classes of Python that the class inherits, at any depth: a change of their files is one of
+    /// the class. What it imports leads to the file of the first only.
+    fn _depend_on_python_bases(&self, session: &mut SessionInfo) {
+        if Model::has_orm_bases_only(session, self.symbol) {
+            return;
+        }
+        let Some(file) = session.st().get_file(self.symbol.into()) else { return };
+        let mut seen = HashSet::default();
+        let mut todo = vec![self.symbol];
+        while let Some(class) = todo.pop() {
+            if !seen.insert(class) {
+                continue;
+            }
+            if let Some(base_file) = session.st().get_file(class.into()) {
+                session.st_mut().add_dependency(file, base_file, BuildSteps::ARCH_EVAL, BuildSteps::ARCH);
+            }
+            todo.extend(session.st()[class].bases.iter().filter_map(|base| base.upgrade(session.st())));
+        }
+    }
+
+    /// The class was evaluated before. If its model was another one, that a constant of another file named, it is no class of
+    /// that one anymore.
+    fn _leave_former_model(&mut self, session: &mut SessionInfo, former: Option<ModelData>) {
+        let sym = self.symbol;
+        let Some(former) = former else { return };
+        if session.st()[sym]._model.as_ref().is_some_and(|model| model.name == former.name) {
+            return;
+        }
+        let Some(model_key) = session.model_mgr().get_model_key(&former.name) else { return };
+        let module = session.st().find_module(sym);
+        let now = session.st_mut()[sym]._model.replace(former);
+        Model::remove_symbol(session, model_key, sym, module);
+        session.st_mut()[sym]._model = now;
     }
 
     fn _load_class_inherit(&mut self, session: &mut SessionInfo, diagnostics: &mut Vec<Diag>) {

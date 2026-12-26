@@ -16,7 +16,7 @@ use crate::{
         evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak, HookName},
         evaluation_context::{Context, ContextKey, ContextValue},
         file_mgr::{FileInfo, FileMgr, NoqaInfo},
-        model::{Model, ModelClassesWalker, ModelKey},
+        model::{Model, ModelClassesWalker, ModelKey, ModelReader},
         odoo::SyncOdoo,
         static_condition::{TypingAliases, TypingAliasKind},
         python_arch_eval_hooks::{get_base_model_symbol, PythonArchEvalHooks},
@@ -30,7 +30,7 @@ use crate::{
                 xml::xml_field_symbol::XmlFieldName,
             },
             symbol_keys::{
-                BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, ModuleKey, NamespaceKey,
+                BuildableSymbolKey, ClassKey, FunctionKey, KeyValidator, ModelSymbolKey, ModuleKey, NamespaceKey,
                 RootKey, SourceFileKey, SymbolKey, VariableKey, XmlDataKey, XmlRecordKey,
             },
             symbol_mgr::{ContentSymbols, SectionIndex, SymbolMgr, iter_symbol_keys},
@@ -1256,8 +1256,10 @@ impl SymbolTable {
                     }
                 }
                 if in_workspace && level == BuildSteps::ARCH_EVAL as usize {
-                    for (model, from_module) in session.st().iter_all_model_keys(session, ref_to_inv.into()) {
-                        Model::add_dependents_to_validation(session, model, from_module);
+                    for (model, symbol) in session.st().iter_all_model_keys(session, ref_to_inv.into()) {
+                        let from_module = session.st().find_module(symbol);
+                        let members = Model::members_given_by(session, symbol);
+                        Model::add_dependents_to_validation(session, model, from_module, members);
                     }
                 }
             }
@@ -1361,20 +1363,26 @@ impl SymbolTable {
             if func.evaluations.is_empty() && func.get_build_status(BuildSteps::ARCH_EVAL) == BuildStatus::PENDING {
                 continue; // already reset: its ext symbols are already removed
             }
-            // the ext symbols injected by the function are created again by its ARCH_EVAL
-            session.st_mut().retire_ext_symbols(func_key.into());
-            let func = &mut session.st_mut()[func_key];
-            func.evaluations.clear();
-            func.decorated = None;
-            func.decorated_value = None;
-            func.is_wrapper = false;
-            func.returned_params.clear();
-            func.none_may_be_unknown = false;
-            func.reset_build_status(BuildSteps::ARCH_EVAL, BuildStatus::PENDING);
+            Self::reset_function(session, func_key);
             reset = true;
         }
         BuildScheduler::queue_functions(session, target);
         reset
+    }
+
+    /// Back to ARCH_EVAL, without what the function gave. Its variables keep their values: whatever gives them one there
+    /// has to do it also when nothing is known any more.
+    pub fn reset_function(session: &mut SessionInfo, func_key: FunctionKey) {
+        // the ext symbols injected by the function are created again by its ARCH_EVAL
+        session.st_mut().retire_ext_symbols(func_key.into());
+        let func = &mut session.st_mut()[func_key];
+        func.evaluations.clear();
+        func.decorated = None;
+        func.decorated_value = None;
+        func.is_wrapper = false;
+        func.returned_params.clear();
+        func.none_may_be_unknown = false;
+        func.reset_build_status(BuildSteps::ARCH_EVAL, BuildStatus::PENDING);
     }
 
     /// The file is to be built again: its index of references is dropped, the one being made is not kept.
@@ -2266,6 +2274,11 @@ impl SymbolTable {
                         //no evaluation? let's check that the file has been evaluated
                         if let Some(file_symbol) = session.st().get_file(sym_key) {
                             BuildScheduler::build_now(session, file_symbol, BuildSteps::ARCH_EVAL);
+                            // it has its value now: final too, as it is if the file was evaluated before
+                            if stop_on_value && matches!(session.st()[v].evaluations.as_slice(), [evaluation] if evaluation.value.is_some()) {
+                                results.push(current_eval);
+                                continue;
+                            }
                         }
                     }
                     // A type variable, ParamSpec or TypeVarTuple stays the pointer to itself, unless it is an
@@ -2423,6 +2436,9 @@ impl SymbolTable {
         from_module: Option<ModuleKey>,
         is_super: bool
     ) -> HashMap<OYarn, Vec<SymbolKey>> {
+        if with_co_models {
+            ModelReader::note(session, symbol, None);
+        }
         let mut result: HashMap<OYarn, Vec<SymbolKey>> = HashMap::default();
         let mut acc = HashSet::default();
         Self::_all_members(symbol, session, &mut result, with_co_models, only_fields, only_methods, from_module, &mut acc, is_super);
@@ -2888,6 +2904,9 @@ impl SymbolTable {
         all: bool,
         is_super: bool
     ) -> (Vec<SymbolKey>, Vec<Diag>) {
+        if !prevent_comodel {
+            ModelReader::note(session, target, Some(name));
+        }
         let flags = prevent_comodel as u8 | (only_fields as u8) << 1 | (only_methods as u8) << 2 | (all as u8) << 3 | (is_super as u8) << 4;
         let cache_key = (target, from_module, flags);
         let Some(cache) = session.sync_odoo.member_cache.as_ref() else {
@@ -3217,18 +3236,18 @@ impl SymbolTable {
         res
     }
 
-    /// Look for symbols that are implementing models, starting from a given symbol key.
+    /// Look for symbols that are implementing models, starting from a given symbol key: each with its model.
     fn iter_all_model_keys(
         &self,
         session: &SessionInfo,
         key: SymbolKey,
-    ) -> Vec<(ModelKey, Option<ModuleKey>)> {
+    ) -> Vec<(ModelKey, ModelSymbolKey)> {
         let mut res = vec![];
 
         fn iter_recursive(
             session: &SessionInfo,
             key: SymbolKey,
-            res: &mut Vec<(ModelKey, Option<ModuleKey>)>,
+            res: &mut Vec<(ModelKey, ModelSymbolKey)>,
         ) {
             let table = session.st();
             match key {
@@ -3238,7 +3257,7 @@ impl SymbolTable {
                             session.model_mgr().get_model_key(&model_data.name)
                         })
                     {
-                        res.push((model_key, session.st().find_module(class)));
+                        res.push((model_key, class.into()));
                     }
                     let class_sym = &table[class];
                     for child_key in iter_symbol_keys(class_sym) {
@@ -3267,7 +3286,7 @@ impl SymbolTable {
                     let xml_record_sym = &table[xml_record_key];
                     if let Some(model) = SymbolTable::get_xml_defined_model(session, xml_record_key)
                     {
-                        res.push((model, session.st().find_module(xml_record_key)));
+                        res.push((model, xml_record_key.into()));
                     }
                     for &child_key in xml_record_sym.fields().values() {
                         iter_recursive(session, child_key.into(), res);

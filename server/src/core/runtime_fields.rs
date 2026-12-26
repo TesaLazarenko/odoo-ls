@@ -200,7 +200,7 @@ impl RuntimeFields {
                     SymbolTable::invalidate(session, file, BuildSteps::VALIDATION);
                 }
             }
-            Model::add_dependents_to_validation(session, model, None);
+            Model::add_dependents_to_validation(session, model, None, None);
         }
         true
     }

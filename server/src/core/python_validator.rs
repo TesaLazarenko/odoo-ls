@@ -8,6 +8,7 @@ use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag, get_severity};
 use crate::core::entry_point::EntryPointKey;
 use crate::core::evaluation_context::{ContextKey, ContextValue};
 use crate::core::file_mgr::FileInfoKey;
+use crate::core::model::ModelReader;
 use crate::core::symbols::symbol_table_impl::MemberCache;
 use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::storage::xml::xml_field_symbol::XmlFieldName;
@@ -82,7 +83,7 @@ impl PythonValidator {
     pub fn validate(&mut self, session: &mut SessionInfo) {
         // symbols do not change during the validation (except through builds, that suspend the cache)
         let member_cache = MemberCache::start(session);
-        self.validate_impl(session);
+        ModelReader::read(session, self.file, |session| self.validate_impl(session));
         MemberCache::end(session, member_cache);
     }
 
@@ -192,6 +193,14 @@ impl PythonValidator {
         if matches!(symbol.typ(), SymType::FILE | SymType::PACKAGE(_)) {
             if !session.st().in_workspace(symbol) {
                 if !session.st().is_external(symbol) {
+                    // shown only while it is open: what a closed one has to publish waits until it is opened. An untitled
+                    // file shows its syntax errors only
+                    if let Some(file_info_key) = self.file_info
+                        && session.file_mgr()[file_info_key].opened
+                        && !FileMgr::is_untitled(&session.file_mgr()[file_info_key].uri)
+                    {
+                        FileInfo::release_diagnostics(session, file_info_key);
+                    }
                     return;
                 }
                 if let Some(file_info_key) = self.file_info
@@ -524,18 +533,9 @@ impl PythonValidator {
         self.validate_expr(session, &assign.value, &assign.range.start());
     }
 
-    /// A value in a class body (`x = fields.X(default=lambda self: ...)`): the lambda parameters left untyped at
-    /// ARCH_EVAL, when the models of later files were not registered, are typed now.
-    fn retype_class_lambdas(&mut self, session: &mut SessionInfo, value: &Expr) {
-        if let Some(SymbolKey::Class(class)) = self.sym_stack.last().copied() {
-            PythonArchEval::retype_lambda_parameters(session, self.entry_point, self.file, class, value);
-        }
-    }
-
     fn visit_ann_assign(&mut self, session: &mut SessionInfo, assign: &StmtAnnAssign) {
         self.validate_target(session, &assign.target);
         if let Some(value) = assign.value.as_ref() {
-            self.retype_class_lambdas(session, value);
             self.validate_expr(session, value, &assign.range.start());
             self.check_stored_value(session, &assign.target, value, assign.range.start());
             self.check_values_call(session, value, assign.range.start());
@@ -577,7 +577,6 @@ impl PythonValidator {
 
     fn visit_assign(&mut self, session: &mut SessionInfo, assign: &StmtAssign) {
         assign.targets.iter().for_each(|target| self.validate_target(session, target));
-        self.retype_class_lambdas(session, &assign.value);
         self.validate_expr(session, &assign.value, &assign.range.start());
         for target in assign.targets.iter() {
             self.check_stored_value(session, target, &assign.value, assign.range.start());
@@ -1045,6 +1044,10 @@ impl PythonValidator {
     }
 
     fn validate_expr(&mut self, session: &mut SessionInfo, expr: &Expr, max_infer: &TextSize) {
+        // in a function they are evaluated with it, before
+        if let Some(&SymbolKey::Class(class)) = self.sym_stack.last() {
+            PythonArchEval::eval_class_lambdas(session, self.entry_point, self.file, class, expr);
+        }
         let mut deps = vec![vec![], vec![], vec![]];
         let (_, diags) = Evaluation::eval_from_ast(session, expr, *self.sym_stack.last().unwrap(), max_infer, false, &mut deps);
         session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, BuildSteps::VALIDATION);

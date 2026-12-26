@@ -279,3 +279,4 @@ mod test_lambda_param_types;
 mod test_form_probe;
 mod test_python_flicker;
 mod test_setattr_fields_edit;
+mod test_inherited_model_edit;

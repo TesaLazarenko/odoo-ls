@@ -558,7 +558,8 @@ pub struct FileInfo {
     diagnostics: HashMap<DiagnosticSource, Vec<Diag>>,
     pub noqas_blocs: HashMap<u32, NoqaInfo>,
     noqas_lines: HashMap<u32, NoqaInfo>,
-    /// the hash of the text its validation diagnostics are of
+    /// the hash of the text its validation diagnostics are of. None if it was not validated, or if what it uses changed
+    /// since: only of a closed file out of the workspace, that is validated again when it is opened
     pub validated_hash: Option<u64>,
     diagnostic_filters: Vec<DiagnosticFilter>,
 
