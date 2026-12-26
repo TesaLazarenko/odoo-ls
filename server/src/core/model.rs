@@ -412,6 +412,11 @@ impl Model {
         self.classes.iter_valid(symbol_table).map(|(class_key, _)| class_key).collect::<Vec<_>>().into_iter()
     }
 
+    /// The Python classes of the model, with whether each is visible from `from_module`.
+    pub fn classes_seen_from(&self, symbol_table: &SymbolTable, from_module: Option<ModuleKey>) -> Vec<(ClassKey, bool)> {
+        self.classes.iter_valid(symbol_table).map(|(class_key, model_class)| (class_key, model_class.is_visible_from(symbol_table, from_module))).collect()
+    }
+
     /// The Python classes of the model in the order Odoo builds it: the class that declares the
     /// model, then its extensions by the load order of their modules (the depth in the graph of
     /// `depends`, then the name), then by file and line within a module.

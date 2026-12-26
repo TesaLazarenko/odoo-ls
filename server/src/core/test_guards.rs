@@ -28,6 +28,7 @@
 //!   `skipIf(<not installed>)`, and inside a `try` with an `except` catching what the code raises
 //!   without the module ([`Failure`]).
 
+use ruff_python_ast::helpers::Truthiness;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{BoolOp, CmpOp, Decorator, ExceptHandler, Expr, ExprCall, Int, ModModule, Number, PySourceType, Stmt, StmtFunctionDef, UnaryOp};
 use ruff_python_parser::Parsed;
@@ -45,10 +46,10 @@ use std::rc::Rc;
 use crate::core::generics;
 use crate::core::known_value;
 use crate::core::odoo::{SyncOdoo, Unloaded};
-use crate::core::symbols::{ClassSymbol, ModuleSymbol, SymbolTable};
+use crate::core::symbols::{ModuleSymbol, SymbolTable};
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, KeyValidator, ModuleKey, SourceFileKey, SymbolKey};
 use crate::threads::SessionInfo;
-use crate::utils::HashMap;
+use crate::utils::{HashMap, HashSet};
 use crate::weak_collections::WeakSet;
 
 /// The states of a module that mean it is installed, and the others.
@@ -256,144 +257,266 @@ fn check_of_call(session: &mut SessionInfo, file: SourceFileKey, called_in: Sour
     let mut called = vec![];
     for evaluation in evaluations {
         let symbol = evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st())?;
-        called.push(generics::resolve_imports(session, symbol));
-    }
-    // the same one of several objects: `(records if x else records.sudo())._uses_x()`
-    called.dedup();
-    let [SymbolKey::Function(function)] = called[..] else {
-        return None;
-    };
-    // also when it is no check: it may become one (and `CheckMethods` forgets the methods of a file built again)
-    let defined_in = session.st().get_file(function.into())?;
-    session.st_mut().add_dependency(file, defined_in, BuildSteps::VALIDATION, BuildSteps::ARCH);
-    let check = session.st()[function].returned_check.as_deref().cloned()?;
-    // another function under this name: `global uses_x`, a decorator that replaces the class
-    let owner = session.st().parent(function)?;
-    if known_value::is_bound_at_run_time(session, defined_in, owner, &session.st()[function].name)
-        || matches!(&*call.func, Expr::Name(name) if known_value::is_name_bound_at_run_time(session, called_in, name))
-        || matches!(owner, SymbolKey::Class(owner) if session.st()[owner].has_decorators)
-    {
-        return None;
-    }
-    // the evaluation above drops the methods of an object it does not know: `(tool if x else other)._uses_x()`
-    if let Expr::Attribute(method) = &*call.func
-        && !known_value::is_attribute_of_known(session, file, called_in, method)
-    {
-        return None;
-    }
-    let overridden = match session.sync_odoo.check_methods.known(session.st(), function) {
-        Some(overridden) => overridden,
-        None => is_overridden(session, function),
-    };
-    session.sync_odoo.check_methods.methods.entry(function)
-        .or_insert_with(|| CheckMethod { overridden, users: WeakSet::new() })
-        .users.insert(file);
-    if overridden {
-        return None;
-    }
-    // by a module that is not loaded: it is loaded, and this file validated again
-    if let SymbolKey::Class(owner) = owner {
-        let name = session.st()[function].name.clone();
-        let model = model_of(session, owner);
-        let module = session.st().find_module(function).map(|module| session.st()[module].dir_name.clone());
-        let overriding = match (&model, &module) {
-            (Some(model), _) => Some(Unloaded::Override { model, name: &name }),
-            (None, Some(module)) => Some(Unloaded::Subclass { module, name: &name }),
-            (None, None) => None,
-        };
-        if let Some(overriding) = overriding {
-            SyncOdoo::defer_to_unloaded(session, overriding, file, BuildSteps::ARCH_EVAL);
+        // a file that its package imports is found twice: `package.file.uses_x()`
+        let symbol = generics::resolve_imports(session, symbol);
+        if !called.contains(&symbol) {
+            called.push(symbol);
         }
     }
-    Some(check)
+    // also when it is no check: it may become one (and `CheckMethods` forgets the methods of a file built again)
+    for symbol in called.iter().filter(|symbol| matches!(symbol, SymbolKey::Function(_))) {
+        if let Some(defined_in) = session.st().get_file(*symbol) {
+            session.st_mut().add_dependency(file, defined_in, BuildSteps::VALIDATION, BuildSteps::ARCH);
+        }
+    }
+    let mut checks = match &*call.func {
+        Expr::Attribute(method) if let Some(objects) = known_value::classes_of(session, file, called_in, &method.value) => methods_of_all(session, called_in, &objects, &method.attr.id),
+        _ => match called[..] {
+            [SymbolKey::Function(function)] if !matches!(&*call.func, Expr::Name(name) if !known_value::is_only(session, file, called_in, name, function)) => vec![function],
+            _ => vec![],
+        },
+    };
+    checks.retain(|function| session.st()[*function].returned_check.is_some());
+    // the evaluation above drops the methods of an object it does not know: `(tool if x else other)._uses_x()`
+    if checks.is_empty() || matches!(&*call.func, Expr::Attribute(method) if !known_value::is_attribute_of_known(session, file, called_in, method)) {
+        return None;
+    }
+    let mut heirs = None;
+    let mut running = vec![];
+    for function in checks {
+        let defined_in = session.st().get_file(function.into())?;
+        session.st_mut().add_dependency(file, defined_in, BuildSteps::VALIDATION, BuildSteps::ARCH);
+        // another function under this name: `global uses_x`, a decorator that replaces the class
+        let owner = session.st().parent(function)?;
+        if known_value::is_bound_at_run_time(session, defined_in, owner, &session.st()[function].name)
+            || matches!(&*call.func, Expr::Name(name) if known_value::is_name_bound_at_run_time(session, called_in, name))
+            || matches!(owner, SymbolKey::Class(owner) if session.st()[owner].has_decorators)
+        {
+            continue;
+        }
+        let overriding = match session.sync_odoo.check_methods.known(session.st(), function) {
+            Some(overriding) => overriding,
+            None => {
+                let heirs = heirs.get_or_insert_with(|| Heirs::new(session));
+                Overriding::of(session, function, heirs)
+            },
+        };
+        session.sync_odoo.check_methods.methods.entry(function)
+            .or_insert_with(|| CheckMethod { overriding: overriding.clone(), users: WeakSet::new() })
+            .users.insert(file);
+        if !overriding.is_overridden {
+            running.push((function, overriding));
+        }
+    }
+    // of the methods that an object has, the one that no class overrides runs
+    let [(function, overriding)] = &running[..] else {
+        return None;
+    };
+    // by a module that is not loaded: it is loaded, and this file validated again
+    if let Some(SymbolKey::Class(owner)) = session.st().parent(*function) {
+        let name = session.st()[*function].name.clone();
+        for model in &overriding.models {
+            SyncOdoo::defer_to_unloaded(session, Unloaded::Override { model, name: &name }, file, BuildSteps::ARCH_EVAL);
+        }
+        if session.st()[owner]._model.is_none()
+            && let Some(module) = session.st().find_module(*function).map(|module| session.st()[module].dir_name.clone())
+        {
+            SyncOdoo::defer_to_unloaded(session, Unloaded::Subclass { module: &module, name: &name }, file, BuildSteps::ARCH_EVAL);
+        }
+    }
+    session.st()[*function].returned_check.as_deref().cloned()
+}
+
+/// The methods `name` that every one of `objects`, read in the file `called_in`, has, its own or inherited: whichever
+/// runs there. Without those of a class that defines it twice (`if x: def ... else: def ...`).
+fn methods_of_all(session: &SessionInfo, called_in: SourceFileKey, objects: &[ClassKey], name: &str) -> Vec<FunctionKey> {
+    let module = session.st().find_module(called_in);
+    let mut inherited = objects.iter().map(|object| above(session, model_of(session, *object).into_iter().collect(), vec![*object], module));
+    let mut classes = inherited.next().unwrap_or_default();
+    classes.retain(|_, is_seen| *is_seen);
+    for other in inherited {
+        classes.retain(|class, _| other.get(class).is_some_and(|is_seen| *is_seen));
+    }
+    classes.into_keys().filter_map(|class| match session.st().get_symbol(SymbolKey::Class(class), (&[] as &[&str], &[name]), u32::MAX)[..] {
+        [SymbolKey::Function(function)] => Some(function),
+        _ => None,
+    }).collect()
+}
+
+/// `classes` with those they inherit by Python, and the classes that the registry gives `models`: of these models and of
+/// their parents. With whether the module `from` sees each; what a class it does not see inherits is left out, as the
+/// module of this one may not be installed.
+fn above(session: &SessionInfo, mut models: Vec<OYarn>, mut classes: Vec<ClassKey>, from: Option<ModuleKey>) -> HashMap<ClassKey, bool> {
+    let mut found: HashMap<ClassKey, bool> = HashMap::default();
+    let mut seen_models: HashSet<OYarn> = HashSet::default();
+    loop {
+        while let Some(class) = classes.pop() {
+            if found.insert(class, true) != Some(true) {
+                classes.extend(bases_of(session, class));
+            }
+        }
+        let Some(name) = models.pop() else {
+            return found;
+        };
+        let Some(model) = session.model_mgr().get_model(&name).filter(|_| seen_models.insert(name)) else {
+            continue;
+        };
+        for (class, is_seen) in model.classes_seen_from(session.st(), from) {
+            if is_seen {
+                classes.push(class);
+                models.extend(session.st()[class]._model.iter().flat_map(|model| &model.inherit).cloned());
+            } else {
+                found.entry(class).or_insert(false);
+            }
+        }
+    }
 }
 
 fn model_of(session: &SessionInfo, class: ClassKey) -> Option<OYarn> {
     session.st()[class]._model.as_ref().map(|model| model.name.clone())
 }
 
-/// Whether another loaded class gives `function` another definition: a class of the same model, of any module, a class
-/// or a model that inherits its class, or a parent that one of these puts first ([`is_put_first`]). Also one that is assigned:
-/// `self._uses_x = ...`, `Model._uses_x = ...`.
-fn is_overridden(session: &mut SessionInfo, function: FunctionKey) -> bool {
-    let Some(SymbolKey::Class(owner)) = session.st().parent(function) else {
-        return false;
-    };
-    let model = model_of(session, owner);
-    let st = session.st();
-    let name = &st[function].name;
-    if !st.get_ext_symbol(owner.into(), name).is_empty() {
-        return true;
-    }
-    let declaring: Vec<ClassKey> = st
-        .iter_all_classes()
-        .filter(|class| *class != owner)
-        .filter(|class| !st.get_symbol(SymbolKey::Class(*class), (&[] as &[&str], &[name.as_str()]), u32::MAX).is_empty()
-            || !st.get_ext_symbol(SymbolKey::Class(*class), name).is_empty())
-        .collect();
-    declaring.iter().any(|class| {
-        (model.is_some() && model_of(session, *class) == model) || ClassSymbol::inherits(session, *class, owner, &mut None)
-    }) || is_put_first(session, owner, declaring)
+/// What links the loaded classes to those that inherit them, read once for several methods: few of the thousands of
+/// classes have something to do with the class of a method, and each edit asks again.
+struct Heirs {
+    of_model: HashMap<OYarn, Vec<ClassKey>>,
+    /// By each name in their `_inherit`.
+    by_parent: HashMap<OYarn, Vec<ClassKey>>,
+    by_base: HashMap<ClassKey, Vec<ClassKey>>,
 }
 
-/// Whether a class that inherits `owner`, or extends its model, looks for a member in one of `declaring` first, or in a
-/// parent that is not known and may have it, because of the order of its parents: `_inherit = ['a.mixin', 'the.model']`,
-/// `class Sub(Mixin, Owner)`. Each class is looked at alone: where another one makes Odoo look in `owner` first all the
-/// same, this is still true, and the method is no check.
-fn is_put_first(session: &mut SessionInfo, owner: ClassKey, mut declaring: Vec<ClassKey>) -> bool {
-    let model = model_of(session, owner);
-    // what `owner` inherits itself comes after it, wherever another class puts it, and `base` comes after every model
-    let own_models = parent_models(session, owner);
-    let base = model.as_ref().map(|_| OYarn::from("base"));
-    let own = own_models.iter().cloned().chain(base).filter(|name| Some(name) != model.as_ref());
-    let own_bases = bases_of(session, owner);
-    let own: Vec<ClassKey> = own.flat_map(|name| classes_of(session, &name)).chain(own_bases.iter().copied()).collect();
-    let mut unknown_models: HashMap<OYarn, bool> = HashMap::default();
-    let mut classes = vec![];
-    for class in session.st().iter_all_classes().filter(|class| *class != owner) {
-        let symbol = &session.st()[class];
-        let mut parents = 0;
-        let mut is_unsure = symbol.unsure_base_at.is_some();
-        for name in symbol._model.iter().flat_map(|model| &model.inherit).filter(|name| *name != "base") {
-            parents += 1;
-            is_unsure |= match unknown_models.get(name) {
-                Some(unknown) => *unknown,
-                None => *unknown_models.entry(name.clone()).or_insert(is_unknown_model(session, name)),
-            };
+impl Heirs {
+    fn new(session: &SessionInfo) -> Self {
+        let mut heirs = Heirs { of_model: HashMap::default(), by_parent: HashMap::default(), by_base: HashMap::default() };
+        for class in session.st().iter_all_classes() {
+            for base in bases_of(session, class) {
+                heirs.by_base.entry(base).or_default().push(class);
+            }
+            if let Some(model) = &session.st()[class]._model {
+                heirs.of_model.entry(model.name.clone()).or_default().push(class);
+                for parent in &model.inherit {
+                    heirs.by_parent.entry(parent.clone()).or_default().push(class);
+                }
+            }
         }
-        // what inherits something unknown may have the member of it
-        if is_unsure {
-            declaring.push(class);
-        }
-        // most classes have one parent, and a base that `owner` has too (`models.Model`), which comes after it
-        let has_own_base = symbol.bases.first().is_none_or(|base| base.upgrade(session.st()).is_some_and(|base| own_bases.contains(&base)));
-        if is_unsure || parents > 1 || !has_own_base {
-            classes.push(class);
-        }
+        heirs
     }
+
+    /// `classes` with every class that is of the model of one, or inherits it or its model, through any class of the
+    /// models between.
+    fn of(&self, session: &SessionInfo, classes: Vec<ClassKey>) -> HashSet<ClassKey> {
+        let mut seen = HashSet::from_iter(classes.iter().copied());
+        let mut queue = classes;
+        let mut seen_models: HashSet<OYarn> = HashSet::default();
+        while let Some(class) = queue.pop() {
+            let model = model_of(session, class).filter(|model| seen_models.insert(model.clone()));
+            let linked = [self.by_base.get(&class), model.as_ref().and_then(|model| self.of_model.get(model)), model.as_ref().and_then(|model| self.by_parent.get(model))];
+            queue.extend(linked.into_iter().flatten().flatten().filter(|class| seen.insert(**class)));
+        }
+        seen
+    }
+}
+
+/// What may give a method another definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Overriding {
+    /// Whether another loaded class does: one of the same model, of any module, a class or a model that inherits its
+    /// class, or a parent that one of these puts first ([`is_put_first`]). Also one that is assigned:
+    /// `self._uses_x = ...`, `Model._uses_x = ...`, `helpers.uses_x = ...`.
+    is_overridden: bool,
+    /// The models that a module which is not loaded may do it in: that of its class, and those that have this class by
+    /// Python bases. (Nothing to look for in a method that is overridden.)
+    models: Vec<OYarn>,
+}
+
+impl Overriding {
+    fn of(session: &SessionInfo, function: FunctionKey, heirs: &Heirs) -> Self {
+        let name = &session.st()[function].name;
+        let owner = session.st().parent(function);
+        if owner.is_some_and(|owner| !session.st().get_ext_symbol(owner, name).is_empty()) {
+            return Overriding { is_overridden: true, models: vec![] };
+        }
+        let Some(SymbolKey::Class(owner)) = owner else {
+            return Overriding { is_overridden: false, models: vec![] };
+        };
+        let related = heirs.of(session, vec![owner]);
+        if related.iter().any(|class| *class != owner && declares(session.st(), *class, name)) || is_put_first(session, owner, name, heirs, &related) {
+            return Overriding { is_overridden: true, models: vec![] };
+        }
+        let mut models: Vec<OYarn> = related.iter()
+            .filter(|class| **class == owner || bases_of(session, **class).iter().any(|base| related.contains(base)))
+            .filter_map(|class| model_of(session, *class))
+            .collect();
+        models.sort();
+        models.dedup();
+        Overriding { is_overridden: false, models }
+    }
+}
+
+/// Whether `class` defines `name` itself, or is assigned it from outside.
+fn declares(st: &SymbolTable, class: ClassKey, name: &str) -> bool {
+    !st.get_symbol(SymbolKey::Class(class), (&[] as &[&str], &[name]), u32::MAX).is_empty()
+        || !st.get_ext_symbol(SymbolKey::Class(class), name).is_empty()
+}
+
+/// Whether a class that inherits `owner`, or is of a model that does (one of `related`), looks for the member `name` in
+/// another class that declares it first, or in a parent that is not known and may have it, because of the order of its
+/// parents: `_inherit = ['a.mixin', 'the.model']`, `class Sub(Mixin, Owner)`. Each class is looked at alone: where another
+/// one makes Odoo look in `owner` first all the same, this is still true, and the method is no check.
+fn is_put_first(session: &SessionInfo, owner: ClassKey, name: &str, heirs: &Heirs, related: &HashSet<ClassKey>) -> bool {
+    let own_bases = bases_of(session, owner);
+    let mut unknown_models: HashMap<OYarn, bool> = HashMap::default();
+    // what inherits something unknown may have the member of it
+    let mut is_unsure = |class: ClassKey| {
+        let mut unsure = session.st()[class].unsure_base_at.is_some();
+        for name in parent_models(session, class) {
+            unsure |= *unknown_models.entry(name).or_insert_with_key(|name| is_unknown_model(session, name));
+        }
+        unsure
+    };
+    // most classes have one parent, and a base that `owner` has too (`models.Model`), which comes after it
+    let has_own_base = |class: ClassKey| session.st()[class].bases.first()
+        .is_none_or(|base| base.upgrade(session.st()).is_some_and(|base| own_bases.contains(&base)));
+    let classes: Vec<ClassKey> = related.iter().copied()
+        .filter(|class| *class != owner && (is_unsure(*class) || parent_models(session, *class).len() > 1 || !has_own_base(*class)))
+        .collect();
+    if classes.is_empty() {
+        return false;
+    }
+    let mut declaring: Vec<ClassKey> = session.st().iter_all_classes()
+        .filter(|class| *class != owner && (declares(session.st(), *class, name) || is_unsure(*class)))
+        .collect();
     let is_unknown = |name: &OYarn| unknown_models.get(name).is_some_and(|unknown| *unknown);
-    declaring.retain(|class| !leads_to(session, &own, *class));
+    // what `owner` inherits itself comes after it, wherever another class puts it (and `base` after every model)
+    let model = model_of(session, owner);
+    let own_models: Vec<OYarn> = session.st()[owner]._model.iter().flat_map(|model| &model.inherit).filter(|name| Some(*name) != model.as_ref()).cloned().collect();
+    let module = session.st().find_module(owner);
+    let own = above(session, own_models.clone(), own_bases, module);
+    declaring.retain(|class| !own.contains_key(class));
+    let own_python = above(session, vec![], vec![owner], module);
+    let others = heirs.of(session, declaring);
+    let has_owner = |parent: &[ClassKey]| parent.iter().any(|class| related.contains(class));
+    // whether a parent gives the member of another class, and not that of `owner`
+    let gives_another = |parent: &[ClassKey]| !has_owner(parent) && parent.iter().any(|class| others.contains(class));
+    let classes_of = |model: &OYarn| heirs.of_model.get(model).map_or(&[] as &[ClassKey], Vec::as_slice);
     classes.into_iter().any(|class| {
-        let names = parent_models(session, class);
-        // one has nothing before it
-        let models: Vec<Vec<ClassKey>> = if names.len() < 2 { vec![] } else { names.iter().map(|name| classes_of(session, name)).collect() };
-        if let Some(last) = models.iter().rposition(|parent| leads_to(session, parent, owner))
-            && (names[..last].iter().any(|name| !own_models.contains(name) && is_unknown(name))
-                || gives_another(session, &models[..last], owner, &declaring))
-        {
+        let mut before = parent_models(session, class);
+        before.truncate(before.iter().rposition(|parent| has_owner(classes_of(parent))).unwrap_or_default());
+        // what is named after the model of this class goes to the end, after the parents that the other classes of this
+        // model name: `_name = 'the.kid'`, `_inherit = ['the.kid', 'the.model']`
+        if let Some(extended) = model_of(session, class).filter(|model| before.contains(model)) {
+            before.extend(classes_of(&extended).iter().filter(|other| **other != class)
+                .flat_map(|other| parent_models(session, *other)).filter(|parent| *parent != extended));
+        }
+        if before.iter().any(|parent| (is_unknown(parent) && !own_models.contains(parent)) || gives_another(classes_of(parent))) {
             return true;
         }
-        let unsure_at = session.st()[class].unsure_base_at;
-        let bases: Vec<Vec<ClassKey>> = bases_of(session, class).into_iter().map(|base| vec![base]).collect();
-        if let Some(last) = bases.iter().rposition(|parent| leads_to(session, parent, owner)) {
-            return unsure_at.is_some_and(|unsure| unsure <= last) || gives_another(session, &bases[..last], owner, &declaring);
-        }
-        if !(model.is_some() && model_of(session, class) == model) && !ClassSymbol::inherits(session, class, owner, &mut None) {
-            return false;
-        }
-        // a class of a model: the registry puts `owner` after its bases, but before the first they share (`models.Model`)
-        let shared = bases.iter().position(|parent| leads_to(session, &[owner], parent[0])).unwrap_or(bases.len());
-        unsure_at.is_some_and(|unsure| unsure <= shared) || gives_another(session, &bases[..shared], owner, &declaring)
+        let bases = bases_of(session, class);
+        let last = bases.iter().rposition(|base| related.contains(base))
+            // a class of a model: the registry puts `owner` after its bases, but before the first they share (`models.Model`)
+            .or_else(|| bases.iter().position(|base| own_python.contains_key(base)))
+            .unwrap_or(bases.len());
+        session.st()[class].unsure_base_at.is_some_and(|unsure| unsure <= last) || bases[..last].iter().any(|base| gives_another(&[*base]))
     })
 }
 
@@ -403,23 +526,9 @@ fn is_unknown_model(session: &SessionInfo, name: &str) -> bool {
         && session.sync_odoo.module_index.as_ref().is_none_or(|index| index.modules_declaring_model(name).is_empty())
 }
 
-/// Whether one of `parents` gives a member of one of `declaring` and does not inherit `owner`.
-fn gives_another(session: &mut SessionInfo, parents: &[Vec<ClassKey>], owner: ClassKey, declaring: &[ClassKey]) -> bool {
-    parents.iter().any(|parent| !leads_to(session, parent, owner) && declaring.iter().any(|class| leads_to(session, parent, *class)))
-}
-
-/// Whether one of `classes` is `target` or inherits it.
-fn leads_to(session: &mut SessionInfo, classes: &[ClassKey], target: ClassKey) -> bool {
-    classes.contains(&target) || classes.iter().any(|class| ClassSymbol::inherits(session, *class, target, &mut None))
-}
-
 /// The names in the `_inherit` of `class`, in order, without the `base` that ends each.
 fn parent_models(session: &SessionInfo, class: ClassKey) -> Vec<OYarn> {
     session.st()[class]._model.iter().flat_map(|model| &model.inherit).filter(|name| *name != "base").cloned().collect()
-}
-
-fn classes_of(session: &SessionInfo, model: &str) -> Vec<ClassKey> {
-    session.model_mgr().get_model(model).map(|model| model.get_python_symbols(session.st()).collect()).unwrap_or_default()
 }
 
 fn bases_of(session: &SessionInfo, class: ClassKey) -> Vec<ClassKey> {
@@ -437,24 +546,25 @@ pub struct CheckMethods {
 
 #[derive(Debug, Clone)]
 struct CheckMethod {
-    /// `is_overridden`, as its users were told.
-    overridden: bool,
+    /// As its users were told.
+    overriding: Overriding,
     users: WeakSet<SourceFileKey>,
 }
 
 impl CheckMethods {
-    /// `is_overridden`, when no class was built since it was last looked at.
-    fn known(&self, st: &SymbolTable, function: FunctionKey) -> Option<bool> {
-        self.methods.get(&function).filter(|_| self.seen == st.member_index_drops).map(|method| method.overridden)
+    /// What was told, when no class was built since.
+    fn known(&self, st: &SymbolTable, function: FunctionKey) -> Option<Overriding> {
+        self.methods.get(&function).filter(|_| self.seen == st.member_index_drops).map(|method| method.overriding.clone())
     }
 
-    /// Validates again the files that call a method which is overridden now, or not anymore. Whether there are some. To
-    /// ask once the classes are built, before the validations.
+    /// Validates again the files that call a method which is overridden now, or not anymore, or which another model has
+    /// now. Whether there are some. To ask once the classes are built, before the validations.
     pub fn revalidate_users(session: &mut SessionInfo) -> bool {
         let built = session.st().member_index_drops;
         if session.sync_odoo.check_methods.methods.is_empty() || session.sync_odoo.check_methods.seen == built {
             return false;
         }
+        let heirs = Heirs::new(session);
         let mut methods = std::mem::take(&mut session.sync_odoo.check_methods.methods);
         let mut users = vec![];
         methods.retain(|function, method| {
@@ -462,9 +572,9 @@ impl CheckMethods {
             if !session.st().is_key_valid(*function) {
                 return false;
             }
-            let overridden = is_overridden(session, *function);
-            if overridden != method.overridden {
-                method.overridden = overridden;
+            let overriding = Overriding::of(session, *function, &heirs);
+            if overriding != method.overriding {
+                method.overriding = overriding;
                 users.extend(method.users.iter_valid(session.st()));
             }
             true
@@ -1110,6 +1220,14 @@ impl Guards<'_, '_, '_> {
                 Guards { proof: self.proof, in_tests: self.in_tests, failure: self.failure, assigned: RefCell::new(vec![]), calls: None }
                     .implies_at(&check, holds, 0)
             }) => true,
+            // one of the two is the value: each that can be `holds` proves it, itself or by when it is chosen
+            Expr::If(ternary) => {
+                let mut proofs = [(&*ternary.body, true), (&*ternary.orelse, false)].into_iter()
+                    .filter(|(value, _)| Truthiness::from_expr(value, |_| false).into_bool() != Some(!holds))
+                    .map(|(value, chosen)| self.implies_at(value, holds, depth) || self.implies_at(&ternary.test, chosen, depth))
+                    .peekable();
+                (proofs.peek().is_some() && proofs.all(|proven| proven)) || (holds && self.mentions(test, false, depth))
+            },
             other => holds && self.mentions(other, false, depth),
         }
     }

@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Comprehension, Expr, ExprAttribute, ExprCall, ExprName, Operator, Stmt};
+use ruff_python_ast::{Comprehension, ExceptHandler, Expr, ExprAttribute, ExprCall, ExprName, Operator, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::constants::{BuildSteps, COMPREHENSION_NAME};
@@ -21,7 +21,7 @@ use crate::core::file_mgr::FileMgr;
 use crate::core::generics;
 use crate::core::operators;
 use crate::core::python_arch_eval::PythonArchEval;
-use crate::core::symbols::symbol_keys::{ClassKey, SourceFileKey, SymbolKey, VariableKey};
+use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SourceFileKey, SymbolKey, VariableKey};
 use crate::core::symbols::SymbolTable;
 use crate::core::test_guards::is_env;
 use crate::features::node_index_ast::IndexedModule;
@@ -37,6 +37,46 @@ const MAX_READ: usize = 200;
 pub fn is_attribute_of_known(session: &mut SessionInfo, file: SourceFileKey, read_in: SourceFileKey, attribute: &ExprAttribute) -> bool {
     let mut reader = Reader { file, read_in, pending: vec![(*attribute.value).clone()], read: HashSet::default(), followed: HashSet::default() };
     reader.members(session, attribute).is_some() && reader.read_all(session)
+}
+
+/// Whether `name` (in the file `read_in`), which its evaluation gives as `function`, may be nothing else there.
+pub fn is_only(session: &mut SessionInfo, file: SourceFileKey, read_in: SourceFileKey, name: &ExprName, function: FunctionKey) -> bool {
+    let reader = Reader { file, read_in, pending: vec![], read: HashSet::default(), followed: HashSet::default() };
+    let (bindings, mut unseen) = reader.bindings(session, name);
+    // the file is read to its end when a function of it runs: what it binds again for certain is gone
+    if session.st().get_scope_symbol(read_in, name.range.start().to_u32(), false) != SymbolKey::from(read_in)
+        && let Some(ast) = ast_of(session, read_in)
+    {
+        let st = session.st();
+        let is_of_file = |symbol: &SymbolKey| st.parent(*symbol) == Some(SymbolKey::from(read_in));
+        let replaced_at = bindings.iter().filter(|symbol| !unseen.contains(symbol)).map(|symbol| {
+            let start = st.range(*symbol).start();
+            let is_certain = is_of_file(symbol) && ast.get_stmts().iter().any(|stmt| stmt.range().contains(start)
+                && matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::Import(_) | Stmt::ImportFrom(_) | Stmt::Assign(_)));
+            is_certain.then_some(start)
+        }).min().flatten();
+        unseen.retain(|symbol| !is_of_file(symbol) || replaced_at.is_none_or(|at| st.range(*symbol).start() > at));
+    }
+    unseen.into_iter().all(|symbol| generics::resolve_imports(session, symbol) == SymbolKey::Function(function))
+}
+
+/// The classes of the objects that `expr` (in the file `read_in`) may give, without those that have no method of a module
+/// (`None`, `False`). `None` when one is no such object: a file, `super()`, which starts after its class.
+pub fn classes_of(session: &mut SessionInfo, file: SourceFileKey, read_in: SourceFileKey, expr: &Expr) -> Option<Vec<ClassKey>> {
+    let mut reader = Reader { file, read_in, pending: vec![], read: HashSet::default(), followed: HashSet::default() };
+    let mut classes = vec![];
+    for ptr in reader.types(session, expr)? {
+        if matches!(ptr, EvaluationSymbolPtr::NONE) {
+            continue;
+        }
+        let Some(SymbolKey::Class(class)) = ptr.upgrade_weak(session.st()).filter(|_| !ptr.get_weak().is_super) else {
+            return None;
+        };
+        if !is_plain_value(session, class) {
+            classes.push(class);
+        }
+    }
+    Some(classes)
 }
 
 /// All that is read must be told: what is met again (`r = r.sudo()` in a loop) has nothing to add.
@@ -153,8 +193,10 @@ impl Reader {
             return false;
         };
         self.add([&*attribute.value]);
-        // `odoo.addons.a.models`
-        if members.iter().all(|&member| is_definition(session, member) && !matches!(session.st().parent(member), Some(SymbolKey::Class(_)))) {
+        // `odoo.addons.a.models`, also when the package imports it
+        if members.iter().all(|&member| !matches!(session.st().parent(member), Some(SymbolKey::Class(_)))
+            && matches!(generics::resolve_imports(session, member), resolved if is_definition(session, resolved)))
+        {
             return true;
         }
         // a relational field
@@ -179,51 +221,144 @@ impl Reader {
 
     /// Whether every binding of `name` is told once what is added to `pending` is.
     fn is_name_told(&mut self, session: &mut SessionInfo, name: &ExprName) -> bool {
-        let bindings = self.bindings(session, name);
+        let (bindings, mut unseen) = self.bindings(session, name);
+        // `import odoo` and `import odoo.addons.a` bind the same
+        if !unseen.is_empty() {
+            let seen: Vec<SymbolKey> = bindings.iter().filter(|symbol| !unseen.contains(symbol)).map(|symbol| generics::resolve_imports(session, *symbol)).collect();
+            unseen.retain(|symbol| !seen.contains(&generics::resolve_imports(session, *symbol)));
+        }
         !bindings.is_empty() && !is_name_bound_at_run_time(session, self.read_in, name)
+            && unseen.into_iter().all(|symbol| self.is_seen_by_evaluation(session, name, symbol))
             && bindings.into_iter().all(|symbol| !self.followed.insert(symbol) || self.is_binding_told(session, symbol))
     }
 
-    /// The bindings of `name` that may be there when it runs: those that reach it in the text, those of the loop around
-    /// it, and all of its scope when it is read in another one, a function called later.
-    fn bindings(&self, session: &mut SessionInfo, name: &ExprName) -> Vec<SymbolKey> {
+    /// Whether what `symbol` binds to `name` is of the models that the evaluation of `name` gives, which does not see this
+    /// binding (`while r: r._uses_x(); r = r.other_id`). A text may name another model.
+    fn is_seen_by_evaluation(&mut self, session: &mut SessionInfo, name: &ExprName, symbol: SymbolKey) -> bool {
+        let SymbolKey::Variable(variable) = symbol else {
+            return false;
+        };
+        let Some(seen) = self.types(session, &Expr::Name(name.clone())) else {
+            return false;
+        };
+        // `records |= ...`: of the same model, or it raises
+        if session.st()[variable].augmented_from.is_some() {
+            return !seen.iter().any(|ptr| matches!(ptr.upgrade_weak(session.st()), Some(SymbolKey::Class(class)) if is_plain_value(session, class)));
+        }
+        let scope = session.st()[variable].parent().into();
+        let bound = Evaluation::eval_from_symbol(session.st(), symbol, None);
+        let Some(bound) = Evaluation::all_known_types(session, &[bound], scope, &Context::default()) else {
+            return false;
+        };
+        let class_of = |ptr: &EvaluationSymbolPtr| match ptr {
+            EvaluationSymbolPtr::NONE => None,
+            _ => ptr.upgrade_weak(session.st()),
+        };
+        let model_of = |symbol: SymbolKey| match symbol {
+            SymbolKey::Class(class) => session.st()[class]._model.as_ref().map(|model| model.name.clone()),
+            _ => None,
+        };
+        bound.iter().all(|ptr| {
+            if matches!(ptr, EvaluationSymbolPtr::NONE) {
+                return true;
+            }
+            let Some(object @ SymbolKey::Class(class)) = class_of(ptr).filter(|_| !ptr.get_weak().is_super) else {
+                return false;
+            };
+            if is_plain_value(session, class) {
+                return session.st()[class].name != "str";
+            }
+            let model = model_of(object);
+            seen.iter().filter_map(class_of).any(|other| other == object || (model.is_some() && model_of(other) == model))
+        })
+    }
+
+    /// The bindings of `name` that may be there when it runs: those that reach it in the text, those before a `try` or a
+    /// `with` that may not get to the one it makes, those of the loop around it, and all of its scope when it is read in
+    /// another one, a function called later. Then those of them that the evaluation of `name` does not see.
+    fn bindings(&self, session: &mut SessionInfo, name: &ExprName) -> (Vec<SymbolKey>, Vec<SymbolKey>) {
         let position = name.range.start();
-        let mut loops = OuterLoop { at: position, range: None };
-        if let Some(ast) = ast_of(session, self.read_in) {
-            loops.visit_body(ast.get_stmts());
+        let mut around = Around { at: position, name: &name.id, loops: vec![], attempts: vec![], is_in_inner_loop: true };
+        let ast = ast_of(session, self.read_in);
+        if let Some(ast) = &ast {
+            around.visit_body(ast.get_stmts());
         }
         let st = session.st();
         let mut scope = st.get_scope_symbol(self.read_in, position.to_u32(), false);
-        let mut queue = SymbolTable::infer_name(session.sync_odoo, scope, &name.id, Some(position.to_u32())).symbols;
+        let found = SymbolTable::infer_name(session.sync_odoo, scope, &name.id, Some(position.to_u32()));
         // a comprehension runs where it stands
         while matches!(scope, SymbolKey::Function(function) if st[function].name == COMPREHENSION_NAME) && let Some(parent) = st.parent(scope) {
             scope = parent;
         }
+        let binds = |symbol: SymbolKey| match symbol {
+            SymbolKey::Variable(variable) => (!st.is_narrowing_symbol(symbol) || st[variable].augmented_from.is_some()) && !st[variable].annotation_only,
+            _ => !st.is_narrowing_symbol(symbol),
+        };
+        let before = |symbol: SymbolKey| match symbol {
+            SymbolKey::Variable(variable) => st[variable].augmented_from.as_deref().into_iter().chain([&st[variable].narrowed_from]).flatten()
+                .filter_map(|before| before.upgrade(st)).collect(),
+            _ => vec![],
+        };
+        // what is there without another pass of a loop, and whether it is on every way
+        let mut is_always_bound = found.always_defined;
+        let mut seen_by_evaluation: HashSet<SymbolKey> = HashSet::default();
+        let mut queue = found.symbols;
+        while let Some(symbol) = queue.pop() {
+            if seen_by_evaluation.insert(symbol) {
+                queue.extend(before(symbol));
+            }
+        }
+        let bound_in = |scope: SymbolKey| st.try_as_symbol_mgr(scope).and_then(|scope| scope.symbols().get(name.id.as_str()))
+            .into_iter().flat_map(|sections| sections.values().flatten().copied());
+        let mut arriving: HashSet<SymbolKey> = HashSet::default();
+        queue.extend(&seen_by_evaluation);
+        while let Some(symbol) = queue.pop() {
+            if !arriving.insert(symbol) {
+                continue;
+            }
+            queue.extend(before(symbol));
+            if !binds(symbol) || st.parent(symbol) != Some(scope) {
+                continue;
+            }
+            // what is bound in the attempt or before it is still there after it: so may be all that the attempt binds
+            let start = st.range(symbol).start();
+            let (left, others): (Vec<TextRange>, Vec<TextRange>) = std::mem::take(&mut around.attempts).into_iter().partition(|attempt| start < attempt.end());
+            around.attempts = others;
+            for attempt in left {
+                queue.extend(bound_in(scope).filter(|other| attempt.contains_range(st.range(*other))));
+                let earlier = SymbolTable::infer_name(session.sync_odoo, scope, &name.id, Some(attempt.start().to_u32()));
+                let count = queue.len();
+                queue.extend(earlier.symbols.into_iter().filter(|earlier| st.parent(*earlier) == Some(scope)));
+                is_always_bound &= earlier.always_defined && queue.len() > count;
+            }
+        }
+        // a pass before brings nothing when each one binds the name again before it is read
+        let repeated = around.loops.iter().find(|range| {
+            !is_always_bound || arriving.iter().any(|symbol| binds(*symbol) && !range.contains_range(st.range(*symbol)))
+        });
         let mut seen = HashSet::default();
         let mut bindings = vec![];
+        queue.extend(arriving);
         while let Some(symbol) = queue.pop() {
             if !seen.insert(symbol) {
                 continue;
             }
-            let mut binds = !st.is_narrowing_symbol(symbol);
-            if let SymbolKey::Variable(variable) = symbol {
-                let variable = &st[variable];
-                binds = (binds || variable.augmented_from.is_some()) && !variable.annotation_only;
-                queue.extend(variable.augmented_from.as_deref().into_iter().chain([&variable.narrowed_from]).flatten().filter_map(|before| before.upgrade(st)));
-            }
-            if binds {
+            queue.extend(before(symbol));
+            if binds(symbol) {
                 bindings.push(symbol);
             }
-            let Some(bound_in) = st.parent(symbol) else {
+            let Some(parent) = st.parent(symbol) else {
                 continue;
             };
-            let others = st.try_as_symbol_mgr(bound_in).and_then(|scope| scope.symbols().get(name.id.as_str()));
-            queue.extend(others.into_iter().flat_map(|sections| sections.values().flatten().copied())
-                .filter(|&other| bound_in != scope || loops.range.is_some_and(|range| range.contains_range(st.range(other)))
+            queue.extend(bound_in(parent).filter(|other| {
+                parent != scope
+                    || repeated.is_some_and(|range| range.contains_range(st.range(*other)))
                     // left out of the lookup when it seems to change nothing
-                    || matches!(other, SymbolKey::Variable(variable) if st[variable].augmented_from.is_some())));
+                    || matches!(other, SymbolKey::Variable(variable) if st[*variable].augmented_from.is_some())
+            }));
         }
-        bindings
+        let unseen = bindings.iter().copied().filter(|symbol| !seen_by_evaluation.contains(symbol)).collect();
+        (bindings, unseen)
     }
 
     fn is_binding_told(&mut self, session: &mut SessionInfo, symbol: SymbolKey) -> bool {
@@ -422,25 +557,83 @@ impl<'a> Visitor<'a> for Binding {
     }
 }
 
-/// The outermost loop around `at`, in the function that holds it.
-struct OuterLoop {
+/// What stands around the `name` read at `at`, in the function that holds it.
+struct Around<'n> {
     at: TextSize,
-    range: Option<TextRange>,
+    name: &'n str,
+    /// The loops, the outermost first.
+    loops: Vec<TextRange>,
+    /// The bodies of `try` and `with`, also before `at`, that may have been left at any point when `name` is read: what they
+    /// bind may not be there.
+    attempts: Vec<TextRange>,
+    /// Whether the body of the innermost loop around what is visited, if there is one, holds `at` too.
+    is_in_inner_loop: bool,
 }
 
-impl<'a> Visitor<'a> for OuterLoop {
+impl Around<'_> {
+    /// Whether after `handler` the name may be what it was in the body of the `try`.
+    fn keeps_name(&self, handler: &ExceptHandler) -> bool {
+        let ExceptHandler::ExceptHandler(handler) = handler;
+        for stmt in &handler.body {
+            match stmt {
+                Stmt::Return(_) | Stmt::Raise(_) => return false,
+                Stmt::Assign(assign) if assign.targets.iter().any(|target| matches!(target, Expr::Name(name) if name.id == self.name)) => return false,
+                Stmt::Continue(_) | Stmt::Break(_) => return !self.is_in_inner_loop,
+                // `if x: break`: it may go no further
+                Stmt::If(_) | Stmt::For(_) | Stmt::While(_) | Stmt::Try(_) | Stmt::With(_) | Stmt::Match(_) if !self.is_in_inner_loop => return true,
+                _ => {},
+            }
+        }
+        true
+    }
+}
+
+impl<'a> Visitor<'a> for Around<'_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
-        if !stmt.range().contains(self.at) {
+        if stmt.range().start() > self.at {
             return;
         }
+        let holds = stmt.range().contains(self.at);
+        let body_of = |body: &[Stmt]| body.first().zip(body.last()).map(|(first, last)| TextRange::new(first.range().start(), last.range().end()));
+        let is_in = |body: &[Stmt]| body_of(body).is_some_and(|range| range.contains(self.at));
+        let is_in_inner_loop = self.is_in_inner_loop;
         match stmt {
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => self.range = None,
-            // what a `for` iterates over is read once
-            Stmt::For(for_stmt) if for_stmt.iter.range().contains(self.at) => {},
-            Stmt::For(_) | Stmt::While(_) => self.range = self.range.or(Some(stmt.range())),
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                if !holds {
+                    return;
+                }
+                self.loops.clear();
+                self.attempts.clear();
+                self.is_in_inner_loop = true;
+            },
+            Stmt::For(ruff_python_ast::StmtFor { body, .. }) | Stmt::While(ruff_python_ast::StmtWhile { body, .. }) => {
+                self.is_in_inner_loop = is_in(body);
+                // what a `for` iterates over is read once
+                if holds && !matches!(stmt, Stmt::For(for_stmt) if for_stmt.iter.range().contains(self.at)) {
+                    self.loops.push(stmt.range());
+                }
+            },
+            Stmt::Try(try_stmt) => {
+                let may_be_left = if holds {
+                    !is_in(&try_stmt.body) && !is_in(&try_stmt.orelse)
+                } else {
+                    try_stmt.handlers.iter().any(|handler| self.keeps_name(handler))
+                };
+                if may_be_left {
+                    self.attempts.extend(body_of(&try_stmt.body));
+                }
+                // it runs wherever these end
+                if is_in(&try_stmt.finalbody) {
+                    self.attempts.extend(body_of(&try_stmt.orelse));
+                    self.attempts.extend(try_stmt.handlers.iter().filter_map(|ExceptHandler::ExceptHandler(handler)| body_of(&handler.body)));
+                }
+            },
+            // the object of the `with` may stop what its body raises
+            Stmt::With(with_stmt) if !holds => self.attempts.extend(body_of(&with_stmt.body)),
             _ => {},
         }
         visitor::walk_stmt(self, stmt);
+        self.is_in_inner_loop = is_in_inner_loop;
     }
 
     // a loop is a statement

@@ -192,6 +192,25 @@ class G(models.Model):
     def m_ternary_wrong(self):
         return None if self._uses() else self.opt_field  # OLS03028
 
+    def m_ternary_condition(self):
+        (self.name if self._uses() else False) and self.opt_field
+        (self.name if self._uses() else None) and self.opt_field
+        (1 if self._uses() else 0) and self.opt_field
+        ('' if not self._uses() else self.name) and self.opt_field
+        (self._uses() if self.name else False) and self.opt_field
+        (self._uses() if self.name else self._uses()) and self.opt_field
+        if not (self.name if self._uses() else True):
+            self.opt_field
+        if not (self.name if self._uses() else False):
+            self.opt_field  # OLS03028
+        (None if self.name else False) and self.opt_field  # OLS03028
+        uses = True if self._uses() else False
+        if uses:
+            self.opt_field
+        if not uses:
+            return None
+        return self.opt_field
+
     def m_early(self):
         if not self._uses():
             return None
@@ -313,6 +332,23 @@ const TARGETS: &str = "from odoo import api, models
 
 from . import helpers
 from .helpers import uses_in, uses_x
+from odoo.addons import ws_g
+import odoo
+import odoo.addons.ws_g.helpers
+
+
+def uses_here():
+    return True
+
+
+def uses_tried():
+    return True
+
+
+try:
+    from .helpers import uses_x as uses_tried
+except ImportError:
+    pass
 
 
 def uses_here():
@@ -420,6 +456,9 @@ class T(models.Model):
         uses_x() and self.opt_field
         uses_here() and self.opt_field
         helpers.uses_x() and self.opt_field
+        ws_g.helpers.uses_x() and self.opt_field
+        odoo.addons.ws_g.helpers.uses_x() and self.opt_field
+        uses_tried() and self.opt_field  # OLS03028
         self._of_static() and self.opt_field
         self._of_class() and self.opt_field
         for record in self:
@@ -441,6 +480,15 @@ class T(models.Model):
 
     def t_of_other_module(self):
         return self._uses_y() and self.opt_field  # OLS03028
+
+    # it holds also without the field
+    def t_ternary_condition(self):
+        (False if self._uses() else self.name) and self.opt_field  # OLS03028
+        (self.name if not self._uses() else False) and self.opt_field  # OLS03028
+        (True if self._uses() else self.name) and self.opt_field  # OLS03028
+        (self.name if self.name else self._uses()) and self.opt_field  # OLS03028
+        (False if self._uses() else self.name) or self.opt_field  # OLS03028
+        any([self._uses(), self.name]) and self.opt_field  # OLS03028
 
     def t_not_a_check(self):
         uses_in(self) and self.opt_field  # OLS03028
@@ -979,7 +1027,26 @@ const PUT_FIRST: &[Case] = &[
     ("between_heirs", true, "tool", &[("tool", &[], CHECK), ("mix", &[], "True"), ("a", &["tool"], ""), ("b", &["tool"], "")], &[("kid", &["a", "mix", "b"], "")], &[]),
     ("after_heirs", false, "tool", &[("tool", &[], CHECK), ("mix", &[], "True"), ("a", &["tool"], ""), ("b", &["tool"], "")], &[("kid", &["a", "b", "mix"], "")], &[]),
     ("unrelated", false, "tool", &[("tool", &[], CHECK)], &[("mix", &[], "True"), ("other", &["mix"], "")], &[]),
+    // the `_inherit` to the model of the check is on another class than the one that puts the parent first
+    ("linked_apart", true, "tool", &[("tool", &[], CHECK), ("mix", &[], "True"), ("kid", &["tool"], "")], &[("kid", &["mix", "kid"], "")], &[]),
+    ("far_heir", true, "tool", &[("tool", &[], CHECK), ("mix", &[], "True"), ("a", &["tool"], ""), ("a", &["a"], ""), ("b", &["a"], "")], &[("kid", &["mix", "b"], "")], &[]),
     ("in_a_circle", true, "tool", &[("tool", &[], CHECK)], &[("mix", &["kid"], "True"), ("kid", &["mix", "tool"], "")], &[]),
+    // a parent named again goes after the parents that the other classes of the model name
+    ("named_again", true, "tool", &[("tool", &[], CHECK), ("mix", &[], "True"), ("kid", &["tool", "mix"], "")], &[("kid", &["kid", "tool"], "")], &[]),
+    ("named_later", true, "tool", &[("tool", &[], CHECK), ("mix", &[], "True"), ("kid", &["mix"], "")], &[("kid", &["kid", "tool"], "")], &[]),
+    ("named_again_alone", false, "tool", &[("tool", &[], CHECK), ("mix", &[], ""), ("kid", &["tool", "mix"], "")], &[("kid", &["kid", "tool"], "")], &[]),
+    // the check is itself another definition of a method of a parent
+    ("over_parent", false, "tool", &[("mix", &[], "True"), ("tool", &["mix"], CHECK)], &[("other", &["mix"], "True")], &[]),
+    ("over_parent_of_heir", false, "kid", &[("mix", &[], "True"), ("tool", &["mix"], CHECK), ("kid", &["tool"], "")], &[], &[]),
+    ("over_parent_extended", true, "tool", &[("mix", &[], "True"), ("tool", &["mix"], CHECK)], &[("tool", &["tool"], "True")], &[]),
+    ("over_parent_put_first", true, "tool", &[("mix", &[], "True"), ("tool", &["mix"], CHECK), ("new", &[], "True")], &[("kid", &["new", "tool"], "")], &[]),
+    ("over_check", true, "tool", &[("mix", &[], CHECK), ("tool", &["mix"], "True")], &[], &[]),
+    ("parent_of_check", true, "mix", &[("mix", &[], "True"), ("tool", &["mix"], CHECK)], &[], &[]),
+    ("diamond", false, "kid", &[("root", &[], "True"), ("a", &["root"], ""), ("b", &["root"], CHECK), ("kid", &["a", "b"], "")], &[], &[]),
+    ("depth_first", true, "kid", &[("root", &[], "True"), ("a", &["root"], ""), ("b", &[], CHECK), ("kid", &["a", "b"], "")], &[], &[]),
+    ("second_parent", true, "tool", &[("mix", &[], "True"), ("other", &[], CHECK), ("tool", &["mix"], ""), ("tool", &["tool", "other"], "")], &[], &[]),
+    // the module of the check may be installed without the one that adds it
+    ("not_a_dependency", true, "tool", &[("mix", &[], "True"), ("tool", &["mix"], "")], &[("tool", &["tool"], CHECK)], &[]),
 ];
 
 /// A class outside the dependencies puts another parent before the one of the check: the method of that parent runs,
@@ -1079,8 +1146,274 @@ class SubAfter(Free, Behind):
     }
 }
 
+/// The class of the check is linked to the one that puts another parent first by Python bases, also by those of another
+/// class of a model.
+#[test]
+fn test_guard_method_overridden_through_python_bases() {
+    let model = |name: &str, bases: &str, attributes: &str, body: &str| format!("\n\nclass {name}({bases}):\n    {attributes}\n    _description = 'm'\n{body}");
+    let method = |name: &str, value: &str| format!("\n    def {name}(self):\n        return {value}\n");
+    let free = "'opt_field' in models.Model._fields";
+    let library = format!("from odoo import models\n\n\nclass Plain:{}{}{}{}{}{}{}{}",
+        method("_plain_first", free), method("_plain_after", free),
+        model("OfPlain", "Plain, models.Model", "_name = 'py.first'", ""),
+        model("OfPlainToo", "Plain, models.Model", "_name = 'py.after'", ""),
+        model("Mix", "models.AbstractModel", "_name = 'py.mix'", &["_plain_after", "_by_kid", "_by_kid_after"].map(|name| method(name, "True")).concat()),
+        model("MixFirst", "models.AbstractModel", "_name = 'py.mix.first'", &method("_plain_first", "True")),
+        model("Doc", "models.Model", "_name = 'py.doc'", &["_by_kid", "_by_kid_after", "_a", "_b"].map(|name| method(name, CHECK)).concat()),
+        model("MixA", "models.AbstractModel", "_name = 'py.mix.a'", &method("_a", "True")));
+    let added = format!("from odoo import models\nfrom odoo.addons.lib_c.models import Doc\n{}{}{}{}{}{}{}",
+        model("First", "models.Model", "_name = 'py.first'\n    _inherit = ['py.mix.first', 'py.first']", ""),
+        model("After", "models.Model", "_name = 'py.after'\n    _inherit = ['py.after', 'py.mix']", ""),
+        model("Kid", "Doc", "_name = 'py.kid'", ""),
+        // no `_inherit` leads from `py.sum` to `py.doc`
+        model("Sum", "models.Model", "_name = 'py.sum'\n    _inherit = ['py.mix.k', 'py.kid']", ""),
+        model("SumAfter", "models.Model", "_name = 'py.sum.after'\n    _inherit = ['py.kid', 'py.mix']", ""),
+        model("MixK", "models.AbstractModel", "_name = 'py.mix.k'", &method("_by_kid", "True")),
+        // two methods of one class, of which it hides one
+        model("OnlyA", "models.Model", "_name = 'py.doc'\n    _inherit = ['py.mix.a', 'py.doc']", ""));
+    let user = "from odoo import models
+from odoo.addons.lib_c.models import Plain
+
+
+class U(models.Model):
+    _inherit = 'lib.a'
+
+    def use(self, plain: Plain):
+        plain._plain_first() and self.opt_field  # OLS03028
+        plain._plain_after() and self.opt_field
+        self.env['py.doc']._by_kid() and self.opt_field  # OLS03028
+        self.env['py.doc']._by_kid_after() and self.opt_field
+        self.env['py.doc']._a() and self.opt_field  # OLS03028
+        self.env['py.doc']._b() and self.opt_field
+        self.env['py.doc']._a() and self.opt_field  # OLS03028
+";
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (lib, ws) = (root.join("lib"), root.join("ws"));
+    libraries(&lib);
+    module(&lib, "lib_c", "lib_a", &[("models", &library)]);
+    module(&lib, "z_added", "lib_c", &[("models", &added)]);
+    module(&ws, "ws_g", "lib_c", &[("user", user)]);
+    let (mut odoo, config) = server(&root, "all");
+    let session = crate::common::create_init_session_full(&mut odoo, config);
+    assert_reported(&reported(&session, &ws.join("ws_g").join("user.py")), &expected(user), "all");
+}
+
 /// The receivers of a check method, `lib.tool` where they are known. Each is told entirely, or not followed: also what
 /// the code of a module gives, which another class may override and a decorator may replace.
+/// The check of a class that is no model, or of a model that another inherits by Python: a class of the model that has it
+/// so, of a module that names only this model, overrides it.
+#[test]
+fn test_guard_method_overridden_in_a_model_with_python_bases() {
+    let method = |name: &str, value: &str| format!("\n    def {name}(self):\n        return {value}\n");
+    let model = |name: &str, bases: &str, attributes: &str, body: &str| format!("\n\nclass {name}({bases}):\n    {attributes}\n    _description = 'm'\n{body}");
+    // (what the case is, whether it is reported, the model it is called on, the classes: Plain gives the check to `doc`,
+    // which `kid` inherits; OfModel to `sub`)
+    let extends = |name: &str, body: &str| model("X", "models.Model", &format!("_inherit = '{name}'"), body);
+    let cases: Vec<(&str, bool, &str, String)> = vec![
+        ("extended", true, "doc", extends("doc", &method("_extended", "True"))),
+        ("extended_for_kid", true, "kid", extends("doc", &method("_extended_for_kid", "True"))),
+        ("kid_extended", true, "kid", extends("kid", &method("_kid_extended", "True"))),
+        ("mixin", true, "doc", format!("\n\nclass Mixin:{}{}", method("_mixin", "True"), model("X", "Mixin, models.Model", "_inherit = 'doc'", ""))),
+        ("mixin_without_it", false, "doc", format!("\n\nclass Mixin:\n    pass\n{}", model("X", "Mixin, models.Model", "_inherit = 'doc'", ""))),
+        ("put_first", true, "kid", format!("{}{}", model("New", "models.Model", "_name = 'put.first'", &method("_put_first", "True")), model("X", "models.Model", "_name = 'put.first.kid'\n    _inherit = ['put.first', 'kid']", ""))),
+        ("put_after", false, "kid", format!("{}{}", model("New", "models.Model", "_name = 'put.after'", &method("_put_after", "True")), model("X", "models.Model", "_name = 'put.after.kid'\n    _inherit = ['kid', 'put.after']", ""))),
+        ("sub_extended", true, "sub", extends("sub", &method("_sub_extended", "True"))),
+        ("sub_kept", false, "sub", extends("sub", &method("_other", "True"))),
+        ("unrelated", false, "doc", model("X", "models.Model", "_name = 'z.unrelated'", &method("_unrelated", "True"))),
+        // of the class itself and of a parent of its model: the class comes first
+        ("over_mix", false, "both", S!("")),
+        ("under_plain", true, "both", S!("")),
+    ];
+    let checks: String = cases.iter().filter(|(case, ..)| *case != "under_plain").map(|(case, ..)| method(&format!("_{case}"), CHECK)).collect();
+    let library = format!("from odoo import models\n\n\nclass Plain:{checks}{}{}{}{}{}{}{}",
+        method("_under_plain", "True"),
+        model("Doc", "Plain, models.Model", "_name = 'doc'", ""),
+        model("Kid", "models.Model", "_name = 'kid'\n    _inherit = ['doc']", ""),
+        model("OfModel", "models.Model", "_name = 'of.model'", &checks),
+        model("Sub", "OfModel", "_name = 'sub'", ""),
+        model("Mix", "models.AbstractModel", "_name = 'mix'", &(method("_over_mix", "True") + &method("_under_plain", CHECK))),
+        model("Both", "Plain, models.Model", "_name = 'both'\n    _inherit = ['mix']", ""));
+    let mut user = S!("from odoo import models
+
+from odoo.addons.lib_c.models import Plain
+
+
+class U(models.Model):
+    _inherit = 'lib.a'
+
+    def of_class(self, plain: Plain):
+        plain._extended() and self.opt_field  # OLS03028
+        return plain._unrelated() and self.opt_field
+
+    def of_models(self):
+");
+    for (case, wrong, called, _) in &cases {
+        user += &format!("        self.env['{called}']._{case}() and self.opt_field{}\n", if *wrong { "  # OLS03028" } else { "" });
+    }
+    for scope in ["dependencies", "all"] {
+        let temp = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (lib, ws) = (root.join("lib"), root.join("ws"));
+        libraries(&lib);
+        module(&lib, "lib_c", "lib_a", &[("models", &library)]);
+        for (case, _, _, classes) in &cases {
+            // The index has no Python bases of models: this module is loaded for the method of another case
+            let also = if *case == "mixin" { extends("doc", &method("_extended", "True")) } else { S!("") };
+            module(&lib, &format!("z_{case}"), "lib_c", &[("models", &format!("from odoo import models\n{classes}{also}"))]);
+        }
+        module(&ws, "ws_g", "lib_c", &[("user", &user)]);
+        let (mut odoo, config) = server(&root, scope);
+        let session = crate::common::create_init_session_full(&mut odoo, config);
+        assert_reported(&reported(&session, &ws.join("ws_g").join("user.py")), &expected(&user), scope);
+        assert_eq!(session.sync_odoo.modules.contains_key("z_unrelated"), scope == "all", "z_unrelated overrides nothing ({scope})");
+    }
+}
+
+const OVER_PARENT: &str = "from odoo import models
+
+
+class Parent(models.AbstractModel):
+    _name = 'over.parent'
+    _description = 'p'
+
+    def _m(self):
+        raise NotImplementedError
+
+
+class Doc(models.Model):
+    _name = 'over.doc'
+    _inherit = ['over.parent']
+    _description = 'd'
+
+    def _m(self):
+        return 'opt_field' in self.env['lib.a']._fields
+
+    def of_self(self):
+        return self._m() and self.env['lib.a'].opt_field
+
+
+class Heir(models.Model):
+    _name = 'over.heir'
+    _inherit = ['over.doc']
+    _description = 'h'
+
+    def of_self(self):
+        return self._m() and self.env['lib.a'].opt_field
+
+    def of_super(self):
+        return super()._m() and self.env['lib.a'].opt_field  # OLS03028
+
+
+class Other(models.Model):
+    _name = 'over.other'
+    _inherit = ['over.parent']
+    _description = 'o'
+
+    def _m(self):
+        return True
+
+
+class Twice(models.Model):
+    _name = 'over.twice'
+    _inherit = ['over.parent']
+    _description = 't'
+
+    if models:
+        def _m(self):
+            return 'opt_field' in self.env['lib.a']._fields
+    else:
+        def _m(self):
+            return True
+
+
+class Early(models.Model):
+    _name = 'over.early'
+    _inherit = ['over.parent']
+    _description = 'e'
+
+    def of_super(self):
+        return super()._m() and self.env['lib.a'].opt_field  # OLS03028
+
+
+class Late(models.Model):
+    _inherit = 'over.early'
+
+    def _m(self):
+        return 'opt_field' in self.env['lib.a']._fields
+
+
+class U(models.Model):
+    _inherit = 'lib.a'
+
+    def use(self, x):
+        self.env['over.doc']._m() and self.opt_field
+        self.env['over.heir']._m() and self.opt_field
+        self.env['over.early']._m() and self.opt_field
+        self.env['over.parent']._m() and self.opt_field  # OLS03028
+        self.env['over.twice']._m() and self.opt_field  # OLS03028
+        (self.env['over.doc'] if x else self.env['over.heir'])._m() and self.opt_field
+        (self.env['over.doc'] if x else self.env['over.parent'])._m() and self.opt_field  # OLS03028
+        (self.env['over.parent'] if x else self.env['over.doc'])._m() and self.opt_field  # OLS03028
+        (self.env['over.doc'] if x else self.env['over.other'])._m() and self.opt_field  # OLS03028
+        return (self.env['over.other'] or self.env['over.doc'])._m() and self.opt_field  # OLS03028
+";
+
+/// A check that defines a method of a parent again is what every object that has it runs, and only these.
+#[test]
+fn test_guard_method_that_overrides_a_parent() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (lib, ws) = (root.join("lib"), root.join("ws"));
+    libraries(&lib);
+    let model = |attributes: &str, value: &str| format!("from odoo import models\n\n\nclass M(models.Model):\n    {attributes}\n    _description = 'm'\n{}",
+        if value.is_empty() { S!("") } else { format!("\n    def _m(self):\n        return {value}\n") });
+    let user = "from odoo import models
+
+
+class U(models.Model):
+    _inherit = 'lib.a'
+
+    def use(self):
+        return self.env['ws.doc']._m() and self.opt_field
+";
+    let (parent, doc, more) = ("_name = 'ws.parent'", "_name = 'ws.doc'\n    _inherit = ['ws.parent']", "_inherit = 'ws.doc'");
+    module(&ws, "ws_g", "lib_a", &[
+        ("over_parent", OVER_PARENT), ("parent", &model(parent, "True")), ("doc", &model(doc, CHECK)), ("more", &model(more, "")), ("user", user),
+    ]);
+    let (mut odoo, config) = server(&root, "all");
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
+    let module = ws.join("ws_g");
+    assert_reported(&reported(&session, &module.join("over_parent.py")), &expected(OVER_PARENT), "over_parent.py");
+    let path = module.join("user.py");
+    let wrong: &[&str] = &["8 OLS03028: return self.env['ws.doc']._m() and self.opt_field"];
+    assert_eq!(reported(&session, &path), Vec::<String>::new(), "at start");
+    for file in ["parent.py", "doc.py", "more.py"] {
+        open(&mut session, &module.join(file));
+    }
+    let steps: [(&str, &str, &str, &[&str]); 14] = [
+        ("doc", doc, "True", wrong),
+        ("doc", doc, CHECK, &[]),
+        ("doc", doc, "", wrong),
+        ("doc", doc, CHECK, &[]),
+        ("parent", parent, "", &[]),
+        ("parent", parent, "True", &[]),
+        ("more", more, "True", wrong),
+        ("more", more, "", &[]),
+        ("doc", "_name = 'ws.doc'", CHECK, &[]),
+        ("doc", doc, CHECK, &[]),
+        // the class that the condition names has none, another one of its model gets the check
+        ("doc", doc, "", wrong),
+        ("more", more, CHECK, &[]),
+        ("more", more, "", wrong),
+        ("doc", doc, CHECK, &[]),
+    ];
+    for (version, (file, attributes, value, lines)) in steps.into_iter().enumerate() {
+        change(&mut session, &module.join(file).with_extension("py"), version as i32 + 2, model(attributes, value));
+        assert_eq!(reported(&session, &path), lines, "step {version}, {file}: {attributes} {value}");
+    }
+}
+
 const RECEIVERS: &str = "from odoo import api, fields, models
 from odoo.addons.lib_a.models import Tool
 from somewhere import Unk, thing_of
@@ -1109,6 +1442,9 @@ class Holder(models.Model):
     tool_id = fields.Many2one('lib.tool')
     tool_ids = fields.Many2many('lib.tool')
     any_id = fields.Reference([('lib.tool', 'Tool')])
+
+    def _kept(self):
+        return True
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -1267,7 +1603,8 @@ class R(models.Model):
         later()
         tool = self.env['lib.tool']
         for each in tool.search([]):
-            each._kept() and self.opt_field  # OLS03028
+            # bound again by each pass
+            each._kept() and self.opt_field
             each = thing
         both = self.env['lib.tool']
         while flag:
@@ -1408,8 +1745,155 @@ class R(models.Model):
         while flag:
             later._kept() and self.opt_field  # OLS03028
             later = thing
+        # the next pass calls the method of another model
+        other = self.env['lib.tool']
+        while flag:
+            other._kept() and self.opt_field  # OLS03028
+            other = self.env['ws.holder']
+        other = copied = self.env['lib.tool']
+        for _pass in range(3):
+            copied._kept() and self.opt_field  # OLS03028
+            for _inner in range(3):
+                copied = other
+            other = self.env['ws.holder']
+        either = self.env['lib.tool']
+        for _pass in range(3):
+            if flag:
+                either = self.env['ws.holder']
+            else:
+                [either._kept() and self.opt_field for _inner in range(2)]  # OLS03028
+        name = 'lib.tool'
+        for _pass in range(3):
+            self.env[name]._kept() and self.opt_field  # OLS03028
+            name = 'ws.holder'
         tools = self.env['lib.tool'] if flag else thing.foo()
         return [self.opt_field for t in tools if t._kept()]  # OLS03028
+
+    # each pass binds it again before it is read
+    def told_loops(self, flag, thing):
+        holder = self.env['ws.holder']
+        for each in holder:
+            for one in each.tool_ids:
+                one._kept() and self.opt_field
+            for one in self.env['ws.holder']:
+                one.tool_id
+        while flag:
+            two = self.env['lib.tool']
+            two._kept() and self.opt_field
+            two = holder
+        for three in self.env['lib.tool']:
+            three._kept() and self.opt_field
+            three = holder
+
+    # what is there before a `try` or a `with` that did not get to the assignment
+    def not_told_attempts(self, flag, thing):
+        tool = self.env['ws.holder']
+        try:
+            tool = self.env['lib.tool'].browse(int(flag))
+        except ValueError:
+            pass
+        tool._kept() and self.opt_field  # OLS03028
+        other = thing
+        try:
+            other = self.env['lib.tool'].browse(int(flag))
+        except ValueError:
+            other._kept() and self.opt_field  # OLS03028
+        finally:
+            other._kept() and self.opt_field  # OLS03028
+        last = self.env['ws.holder']
+        with thing:
+            last = self.env['lib.tool'].browse(int(flag))
+        last._kept() and self.opt_field  # OLS03028
+        while flag:
+            try:
+                kept = self.env['lib.tool'].browse(int(flag))
+            except ValueError:
+                pass
+            kept._kept() and self.opt_field  # OLS03028
+            kept = self.env['ws.holder']
+        for _pass in range(3):
+            left = self.env['ws.holder']
+            try:
+                left = self.env['lib.tool'].browse(int(flag))
+            except ValueError:
+                continue
+            left._kept() and self.opt_field
+        left._kept() and self.opt_field  # OLS03028
+        for _pass in range(3):
+            stopped = self.env['ws.holder']
+            try:
+                stopped = self.env['lib.tool'].browse(int(flag))
+            except ValueError:
+                if flag:
+                    break
+                stopped = self.env['lib.tool']
+        stopped._kept() and self.opt_field  # OLS03028
+        inner = self.env['lib.tool']
+        try:
+            if flag:
+                inner = self.env['ws.holder']
+                return inner.search([])
+            inner = self.env['lib.tool']
+        except ValueError:
+            pass
+        inner._kept() and self.opt_field  # OLS03028
+        final = self.env['lib.tool']
+        try:
+            int(flag)
+        except ValueError:
+            final = self.env['ws.holder']
+            int(flag)
+            final = self.env['lib.tool']
+        finally:
+            final._kept() and self.opt_field  # OLS03028
+
+    def told_attempts(self, flag, thing):
+        tool = None
+        try:
+            tool = self.env['lib.tool'].browse(int(flag))
+            tool._kept() and self.opt_field
+        except ValueError:
+            pass
+        else:
+            tool._kept() and self.opt_field
+        tool._kept() and self.opt_field
+        other = thing
+        try:
+            other = self.env['lib.tool'].browse(int(flag))
+        except ValueError:
+            other = self.env['lib.tool']
+        other._kept() and self.opt_field
+        last = thing
+        try:
+            last = self.env['lib.tool'].browse(int(flag))
+        except ValueError:
+            return
+        last._kept() and self.opt_field
+
+    # the function runs before the last assignment
+    def not_told_inner(self, flag, thing):
+        tool = self.env['ws.holder']
+        self.filtered(lambda r: tool._kept() and self.opt_field)  # OLS03028
+        tool = self.env['lib.tool']
+        name = 'ws.holder'
+        self.filtered(lambda r: self.env[name]._kept() and self.opt_field)  # OLS03028
+        name = 'lib.tool'
+
+    def told_inner(self, flag, thing):
+        tool = self.env['lib.tool']
+        self.filtered(lambda r: tool._kept() and self.opt_field)
+        tool = tool.sudo()
+
+    def not_told_functions(self, flag, thing):
+        def check():
+            return 'opt_field' in self.env['lib.a']._fields
+
+        check() and self.opt_field
+        for _pass in range(3):
+            check() and self.opt_field  # OLS03028
+
+            def check():
+                return True
 
     def not_told_containers(self, thing):
         tools = [self.env['lib.tool']]
@@ -2043,6 +2527,58 @@ class U(models.Model):
     }
 }
 
+/// A function of a file is replaced from another one, as a method is: by an edit, or from the start until an edit.
+#[test]
+fn test_guard_function_replaced_by_an_edit() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (lib, ws) = (root.join("lib"), root.join("ws"));
+    libraries(&lib);
+    let check = "'opt_field' in models.Model._fields";
+    let helpers = format!("from odoo import models\n\n\ndef uses_x():\n    return {check}\n\n\nclass Plain:\n    def _of_plain(self):\n        return {check}\n");
+    let user = "from odoo import models
+
+from . import helpers, pack
+from .helpers import Plain, uses_x
+
+
+class U(models.Model):
+    _inherit = 'lib.a'
+
+    def use(self, plain: Plain):
+        uses_x() and self.opt_field
+        helpers.uses_x() and self.opt_field
+        pack.uses_pack() and self.opt_field
+        return plain._of_plain() and self.opt_field
+";
+    let (of_name, of_file) = ("11 OLS03028: uses_x() and self.opt_field", "12 OLS03028: helpers.uses_x() and self.opt_field");
+    let (of_pack, of_plain) = ("13 OLS03028: pack.uses_pack() and self.opt_field", "14 OLS03028: return plain._of_plain() and self.opt_field");
+    let other = |line: &str| format!("from . import helpers, pack\n\n{line}\n");
+    let all = other("helpers.uses_x = lambda: True\npack.uses_pack = lambda: True\nhelpers.Plain._of_plain = lambda self: True");
+    module(&ws, "ws_g", "lib_a", &[("helpers", &helpers), ("pack/__init__", &format!("from odoo import models\n\n\ndef uses_pack():\n    return {check}\n")), ("other", &all), ("user", user)]);
+    write(&ws, "ws_g/__init__.py", "from . import helpers\nfrom . import pack\nfrom . import other\nfrom . import user\n");
+    let (mut odoo, config) = server(&root, "all");
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
+    let (path, edited) = (ws.join("ws_g").join("user.py"), ws.join("ws_g").join("other.py"));
+    assert_eq!(reported(&session, &path), [of_name, of_file, of_pack, of_plain], "at start");
+    open(&mut session, &edited);
+    let steps: Vec<(String, Vec<&str>)> = vec![
+        (other(""), vec![]),
+        (other("helpers.uses_x = lambda: True"), vec![of_name, of_file]),
+        (other("helpers.other = lambda: True"), vec![]),
+        (other("pack.uses_pack = lambda: True"), vec![of_pack]),
+        (other("helpers.Plain._of_plain = lambda self: True"), vec![of_plain]),
+        (other("def patch():\n    helpers.uses_x = lambda: True"), vec![of_name, of_file]),
+        (all, vec![of_name, of_file, of_pack, of_plain]),
+        (other(""), vec![]),
+    ];
+    for (version, (text, lines)) in steps.into_iter().enumerate() {
+        let what = format!("step {version}: {text}");
+        change(&mut session, &edited, version as i32 + 2, text);
+        assert_eq!(reported(&session, &path), lines, "{what}");
+    }
+}
+
 /// A module that is not loaded gets an override on disk: it is loaded, as with `"all"`.
 #[test]
 fn test_guard_method_overridden_on_disk() {
@@ -2075,4 +2611,39 @@ class U(models.Model):
         BuildScheduler::process_rebuilds(&mut session, false);
         assert_eq!(reported(&session, &path), ["8 OLS03028: return self.env['lib.tool']._kept() and self.opt_field"], "{scope}");
     }
+}
+
+/// A class starts to inherit the class of the check by Python: a module that is not loaded overrides the method for the
+/// model of this one.
+#[test]
+fn test_guard_method_overridden_for_a_model_that_inherits_it_by_an_edit() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let (lib, ws) = (root.join("lib"), root.join("ws"));
+    libraries(&lib);
+    let model = |base: &str, attributes: &str, body: &str| format!("from odoo import models\nfrom odoo.addons.lib_a.models import Tool\n\n\nclass M({base}):\n    {attributes}\n    _description = 'm'\n{body}");
+    let sub = |base: &str| model(base, "_name = 'ws.sub'", "");
+    let user = "from odoo import models
+
+
+class U(models.Model):
+    _inherit = 'lib.a'
+
+    def use(self):
+        return self.env['lib.tool']._kept() and self.opt_field
+";
+    module(&lib, "z_sub", "lib_a", &[("models", &model("models.Model", "_inherit = 'ws.sub'", "\n    def _kept(self):\n        return True\n"))]);
+    module(&ws, "ws_g", "lib_a", &[("sub", &sub("models.Model")), ("user", user)]);
+    let (mut odoo, config) = server(&root, "dependencies");
+    let mut session = crate::common::create_init_session_full(&mut odoo, config);
+    let module = ws.join("ws_g");
+    let path = module.join("user.py");
+    assert_eq!(reported(&session, &path), Vec::<String>::new(), "at start");
+    open(&mut session, &module.join("sub.py"));
+    change(&mut session, &module.join("sub.py"), 2, sub("Tool"));
+    BuildScheduler::process_rebuilds(&mut session, false);
+    assert_eq!(reported(&session, &path), ["8 OLS03028: return self.env['lib.tool']._kept() and self.opt_field"]);
+    change(&mut session, &module.join("sub.py"), 3, sub("models.Model"));
+    BuildScheduler::process_rebuilds(&mut session, false);
+    assert_eq!(reported(&session, &path), Vec::<String>::new(), "no longer");
 }
