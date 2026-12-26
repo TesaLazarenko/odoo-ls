@@ -9,9 +9,11 @@
 //! The two calls are looked for in the body of a file, and in that of a function (`def add(cls, name): ...`) which the
 //! body of a file calls. The calls are kept when the ARCH is built, and read once everything is evaluated: the result
 //! does not depend on the order in which the files are built.
+//!
+//! `locals()[name] = fields.Char()` in the body of a class adds a field too: Python calls `__set_name__` for it.
 
 use ruff_python_ast::comparable::ComparableExpr;
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::{Expr, ExprCall, StmtAssign};
 use ruff_text_size::{Ranged, TextSize};
 
 use crate::constants::{BuildSteps, OYarn};
@@ -47,6 +49,8 @@ struct FieldAdder {
 #[derive(Debug, Clone, Default)]
 struct FileCalls {
     calls: Vec<(SymbolKey, ExprCall)>,
+    /// `locals()[name] = value` in the body of a class: the class, the name and the value.
+    in_class_bodies: Vec<(ClassKey, Expr, Expr)>,
     /// The fields they add, as last read.
     added: HashSet<RuntimeField>,
     /// A file out of the workspace is read once: it is not evaluated again when the file of the class is, and does not
@@ -84,10 +88,26 @@ impl RuntimeFields {
         self.files.entry(file).or_default().calls.push((scope, call.clone()));
     }
 
+    /// The ARCH of `file` is built: `locals()[name] = value` in the body of the class `scope`.
+    pub fn note_assignment(&mut self, file: SourceFileKey, scope: SymbolKey, assign: &StmtAssign) {
+        let SymbolKey::Class(class) = scope else { return };
+        for target in assign.targets.iter() {
+            if let Expr::Subscript(subscript) = target
+                && let Expr::Call(call) = subscript.value.as_ref()
+                && call.arguments.is_empty()
+                && matches!(call.func.as_ref(), Expr::Name(function) if matches!(function.id.as_str(), "locals" | "vars"))
+            {
+                let own = self.files.entry(file).or_default();
+                own.in_class_bodies.push((class, (*subscript.slice).clone(), (*assign.value).clone()));
+            }
+        }
+    }
+
     /// The ARCH of `file` is to be built again.
     pub fn clear_calls(&mut self, file: SourceFileKey) {
         if let Some(own) = self.files.get_mut(&file) {
             own.calls.clear();
+            own.in_class_bodies.clear();
         }
         self.read_again(file);
     }
@@ -138,18 +158,22 @@ impl RuntimeFields {
             })
             .collect();
         // told by the name alone: a function under another name (`from .tools import add as plus`) is not read
-        let files: Vec<(SourceFileKey, Vec<ExprCall>)> = session.st().runtime_fields.files.iter()
+        type InClassBodies = Vec<(ClassKey, Expr, Expr)>;
+        let files: Vec<(SourceFileKey, Vec<ExprCall>, InClassBodies)> = session.st().runtime_fields.files.iter()
             .filter(|(file, own)| !own.is_read || session.st().in_workspace((**file).into()))
             .map(|(file, own)| {
                 let calls = own.calls.iter()
                     .filter(|(scope, call)| *scope == SymbolKey::from(*file) && called_name(call).is_some_and(|name| functions.contains(name)))
                     .map(|(_, call)| call.clone())
                     .collect();
-                (*file, calls)
+                (*file, calls, own.in_class_bodies.clone())
             })
             .collect();
-        for (file, calls) in files {
+        for (file, calls, in_class_bodies) in files {
             let mut added = HashSet::default();
+            for (class, name, value) in in_class_bodies {
+                added.extend(field_in_class_body(session, class, &name, &value));
+            }
             for adder in adders.get(&file.into()).into_iter().flatten() {
                 added.extend(adder.fields(session, file.into(), None));
             }
@@ -285,6 +309,19 @@ impl FieldAdder {
             .map(|model| RuntimeField { model, name: name.map(|name| oyarn!("{}", name)) })
             .collect()
     }
+}
+
+/// The field that `locals()[name] = value` in the body of `class` adds. A value of unknown type may be one.
+fn field_in_class_body(session: &mut SessionInfo, class: ClassKey, name: &Expr, value: &Expr) -> Option<RuntimeField> {
+    if !session.st().is_key_valid(class) {
+        return None;
+    }
+    let model = session.st()[class]._model.as_ref()?.name.clone();
+    let value = Operand { expr: value, scope: class.into(), at: value.start() };
+    if !is_field(session, value) && !evaluate(session, value.expr, value.scope, value.at).is_empty() {
+        return None;
+    }
+    Some(RuntimeField { model, name: literal_name(name).map(|name| oyarn!("{}", name)) })
 }
 
 /// An operand of the calls, and where it is read.

@@ -1310,7 +1310,9 @@ impl Evaluation {
     ) -> Option<String> {
         let model_name = session.st()[class]._model.as_ref()?.name.to_string();
         // what Odoo sets on the class of the registry when it builds the model
-        const REGISTRY_ATTRIBUTES: [&str; 8] = [
+        const REGISTRY_ATTRIBUTES: [&str; 10] = [
+            // up to Odoo 17, no class declares these two
+            "_fields", "pool",
             "_original_module", "_inherit_module", "_inherit_children", "_inherits_children",
             "_fields__", "_base_classes__", "_local_sql_constraints", "_setup_done",
         ];
@@ -1336,7 +1338,14 @@ impl Evaluation {
         if RuntimeFields::may_give(session, class, name) {
             return None;
         }
+        // a module that this one depends on is not found: it may declare the member
+        let st = session.st();
+        if st[from_module].get_all_depends().iter().any(|depend| !st.module_depends.contains_key(depend)) {
+            return None;
+        }
         let model_key = session.model_mgr().get_model_key(&model_name)?;
+        // extended only, as the module that declares it is not found
+        session.model_mgr()[model_key].get_main_symbols(session, None).next()?;
         let mut walker = crate::core::model::ModelClassesWalker::new(model_key);
         let mut pending: Vec<ClassKey> = vec![class];
         while let Some((classes, _)) = walker.next_model(session, None) {
@@ -2655,7 +2664,8 @@ impl Evaluation {
     /// Whether `eval` is `typing.Self` (or `typing_extensions.Self`).
     pub(crate) fn names_typing_self(session: &mut SessionInfo, eval: &Evaluation) -> bool {
         let symbol = eval.symbol.get_symbol(session, None, &mut vec![], None);
-        [&["typing"], &["typing_extensions"]].iter().any(|module| {
+        // `typing.Self` is the symbol itself, `Self` a name that leads to it
+        crate::core::operators::is_self(session, &symbol) || [&["typing"], &["typing_extensions"]].iter().any(|module| {
             !SymbolTable::follow_ref(&symbol, session, None, false, false, Some((*module, &["Self"])), None).is_empty()
         })
     }
@@ -5152,6 +5162,8 @@ impl Evaluation {
                             let mut unbound_results: Vec<usize> = vec![];
                             for &overload in overloads.iter() {
                                 let mut results: Vec<EvaluationSymbolPtr> = vec![];
+                                // `return self.account_ids` and `return super().mapped(func)`: the second is not known
+                                let mut has_unknown_result = false;
                                 for eval in session.st()[overload].evaluations.clone() {
                                     let mut eval_ptr = eval.symbol.get_symbol_weak_transformed(
                                         session,
@@ -5169,6 +5181,7 @@ impl Evaluation {
                                         results.extend(Evaluation::overload_fallback_results(session, overload, expr, on_object, receiver));
                                         continue;
                                     }
+                                    has_unknown_result |= generics::is_nothing(session, &eval_ptr);
                                     // `-> Self` on a parameterized object: the object's type arguments.
                                     if matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::SELF(_))
                                         && generics::type_args(&eval_ptr).is_none()
@@ -5246,6 +5259,9 @@ impl Evaluation {
                                                 .map(|(index, _)| call_results.len() + index),
                                         );
                                     }
+                                }
+                                if has_unknown_result {
+                                    results.iter_mut().for_each(generics::mark_with_unknown_exit);
                                 }
                                 call_results.extend(results);
                             }
@@ -5606,6 +5622,8 @@ impl Evaluation {
                                         && indirect_syms.is_empty()
                                         && expr.ctx.is_load()
                                         && ibase.get_weak().instance == Some(true)
+                                        // the value may be of another type too (`vals = {'lines': records}`, `vals['key']`)
+                                        && !generics::may_be_of_unknown_type(ibase)
                                         && let (SymbolKey::Class(class), Some(from_module)) = (base_loc, module)
                                     {
                                         // beside the comodel of a relational field, its other types: the class of

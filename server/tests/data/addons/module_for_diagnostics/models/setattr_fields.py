@@ -492,3 +492,36 @@ class SetattrRule(models.Model):
     def search_rules(self):
         self.env['ir.rule'].search([('global', '=', True)])
         self.env['ir.rule'].search([('globl', '=', True)])
+
+
+# `locals()[name] = field` in the body of the class
+
+
+class LocalsDemo(models.Model):
+    _name = 'setattr_fields.locals'
+    _description = 'Locals Demo'
+    _rec_name = 'title_in_body'
+
+    for body_name in ('title_in_body', 'code_in_body'):
+        locals()[body_name + ''] = fields.Char()
+
+
+class LocalsLiteral(models.Model):
+    _name = 'setattr_fields.locals_literal'
+    _description = 'Locals Literal'
+    _rec_name = 'title_literal_in_body'
+    _order = 'titel_literal_in_body'
+
+    vars()['title_literal_in_body'] = fields.Char()
+
+
+class LocalsValues(models.Model):
+    _name = 'setattr_fields.locals_values'
+    _description = 'Locals Values'
+    _rec_name = 'title_of_local_value'
+
+    for body_name in ('one', 'two'):
+        locals()[body_name] = 5
+
+    def fill(self, name):
+        locals()[name] = fields.Char()

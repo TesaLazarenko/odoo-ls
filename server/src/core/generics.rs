@@ -970,7 +970,29 @@ pub fn mark_beside_unknown_value(ptr: &mut EvaluationSymbolPtr) {
 }
 
 pub fn is_beside_unknown_value(ptr: &EvaluationSymbolPtr) -> bool {
-    ptr.has_weak() && ptr.get_weak().context.contains_key(&ContextKey::BesideUnknownValue)
+    ptr.has_weak() && matches!(ptr.get_weak().context.get(ContextKey::BesideUnknownValue), Some(ContextValue::BOOLEAN(true)))
+}
+
+/// Whether `ptr` tells no type: `Any`, or the result of a call that its hook does not know (`mapped(func)`).
+pub fn is_nothing(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    match ptr {
+        EvaluationSymbolPtr::ANY => true,
+        EvaluationSymbolPtr::WEAK(weak) => weak.weak.upgrade(session.st()).is_none(),
+        _ => false,
+    }
+}
+
+/// Marks `ptr`, the only type known of what a function returns, when another `return` of it gave nothing: its items stay
+/// known, but a member that it has not may be one of the other type.
+pub fn mark_with_unknown_exit(ptr: &mut EvaluationSymbolPtr) {
+    if ptr.has_weak() && !is_beside_unknown_value(ptr) {
+        ptr.get_mut_weak().context.insert(ContextKey::BesideUnknownValue, ContextValue::BOOLEAN(false));
+    }
+}
+
+/// Whether the value may be of a type that is not known, beside that of `ptr`.
+pub fn may_be_of_unknown_type(ptr: &EvaluationSymbolPtr) -> bool {
+    is_open_union_alternative(ptr) || (ptr.has_weak() && ptr.get_weak().context.contains_key(&ContextKey::BesideUnknownValue))
 }
 
 /// `object`: a value of this declared type may be of any.

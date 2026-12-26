@@ -1417,6 +1417,7 @@ impl SymbolTable {
         func.returned_params.clear();
         func.none_may_be_unknown = false;
         func.has_unknown_exit = false;
+        func.has_unresolved_exit = false;
         func.reset_build_status(BuildSteps::ARCH_EVAL, BuildStatus::PENDING);
     }
 

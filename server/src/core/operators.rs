@@ -432,7 +432,7 @@ fn resolved(session: &mut SessionInfo, ptr: &Ptr) -> Ptr {
 }
 
 /// `typing.Self`
-fn is_self(session: &SessionInfo, ptr: &Ptr) -> bool {
+pub(crate) fn is_self(session: &SessionInfo, ptr: &Ptr) -> bool {
     ptr.upgrade_weak(session.st()).is_some_and(|symbol| session.st().name(symbol) == "Self"
         && ["typing", "typing_extensions"].iter().any(|module| session.sync_odoo.match_tree_from_any_entry(symbol, (&[module], &["Self"]))))
 }

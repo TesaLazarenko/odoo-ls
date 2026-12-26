@@ -257,12 +257,13 @@ OLS03032, DiagnosticSetting::Warning, "Format string: {0}",
 OLS03033, DiagnosticSetting::Warning, "Format string: {0}",
 /**
 * The attribute read on records is no member of their model: no field, method nor attribute of the model, of the
-* models it inherits and of their Python classes, in any module the server knows. Disabled by default.
+* models it inherits and of their Python classes, in any module the server knows.
 * Reported only when the model is known entirely: not on an abstract model (its methods run on the records
-* of the models that inherit it), nor when a base class is not found, nor on a name of a manual field (`x_...`)
-* or of a field that `setattr` and `__set_name__` may add to a class of the model.
+* of the models that inherit it), nor when a base class or a module of `depends` is not found, nor on a name of a
+* manual field (`x_...`) or of a field that `setattr` and `__set_name__`, or `locals()[name]` in the class body, may add
+* to the model. Nor when the value may be of another type, which the server does not know.
 */
-OLS03034, DiagnosticSetting::Disabled, "'{0}' is not a member of model '{1}'",
+OLS03034, DiagnosticSetting::Warning, "'{0}' is not a member of model '{1}'",
 /**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */

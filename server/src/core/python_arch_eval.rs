@@ -876,8 +876,8 @@ impl PythonArchEval {
                         if !self.file_mode {
                             deps.push(vec![]);
                         }
-                        // `Alias: TypeAlias = int | str` is the value: `TypeAlias` is no type of it
-                        let annotation = assign.annotation.as_ref().filter(|annotation| !Self::is_type_alias_annotation(annotation));
+                        // `Alias: TypeAlias = int | str` is the value: `TypeAlias` is no type of it, nor is a bare `Final`
+                        let annotation = assign.annotation.as_ref().filter(|annotation| !Self::is_annotation_without_type(annotation));
                         if annotation.is_none() && assign.value.is_none() {
                             continue;
                         }
@@ -1276,7 +1276,7 @@ impl PythonArchEval {
             Self::unpacked_items_at(session, &value_evaluations, index, len, assign.after_star)
         } else if assign.index.is_some() { //the value is the indexed element of an iterable, so its evaluation would be wrong
             vec![]
-        } else if let Some(annotation) = assign.annotation.as_ref() {
+        } else if let Some(annotation) = assign.annotation.as_ref().filter(|annotation| !Self::is_annotation_without_type(annotation)) {
             let (evaluations, diags) = Evaluation::eval_annotation(session, annotation, scope, &range.start(), &mut deps);
             self.diagnostics.extend(diags);
             evaluations
@@ -1669,12 +1669,17 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         generics::union_of_items(session, items, is_open, is_sure).iter().map(Evaluation::eval_from_ptr).collect()
     }
 
-    /// Whether `annotation` is `TypeAlias` (`typing.TypeAlias`, `t.TypeAlias`): the annotation of a type alias.
-    fn is_type_alias_annotation(annotation: &Expr) -> bool {
+    /// Whether `annotation` says nothing of the type, which is that of the value: `TypeAlias`, `Final` and `ClassVar`
+    /// without `[...]`.
+    fn is_annotation_without_type(annotation: &Expr) -> bool {
+        matches!(Self::annotation_name(annotation), Some("TypeAlias" | "Final" | "ClassVar"))
+    }
+
+    fn annotation_name(annotation: &Expr) -> Option<&str> {
         match annotation {
-            Expr::Name(name) => name.id.as_str() == "TypeAlias",
-            Expr::Attribute(attribute) => attribute.attr.as_str() == "TypeAlias",
-            _ => false,
+            Expr::Name(name) => Some(name.id.as_str()),
+            Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+            _ => None,
         }
     }
 
@@ -3596,6 +3601,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             // the annotation says what the body returns
             session.st_mut()[func_sym].none_may_be_unknown = false;
             session.st_mut()[func_sym].has_unknown_exit = false;
+            session.st_mut()[func_sym].has_unresolved_exit = false;
             let mut deps = vec![vec![], vec![]];
             let parent: SymbolKey = session.st()[func_sym].parent().into();
             // `def f[T](...) -> T`: the type parameters are declared in the function.
@@ -3616,17 +3622,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             session.st_mut()[func_sym].none_may_be_unknown = evaluations.is_empty();
             // Check for type annotation `typing.Self`, if so, return a `self` evaluation
             // And give it priority over other evaluations
-            if evaluations.iter().any(|evaluation|
-                !SymbolTable::follow_ref(
-                    &evaluation.symbol.get_symbol(session, None, diagnostics, None),
-                    session,
-                    None,
-                    false,
-                    false,
-                    Some((&["typing"], &["Self"])),
-                    None
-                ).is_empty()
-            ){
+            if evaluations.iter().any(|evaluation| Evaluation::names_typing_self(session, evaluation)) {
                 if let Some(base) = session.st().get_in_parents(func_sym.into(), &[SymType::CLASS], true) {
                     let is_class_method = session.st()[func_sym].is_class_method;
                     session.st_mut()[func_sym].evaluations = vec![Evaluation::new_self(base, Some(!is_class_method))];
@@ -4020,12 +4016,17 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             ];
         }
         // what the values that are known do not tell; only an item of theirs reads it
+        if func_mut.has_unresolved_exit {
+            func_mut.evaluations.iter_mut().for_each(|evaluation| generics::mark_with_unknown_exit(evaluation.symbol.get_mut_symbol_ptr()));
+        }
         if func_mut.has_unknown_exit {
             let is_several = func_mut.evaluations.len() > 1;
             for evaluation in func_mut.evaluations.iter_mut() {
                 let ptr = evaluation.symbol.get_mut_symbol_ptr();
                 if is_several || generics::type_args(ptr).is_some() {
                     generics::mark_beside_unknown_value(ptr);
+                } else {
+                    generics::mark_with_unknown_exit(ptr);
                 }
             }
         }

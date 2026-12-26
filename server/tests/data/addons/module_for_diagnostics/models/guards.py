@@ -170,19 +170,19 @@ class GuardsKeys(models.Model):
         return super().create(vals_list)
 
     def write(self, vals):
-        vals = self._guards_filter(vals, self.GUARDS_HELPER_KEYS)
+        vals = self._guards_filter(vals, self.GUARDS_HELPER_KEYS)  # OLS03034
         return super().write(vals)
 
     def copy_data(self, default=None):
         default = dict(default or {})
         default.pop('guards_copy_data', None)
-        default = self._guards_filter(default, self.GUARDS_COPY_KEYS)
+        default = self._guards_filter(default, self.GUARDS_COPY_KEYS)  # OLS03034
         return super().copy_data(default)
 
     def new(self, values=None, origin=None, ref=None):
         values = dict(values or {})
         values.pop('guards_new', None)
-        values = self._guards_filter(values, self.GUARDS_NEW_KEYS)
+        values = self._guards_filter(values, self.GUARDS_NEW_KEYS)  # OLS03034
         return super().new(values, origin, ref)
 
     def use_copies(self):

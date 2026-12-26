@@ -27,6 +27,7 @@ mod test_signatures;
 mod test_type_display_gaps;
 mod test_none_narrowing;
 mod test_truth_narrowing;
+mod test_type_hints_dotted;
 mod test_lazy_annotations;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
@@ -364,6 +365,15 @@ fn test_none_narrowing() {
         &test_none_narrowing::test_none_attribute,
         &test_none_narrowing::test_none_not_narrowed_guards,
         &test_none_narrowing::test_none_go_to_definition,
+    ]);
+}
+
+#[test]
+fn test_annotations_without_type() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_type_hints_dotted::test_dotted_self,
+        &test_type_hints_dotted::test_annotations_without_type,
     ]);
 }
 

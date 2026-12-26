@@ -3,12 +3,10 @@ use odoo_ls_server::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
 use super::case_failures_in;
 use crate::common::{create_init_session, setup_server};
 
-/// Test OLS03034: an attribute read on records that is no member of their model. Disabled by default: the test
-/// enables it. Each case is a statement of `missing_members.py`, found by its line.
+/// Test OLS03034: an attribute read on records that is no member of their model. Each case is a statement of `missing_members.py`, found by its line.
 #[test]
 fn test_ols03034_missing_members() {
-    let (mut odoo, mut config) = setup_server(true);
-    config.set_diagnostic_setting(DiagnosticCode::OLS03034, DiagnosticSetting::Warning);
+    let (mut odoo, config) = setup_server(true);
     let mut session = create_init_session(&mut odoo, config);
     let missing = |pointed: &'static str| Some(("OLS03034", pointed));
     let cases: &[(&str, Option<(&str, &str)>)] = &[
@@ -33,15 +31,20 @@ fn test_ols03034_missing_members() {
         ("checked = self.added_at_run_time", None),
         ("of_unknown = other.anything", None),
         ("self.cached_value = 1", None),
+        // the value may be of a type that is not known: an item of a dict with other values, another `return`
+        ("of_mixed_dict = vals[\"other\"].items()", None),
+        ("of_unknown_exit = self.either(func).any_other_member", None),
+        ("of_known_exit = self.known().any_other_member", missing("any_other_member")),
     ];
     let failures = case_failures_in(&mut session, "missing_members.py", cases);
     assert!(failures.is_empty(), "missing member diagnostics:\n{}", failures.join("\n"));
 }
 
-/// OLS03034 is disabled by default: nothing is reported without the setting.
+/// OLS03034 can be disabled.
 #[test]
-fn test_ols03034_disabled_by_default() {
-    let (mut odoo, config) = setup_server(true);
+fn test_ols03034_disabled() {
+    let (mut odoo, mut config) = setup_server(true);
+    config.set_diagnostic_setting(DiagnosticCode::OLS03034, DiagnosticSetting::Disabled);
     let mut session = create_init_session(&mut odoo, config);
     let cases: &[(&str, Option<(&str, &str)>)] = &[("typo_field = self.nmae", None), ("typo_on_comodel = self.partner_id.emial", None)];
     let failures = case_failures_in(&mut session, "missing_members.py", cases);

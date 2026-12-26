@@ -1240,6 +1240,8 @@ impl PythonArchBuilder {
 
     fn _visit_assign(&mut self, session: &mut SessionInfo, assign_stmt: &StmtAssign) {
         let assigns = python_utils::unpack_assign(&assign_stmt.targets, None, Some(&assign_stmt.value));
+        let scope = *self.sym_stack.last().unwrap();
+        session.st_mut().runtime_fields.note_assignment(self.file, scope, assign_stmt);
         // the scopes of a target (`data[max(len(x) for x in data)] = 1`), in the order of the text, as sections are
         for target in assign_stmt.targets.iter() {
             let visited = self.named_exprs;

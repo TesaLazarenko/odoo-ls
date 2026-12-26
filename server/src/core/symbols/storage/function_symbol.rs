@@ -86,6 +86,8 @@ pub struct FunctionSymbol {
     /// Not annotated, one of its exits gives a value that is not known, which `evaluations` do not tell (`return
     /// given.compute()`, a parameter known by its default): see `ContextKey::BesideUnknownValue`.
     pub has_unknown_exit: bool,
+    /// A `return` gives the result of a call that is not known (`return super().mapped(func)`), beside those that are.
+    pub has_unresolved_exit: bool,
     /// Where its return annotation is written.
     pub returns_range: Option<TextRange>,
     pub noqas: NoqaInfo,
@@ -134,6 +136,7 @@ impl FunctionSymbol {
             none_may_be_unknown: false,
             returned_check: None,
             has_unknown_exit: false,
+            has_unresolved_exit: false,
             returns_range: None,
             noqas: NoqaInfo::None,
         };
@@ -174,6 +177,7 @@ impl FunctionSymbol {
         let is_unknown = may_be_any
             || evals.is_empty()
             || evals.iter().any(|eval| generics::is_beside_unknown_value(eval.symbol.get_symbol_ptr()));
+        let is_unresolved = evals.iter().any(|eval| generics::is_nothing(session, eval.symbol.get_symbol_ptr()));
         for new_eval in evals {
             let returned = new_eval.symbol.get_symbol_ptr().upgrade_weak(session.st());
             // A parameter returned directly or through local aliases (`g = func; return g`), even when the
@@ -240,6 +244,7 @@ impl FunctionSymbol {
         }
         let function_symbol = &mut session.sync_odoo.symbol_table[function];
         function_symbol.has_unknown_exit |= is_unknown;
+        function_symbol.has_unresolved_exit |= is_unresolved;
         for new_eval in returned_values {
             let is_known = function_symbol.evaluations.iter_mut().any(|known| {
                 known.value == new_eval.value

@@ -103,7 +103,8 @@ pub enum ContextKey {
     /// `generics::is_known_false`.
     KnownFalse,
     /// The value may be of another type too, which the server does not know: another `return` of the function, or the
-    /// other branch of a ternary, gave nothing. Read for the item of a value of several types (`f()[0]`).
+    /// other branch of a ternary, gave nothing. Read for the item of a value of several types (`f()[0]`), when `true`
+    /// (see `generics::mark_with_unknown_exit`).
     BesideUnknownValue,
     /// `*Ts`, `Unpack[Ts]`: a TypeVarTuple unpacked in a type (`tuple[*Ts]`, `*args: *Ts`).
     Unpacked,

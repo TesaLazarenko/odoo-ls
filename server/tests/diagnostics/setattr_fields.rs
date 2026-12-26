@@ -1,5 +1,3 @@
-use odoo_ls_server::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
-
 use super::{case_failures, case_failures_in};
 use crate::common::{create_init_session, setup_server};
 
@@ -150,16 +148,29 @@ fn test_setattr_of_odoo() {
     assert!(failures.is_empty(), "fields of ir.rule:\n{}", failures.join("\n"));
 }
 
-/// OLS03034, disabled by default, in a file that does not hold the name as a string.
+/// `locals()[name] = field` (or `vars()`) in the body of a class adds the field, any one when the name is not known. Not a value that is no
+/// field, nor the call in a method.
+#[test]
+fn test_fields_of_a_class_body() {
+    check(&[
+        ("_rec_name = 'title_in_body'", None),
+        ("_rec_name = 'title_literal_in_body'", None),
+        ("_order = 'titel_literal_in_body'", Some(("OLS03014", "titel_literal_in_body"))),
+        ("_rec_name = 'title_of_local_value'", Some(("OLS03014", "title_of_local_value"))),
+    ]);
+}
+
+/// OLS03034 in a file that does not hold the name as a string.
 #[test]
 fn test_setattr_fields_are_members() {
-    let (mut odoo, mut config) = setup_server(true);
-    config.set_diagnostic_setting(DiagnosticCode::OLS03034, DiagnosticSetting::Warning);
+    let (mut odoo, config) = setup_server(true);
     let mut session = create_init_session(&mut odoo, config);
     let cases: &[Case] = &[
         ("of_added = self.env[\"setattr_fields.demo\"].titel", None),
         ("of_literal = self.env[\"setattr_fields.literal\"].literal_title", None),
         ("of_typo = self.env[\"setattr_fields.literal\"].literal_titel", Some(("OLS03034", "literal_titel"))),
+        ("of_local = self.env[\"setattr_fields.locals\"].titel_in_body", None),
+        ("of_local_typo = self.env[\"setattr_fields.locals_literal\"].titel_in_body", Some(("OLS03034", "titel_in_body"))),
     ];
     let failures = case_failures_in(&mut session, "missing_members.py", cases);
     assert!(failures.is_empty(), "members added with setattr:\n{}", failures.join("\n"));

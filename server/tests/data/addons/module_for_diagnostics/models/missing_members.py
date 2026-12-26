@@ -61,4 +61,22 @@ class MissingMembersOfPartner(models.Model):
         of_added = self.env["setattr_fields.demo"].titel
         of_literal = self.env["setattr_fields.literal"].literal_title
         of_typo = self.env["setattr_fields.literal"].literal_titel
-        return of_added, of_literal, of_typo
+        of_local = self.env["setattr_fields.locals"].titel_in_body
+        of_local_typo = self.env["setattr_fields.locals_literal"].titel_in_body
+        return of_added, of_literal, of_typo, of_local, of_local_typo
+
+    def of_partly_known_values(self, func):
+        vals = {"lines": self.env["res.partner"]}
+        vals["other"] = {"a": 1}
+        of_mixed_dict = vals["other"].items()
+        of_unknown_exit = self.either(func).any_other_member
+        of_known_exit = self.known().any_other_member
+        return of_mixed_dict, of_unknown_exit, of_known_exit
+
+    def either(self, func):
+        if func == "parent":
+            return self.parent_id
+        return self.mapped(func)
+
+    def known(self):
+        return self.parent_id
