@@ -173,9 +173,9 @@ fn test_isinstance_narrowing() {
             ("for_target_narrowing: in body", (455, 12), vec![dog]),
             ("for_target_narrowing: after if", (456, 8), vec![animal, dog]),
             ("break_in_match_arm", (466, 4), vec![animal, dog]),
-            // The target has to be a plain name, so a walrus there narrows nothing.
-            ("walrus_target_not_narrowed: in body", (471, 8), vec![animal]),
-            ("walrus_target_not_narrowed: after", (472, 4), vec![animal]),
+            // The name that the condition itself binds narrows like any other.
+            ("walrus_target: in body", (471, 8), vec![dog]),
+            ("walrus_target: after", (472, 4), vec![animal, dog]),
             // A class body is a scope like any other.
             ("ClassBodyNarrowing: in body", (479, 8), vec![dog]),
             ("ClassBodyNarrowing: after if", (480, 4), vec![animal, dog]),

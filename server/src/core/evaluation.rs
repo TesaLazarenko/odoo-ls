@@ -571,9 +571,7 @@ impl Evaluation {
             if !is_object {
                 return false;
             }
-            if !types.contains(&ptr) {
-                types.push(ptr);
-            }
+            generics::add_type(types, ptr);
         }
         // `{'name': ..., 'partner_id': ..., 'date': ...}`, the values of a record: a union of many types says
         // little, and each value would be resolved for it
@@ -692,14 +690,18 @@ impl Evaluation {
                 odoo.get_ts_object()
             }
         };
+        let mut sym = EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak {
+            weak: symbol,
+            context: Context::default(),
+            instance: Some(true),
+            is_super: false,
+        });
+        if matches!(&values, Expr::BooleanLiteral(literal) if !literal.value) {
+            sym = generics::as_false(sym);
+        }
         Evaluation {
             symbol: EvaluationSymbol {
-                sym: EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak {
-                    weak: symbol,
-                    context: Context::default(),
-                    instance: Some(true),
-                    is_super: false,
-                }),
+                sym,
                 get_symbol_hook: None
             },
             value: Some(EvaluationValue::CONSTANT(Box::new(values))),
@@ -1073,10 +1075,7 @@ impl Evaluation {
                 return vec![];
             }
             for eval in evals {
-                if only_when_true
-                    && matches!(&eval.value, Some(EvaluationValue::CONSTANT(constant))
-                    if matches!(constant.as_ref(), Expr::BooleanLiteral(literal) if !literal.value))
-                {
+                if only_when_true && generics::is_known_false(eval.symbol.get_symbol_ptr()) {
                     continue;
                 }
                 let Some(known) = Evaluation::known_types(session, &eval, parent, context) else {
@@ -1086,9 +1085,7 @@ impl Evaluation {
                     if only_when_true && matches!(ptr, EvaluationSymbolPtr::NONE) {
                         continue;
                     }
-                    if !types.contains(&ptr) {
-                        types.push(ptr);
-                    }
+                    generics::add_type(&mut types, ptr);
                 }
                 if !values.contains(&eval.value) {
                     values.push(eval.value.clone());
@@ -1125,6 +1122,7 @@ impl Evaluation {
         if Evaluation::may_be_any(session, &ptr, 0) {
             return None;
         }
+        let is_direct = generics::is_known_false(&ptr);
         let mut types = vec![];
         for mut followed in SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None) {
             match &followed {
@@ -1158,10 +1156,12 @@ impl Evaluation {
                 ] {
                     weak.context.remove(key);
                 }
+                // the value of a name or of an attribute may be another one later: `active = False` in a class
+                if !is_direct {
+                    weak.context.remove(ContextKey::KnownFalse);
+                }
             }
-            if !types.contains(&followed) {
-                types.push(followed);
-            }
+            generics::add_type(&mut types, followed);
         }
         Some(types)
     }
@@ -1239,9 +1239,7 @@ impl Evaluation {
         let mut types = vec![];
         for eval in evals {
             for ptr in Evaluation::known_types(session, eval, parent, context)? {
-                if !types.contains(&ptr) {
-                    types.push(ptr);
-                }
+                generics::add_type(&mut types, ptr);
             }
         }
         (!types.is_empty()).then_some(types)
@@ -2288,7 +2286,10 @@ impl Evaluation {
             let found: Vec<EvaluationSymbolPtr> = match element {
                 Expr::StringLiteral(_) => builtin(session, "str").into_iter().collect(),
                 Expr::BytesLiteral(_) => builtin(session, "bytes").into_iter().collect(),
-                Expr::BooleanLiteral(_) => builtin(session, "bool").into_iter().collect(),
+                Expr::BooleanLiteral(literal) => {
+                    let of_literal = |ptr| if literal.value { ptr } else { generics::as_false(ptr) };
+                    builtin(session, "bool").map(of_literal).into_iter().collect()
+                }
                 Expr::NumberLiteral(_) | Expr::UnaryOp(_) => builtin(session, "int").into_iter().collect(),
                 Expr::NoneLiteral(_) => vec![EvaluationSymbolPtr::NONE],
                 // `Literal[Color.RED]`: the enum class
@@ -2330,9 +2331,7 @@ impl Evaluation {
                 }
             };
             for ptr in found {
-                if !types.contains(&ptr) {
-                    types.push(ptr);
-                }
+                generics::add_type(&mut types, ptr);
             }
         }
         generics::optional_union(session, types)
@@ -5050,8 +5049,8 @@ impl Evaluation {
                                         decorators::call_instance(session, value, &positional)
                                     };
                                     for result in decorators::followed_results(session, value_results) {
-                                        if decorators::is_informative(session, &result) && !results.contains(&result) {
-                                            results.push(result);
+                                        if decorators::is_informative(session, &result) {
+                                            generics::add_type(&mut results, result);
                                         }
                                     }
                                 }
@@ -5926,6 +5925,8 @@ impl Evaluation {
                         evals.extend(Evaluation::eval_special_form(session, form, args, for_annotation, sub.range()));
                         break 'subscript;
                     }
+                let is_narrowed = matches!(base.upgrade_weak(session.st()), Some(SymbolKey::Variable(variable))
+                    if session.st()[variable].narrowing_check_range.is_some());
                 let bases = SymbolTable::follow_ref(base, session, None, false, false, None, None);
                 let is_class_object = |base: &EvaluationSymbolPtr| base.has_weak() && base.get_weak().instance == Some(false);
                 // an item of an object: any of the values may be the one that is subscripted
@@ -6116,9 +6117,10 @@ impl Evaluation {
                             .map(|owner| generics::bindings_for(session, base, base_args.as_ref(), owner))
                             .unwrap_or_default();
                         // A method of a stub without type arguments gives no item (see `ensure_evaluations_for_use`).
-                        // In a union, that of a class without type parameters does (`str` in `str | list[str]`): the
-                        // item would else be of a type that is not known.
-                        let is_plain = is_union
+                        // In a union, or in what a check leaves of one, that of a class without type parameters does
+                        // (`str` in `str | list[str]`): the item would else be of a type that is not known. Not in a
+                        // `bytes` alone, as a `Binary` field may hold a list.
+                        let is_plain = (is_union || is_narrowed)
                             && generics::owner_class(session, get_item)
                                 .is_some_and(|owner| !generics::has_type_params(session, owner));
                         let typed = match get_item {

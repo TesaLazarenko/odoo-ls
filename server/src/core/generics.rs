@@ -894,6 +894,71 @@ pub fn is_known_empty(ptr: &EvaluationSymbolPtr) -> bool {
     ptr.has_weak() && ptr.get_weak().context.contains_key(&ContextKey::KnownEmpty)
 }
 
+/// `ptr`, a `bool`, marked as the literal `False` (`ContextKey::KnownFalse`).
+pub fn as_false(mut ptr: EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+    if ptr.has_weak() {
+        ptr.get_mut_weak().context.insert(ContextKey::KnownFalse, ContextValue::BOOLEAN(true));
+    }
+    ptr
+}
+
+pub fn is_known_false(ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && ptr.get_weak().context.contains_key(&ContextKey::KnownFalse)
+}
+
+/// Whether `ptr` or a type in its arguments is marked as `False`, in the order of the text.
+fn false_marks(ptr: &EvaluationSymbolPtr, marks: &mut Vec<bool>) {
+    marks.push(is_known_false(ptr));
+    type_args(ptr).into_iter().flatten().flatten().for_each(|arg| false_marks(arg, marks));
+}
+
+/// `ptr` with a plain `bool` for each `False`, in its type arguments too.
+fn without_false(ptr: &EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+    let mut ptr = ptr.clone();
+    if ptr.has_weak() {
+        ptr.get_mut_weak().context.remove(ContextKey::KnownFalse);
+        if let Some(args) = type_args(&ptr) {
+            let args = args.iter().map(|types| types.iter().map(without_false).collect()).collect();
+            ptr = with_type_args(ptr, args);
+        }
+    }
+    ptr
+}
+
+/// `known`, which is of the same type as `other`, for the values of both: `False` beside `True` is a plain `bool`.
+fn merge_false(known: &mut EvaluationSymbolPtr, other: &EvaluationSymbolPtr) {
+    let (mut marks, mut others) = (vec![], vec![]);
+    false_marks(known, &mut marks);
+    if !marks.contains(&true) {
+        return;
+    }
+    false_marks(other, &mut others);
+    if marks != others {
+        *known = without_false(known);
+    }
+}
+
+/// Adds `ptr` to `types` unless it is there; `False` and `True` are one type, `bool` (`tuple[bool, int]` of `(False, 1)` and
+/// `(True, 2)`).
+pub fn add_type(types: &mut Vec<EvaluationSymbolPtr>, ptr: EvaluationSymbolPtr) {
+    if !types.iter_mut().any(|known| merge_equal(known, &ptr)) {
+        types.push(ptr);
+    }
+}
+
+/// Whether `known` and `ptr` are equal but for what is known to be `False`; `known` then stands for both.
+pub fn merge_equal(known: &mut EvaluationSymbolPtr, ptr: &EvaluationSymbolPtr) -> bool {
+    if known == ptr {
+        return true;
+    }
+    let is_same_symbol = known.has_weak() && ptr.has_weak() && known.get_weak().weak == ptr.get_weak().weak;
+    let is_equal = is_same_symbol && without_false(known) == without_false(ptr);
+    if is_equal {
+        merge_false(known, ptr);
+    }
+    is_equal
+}
+
 /// Marks `ptr` as a value that may be of a type that is not known (`ContextKey::BesideUnknownValue`).
 pub fn mark_beside_unknown_value(ptr: &mut EvaluationSymbolPtr) {
     if ptr.has_weak() {
@@ -1679,6 +1744,7 @@ pub fn count_types(session: &SessionInfo, types: &[EvaluationSymbolPtr]) -> usiz
                 ContextKey::SureAlternative,
                 ContextKey::LiteralItem,
                 ContextKey::KnownEmpty,
+                ContextKey::KnownFalse,
                 ContextKey::BesideUnknownValue,
             ] {
                 context.remove(key);
@@ -1718,6 +1784,7 @@ fn are_same_types(session: &SessionInfo, types: &[EvaluationSymbolPtr], others: 
 fn own_context(session: &SessionInfo, context: &Context) -> Context {
     let mut context = context.identity_view();
     context.remove(ContextKey::TypeArgs);
+    context.remove(ContextKey::KnownFalse);
     let is_of_class = matches!(context.get(ContextKey::BaseAttr),
         Some(ContextValue::SYMBOL(base)) if matches!(base.upgrade(session.st()), Some(SymbolKey::Class(_))));
     if !is_of_class {
@@ -1743,6 +1810,7 @@ pub fn merge_alternatives(session: &SessionInfo, alternatives: Vec<EvaluationSym
                 if is_literal_item(&alternative) && kept.has_weak() {
                     kept.get_mut_weak().context.insert(ContextKey::LiteralItem, ContextValue::BOOLEAN(true));
                 }
+                merge_false(kept, &alternative);
                 open_as(kept, &alternative);
             },
             None => unique.push(alternative),
@@ -2213,9 +2281,7 @@ pub fn weak(sym: impl Into<Wk<SymbolKey>>, instance: Option<bool>) -> Evaluation
 pub fn optional_union(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
     let mut types: Vec<EvaluationSymbolPtr> = vec![];
     for alternative in alternatives.iter().filter(|a| !matches!(a, EvaluationSymbolPtr::NONE) && type_var_of(session, a).is_none()) {
-        if !types.contains(alternative) {
-            types.push(alternative.clone());
-        }
+        add_type(&mut types, alternative.clone());
     }
     if types.len() > 1 {
         return declared_union_of(session, alternatives);
@@ -2277,11 +2343,7 @@ pub fn has_type_vars(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
 
 fn push_binding(bindings: &mut Bindings, var: Wk<SymbolKey>, value: EvaluationSymbolPtr) {
     match bindings.iter_mut().find(|(v, _)| *v == var) {
-        Some((_, values)) => {
-            if !values.contains(&value) {
-                values.push(value);
-            }
-        }
+        Some((_, values)) => add_type(values, value),
         None => bindings.push((var, vec![value])),
     }
 }

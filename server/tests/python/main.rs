@@ -26,6 +26,7 @@ mod test_inherited_parameters;
 mod test_signatures;
 mod test_type_display_gaps;
 mod test_none_narrowing;
+mod test_truth_narrowing;
 mod test_lazy_annotations;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
@@ -363,6 +364,25 @@ fn test_none_narrowing() {
         &test_none_narrowing::test_none_attribute,
         &test_none_narrowing::test_none_not_narrowed_guards,
         &test_none_narrowing::test_none_go_to_definition,
+    ]);
+}
+
+#[test]
+fn test_truth_narrowing() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_truth_narrowing::test_truth_if,
+        &test_truth_narrowing::test_truth_early_exit,
+        &test_truth_narrowing::test_truth_of_a_bound_name,
+        &test_truth_narrowing::test_truth_of_operands,
+        &test_truth_narrowing::test_truth_of_false,
+        &test_truth_narrowing::test_truth_keeps_bool,
+        &test_truth_narrowing::test_truth_with_isinstance,
+        &test_truth_narrowing::test_truth_of_unknown,
+        &test_truth_narrowing::test_truth_of_an_attribute,
+        &test_truth_narrowing::test_truth_go_to_definition,
+        &test_truth_narrowing::test_truth_then_item,
+        &test_truth_narrowing::test_truth_of_all_and_of_a_part,
     ]);
 }
 

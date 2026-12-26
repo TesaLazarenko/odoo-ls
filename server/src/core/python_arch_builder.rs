@@ -1695,7 +1695,7 @@ impl PythonArchBuilder {
             type_narrowing::guard_annotation_payload(&annotation).map(|(kind, _)| kind)
         };
         let checks: Vec<_> = match_narrowing_checks(test, want_negated, Some(&guard)).into_iter()
-            .filter_map(|check| Self::infer_narrowed_name(session, scope, &check, test_start).map(|shadowed| (check, shadowed)))
+            .filter_map(|check| Self::infer_narrowed_name(session, scope, &check, test).map(|shadowed| (check, shadowed)))
             .collect();
         if checks.is_empty() {
             return None;
@@ -1707,14 +1707,21 @@ impl PythonArchBuilder {
         Some(SectionIndex::INDEX(section))
     }
 
-    /// What `check.target_name` resolves to at `test_start`, or `None` if it resolves to nothing.
-    fn infer_narrowed_name(session: &SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, test_start: TextSize) -> Option<Vec<Wk<SymbolKey>>> {
+    /// What `check.target_name` resolves to before `test`, or `None` if it resolves to nothing.
+    fn infer_narrowed_name(session: &SessionInfo, scope: SymbolKey, check: &IsinstanceCheck, test: &Expr) -> Option<Vec<Wk<SymbolKey>>> {
         // an attribute (`self.x`) is narrowed from its values where it is checked, known at ARCH_EVAL
         if check.is_attribute() {
             return Some(vec![]);
         }
-        let shadowed = SymbolTable::infer_name(session.sync_odoo, scope, &check.target_name, Some(test_start.to_u32()));
+        // `(x := f()) and x.y`: the name that the test itself binds, not the one it had before
+        let is_bound_in_test = type_narrowing::binds_in_test(test, &check.target_name);
+        let position = if is_bound_in_test { check.target_range.end() } else { test.range().start() };
+        let shadowed = SymbolTable::infer_name(session.sync_odoo, scope, &check.target_name, Some(position.to_u32()));
         if shadowed.symbols.is_empty() {
+            return None;
+        }
+        // the body of `x.y if (x := f()) else z` is built before its test
+        if is_bound_in_test && !shadowed.symbols.iter().all(|&symbol| test.range().contains_range(session.st().range(symbol))) {
             return None;
         }
         Some(shadowed.symbols.into_iter().map(Wk::from).collect())
@@ -2864,7 +2871,7 @@ impl PythonArchBuilder {
                 Some(previous_section.clone())
             );
             if let Some(check) = type_narrowing::match_pattern_check(&match_stmt.subject, &case.pattern)
-                && let Some(shadowed) = Self::infer_narrowed_name(session, scope, &check, match_stmt.subject.range().start())
+                && let Some(shadowed) = Self::infer_narrowed_name(session, scope, &check, &match_stmt.subject)
             {
                 self.declare_narrowing_for_check(session, scope, &check, &shadowed, case.range().start());
             }

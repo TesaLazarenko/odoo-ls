@@ -31,13 +31,34 @@ pub struct IsinstanceCheck<'a> {
     pub exclude: bool,
     /// `None` is one of the checked types: `x is None`
     pub none: bool,
+    /// The name is true here (`if x:`, after `if not x: return`): with `exclude` and `none`, it is not `False` either.
+    pub truthy: bool,
     /// A `TypeGuard`/`TypeIs` function call: the type narrowed to is its return annotation.
     pub guard: Option<GuardKind>,
     /// The callee of a `TypeGuard`/`TypeIs` call.
     pub guard_func: Option<&'a Expr>,
 }
 
-impl IsinstanceCheck<'_> {
+impl<'a> IsinstanceCheck<'a> {
+    /// A check of `operand` that says nothing yet: of a name, of a chain of attributes, of the name that `x := value` binds.
+    fn of(operand: &'a Expr) -> Option<Self> {
+        let target = match operand {
+            Expr::Named(named) => named.target.as_ref(),
+            _ => operand,
+        };
+        Some(IsinstanceCheck {
+            target_name: attribute_path(target)?,
+            target_range: target.range(),
+            target,
+            type_exprs: Vec::new(),
+            exclude: false,
+            none: false,
+            truthy: false,
+            guard: None,
+            guard_func: None,
+        })
+    }
+
     /// `isinstance(self.x, T)`, not `isinstance(x, T)`
     pub fn is_attribute(&self) -> bool {
         self.target_name.contains('.')
@@ -78,10 +99,11 @@ pub fn match_narrowing_checks<'a>(
             Some(kept) if kept.exclude && check.exclude => {
                 kept.type_exprs.extend(check.type_exprs);
                 kept.none |= check.none;
+                kept.truthy |= check.truthy;
             },
-            // `isinstance(x, A) and x is not None`: the isinstance check wins over the exclusion of `None`
-            Some(kept) if kept.exclude && kept.none && !check.exclude && !check.none && !check.type_exprs.is_empty() => {
-                *kept = check;
+            // `isinstance(x, A) and x is not None`, `is_a(x) and x`: the check of the type wins over the exclusion of `None`
+            Some(kept) if kept.exclude && kept.none && !check.exclude && (!check.type_exprs.is_empty() || check.guard.is_some()) => {
+                *kept = IsinstanceCheck { none: false, ..check };
             },
             Some(_) => {},
             None => deduped.push(check),
@@ -91,6 +113,10 @@ pub fn match_narrowing_checks<'a>(
 }
 
 fn collect_narrowing_checks<'a>(test: &'a Expr, want_negated: bool, guard: GuardLookup<'_>, out: &mut Vec<IsinstanceCheck<'a>>) {
+    if let Expr::UnaryOp(unary) = test && unary.op == UnaryOp::Not {
+        collect_narrowing_checks(&unary.operand, !want_negated, guard, out);
+        return;
+    }
     if let Expr::BoolOp(bool_op) = test {
         if matches!(bool_op.op, BoolOp::And) == !want_negated {
             // A true `and` or a false `or`: every operand's outcome is known.
@@ -102,7 +128,7 @@ fn collect_narrowing_checks<'a>(test: &'a Expr, want_negated: bool, guard: Guard
         }
         return;
     }
-    if let Some((negated, check)) = match_isinstance_check(test, guard) {
+    if let Some((negated, check)) = match_atomic_check(test, guard) {
         // PEP 647: `TypeGuard` only narrows when the call was true.
         if check.guard == Some(GuardKind::TypeGuard) && negated != want_negated {
             return;
@@ -113,6 +139,13 @@ fn collect_narrowing_checks<'a>(test: &'a Expr, want_negated: bool, guard: Guard
             return;
         }
         out.push(IsinstanceCheck { exclude, ..check });
+    } else if !want_negated
+        && let Some(check) = IsinstanceCheck::of(test)
+        && !check.is_attribute()
+    {
+        // `x`, `x := value`: true here. A false one tells no type: a number, a string, a list are false too. An attribute
+        // is left out, its value may be known by its default only.
+        out.push(IsinstanceCheck { exclude: true, none: true, truthy: true, ..check });
     }
 }
 
@@ -140,33 +173,19 @@ fn intersect_operand_checks<'a>(bool_op: &'a ExprBoolOp, want_negated: bool, gua
                 .copied().collect(),
             exclude: false,
             none: check.none || same_name.iter().any(|other| other.none),
+            truthy: false,
             guard: check.guard,
             guard_func: check.guard_func,
         });
     }
 }
 
-/// `type(x) is C`, `not (type(x) == C)`: a comparison of the class itself, not of the classes it inherits.
+/// `type(x) is C`: a comparison of the class itself, not of the classes it inherits.
 fn is_exact_type_compare(test: &Expr) -> bool {
-    match test {
-        Expr::UnaryOp(unary) => is_exact_type_compare(&unary.operand),
-        Expr::Compare(compare) => match_none_compare(compare).is_none(),
-        _ => false,
-    }
+    matches!(test, Expr::Compare(compare) if match_none_compare(compare).is_none())
 }
 
 /// `(negated, check)`
-fn match_isinstance_check<'a>(test: &'a Expr, guard: GuardLookup<'_>) -> Option<(bool, IsinstanceCheck<'a>)> {
-    if let Expr::UnaryOp(unary) = test {
-        if !matches!(unary.op, UnaryOp::Not) {
-            return None;
-        }
-        let (negated, check) = match_atomic_check(&unary.operand, guard)?;
-        return Some((!negated, check));
-    }
-    match_atomic_check(test, guard)
-}
-
 fn match_atomic_check<'a>(expr: &'a Expr, guard: GuardLookup<'_>) -> Option<(bool, IsinstanceCheck<'a>)> {
     if let Expr::Compare(compare) = expr {
         if let Some(check) = match_none_compare(compare) {
@@ -179,18 +198,8 @@ fn match_atomic_check<'a>(expr: &'a Expr, guard: GuardLookup<'_>) -> Option<(boo
     }
     let Expr::Call(call) = expr else { return None };
     let kind = guard?(call)?;
-    let target = call.arguments.args.first()?;
-    let target_name = attribute_path(target)?;
-    Some((false, IsinstanceCheck {
-        target_name,
-        target_range: target.range(),
-        target,
-        type_exprs: Vec::new(),
-        exclude: false,
-        none: false,
-        guard: Some(kind),
-        guard_func: Some(&call.func),
-    }))
+    let check = IsinstanceCheck::of(call.arguments.args.first()?)?;
+    Some((false, IsinstanceCheck { guard: Some(kind), guard_func: Some(&call.func), ..check }))
 }
 
 /// `type(x) is C`, `type(x) == C` (and `is not`/`!=`): the checked object is the single argument of `type()`.
@@ -214,19 +223,9 @@ fn match_type_compare(compare: &ExprCompare) -> Option<(bool, IsinstanceCheck<'_
     } else {
         (type_call_target(right)?, left)
     };
-    let target_name = attribute_path(target)?;
-    let mut type_exprs = Vec::new();
-    collect_type_exprs(type_expr, &mut type_exprs);
-    Some((negated, IsinstanceCheck {
-        target_name,
-        target_range: target.range(),
-        target,
-        type_exprs,
-        exclude: false,
-        none: false,
-        guard: None,
-        guard_func: None,
-    }))
+    let mut check = IsinstanceCheck::of(target)?;
+    collect_type_exprs(type_expr, &mut check.type_exprs);
+    Some((negated, check))
 }
 
 /// `x is None`, `None is x`, `x is not None`, `self.a.b is None`: exactly one operator.
@@ -241,17 +240,7 @@ fn match_none_compare(compare: &ExprCompare) -> Option<(bool, IsinstanceCheck<'_
         (target, Expr::NoneLiteral(_)) | (Expr::NoneLiteral(_), target) => target,
         _ => return None,
     };
-    let target_name = attribute_path(target)?;
-    Some((negated, IsinstanceCheck {
-        target_name,
-        target_range: target.range(),
-        target,
-        type_exprs: Vec::new(),
-        exclude: false,
-        none: true,
-        guard: None,
-        guard_func: None,
-    }))
+    Some((negated, IsinstanceCheck { none: true, ..IsinstanceCheck::of(target)? }))
 }
 
 fn match_isinstance_call(expr: &Expr) -> Option<IsinstanceCheck<'_>> {
@@ -263,20 +252,9 @@ fn match_isinstance_call(expr: &Expr) -> Option<IsinstanceCheck<'_>> {
     if call.arguments.args.len() != 2 || !call.arguments.keywords.is_empty() {
         return None;
     }
-    let target = &call.arguments.args[0];
-    let target_name = attribute_path(target)?;
-    let mut type_exprs = Vec::new();
-    collect_type_exprs(&call.arguments.args[1], &mut type_exprs);
-    Some(IsinstanceCheck {
-        target_name,
-        target_range: target.range(),
-        target,
-        type_exprs,
-        exclude: false,
-        none: false,
-        guard: None,
-        guard_func: None,
-    })
+    let mut check = IsinstanceCheck::of(&call.arguments.args[0])?;
+    collect_type_exprs(&call.arguments.args[1], &mut check.type_exprs);
+    Some(check)
 }
 
 /// The class expressions a pattern checks its subject against (`case A():`, `case A() as y:`, the alternatives of
@@ -309,18 +287,26 @@ pub fn pattern_class_exprs(pattern: &Pattern) -> Option<(Vec<&Expr>, bool)> {
 
 /// `match x: case A():` narrows `x` to `A` (and its `case A() as y` capture to an `A`). The check of the subject.
 pub fn match_pattern_check<'a>(subject: &'a Expr, pattern: &'a Pattern) -> Option<IsinstanceCheck<'a>> {
-    let target_name = attribute_path(subject)?;
     let (type_exprs, none) = pattern_class_exprs(pattern)?;
-    Some(IsinstanceCheck {
-        target_name,
-        target_range: subject.range(),
-        target: subject,
-        type_exprs,
-        exclude: false,
-        none,
-        guard: None,
-        guard_func: None,
-    })
+    Some(IsinstanceCheck { type_exprs, none, ..IsinstanceCheck::of(subject)? })
+}
+
+/// Whether a `:=` in `test` binds `name`.
+pub fn binds_in_test(test: &Expr, name: &str) -> bool {
+    struct Finder<'a>(&'a str, bool);
+    impl<'a> Visitor<'a> for Finder<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Named(named) if named.target.as_name_expr().is_some_and(|target| target.id == self.0) => self.1 = true,
+                Expr::Lambda(_) => {},
+                _ if !self.1 => visitor::walk_expr(self, expr),
+                _ => {},
+            }
+        }
+    }
+    let mut finder = Finder(name, false);
+    finder.visit_expr(test);
+    finder.1
 }
 
 /// The function a call expression names, when it is a function of the scope. One imported from another file is not

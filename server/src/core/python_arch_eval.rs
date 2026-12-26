@@ -2694,6 +2694,11 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             session.st_mut()[variable_key].evaluations = vec![Evaluation::new_none()];
             return;
         }
+        if check.exclude && check.type_exprs.is_empty() && check.guard.is_none() {
+            // `x is not None`, a true `x`: no class is checked
+            self.resolve_exclusion(session, check, variable_key, parent, body_start);
+            return;
+        }
         // the classes the name had before the check (a recordset of `res.partner`, a `Sub`)
         let mut shadowed_classes: Vec<ClassKey> = vec![];
         let mut shadowed_complete = true;
@@ -2911,8 +2916,8 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         result
     }
 
-    /// A false `isinstance(x, B)`: the values `x` had before, without those of a class that is `B` or a subclass of it.
-    /// When none would remain, or none is removed, the narrowing is a no-op.
+    /// A false `isinstance(x, B)`: the values `x` had before, without those of a class that is `B` or a subclass of it; for a
+    /// true `x`, without `None` and `False`. When none would remain, or none is removed, the narrowing is a no-op.
     fn resolve_exclusion(
         &mut self,
         session: &mut SessionInfo,
@@ -2944,10 +2949,19 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 kept.push(Evaluation::eval_from_symbol(session.st(), shadowed, None));
                 continue;
             };
-            for evaluation in session.st()[shadowed_variable].evaluations.clone() {
+            let evaluations = session.st()[shadowed_variable].evaluations.clone();
+            if evaluations.is_empty() {
+                // of an unknown type, not of none
+                kept.push(Evaluation::eval_from_symbol(session.st(), shadowed, None));
+            }
+            for evaluation in evaluations {
+                if check.truthy && generics::is_known_false(evaluation.symbol.get_symbol_ptr()) {
+                    removed = true;
+                    continue;
+                }
                 let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
                 let followed = SymbolTable::follow_ref(&symbol, session, None, false, false, None, None);
-                let mut excluded = !followed.is_empty();
+                let mut remaining = vec![];
                 for value in followed.iter() {
                     let is_checked = (check.none && matches!(value, EvaluationSymbolPtr::NONE))
                         || value.has_weak()
@@ -2955,13 +2969,17 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                         && matches!(value.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
                             if checked.iter().any(|&b| class == b || ClassSymbol::inherits(session, class, b, &mut None)
                                 || Self::implements_protocol(session, class, b)));
-                    excluded &= is_checked;
+                    if !is_checked {
+                        remaining.push(value);
+                    }
                 }
-                if excluded {
-                    removed = true;
-                } else {
+                if remaining.len() == followed.len() {
                     kept.push(evaluation);
+                    continue;
                 }
+                removed = true;
+                // some of the values that an attribute may have
+                kept.extend(remaining.into_iter().map(Evaluation::eval_from_ptr));
             }
         }
         let changed = removed && !kept.is_empty();

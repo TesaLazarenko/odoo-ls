@@ -99,6 +99,9 @@ pub enum ContextKey {
     /// A container known to have no items (`()`, `tuple[()]`, the `[]` or `{}` that a function returns), unlike `tuple` or
     /// `list` without type arguments, whose items are not known.
     KnownEmpty,
+    /// The `bool` is the literal `False` (`return False`, `Literal[False]`), which a true value cannot be: see
+    /// `generics::is_known_false`.
+    KnownFalse,
     /// The value may be of another type too, which the server does not know: another `return` of the function, or the
     /// other branch of a ternary, gave nothing. Read for the item of a value of several types (`f()[0]`).
     BesideUnknownValue,
@@ -173,6 +176,7 @@ impl ContextKey {
             | ContextKey::EnclosingAnnotationClass
             | ContextKey::RuntimeTypeArgs
             | ContextKey::KnownEmpty
+            | ContextKey::KnownFalse
             | ContextKey::Unpacked => true,
             ContextKey::Range
             | ContextKey::ComodelNameArgRange

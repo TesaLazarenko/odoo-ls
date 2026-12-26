@@ -241,7 +241,13 @@ impl FunctionSymbol {
         let function_symbol = &mut session.sync_odoo.symbol_table[function];
         function_symbol.has_unknown_exit |= is_unknown;
         for new_eval in returned_values {
-            if !function_symbol.evaluations.contains(&new_eval) {
+            let is_known = function_symbol.evaluations.iter_mut().any(|known| {
+                known.value == new_eval.value
+                    && known.range == new_eval.range
+                    && known.symbol.get_symbol_hook == new_eval.symbol.get_symbol_hook
+                    && generics::merge_equal(known.symbol.get_mut_symbol_ptr(), new_eval.symbol.get_symbol_ptr())
+            });
+            if !is_known {
                 function_symbol.evaluations.push(new_eval);
             }
         }

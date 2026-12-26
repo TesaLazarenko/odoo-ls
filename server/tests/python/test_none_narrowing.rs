@@ -16,14 +16,18 @@ use odoo_ls_server::utils::PathSanitizer as _;
 
 use crate::common;
 
-struct Fixture {
-    file_info: FileInfoKey,
-    file_symbol: SourceFileKey,
-    content: String,
+pub(crate) struct Fixture {
+    pub(crate) file_info: FileInfoKey,
+    pub(crate) file_symbol: SourceFileKey,
+    pub(crate) content: String,
 }
 
 fn load(session: &mut SessionInfo) -> Fixture {
-    let path = env::current_dir().unwrap().join("tests/data/python/expressions/none_narrowing.py").sanitize();
+    load_file(session, "none_narrowing.py")
+}
+
+pub(crate) fn load_file(session: &mut SessionInfo, name: &str) -> Fixture {
+    let path = env::current_dir().unwrap().join("tests/data/python/expressions").join(name).sanitize();
     common::prepare_custom_entry_point(session, path.as_str());
     let file_info = session.file_mgr().get_file_info(&path).unwrap();
     let file_symbol = SyncOdoo::get_symbol_of_opened_file(session, Path::new(&path)).unwrap();
@@ -33,7 +37,7 @@ fn load(session: &mut SessionInfo) -> Fixture {
 
 /// The type part of the hover line (`(variable) name: Type`) at a position; a union hover is parenthesised
 /// (`(Item | None)`), the parentheses are dropped.
-fn hover_type(session: &mut SessionInfo, fixture: &Fixture, line: u32, character: u32) -> String {
+pub(crate) fn hover_type(session: &mut SessionInfo, fixture: &Fixture, line: u32, character: u32) -> String {
     let markdown = common::get_hover_markdown(session, fixture.file_symbol, fixture.file_info, line, character).unwrap_or_default();
     let shown = markdown.lines().map(str::trim).find(|l| l.starts_with('(')).unwrap_or_default().to_string();
     let Some((_, ty)) = shown.split_once(": ") else { return shown };
@@ -45,7 +49,7 @@ fn hover_type(session: &mut SessionInfo, fixture: &Fixture, line: u32, character
 }
 
 /// The type of the probe variable `probe` (`probe = ...`): what the checked name is where it is read.
-fn probe(session: &mut SessionInfo, fixture: &Fixture, probe: &str) -> String {
+pub(crate) fn probe(session: &mut SessionInfo, fixture: &Fixture, probe: &str) -> String {
     let prefix = format!("{probe} = ");
     let line = fixture.content.lines().position(|l| l.trim_start().starts_with(&prefix))
         .unwrap_or_else(|| panic!("`{prefix}` in the fixture"));
@@ -62,7 +66,7 @@ fn usage(session: &mut SessionInfo, fixture: &Fixture, line: &str, word: &str, o
 }
 
 /// Fails with the form and every probe of it that shows another type than expected.
-fn check(form: &str, cases: Vec<(&str, String, &str)>) {
+pub(crate) fn check(form: &str, cases: Vec<(&str, String, &str)>) {
     let failures: Vec<String> = cases.into_iter().filter(|(_, shown, expected)| shown != expected)
         .map(|(what, shown, expected)| format!("{form}: {what}: shows `{shown}`, expected `{expected}`")).collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -172,13 +176,13 @@ pub fn test_none_attribute(mut session: SessionInfo) {
     check_probes(&mut session, "15 attribute", &[("c15_after", "Item"), ("c15_call", "Item | None")]);
 }
 
-/// 16: GUARDS, current behaviour (recorded on 1f9d69cc), not necessarily right. `x == None`, truthiness, a
-/// parameter whose only known value is `None`, a name with no `None` declared, a name that is only `None`
-/// are not narrowed by this feature.
+/// 16: GUARDS, current behaviour (recorded on 1f9d69cc), not necessarily right. `x == None`, a parameter whose only
+/// known value is `None`, a name with no `None` declared, a name that is only `None` are not narrowed by this feature.
+/// Truthiness is: see `test_truth_narrowing`.
 pub fn test_none_not_narrowed_guards(mut session: SessionInfo) {
     check_probes(&mut session, "16 guards", &[
         ("c16_equal", "Item | None"),
-        ("c16_truthiness", "Item | None"),
+        ("c16_truthiness", "Item"),
         ("c16_default_only", "None"),
         ("c16_no_none_declared", "Item"),
         ("c16_only_none", "None"),
