@@ -525,3 +525,11 @@ class LocalsValues(models.Model):
 
     def fill(self, name):
         locals()[name] = fields.Char()
+
+
+class LocalsUpdate(models.Model):
+    _name = 'setattr_fields.locals_update'
+    _description = 'Locals Update'
+    _rec_name = 'title_of_update'
+
+    locals().update({'title_of_%s' % body_name: fields.Char() for body_name in ('update', 'other')})

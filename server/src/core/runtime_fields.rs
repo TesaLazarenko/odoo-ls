@@ -10,7 +10,8 @@
 //! body of a file calls. The calls are kept when the ARCH is built, and read once everything is evaluated: the result
 //! does not depend on the order in which the files are built.
 //!
-//! `locals()[name] = fields.Char()` in the body of a class adds a field too: Python calls `__set_name__` for it.
+//! `locals()[name] = fields.Char()` in the body of a class adds a field too: Python calls `__set_name__` for it. So does
+//! `locals().update(...)`, whose names are not read.
 
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::{Expr, ExprCall, StmtAssign};
@@ -49,13 +50,20 @@ struct FieldAdder {
 #[derive(Debug, Clone, Default)]
 struct FileCalls {
     calls: Vec<(SymbolKey, ExprCall)>,
-    /// `locals()[name] = value` in the body of a class: the class, the name and the value.
-    in_class_bodies: Vec<(ClassKey, Expr, Expr)>,
+    /// What the body of a class adds with `locals()`.
+    in_class_bodies: Vec<AddedInClassBody>,
     /// The fields they add, as last read.
     added: HashSet<RuntimeField>,
     /// A file out of the workspace is read once: it is not evaluated again when the file of the class is, and does not
     /// find the class any more.
     is_read: bool,
+}
+
+/// `locals()[name] = value` in the body of a class. No name nor value for `locals().update(...)`: any.
+#[derive(Debug, Clone)]
+struct AddedInClassBody {
+    class: ClassKey,
+    item: Option<(Expr, Expr)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,10 +84,24 @@ fn called_name(call: &ExprCall) -> Option<&str> {
     }
 }
 
+/// `locals()` or `vars()`: the names of the body it is called in.
+fn is_own_names(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call(call) if call.arguments.is_empty()
+        && matches!(call.func.as_ref(), Expr::Name(function) if matches!(function.id.as_str(), "locals" | "vars")))
+}
+
 impl RuntimeFields {
     /// The ARCH of `file` is built: a call that is a statement, in the body of the innermost of `scopes`.
     pub fn note_call(&mut self, file: SourceFileKey, scopes: &[SymbolKey], call: &ExprCall) {
         let Some(name) = called_name(call) else { return };
+        if let Some(SymbolKey::Class(class)) = scopes.last()
+            && let Expr::Attribute(method) = call.func.as_ref()
+            && name == "update"
+            && is_own_names(&method.value)
+        {
+            self.files.entry(file).or_default().in_class_bodies.push(AddedInClassBody { class: *class, item: None });
+            return;
+        }
         let scope = match scopes {
             [scope] => *scope,
             [_, scope @ SymbolKey::Function(_)] if matches!(name, SETATTR | SET_NAME) => *scope,
@@ -93,14 +115,20 @@ impl RuntimeFields {
         let SymbolKey::Class(class) = scope else { return };
         for target in assign.targets.iter() {
             if let Expr::Subscript(subscript) = target
-                && let Expr::Call(call) = subscript.value.as_ref()
-                && call.arguments.is_empty()
-                && matches!(call.func.as_ref(), Expr::Name(function) if matches!(function.id.as_str(), "locals" | "vars"))
+                && is_own_names(&subscript.value)
             {
-                let own = self.files.entry(file).or_default();
-                own.in_class_bodies.push((class, (*subscript.slice).clone(), (*assign.value).clone()));
+                let item = Some(((*subscript.slice).clone(), (*assign.value).clone()));
+                self.files.entry(file).or_default().in_class_bodies.push(AddedInClassBody { class, item });
             }
         }
+    }
+
+    /// Whether a file has `setattr(..., 'name', ...)`, that adds a method to a class. Whatever the class: nothing is
+    /// reported when it is not certain.
+    pub fn may_set(&self, name: &str) -> bool {
+        self.files.values().flat_map(|own| &own.calls).any(|(_, call)| {
+            called_name(call) == Some(SETATTR) && call.arguments.args.get(1).and_then(literal_name) == Some(name)
+        })
     }
 
     /// The ARCH of `file` is to be built again.
@@ -158,8 +186,7 @@ impl RuntimeFields {
             })
             .collect();
         // told by the name alone: a function under another name (`from .tools import add as plus`) is not read
-        type InClassBodies = Vec<(ClassKey, Expr, Expr)>;
-        let files: Vec<(SourceFileKey, Vec<ExprCall>, InClassBodies)> = session.st().runtime_fields.files.iter()
+        let files: Vec<(SourceFileKey, Vec<ExprCall>, Vec<AddedInClassBody>)> = session.st().runtime_fields.files.iter()
             .filter(|(file, own)| !own.is_read || session.st().in_workspace((**file).into()))
             .map(|(file, own)| {
                 let calls = own.calls.iter()
@@ -171,9 +198,7 @@ impl RuntimeFields {
             .collect();
         for (file, calls, in_class_bodies) in files {
             let mut added = HashSet::default();
-            for (class, name, value) in in_class_bodies {
-                added.extend(field_in_class_body(session, class, &name, &value));
-            }
+            added.extend(in_class_bodies.iter().filter_map(|own| field_in_class_body(session, own)));
             for adder in adders.get(&file.into()).into_iter().flatten() {
                 added.extend(adder.fields(session, file.into(), None));
             }
@@ -311,12 +336,16 @@ impl FieldAdder {
     }
 }
 
-/// The field that `locals()[name] = value` in the body of `class` adds. A value of unknown type may be one.
-fn field_in_class_body(session: &mut SessionInfo, class: ClassKey, name: &Expr, value: &Expr) -> Option<RuntimeField> {
+/// The field that `locals()[name] = value` in the body of a class adds. A value of unknown type may be one.
+fn field_in_class_body(session: &mut SessionInfo, added: &AddedInClassBody) -> Option<RuntimeField> {
+    let class = added.class;
     if !session.st().is_key_valid(class) {
         return None;
     }
     let model = session.st()[class]._model.as_ref()?.name.clone();
+    let Some((name, value)) = &added.item else {
+        return Some(RuntimeField { model, name: None });
+    };
     let value = Operand { expr: value, scope: class.into(), at: value.start() };
     if !is_field(session, value) && !evaluate(session, value.expr, value.scope, value.at).is_empty() {
         return None;

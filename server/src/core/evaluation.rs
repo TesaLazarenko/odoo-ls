@@ -447,8 +447,8 @@ impl Evaluation {
         self
     }
 
-    /// The keys of the pairs of the list or tuple literal that `self` is, or that the constant it names is.
-    pub(crate) fn pair_keys(&self, session: &mut SessionInfo) -> Option<String> {
+    /// The keys of the pairs of the list or tuple literal that the constant `self` names is, with this constant.
+    pub(crate) fn pair_keys(&self, session: &mut SessionInfo) -> Option<(String, SymbolKey)> {
         let keys_of = |ptr: &EvaluationSymbolPtr| match ptr {
             EvaluationSymbolPtr::WEAK(weak) => match weak.context.get(ContextKey::PairKeys) {
                 Some(ContextValue::STRING(keys)) => Some(keys.clone()),
@@ -457,18 +457,16 @@ impl Evaluation {
             _ => None,
         };
         let ptr = self.symbol.get_symbol(session, None, &mut vec![], None);
-        if self.value.is_some() {
-            return keys_of(&ptr);
-        }
         let targets = SymbolTable::follow_ref(&ptr, session, None, false, true, None, None);
         let [EvaluationSymbolPtr::WEAK(target)] = targets.as_slice() else {
             return None;
         };
-        let evaluations = session.st().evaluations(target.weak.upgrade(session.st())?)?;
+        let constant = target.weak.upgrade(session.st())?;
+        let evaluations = session.st().evaluations(constant)?;
         let [evaluation] = evaluations.as_slice() else {
             return None;
         };
-        keys_of(evaluation.symbol.get_symbol_ptr())
+        Some((keys_of(evaluation.symbol.get_symbol_ptr())?, constant))
     }
 
     pub fn new_list(odoo: &mut SyncOdoo, values: Option<Vec<Expr>>, range: TextRange) -> Evaluation {
@@ -5673,6 +5671,7 @@ impl Evaluation {
                                         } else if let Some(model_name) = Evaluation::model_missing_member(
                                             session, class, &expr.attr, parent, from_module, expr.range().start())
                                         {
+                                            crate::core::model::ModelReader::note_out_of_dependencies(session, base_loc, expr.attr.as_str());
                                             models_without.push(model_name);
                                         }
                                     }

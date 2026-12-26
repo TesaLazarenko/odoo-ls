@@ -1,6 +1,10 @@
 from odoo import api, fields, models
 
 STATES = [("draft", "Draft"), ("done", "Done")]
+APPENDED = [("draft", "Draft")]
+APPENDED.append(("done", "Done"))
+ADDED = [("draft", "Draft")]
+ADDED += [("done", "Done")]
 
 
 class SelectionDoc(models.Model):
@@ -10,6 +14,8 @@ class SelectionDoc(models.Model):
     state = fields.Selection([("draft", "Draft"), ("sent", "Sent")], default="draft")
     of_constant = fields.Selection(selection=STATES)
     of_sum = fields.Selection(STATES + [("gone", "Gone")])
+    of_appended = fields.Selection(APPENDED)
+    of_added = fields.Selection(ADDED)
     of_method = fields.Selection("_get_values")
     of_function = fields.Selection(lambda self: self._get_values())
     of_related = fields.Selection(related="other_id.kind")
@@ -43,6 +49,8 @@ class SelectionDoc(models.Model):
             return True
         if self.of_sum == "lost":  # OLS03035
             return True
+        if self.of_appended == "done" or self.of_added == "done":
+            return True
         return self.of_method == "b" or self.of_function == "b" or self.of_related == "b" or self.name == "b"
 
     def give(self, flag):
@@ -63,7 +71,7 @@ class SelectionDoc(models.Model):
         self.search([("state", "like", "dra")])
 
     @api.model
-    def write(self, vals):
+    def write(self, vals: "api.ValuesType"):
         if vals.get("name"):
             vals["state"] = "wrong"  # OLS03035
         return super().write(vals)
@@ -94,3 +102,31 @@ class SelectionMixin(models.AbstractModel):
 
     def compare(self):
         return self.kind == "added by a heir"
+
+
+class SelectionCopied(models.Model):
+    _name = 'selection_values.copied'
+    _description = 'Selection Copied'
+
+    kind = fields.Selection([("one", "One")])
+    level = fields.Selection([("low", "Low")])
+
+    def compare(self):
+        if self.level == "hihg":  # OLS03035
+            return True
+        return self.kind == "of_copy"
+
+
+class SelectionCopy(models.Model):
+    _name = 'selection_values.copy'
+    _inherit = 'selection_values.copied'
+    _description = 'Selection Copy'
+
+    kind = fields.Selection(selection_add=[("of_copy", "Of Copy")], ondelete={"of_copy": "cascade"})
+
+
+def action_set_later(self):
+    return True
+
+
+setattr(SelectionOther, 'action_set_later', action_set_later)

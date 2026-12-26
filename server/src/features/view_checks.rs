@@ -8,11 +8,12 @@ use std::ops::Range;
 
 use roxmltree::Node;
 
-use crate::constants::OYarn;
+use crate::constants::{BuildSteps, OYarn};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::model::{ModelClassesWalker, ModelKey};
-use crate::core::odoo::{SyncOdoo, may_be_added_field_of};
+use crate::core::odoo::{SyncOdoo, Unloaded, may_be_added_field_of};
 use crate::core::symbols::SymbolTable;
+use crate::core::symbols::storage::module_symbol::ModuleSymbol;
 use crate::core::symbols::symbol_keys::{ModuleKey, SymbolKey, XmlFileKey};
 use crate::features::xml_ast_utils::{XmlAstUtils, XmlScope};
 use crate::features::xml_expressions::{self, FieldMention};
@@ -22,6 +23,7 @@ use crate::utils::{HashMap, HashSet, range_to_text_range};
 
 struct Checker {
     module: ModuleKey,
+    file: XmlFileKey,
     /// Whether the model is known entirely.
     known_models: HashMap<ModelKey, bool>,
     /// The members looked up, with whether the model has them.
@@ -59,7 +61,7 @@ pub fn validate_xml(
         return vec![];
     }
     let mut checker =
-        Checker { module, known_models: HashMap::default(), members: HashMap::default(), diagnostics: vec![] };
+        Checker { module, file, known_models: HashMap::default(), members: HashMap::default(), diagnostics: vec![] };
     let root_scope = XmlScope { module: Some(module), ..XmlScope::default() };
     let root = tree.document.root_element();
     let scope = root_scope.for_children(session, &root);
@@ -121,7 +123,8 @@ impl Checker {
     fn check_name(&mut self, session: &mut SessionInfo, node: &Node, scope: &XmlScope) {
         let is_method = match node.tag_name().name() {
             "field" => false,
-            "button" if node.attribute("type") == Some("object") => true,
+            // `special` closes the dialog: Odoo reads neither the type nor the name
+            "button" if node.attribute("type") == Some("object") && !node.has_attribute("special") => true,
             _ => return,
         };
         let Some(attribute) = node.attribute_node("name").filter(|_| !node.has_attribute("position")) else {
@@ -178,12 +181,7 @@ impl Checker {
         let has_member = match self.members.get(&key) {
             Some(known) => *known,
             None => {
-                let known = !XmlAstUtils::resolve_member_on_model(session, model_name, name, None, false).is_empty()
-                    || if is_method {
-                        Self::is_of_base_model(session, model, name)
-                    } else {
-                        may_be_added_field_of(session, model_name, name)
-                    };
+                let known = self.has_member(session, model, name, is_method);
                 self.members.insert(key, known);
                 known
             }
@@ -198,6 +196,35 @@ impl Checker {
             self.diagnostics.push(diagnostic.with_suggestions(name, names));
         }
         false
+    }
+
+    /// Whether the model has the member in any module, also in one that is not loaded: it is loaded, and the file is
+    /// validated again.
+    fn has_member(&self, session: &mut SessionInfo, model: ModelKey, name: &str, is_method: bool) -> bool {
+        let model_name = session.model_mgr()[model].name().clone();
+        let found = XmlAstUtils::resolve_member_on_model(session, &model_name, name, None, false);
+        let st = session.st();
+        let is_of_dependencies = found.iter().any(|&symbol| {
+            st.find_module(symbol).is_none_or(|other| ModuleSymbol::is_in_deps(st, self.module, &st[other].dir_name))
+        });
+        if is_of_dependencies {
+            return true;
+        }
+        session.model_mgr_mut()[model].add_reader_out_of_dependencies(self.file.into(), name);
+        if !found.is_empty() {
+            return true;
+        }
+        let is_added = if is_method {
+            Self::is_of_base_model(session, model, name) || session.st().runtime_fields.may_set(name)
+        } else {
+            // up to Odoo 18, `fields_get` adds a field for each group and category of groups
+            let is_of_groups = model_name == "res.users"
+                && session.sync_odoo.version < (19, 0)
+                && (name.starts_with("sel_groups_") || name.starts_with("in_group_"));
+            is_of_groups || may_be_added_field_of(session, &model_name, name)
+        };
+        let member = Unloaded::Member { model: &model_name, name };
+        is_added || SyncOdoo::defer_to_unloaded(session, member, self.file.into(), BuildSteps::VALIDATION)
     }
 
     /// Whether the method `name` comes from `BaseModel`, or from another class that is no model: `action_archive`.

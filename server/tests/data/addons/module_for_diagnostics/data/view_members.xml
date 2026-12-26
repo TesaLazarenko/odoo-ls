@@ -9,7 +9,9 @@
                 <button name="action_of_other" type="object" string="A"/>
                 <button name="action_archive" type="object" string="A"/>
                 <button name="aciton_of_other" type="object" string="A"/> <!-- OLS05087 -->
-                <button name="unknown_of_other" type="object" string="A" special="cancel"/> <!-- OLS05087 -->
+                <button name="unknown_of_other" type="object" string="A"/> <!-- OLS05087 -->
+                <button name="unknown_of_other" type="object" string="A" special="cancel"/>
+                <button name="action_set_later" type="object" string="A"/>
                 <button name="not_checked" string="A"/>
                 <field name="kind" invisible="not doc_ids"/>
                 <field name="display_name" readonly="true"/>

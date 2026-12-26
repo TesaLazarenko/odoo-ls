@@ -85,6 +85,8 @@ pub enum ContextKey {
     ReferenceModels,
     /// Values of one `Selection` declaration, see `selection_values::declared_values`.
     SelectionValues,
+    /// The other file that has the constant these values are read from.
+    SelectionSource,
     /// First items of the pairs of a list or tuple literal (`[("draft", "Draft"), ...]`), joined by newlines, see
     /// `selection_values::pair_keys`.
     PairKeys,
@@ -144,6 +146,7 @@ impl ContextKey {
             | ContextKey::FieldName
             | ContextKey::ReferenceModels
             | ContextKey::SelectionValues
+            | ContextKey::SelectionSource
             | ContextKey::PairKeys
             | ContextKey::BaseAttr
             | ContextKey::BaseAttrInserted

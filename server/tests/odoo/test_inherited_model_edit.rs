@@ -428,7 +428,7 @@ fn readers(prefix: &str, holder: &str, field: &str) -> Vec<(&'static str, String
 
 /// The files of `readers` whose reports change with `MEMBERS`.
 fn reporting(readers: &[(&'static str, String)]) -> Vec<&'static str> {
-    readers.iter().map(|(file, _)| *file).filter(|file| !file.ends_with("_help.py")).collect()
+    readers.iter().map(|(file, _)| *file).collect()
 }
 
 /// What an extension gives to a model, and to those that inherit it: records of `model`.
@@ -486,8 +486,9 @@ fn test_types_given_to_functions() {
     let (reported, fine) = (root_with(&records_of("z.other")), root_with(&records_of("z.nope")));
     check(&start, &[
         (more, reported.clone(), readers.clone()),
+        // the field is missing
         (more, root_with(""), readers.clone()),
-        (more, fine.clone(), vec![]),
+        (more, fine.clone(), readers.clone()),
         (more, reported.clone(), readers.clone()),
         (more, fine, readers.clone()),
     ]);
@@ -549,7 +550,7 @@ fn test_records_of_a_field_out_of_the_workspace() {
     let direct: Vec<_> = readers("direct", "z.lib.direct", "root_id").into_iter().filter(|(file, _)| !file.ends_with("_alias.py")).collect();
     changed.extend(reporting(&direct));
     start.extend(direct);
-    changed.extend(["ws/z_a/more_lib_mid.py", "ws/z_a/lib_leaf.py", "ws/z_a/use_lib_holder.py", "ws/z_a/use_lib_mid.py"]);
+    changed.extend(["ws/z_a/more_lib_holder.py", "ws/z_a/more_lib_mid.py", "ws/z_a/lib_leaf.py", "ws/z_a/use_lib_holder.py", "ws/z_a/use_lib_mid.py"]);
     check(&start, &[
         (more, with(MEMBERS), changed.clone()),
         (more, with(""), changed.clone()),
@@ -566,7 +567,7 @@ fn test_records_of_a_field_of_an_extension() {
     let mut start = readers("held", "z.holder", "far_leaf_id");
     // a method of that extension: the file with the class of the model is another one
     start.push(reader("held_method_of_extension", "self.env['z.holder'].far_other().write({'nope': 1})"));
-    let changed = [all(), reporting(&start), vec!["ws/z_a/more_alias.py"]].concat();
+    let changed = [all(), reporting(&start), vec!["ws/z_a/more_alias.py", "ws/z_a/more_holder.py"]].concat();
     start.push(("ws/z_a/more_holder.py", class("_inherit = 'z.holder'", "    far_leaf_id = fields.Many2one('z.leaf')
 
     def far_other(self):
@@ -619,6 +620,54 @@ fn test_field_left_in_a_module_out_of_the_dependencies() {
             edit(session, root.join(near), version + 1, &root_with(MEMBERS));
         }
     });
+}
+
+/// `z_a` does not depend on `z_b`, that adds a value, a field and a method: what `z_a` reports of them (OLS03034,
+/// OLS03035, OLS05086, OLS05087) goes and comes with them.
+#[test]
+fn test_members_that_a_module_out_of_the_dependencies_adds() {
+    let far = "ws/z_b/far_doc.py";
+    let use_doc = |name: &str, code: &str| class(&format!("_name = 'z.use.{name}'"), &format!("    def use(self):\n        return self.env['z.doc'].browse(1).{code}\n"));
+    let without = class("_inherit = 'z.doc'", "");
+    let start = [
+        ("ws/z_a/a_doc.py", class("_name = 'z.doc'", "    kind = fields.Selection([('a', 'A')])\n")),
+        ("ws/z_a/use_kind.py", use_doc("kind", "kind == 'b'")),
+        ("ws/z_a/use_brand.py", use_doc("brand", "brand")),
+        ("ws/z_a/leaf.xml", S!("<odoo>
+    <record id=\"a_view\" model=\"ir.ui.view\">
+        <field name=\"name\">a.view</field>
+        <field name=\"model\">z.doc</field>
+        <field name=\"arch\" type=\"xml\">
+            <form>
+                <field name=\"brand\"/>
+                <button name=\"do_it\" type=\"object\"/>
+            </form>
+        </field>
+    </record>
+</odoo>
+")),
+        (far, without.clone()),
+    ];
+    let with = class("_inherit = 'z.doc'", "    kind = fields.Selection(selection_add=[('b', 'B')])\n    brand = fields.Char()\n\n    def do_it(self): ...\n");
+    let changed = vec!["ws/z_a/leaf.xml", "ws/z_a/use_brand.py", "ws/z_a/use_kind.py"];
+    check(&start, &[(far, with.clone(), changed.clone()), (far, without, changed.clone()), (far, with, changed)]);
+}
+
+/// The values of the field are those of a constant of another file.
+#[test]
+fn test_values_of_a_constant_of_another_file() {
+    let constants = "ws/z_a/a_consts.py";
+    let use_kind = |name: &str| class(&format!("_name = 'z.use.{name}'"), "    def use(self):\n        return self.env['z.doc'].browse(1).kind == 'b'\n");
+    let without = S!("STATES = [('a', 'A')]\n");
+    let start = [
+        (constants, without.clone()),
+        ("ws/z_a/a_doc.py", class("_name = 'z.doc'", "    kind = fields.Selection(STATES)\n").replace("models\n\n", "models\nfrom .a_consts import STATES\n\n")),
+        ("ws/z_a/use_kind.py", use_kind("kind")),
+        ("ws/z_c/use_kind_far.py", use_kind("kind.far")),
+    ];
+    let with = S!("STATES = [('a', 'A'), ('b', 'B')]\n");
+    let changed = vec!["ws/z_a/use_kind.py", "ws/z_c/use_kind_far.py"];
+    check(&start, &[(constants, with.clone(), changed.clone()), (constants, without, changed.clone()), (constants, with, changed)]);
 }
 
 /// The models in between are declared out of the workspace.

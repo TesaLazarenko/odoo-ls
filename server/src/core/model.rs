@@ -205,10 +205,14 @@ impl ModelReader {
     /// The file reports that only a module out of its dependencies gives `name` to `target` (OLS03028).
     pub fn note_out_of_dependencies(session: &mut SessionInfo, target: SymbolKey, name: &str) {
         let Some(model_symbol) = target.as_model_symbol_key() else { return };
-        let Some(file) = session.sync_odoo.model_reader.as_ref().map(|reader| reader.file) else { return };
+        let Some(file) = Self::current_file(session) else { return };
         let Some(model) = Self::model_of(session, model_symbol) else { return };
-        let files = &mut session.model_mgr_mut()[model].reported_out_of_dependencies;
-        files.entry(file).or_default().insert(Some(oyarn!("{}", name)));
+        session.model_mgr_mut()[model].add_reader_out_of_dependencies(file, name);
+    }
+
+    /// The file whose code is being evaluated or validated.
+    pub fn current_file(session: &SessionInfo) -> Option<SourceFileKey> {
+        session.sync_odoo.model_reader.as_ref().map(|reader| reader.file)
     }
 
     fn model_of(session: &SessionInfo, model_symbol: ModelSymbolKey) -> Option<ModelKey> {
@@ -235,8 +239,8 @@ pub struct Model {
     /// records of a field. Apart from `dependents`, that Find References searches: its answer would grow with what was
     /// evaluated before it.
     read_by: WeakMap<SourceFileKey, HashSet<MemberName>>,
-    /// The files that report a member of a module out of their dependencies (OLS03028): that module asks them too, or
-    /// the report would stay when the member goes
+    /// The files whose reports depend on a member that a module out of their dependencies gives (OLS03028), or may give
+    /// (a member or a value of a selection that no module has): any module asks them too, or the report would stay
     reported_out_of_dependencies: WeakMap<SourceFileKey, HashSet<MemberName>>,
     /// The models that had a class with this one in its `_inherit` or `_inherits`: the class may be gone or changed since.
     /// Never filled for `base`, that every model has.
@@ -577,6 +581,32 @@ impl Model {
         self.dependents.insert(symbol);
         // it is asked at any change
         self.read_by.remove(&symbol);
+    }
+
+    /// `file` is validated again when `member` changes in any module, also one that it does not depend on.
+    pub fn add_reader_out_of_dependencies(&mut self, file: SourceFileKey, member: &str) {
+        self.reported_out_of_dependencies.entry(file).or_default().insert(Some(oyarn!("{}", member)));
+    }
+
+    /// Whether a model that copies this one (`_name = 'b'` with `_inherit = 'a'`), at any depth, declares `member` too.
+    pub fn is_declared_by_a_copy(session: &SessionInfo, model_key: ModelKey, member: &str) -> bool {
+        let (st, model_mgr) = (session.st(), session.model_mgr());
+        let mut pending = vec![model_key];
+        let mut visited = HashSet::from_iter([model_key]);
+        while let Some(parent) = pending.pop() {
+            for &heir in model_mgr[parent].heirs.iter() {
+                let classes = &model_mgr[heir].classes;
+                if visited.contains(&heir) || !classes.iter_valid(st).any(|(_, class)| class.inherit.contains(&parent)) {
+                    continue;
+                }
+                if classes.iter_valid(st).any(|(class, _)| !st.get_content_symbol(class.into(), member, u32::MAX).symbols.is_empty()) {
+                    return true;
+                }
+                visited.insert(heir);
+                pending.push(heir);
+            }
+        }
+        false
     }
 
     /// The model, then those that have its members: they inherit it, at any depth of `_inherit` and `_inherits`.

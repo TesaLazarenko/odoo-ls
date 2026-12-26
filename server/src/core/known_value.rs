@@ -457,7 +457,7 @@ fn is_of_orm(session: &SessionInfo, class: ClassKey) -> bool {
     })
 }
 
-fn ast_of(session: &mut SessionInfo, file: SourceFileKey) -> Option<Arc<IndexedModule>> {
+pub(crate) fn ast_of(session: &mut SessionInfo, file: SourceFileKey) -> Option<Arc<IndexedModule>> {
     let path = session.st().file_path(file).to_string();
     let info = session.file_mgr().get_file_info(&path)?;
     FileMgr::ensure_ast(session, info);
