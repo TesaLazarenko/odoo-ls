@@ -13,6 +13,7 @@ pub mod init_py_unknown_models;
 pub mod orm_bases;
 pub mod abstract_fields;
 pub mod guards;
+pub mod selection_values;
 pub mod minor_forms;
 pub mod inherited_computes;
 pub mod retried_attributes;

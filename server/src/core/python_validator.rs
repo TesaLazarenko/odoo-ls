@@ -31,9 +31,11 @@ use value_types::ValuesVariables;
 mod format_strings;
 mod order;
 mod record_values;
+mod selection_values;
 mod value_types;
 pub(crate) use order::{validate_order_arg, validate_sorted_key};
 pub(crate) use record_values::{guarded_field, is_checked_other_model, validate_record_values_arg, CallSite};
+pub(crate) use selection_values::{check_comparison, check_searched, declared_values, pair_keys};
 pub(crate) use value_types::{is_python_float, is_python_int};
 
 #[derive(Debug)]
@@ -596,7 +598,7 @@ impl PythonValidator {
         // a test of what the code raises gives wrong values on purpose
         if stmt_with.items.iter().any(|item| expects_exception(&item.context_expr)) {
             let inside = self.diagnostics.split_off(start);
-            self.diagnostics.extend(inside.into_iter().filter(|diagnostic| !diagnostic.has_code(DiagnosticCode::OLS03031)));
+            self.diagnostics.extend(inside.into_iter().filter(|diagnostic| !diagnostic.has_code(DiagnosticCode::OLS03031) && !diagnostic.has_code(DiagnosticCode::OLS03035)));
         }
     }
 

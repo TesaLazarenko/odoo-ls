@@ -83,6 +83,11 @@ pub enum ContextKey {
     /// Models of one `Reference` declaration (`selection`, `selection_add`): names joined by ',', `*` when they
     /// cannot be read (`PythonArchEvalHooks::reference_models`).
     ReferenceModels,
+    /// Values of one `Selection` declaration, see `selection_values::declared_values`.
+    SelectionValues,
+    /// First items of the pairs of a list or tuple literal (`[("draft", "Draft"), ...]`), joined by newlines, see
+    /// `selection_values::pair_keys`.
+    PairKeys,
     /// One of the types of a union (`A | B`): the value may be of another one, see `generics::union_of`.
     UnionAlternative,
     /// Beside `UnionAlternative`: each type of the union was known by itself (`f()[0]`, where `f` returns
@@ -138,6 +143,8 @@ impl ContextKey {
             ContextKey::Args
             | ContextKey::FieldName
             | ContextKey::ReferenceModels
+            | ContextKey::SelectionValues
+            | ContextKey::PairKeys
             | ContextKey::BaseAttr
             | ContextKey::BaseAttrInserted
             | ContextKey::BaseCall

@@ -437,6 +437,40 @@ const MAX_ITEM_TYPES: usize = 4;
 
 impl Evaluation {
 
+    /// The evaluation of a list or tuple literal of `items`, with the keys of its pairs (`ContextKey::PairKeys`).
+    fn with_pair_keys(mut self, items: &[Expr]) -> Self {
+        if let Some(keys) = python_validator::pair_keys(items)
+            && let EvaluationSymbolPtr::WEAK(weak) = &mut self.symbol.sym
+        {
+            weak.context.insert(ContextKey::PairKeys, ContextValue::STRING(keys));
+        }
+        self
+    }
+
+    /// The keys of the pairs of the list or tuple literal that `self` is, or that the constant it names is.
+    pub(crate) fn pair_keys(&self, session: &mut SessionInfo) -> Option<String> {
+        let keys_of = |ptr: &EvaluationSymbolPtr| match ptr {
+            EvaluationSymbolPtr::WEAK(weak) => match weak.context.get(ContextKey::PairKeys) {
+                Some(ContextValue::STRING(keys)) => Some(keys.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let ptr = self.symbol.get_symbol(session, None, &mut vec![], None);
+        if self.value.is_some() {
+            return keys_of(&ptr);
+        }
+        let targets = SymbolTable::follow_ref(&ptr, session, None, false, true, None, None);
+        let [EvaluationSymbolPtr::WEAK(target)] = targets.as_slice() else {
+            return None;
+        };
+        let evaluations = session.st().evaluations(target.weak.upgrade(session.st())?)?;
+        let [evaluation] = evaluations.as_slice() else {
+            return None;
+        };
+        keys_of(evaluation.symbol.get_symbol_ptr())
+    }
+
     pub fn new_list(odoo: &mut SyncOdoo, values: Option<Vec<Expr>>, range: TextRange) -> Evaluation {
         Evaluation {
             symbol: EvaluationSymbol {
@@ -4213,7 +4247,7 @@ impl Evaluation {
                 }
                 let types = types.and_then(|types| Evaluation::merged_item_types(session, types));
                 let args = Evaluation::literal_type_args(types.map(|types| vec![types]), in_place);
-                evals.push(Evaluation::new_list(session.sync_odoo, Some(values), expr.range).with_type_args(args));
+                evals.push(Evaluation::new_list(session.sync_odoo, Some(values), expr.range).with_type_args(args).with_pair_keys(&expr.elts));
             },
             ExprOrIdent::Expr(Expr::Tuple(expr)) => {
                 let mut all_values = true;
@@ -4244,7 +4278,7 @@ impl Evaluation {
                         all_values = false;
                     }
                 }
-                let mut tuple = Evaluation::new_tuple(session.sync_odoo, Some(values), expr.range).with_type_args(args);
+                let mut tuple = Evaluation::new_tuple(session.sync_odoo, Some(values), expr.range).with_type_args(args).with_pair_keys(&expr.elts);
                 if expr.elts.is_empty() {
                     tuple.symbol.sym = generics::as_empty(tuple.symbol.sym);
                 }
@@ -6622,6 +6656,9 @@ impl Evaluation {
                             diagnostics.extend(diags);
                         }
                     }
+                    if is_in_validation {
+                        diagnostics.extend(python_validator::check_comparison(session, compare_expr, parent, *max_infer));
+                    }
                 }
             },
             ExprOrIdent::Expr(Expr::Lambda(lambda_expr)) => {
@@ -7875,6 +7912,11 @@ impl Evaluation {
                         s.range()
                     ).map(|d| d.with_suggestions(field_name, fields)));
                     break;
+                }
+                if index == split_expr.len() - 1
+                    && let Some(base_model) = base_symbol.as_model_symbol_key()
+                {
+                    diagnostics.extend(python_validator::check_searched(session, base_model, field_name, elt2, elt3));
                 }
                 let mut access_field_valid = *field_name == "id";
                 for symbol in field_symbols {

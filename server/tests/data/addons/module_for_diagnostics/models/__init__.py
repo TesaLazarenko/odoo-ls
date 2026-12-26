@@ -42,3 +42,4 @@ class InitPackageUnknownModels(models.Model):
 from . import inherited_computes
 from . import retried_attributes
 from . import setattr_fields
+from . import selection_values

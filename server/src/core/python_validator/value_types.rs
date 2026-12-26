@@ -18,8 +18,10 @@ use crate::constants::{BuildSteps, OYarn};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationValue};
 use crate::core::evaluation_context::{ContextKey, ContextValue};
+use crate::core::generics;
 use crate::core::inherited_parameters::{find_declaration, takes_one_dict};
 use crate::core::python_validator::record_values::model_name_of;
+use crate::core::python_validator::selection_values::check_given;
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::function_symbol::ArgumentType;
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey, VariableKey};
@@ -67,6 +69,12 @@ pub(crate) fn check_field_value(
     max_infer: TextSize,
     access: Access,
 ) -> Option<Diag> {
+    // `new` only puts the values in the cache, and does not check them
+    if access != Access::New
+        && let Some(diagnostic) = check_given(session, model, name, value).into_iter().next()
+    {
+        return Some(diagnostic);
+    }
     let model_name = model_name_of(session, model)?;
     let fields = field_definitions(session, model, from_module, name)?;
     let mut givens = vec![];
@@ -383,7 +391,7 @@ fn unpacked<'a>(target: &'a Expr, value: &'a Expr) -> Option<Vec<(&'a Expr, &'a 
 }
 
 /// The models of the records `expr` is. `None` when it may be something else.
-fn record_models(
+pub(super) fn record_models(
     session: &mut SessionInfo,
     expr: &Expr,
     scope: SymbolKey,
@@ -400,6 +408,9 @@ fn record_models(
     let mut models: HashMap<OYarn, ModelSymbolKey> = HashMap::default();
     for evaluation in evaluations {
         let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], Some(scope));
+        if generics::may_be_of_unknown_type(&ptr) {
+            return None;
+        }
         for target in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
             let (EvaluationSymbolPtr::WEAK(weak) | EvaluationSymbolPtr::SELF(weak)) = &target else {
                 return None;
@@ -666,7 +677,7 @@ fn may_be_redefined(
 }
 
 /// Whether one of the values of `variable` is not known.
-fn has_unknown_value(session: &mut SessionInfo, variable: VariableKey) -> bool {
+pub(super) fn has_unknown_value(session: &mut SessionInfo, variable: VariableKey) -> bool {
     let evaluations = session.st()[variable].evaluations.clone();
     evaluations.is_empty()
         || evaluations.iter().any(|evaluation| {

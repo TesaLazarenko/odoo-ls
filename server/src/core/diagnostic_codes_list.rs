@@ -265,6 +265,13 @@ OLS03033, DiagnosticSetting::Warning, "Format string: {0}",
 */
 OLS03034, DiagnosticSetting::Warning, "'{0}' is not a member of model '{1}'",
 /**
+* A literal compared with a `Selection` field, given to it or searched in a domain is none of its values, in any module
+* the server knows: the comparison is always false, and Odoo refuses to store the value.
+* Not told when a declaration of the field has a selection that cannot be read (a method, a function, `related`), nor
+* on a field of an abstract model.
+*/
+OLS03035, DiagnosticSetting::Warning, "'{0}' is not a value of the selection field '{1}' of model '{2}'",
+/**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */
 OLS03301, DiagnosticSetting::Warning, "Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form",

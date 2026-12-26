@@ -1672,6 +1672,11 @@ impl PythonArchEvalHooks {
         if reference_field && let Some(models) = PythonArchEvalHooks::reference_models(&parameters) {
             result_context.insert(ContextKey::ReferenceModels, ContextValue::STRING(models));
         }
+        if selection_field && !reference_field
+            && let Some(values) = crate::core::python_validator::declared_values(session, &parameters, parent)
+        {
+            result_context.insert(ContextKey::SelectionValues, ContextValue::STRING(values));
+        }
         result_context.insert(ContextKey::FieldParent, ContextValue::SYMBOL(parent.into()));
         if !PythonArchEvalHooks::surely_has_column(&parameters, session.sync_odoo.version) {
             result_context.insert(ContextKey::ColumnUnsure, ContextValue::BOOLEAN(true));
