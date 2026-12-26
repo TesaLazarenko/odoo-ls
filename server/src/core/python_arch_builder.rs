@@ -1742,6 +1742,7 @@ impl PythonArchBuilder {
         self.narrowings.set(self.narrowings.get() + 1);
         session.st_mut()[variable_key].narrowed_from = shadowed.to_vec();
         session.st_mut()[variable_key].narrowing_check_range = Some(check.target_range);
+        session.st_mut()[variable_key].is_exclusion = check.exclude;
         if check.is_attribute() {
             let paths = self.narrowed_paths.entry(scope).or_default();
             if !paths.iter().any(|path| check.target_name == path.as_str()) {

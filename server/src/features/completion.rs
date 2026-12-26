@@ -942,6 +942,8 @@ fn complete_attribut(session: &mut SessionInfo, file: SourceFileKey, attr: &Expr
         let parent = Evaluation::eval_from_ast(session, &attr.value, scope, &attr.value.range().end(), false, &mut vec![]).0;
 
         let from_module = session.st().find_module(file);
+        // values of one type in several branches: its members are offered once
+        let mut offered: Vec<(SymbolKey, bool)> = vec![];
         for parent_eval in parent.iter() {
             //TODO shouldn't we set and clean context here?
             let parent_sym_eval = parent_eval.symbol.get_symbol(session, None, &mut vec![], Some(scope));
@@ -949,7 +951,11 @@ fn complete_attribut(session: &mut SessionInfo, file: SourceFileKey, attr: &Expr
                 let parent_sym_types = SymbolTable::follow_ref(&parent_sym_eval, session, None, false, false, None, None);
                 for parent_sym_type in parent_sym_types.iter() {
                     let Some(parent_sym) = parent_sym_type.upgrade_weak(session.st()) else {continue};
-                    add_model_attributes(session, &mut items, from_module, parent_sym, parent_sym_eval.get_weak().is_super, false, false, attr.attr.id.as_str(), &None);
+                    let is_super = parent_sym_eval.get_weak().is_super;
+                    if !offered.contains(&(parent_sym, is_super)) {
+                        offered.push((parent_sym, is_super));
+                        add_model_attributes(session, &mut items, from_module, parent_sym, is_super, false, false, attr.attr.id.as_str(), &None);
+                    }
                     // `Form(record).field`: the fields of the model being edited
                     if let SymbolKey::Class(class) = parent_sym
                         && Evaluation::is_form_class(session, class)

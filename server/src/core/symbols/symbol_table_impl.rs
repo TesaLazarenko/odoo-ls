@@ -1081,7 +1081,41 @@ impl SymbolTable {
 
     ///given all the sections of a symbol and a position, return all the Symbols that can represent the symbol
     pub fn get_loc_symbol(&self, target: &dyn SymbolMgr, map: &SectionSymbols, position: u32, index: &SectionIndex) -> ContentSymbols {
-        self.get_loc_symbol_through(target, map, position, index, &mut VisitedSections::default(), &[])
+        let mut content = self.get_loc_symbol_through(target, map, position, index, &mut VisitedSections::default(), &[]);
+        self.remove_parts(&mut content.symbols);
+        content
+    }
+
+    /// Removes the narrowings that add nothing: after `if x is not None: ...` both the narrowed `x` and what it was before are
+    /// found, and the first is a part of the second.
+    fn remove_parts(&self, symbols: &mut Vec<SymbolKey>) {
+        let is_exclusion = |symbol: SymbolKey| matches!(symbol, SymbolKey::Variable(v) if self[v].is_exclusion);
+        if symbols.len() < 2 || !symbols.iter().any(|&symbol| is_exclusion(symbol)) {
+            return;
+        }
+        let found = symbols.clone();
+        symbols.retain(|&symbol| !(is_exclusion(symbol) && self.is_part_of(symbol, &found)));
+    }
+
+    /// Whether all that the narrowing `symbol` was made from is among `found`, itself or as what it is a part of.
+    fn is_part_of(&self, symbol: SymbolKey, found: &[SymbolKey]) -> bool {
+        let mut seen = HashSet::default();
+        let mut queue = vec![symbol];
+        while let Some(symbol) = queue.pop() {
+            let SymbolKey::Variable(v) = symbol else { return false };
+            let variable = &self[v];
+            let before = variable.augmented_from.as_deref().unwrap_or(&variable.narrowed_from);
+            if !(variable.is_exclusion || variable.noop_narrowing) || before.is_empty() {
+                return false;
+            }
+            for shadowed in before {
+                let Some(shadowed) = shadowed.upgrade(self) else { return false };
+                if !found.contains(&shadowed) && seen.insert(shadowed) {
+                    queue.push(shadowed);
+                }
+            }
+        }
+        true
     }
 
     /// The way a walk of the sections is on: the `SectionIndex::THROUGH` it went through and is not out of yet. A section
@@ -2391,6 +2425,8 @@ impl SymbolTable {
 
     pub fn follow_imported_ref(evaluation: &EvaluationSymbolPtr, session: &mut SessionInfo, context: Option<&Context>) -> Vec<EvaluationSymbolPtr> {
         let mut res = vec![];
+        // two narrowings of a name, one for each branch, shadow the same two before them, and so on
+        let mut seen: HashSet<SymbolKey> = HashSet::default();
         let mut symbols = VecDeque::new();
         symbols.push_back(evaluation.clone());
         while let Some(current_sym) = symbols.pop_front() {
@@ -2411,6 +2447,9 @@ impl SymbolTable {
                 // Jump over narrowing symbols, keeping the ptr's own data: the hop is transparent.
                 let narrowed_from = session.st()[variable_key].narrowed_from.clone();
                 for shadowed in narrowed_from {
+                    if !shadowed.upgrade(session.st()).is_none_or(|shadowed| seen.insert(shadowed)) {
+                        continue;
+                    }
                     symbols.push_back(EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak {
                         weak: shadowed,
                         context: w.context.clone(),
@@ -2744,6 +2783,7 @@ impl SymbolTable {
         };
         results.always_defined = outer.always_defined;
         results.symbols.extend(outer.symbols);
+        symbol_table.remove_parts(&mut results.symbols);
         results
     }
 

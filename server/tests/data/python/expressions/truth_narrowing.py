@@ -306,3 +306,83 @@ def case_12(flag, box: Box):
     t12_before = label
     if label:
         t12_label = label
+
+
+def case_13():
+    thing = maybe()
+    if thing:
+        pass
+    t13_after = thing
+    values = [
+        thing.flag if thing else 0,
+        thing.flag if thing else 1,
+        thing.flag if thing else 2,
+        thing.flag if thing else 3,
+        thing.flag if thing else 4,
+        thing.flag if thing else 5,
+        thing.flag if thing else 6,
+        thing.flag if thing else 7,
+        thing.flag if thing else 8,
+        thing.flag if thing else 9,
+        thing.flag if thing else 10,
+        thing.flag if thing else 11,
+        thing.flag if thing is not None else 0,
+        thing.flag if thing is not None else 1,
+        thing.flag if thing is not None else 2,
+        thing.flag if thing is not None else 3,
+        thing.flag if thing is not None else 4,
+        thing.flag if thing is not None else 5,
+        thing.flag if thing is not None else 6,
+        thing.flag if thing is not None else 7,
+        thing.flag if thing is not None else 8,
+        thing.flag if thing is not None else 9,
+        thing.flag if thing is not None else 10,
+        thing.flag if thing is not None else 11,
+    ]
+    if thing:
+        t13_many = thing
+    return values
+
+
+def case_14(rows, flag=False, given=None):
+    options = {"dry_run": False, "limit": 80}
+    options.update(rows)
+    dry_run = options["dry_run"]
+    if dry_run:
+        t14_dict = dry_run
+    got = options.get("dry_run")
+    if got:
+        t14_get = got
+    for value in options.values():
+        if value:
+            t14_loop = value
+    states = [(False, 1), (False, 2)]
+    states.append(rows)
+    state = states[0][0] if rows else "a"
+    if state:
+        t14_list = state
+    if given:
+        flag = 5
+    if flag:
+        t14_parameter = flag
+    fixed = (False, 1)
+    item = fixed[0] if rows else "a"
+    if item:
+        t14_tuple = item
+    for t14_same in (False, True):
+        t14_item = t14_same
+
+
+def case_15(rows):
+    thing = maybe()
+    if thing:
+        pass
+    thing.flag
+    if thing is not None:
+        pass
+    thing.flag
+    if rows:
+        text = "a"
+    else:
+        text = "b"
+    text.upper()

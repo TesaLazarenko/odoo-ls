@@ -82,6 +82,9 @@ pub struct VariableSymbol {
     /// A narrowing that changes nothing (`else` of `isinstance(x, Dog)` on an `Animal`): skipped by the name lookup,
     /// which finds the declarations before it.
     pub noop_narrowing: bool,
+    /// A narrowing that only takes types away (`x is not None`, a true `x`, `else` of `isinstance`): where what the name was
+    /// before is found too, it adds nothing.
+    pub is_exclusion: bool,
     /// What may change the attribute `self.x` after a narrowing of it (`self.x = ...`, a call): it ends here.
     pub narrowing_reset: bool,
     /// The types of a narrowing of an attribute (`isinstance(self.x, T)`). Its values (`evaluations`) and what declares
@@ -120,6 +123,7 @@ impl VariableSymbol {
             property_getter: None,
             is_enum_member: false,
             noop_narrowing: false,
+            is_exclusion: false,
             narrowing_reset: false,
             is_default_only: false,
             type_checking_only: false,

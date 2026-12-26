@@ -2472,7 +2472,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                     let arg_name = arg.parameter.name.id.as_str();
                     let arg_sym = session.st()[f].symbols().get(arg_name).unwrap().get(&0).unwrap()[0];
                     let v = arg_sym.unwrap_variable_key();
-                    session.st_mut()[v].evaluations = eval;
+                    session.st_mut()[v].evaluations = Self::of_default(eval);
                     session.st_mut()[v].is_default_only = true;
                     self.diagnostics.extend(diags);
                 }
@@ -2494,7 +2494,8 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 let arg_name = arg.parameter.name.id.as_str();
                 let arg_sym = session.st()[f].symbols().get(arg_name).unwrap().get(&0).unwrap()[0];
                 let v = arg_sym.unwrap_variable_key();
-                session.st_mut()[v].evaluations = if annotated { Self::self_as_class(session, scope, eval) } else { eval };
+                session.st_mut()[v].evaluations =
+                    if annotated { Self::self_as_class(session, scope, eval) } else { Self::of_default(eval) };
                 session.st_mut()[v].is_default_only = !annotated;
                 self.diagnostics.extend(diags);
             }
@@ -2890,6 +2891,15 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         variable.attribute_narrowing = types;
     }
 
+    /// The values of a parameter known by its default: `flag=False` may be given `True`.
+    fn of_default(mut evaluations: Vec<Evaluation>) -> Vec<Evaluation> {
+        for evaluation in evaluations.iter_mut() {
+            let ptr = evaluation.symbol.get_mut_symbol_ptr();
+            *ptr = generics::without_false(ptr);
+        }
+        evaluations
+    }
+
     /// `narrowed_from` with the narrowings that change nothing replaced by what they shadow, recursively.
     fn effective_shadowed(session: &SessionInfo, narrowed_from: &[Wk<SymbolKey>]) -> Vec<SymbolKey> {
         let mut result = vec![];
@@ -2982,6 +2992,14 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 kept.extend(remaining.into_iter().map(Evaluation::eval_from_ptr));
             }
         }
+        // found in several branches
+        let mut unique: Vec<Evaluation> = vec![];
+        for evaluation in kept {
+            if !unique.contains(&evaluation) {
+                unique.push(evaluation);
+            }
+        }
+        let kept = unique;
         let changed = removed && !kept.is_empty();
         session.st_mut()[variable_key].noop_narrowing = !changed;
         session.st_mut()[variable_key].evaluations = if changed { kept } else { vec![] };

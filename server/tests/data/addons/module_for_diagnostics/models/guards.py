@@ -263,3 +263,24 @@ class GuardsPlainUser(models.Model):
     def use(self):
         self.env['guards_plain.x']  # OLS03002
         self.env['guards_plain2.x']  # OLS03002
+
+    def model_by_name(self, known):
+        plain = 'guards_plain3.x'
+        self.env[plain]  # OLS03002
+        model = None
+        if 'guards_plain3.x' in self.env:
+            model = 'guards_plain3.x'
+        if model:
+            self.env[model].search([])
+        if model is not None:
+            self.env[model].search([])
+        if not model:
+            return
+        name = model
+        self.env[name].search([])
+        if known:
+            other = 'guards.second'
+        else:
+            other = False
+        if other:
+            self.env[other].create({'missing_by_name': 1})  # OLS03014

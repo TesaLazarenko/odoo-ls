@@ -2204,8 +2204,25 @@ impl Evaluation {
         None
     }
 
-    /* Given an Expr, try to return the represented String. None if it can't be achieved */
-    pub fn expr_to_str(session: &mut SessionInfo, ast: &Expr, parent: SymbolKey, max_infer: &TextSize, for_annotation: bool, diagnostics: &mut Vec<Diag>) -> (Option<String>, Vec<Diag>) {
+    /// Whether the value that `ptr` leads to is what a check leaves of several (`model = None`, then `'x.y'` in a branch, then
+    /// `if model:`): the name has it under a condition that is not known.
+    fn is_left_by_check(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+        let mut symbol = ptr.upgrade_weak(session.st());
+        for _ in 0..8 {
+            let Some(SymbolKey::Variable(variable)) = symbol else { return false };
+            let variable = &session.st()[variable];
+            if variable.is_exclusion {
+                return true;
+            }
+            let [evaluation] = variable.evaluations.as_slice() else { return false };
+            symbol = evaluation.symbol.get_symbol_ptr().upgrade_weak(session.st());
+        }
+        false
+    }
+
+    /// Given an Expr, try to return the represented String. None if it can't be achieved. The last: whether it is that string
+    /// only under a condition that is not known (`is_left_by_check`).
+    pub fn expr_to_str(session: &mut SessionInfo, ast: &Expr, parent: SymbolKey, max_infer: &TextSize, for_annotation: bool, diagnostics: &mut Vec<Diag>) -> (Option<String>, Vec<Diag>, bool) {
         let from_module;
         if let Some(module) = session.sync_odoo.symbol_table.find_module(parent) {
             from_module = ContextValue::MODULE(module.into());
@@ -2221,16 +2238,17 @@ impl Evaluation {
             let eval = &value.evaluations[0];
             // the default of a parameter: it may be given another one
             if Evaluation::may_be_any(session, eval.symbol.get_symbol_ptr(), 0) {
-                return (None, value.diagnostics);
+                return (None, value.diagnostics, false);
             }
             let v = eval.follow_ref_and_get_value(session, None, diagnostics);
             if let Some(v) = v
                 && let EvaluationValue::CONSTANT(v) = v
                     && let Expr::StringLiteral(s) = *v {
-                        return (Some(s.value.to_string()), value.diagnostics);
+                        let is_left_by_check = Evaluation::is_left_by_check(session, eval.symbol.get_symbol_ptr());
+                        return (Some(s.value.to_string()), value.diagnostics, is_left_by_check);
                     }
         }
-        (None, value.diagnostics)
+        (None, value.diagnostics, false)
     }
 
     /* Given an Expr, try to return the represented Boolean. None if it can't be achieved */
@@ -5958,13 +5976,13 @@ impl Evaluation {
                     });
                 // Parameterized classes only evaluate the slice through `eval_type_args` below; the string value is
                 // only read by the `__getitem__` hook branch.
-                let value: Option<Option<String>> = if all_parameterized_classes {
-                    None
+                let (value, is_left_by_check): (Option<Option<String>>, bool) = if all_parameterized_classes {
+                    (None, false)
                 } else {
-                    let (value, diags) =
+                    let (value, diags, is_left_by_check) =
                         Evaluation::expr_to_str(session, &sub.slice, parent, max_infer, false, &mut diagnostics);
                     diagnostics.extend(diags);
-                    Some(value)
+                    (Some(value), is_left_by_check)
                 };
                 for base in bases.iter() {
                     match base {
@@ -6139,7 +6157,9 @@ impl Evaluation {
                                 }
                                 let old_range = context.remove(ContextKey::Range);
                                 context.insert(ContextKey::Range, ContextValue::RANGE(sub.slice.range()));
-                                context.insert(ContextKey::IsInValidation, ContextValue::BOOLEAN(is_in_validation));
+                                // the condition may be the check that there is such a model
+                                let is_reported = is_in_validation && !is_left_by_check;
+                                context.insert(ContextKey::IsInValidation, ContextValue::BOOLEAN(is_reported));
                                 let hook_result = (hook.callable)(session, &get_item_eval.symbol, Some(context), &mut diagnostics, Some(parent));
                                 if let Some(hook_result) = hook_result {
                                     match hook_result {

@@ -913,9 +913,12 @@ fn false_marks(ptr: &EvaluationSymbolPtr, marks: &mut Vec<bool>) {
 }
 
 /// `ptr` with a plain `bool` for each `False`, in its type arguments too.
-fn without_false(ptr: &EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+pub fn without_false(ptr: &EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+    fn has_false(ptr: &EvaluationSymbolPtr) -> bool {
+        is_known_false(ptr) || type_args(ptr).is_some_and(|args| args.iter().flatten().any(has_false))
+    }
     let mut ptr = ptr.clone();
-    if ptr.has_weak() {
+    if has_false(&ptr) {
         ptr.get_mut_weak().context.remove(ContextKey::KnownFalse);
         if let Some(args) = type_args(&ptr) {
             let args = args.iter().map(|types| types.iter().map(without_false).collect()).collect();
@@ -1063,7 +1066,12 @@ fn bind_args(session: &SessionInfo, class: SymbolKey, params: Vec<Wk<SymbolKey>>
         if (args.len() == 2 && is_ellipsis(session, &args[1])) || args.iter().all(|a| *a == args[0]) {
             args.truncate(1);
         } else {
-            return vec![];
+            // `(False, True)`: of one type, `bool`
+            args = args.iter().map(|types| types.iter().map(without_false).collect()).collect();
+            if !args.iter().all(|a| *a == args[0]) {
+                return vec![];
+            }
+            args.truncate(1);
         }
     }
     if args.len() > params.len() {
@@ -1078,7 +1086,12 @@ fn bind_args(session: &SessionInfo, class: SymbolKey, params: Vec<Wk<SymbolKey>>
 /// reuse the same type variable in unrelated classes.
 pub fn bindings_for(session: &SessionInfo, receiver: SymbolKey, args: Option<&TypeArgs>, owner: SymbolKey) -> Bindings {
     let params_of = |class: SymbolKey| generics_of(session, class).map(|g| g.params.clone()).unwrap_or_default();
-    let first = bind_args(session, receiver, params_of(receiver), args.cloned().unwrap_or_default());
+    // a `False` that a tuple holds stays there, another may take its place in a list or a dict
+    let args = args.map(|args| match is_tuple(session, receiver) {
+        true => args.clone(),
+        false => args.iter().map(|types| types.iter().map(without_false).collect()).collect(),
+    });
+    let first = bind_args(session, receiver, params_of(receiver), args.unwrap_or_default());
     let mut queue = std::collections::VecDeque::from([(receiver, first)]);
     let mut visited = HashSet::default();
     while let Some((class, env)) = queue.pop_front() {

@@ -383,6 +383,9 @@ fn test_truth_narrowing() {
         &test_truth_narrowing::test_truth_go_to_definition,
         &test_truth_narrowing::test_truth_then_item,
         &test_truth_narrowing::test_truth_of_all_and_of_a_part,
+        &test_truth_narrowing::test_truth_checked_many_times,
+        &test_truth_narrowing::test_truth_of_what_may_change,
+        &test_truth_narrowing::test_members_are_offered_once,
     ]);
 }
 
