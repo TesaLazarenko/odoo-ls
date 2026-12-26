@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="view_members_form" model="ir.ui.view">
+        <field name="name">view.members.form</field>
+        <field name="model">selection_values.other</field>
+        <field name="arch" type="xml">
+            <form>
+                <label for="any_id"/>
+                <button name="action_of_other" type="object" string="A"/>
+                <button name="action_archive" type="object" string="A"/>
+                <button name="aciton_of_other" type="object" string="A"/> <!-- OLS05087 -->
+                <button name="unknown_of_other" type="object" string="A" special="cancel"/> <!-- OLS05087 -->
+                <button name="not_checked" string="A"/>
+                <field name="kind" invisible="not doc_ids"/>
+                <field name="display_name" readonly="true"/>
+                <field name="kidn"/> <!-- OLS05086 -->
+                <field name="x_studio_kind"/>
+                <field name="kind" invisible="kid == 'one'"/> <!-- OLS05086 -->
+                <field name="doc_ids" context="{'default_nothing': 1}" options="{'some_field': 'nothing'}">
+                    <list>
+                        <field name="state"/>
+                        <field name="kind"/> <!-- OLS05086 -->
+                        <field name="name" invisible="parent.kind"/>
+                        <field name="name" invisible="parent.state"/> <!-- OLS05086 -->
+                        <button name="action_of_other" type="object"/> <!-- OLS05087 -->
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="view_members_search" model="ir.ui.view">
+        <field name="name">view.members.search</field>
+        <field name="model">selection_values.doc</field>
+        <field name="arch" type="xml">
+            <search>
+                <filter name="ok" domain="[('other_id.kind', '=', 'one')]"/>
+                <filter name="bad" domain="[('other_id.kidn', '=', 'one')]"/> <!-- OLS05086 -->
+                <filter name="by" context="{'group_by': 'stat'}"/> <!-- OLS05086 -->
+            </search>
+        </field>
+    </record>
+    <record id="view_members_extension" model="ir.ui.view">
+        <field name="name">view.members.extension</field>
+        <field name="model">selection_values.other</field>
+        <field name="inherit_id" ref="view_members_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//button[@name='not_checked']" position="after">
+                <field name="kind"/>
+                <field name="knid"/> <!-- OLS05086 -->
+            </xpath>
+            <field name="doc_ids" position="attributes">
+                <attribute name="invisible">kind == 'one'</attribute>
+                <attribute name="readonly">kin == 'one'</attribute> <!-- OLS05086 -->
+            </field>
+        </field>
+    </record>
+    <record id="view_members_unknown_model" model="ir.ui.view">
+        <field name="name">view.members.unknown</field>
+        <field name="model">selection_values.unknown</field> <!-- OLS05056 -->
+        <field name="arch" type="xml">
+            <form><field name="anything"/></form>
+        </field>
+    </record>
+</odoo>

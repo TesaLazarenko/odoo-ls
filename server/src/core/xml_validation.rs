@@ -96,6 +96,7 @@ impl XmlValidator {
         if let Some(text) = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string()) {
             diagnostics.extend(crate::features::registry_keys::validate_xml(session, &path, &text, self.module, self.xml_symbol.into()));
             diagnostics.extend(crate::features::template_checks::validate_xml(session, &path, &text, self.xml_symbol.into()));
+            diagnostics.extend(crate::features::view_checks::validate_xml(session, &path, &text, self.module, self.xml_symbol));
         }
         session.file_mgr_mut()[file_info].replace_diagnostics(DiagnosticSource::XML_VALIDATION, diagnostics);
         FileInfo::publish_diagnostics(session, file_info);

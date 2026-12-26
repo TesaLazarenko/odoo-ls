@@ -24,6 +24,7 @@ This is the description of the module for diagnostics
         "data/file.does.not.exist", # OLS05049
         "data/file.invalid", # OLS05050
         "data/cron_menu.xml",
+        "data/view_members.xml",
     ],
     "demo": [
         "demo/bikes_demo.xml",

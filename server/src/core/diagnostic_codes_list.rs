@@ -715,6 +715,17 @@ OLS05084, DiagnosticSetting::Info, "'{0}' is not a member of component '{1}'",
 */
 OLS05085, DiagnosticSetting::Error, "'{0}' is not a valid {1} value for field '{2}'",
 /**
+* A view names a field that its model does not have, in any module the server knows: `<field name>`, also in the view of
+* a relational field, or a field in `invisible`, `domain`, `context`, `xpath`... Odoo refuses to load the view.
+* Not told when the model or one of its bases, or a module of `depends`, is not found.
+*/
+OLS05086, DiagnosticSetting::Error, "The view names the field '{0}', which model '{1}' does not have",
+/**
+* A button of type object (or another element that calls a method) names a method that the model of the view does not
+* have, in any module the server knows. Odoo refuses to load the view.
+*/
+OLS05087, DiagnosticSetting::Error, "The view calls the method '{0}', which model '{1}' does not have",
+/**
 * Template not found
 */
 OLS06000, DiagnosticSetting::Error, "Template not found",

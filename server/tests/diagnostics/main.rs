@@ -15,6 +15,7 @@ pub mod abstract_fields;
 pub mod guards;
 pub mod selection_values;
 pub mod minor_forms;
+pub mod view_members;
 pub mod inherited_computes;
 pub mod retried_attributes;
 pub mod safe_imports;

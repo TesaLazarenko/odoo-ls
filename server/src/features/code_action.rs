@@ -49,7 +49,7 @@ impl CodeActionFeature {
                         }
                     }
                 },
-                "OLS03002" | "OLS03011" | "OLS03014" | "OLS05001" | "OLS05079" | "OLS05080" | "OLS06004" => {
+                "OLS03002" | "OLS03011" | "OLS03014" | "OLS03035" | "OLS05001" | "OLS05079" | "OLS05080" | "OLS05086" | "OLS05087" | "OLS06004" => {
                     actions.extend(Self::typo_fixes(&params.text_document.uri, diagnostic, &text).into_iter().map(CodeActionOrCommand::CodeAction));
                 },
                 "OLS03016" | "OLS03021" | "OLS05056" | "OLS05057" => {

@@ -16,6 +16,7 @@ pub mod manifest_keys;
 pub mod orm_strings;
 pub mod po_navigation;
 pub mod template_checks;
+pub mod view_checks;
 pub mod rename;
 pub mod signature_help;
 pub mod features_utils;
