@@ -472,6 +472,21 @@ pub fn test_unknown_hook_results(mut session: SessionInfo) {
 }
 
 
+/// `_xmlid_to_res_id` returns the item of a call that gives a record id or `False`. Up to 18.0 the types of the first
+/// tuple are unknown (`_xmlid_lookup` is annotated with a bare `tuple`).
+pub fn test_xml_id_gives_an_id_or_false(mut session: SessionInfo) {
+    let test_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join("addons")
+        .join("module_1").join("models").join("env_ref_probe.py").sanitize();
+    let content = std::fs::read_to_string(&test_file).unwrap();
+    let file_info = session.file_mgr().get_file_info(&test_file).unwrap();
+    let file_symbol = SyncOdoo::get_symbol_of_opened_file(&mut session, Path::new(&test_file)).unwrap();
+    let position = common::position_after(&content, "        res_id");
+    let shown = common::get_hover_markdown(&mut session, file_symbol, file_info, position.line, position.character - 1)
+        .unwrap_or_default();
+    let expected = if session.sync_odoo.version.major >= 19 { "(int | bool)" } else { "(bool | Any)" };
+    assert!(shown.contains(&format!("res_id: {expected}")), "`{expected}` expected, hover: {shown}");
+}
+
 /// B: on Odoo 19+ a `mapped(...)` / `env.ref(...)` whose result the hook cannot compute falls back to the result
 /// the `@overload`s of Odoo annotate (19.0/20.0 `odoo/orm/models.py` and `environments.py`):
 /// `mapped(str) -> list[Any] | BaseModel`, `mapped(Callable[[Self], T]) -> list[T] | BaseModel`,

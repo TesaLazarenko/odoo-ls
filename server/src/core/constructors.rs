@@ -290,7 +290,7 @@ fn declares_constructor(stmts: &[Stmt]) -> bool {
 }
 
 /// The method resolution order of `class` (C3), `None` when a base is not known.
-fn resolution_order(session: &SessionInfo, class: ClassKey, depth: u32) -> Option<Vec<ClassKey>> {
+pub fn resolution_order(session: &SessionInfo, class: ClassKey, depth: u32) -> Option<Vec<ClassKey>> {
     let symbol = &session.st()[class];
     if depth > 64 || symbol.unknown_bases || symbol.uncertain_bases || !symbol.other_bases.is_empty() {
         return None;

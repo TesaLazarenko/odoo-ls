@@ -577,7 +577,8 @@ impl Evaluation {
         }
         // `{'name': ..., 'partner_id': ..., 'date': ...}`, the values of a record: a union of many types says
         // little, and each value would be resolved for it
-        types.len() <= MAX_ITEM_TYPES
+        // The same type may be there with and without the marks of a union: they are merged later
+        types.len() <= MAX_ITEM_TYPES || generics::count_types(session, types) <= MAX_ITEM_TYPES
     }
 
     /// The last step of `item_types`: the types found, merged; nothing for no type.
@@ -591,12 +592,20 @@ impl Evaluation {
     /// of an open union (`generics::union_of`), so hover and definition show it but a call on an item is not reported.
     /// Each is also marked as `ContextKey::LiteralItem`: the types do not leave the function, where the literal may
     /// have been changed (`generics::drop_literal_items`).
-    fn literal_type_args(args: Option<generics::TypeArgs>) -> Option<generics::TypeArgs> {
+    /// `in_place`: an item is read where the literal is written (`[A(), B()][0]`), nothing can change it.
+    fn literal_type_args(args: Option<generics::TypeArgs>, in_place: bool) -> Option<generics::TypeArgs> {
         let mut args = args?;
         for ptr in args.iter_mut().flatten() {
             if ptr.has_weak() {
+                if !in_place {
+                    let is_known = !generics::is_beside_unknown(ptr);
+                    generics::mark_open(ptr, is_known);
+                }
+                let is_closed = generics::is_union_alternative(ptr) && !generics::is_open_union_alternative(ptr);
                 let context = &mut ptr.get_mut_weak().context;
-                context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(false));
+                if is_closed {
+                    context.insert(ContextKey::SureAlternative, ContextValue::BOOLEAN(true));
+                }
                 context.insert(ContextKey::LiteralItem, ContextValue::BOOLEAN(true));
             }
         }
@@ -604,7 +613,7 @@ impl Evaluation {
     }
 
     /// `[]` or `{}`: the literal of an empty list or dict.
-    fn is_empty_container(expr: &Expr) -> bool {
+    pub(crate) fn is_empty_container(expr: &Expr) -> bool {
         match expr {
             Expr::List(list) => list.elts.is_empty(),
             Expr::Dict(dict) => dict.is_empty(),
@@ -628,7 +637,7 @@ impl Evaluation {
         const MAPPINGS: [&str; 6] = ["dict", "defaultdict", "OrderedDict", "Mapping", "MutableMapping", "ChainMap"];
         let mut keys = vec![];
         let mut values = vec![];
-        for ptr in Evaluation::all_known_types(session, evals, parent, &Context::default())? {
+        for ptr in Evaluation::operand_types(session, evals, parent, &Context::default())? {
             let class = ptr.upgrade_weak(session.st())?;
             if !matches!(class, SymbolKey::Class(_)) || !MAPPINGS.contains(&session.st().name(class).as_str()) {
                 return None;
@@ -1180,11 +1189,18 @@ impl Evaluation {
         for eval in before.iter() {
             match eval.follow_ref_and_get_value(session, None, &mut vec![]) {
                 Some(EvaluationValue::CONSTANT(_)) => has_constant = true,
+                // `args = ()`, then `args += (x,)`: a tuple, no longer known to be empty
+                Some(EvaluationValue::TUPLE(values)) if values.is_empty() => {
+                    let types = Evaluation::all_known_types(session, &before, parent, context)?;
+                    return types.iter().any(generics::is_known_empty).then(|| {
+                        vec![Evaluation::new_tuple(session.sync_odoo, Some(vec![]), aug_assign.range)]
+                    });
+                }
                 Some(_) => return None,
                 None => {}
             }
         }
-        let Some(left) = Evaluation::all_known_types(session, &before, parent, context) else {
+        let Some(left) = Evaluation::operand_types(session, &before, parent, context) else {
             return Some(vec![]);
         };
         let (right, _) = Evaluation::eval_from_ast(
@@ -1195,7 +1211,7 @@ impl Evaluation {
             false,
             required_dependencies,
         );
-        let right = Evaluation::all_known_types(session, &right, parent, context);
+        let right = Evaluation::operand_types(session, &right, parent, context);
         Evaluation::ensure_bases_of(session, left.iter().chain(right.iter().flatten()), parent, required_dependencies);
         let results = operators::augmented_results(session, &left, op, right.as_deref()).unwrap_or_default();
         if !has_constant && results.len() == left.len() && results.iter().all(|result| left.contains(result)) {
@@ -1229,6 +1245,16 @@ impl Evaluation {
             }
         }
         (!types.is_empty()).then_some(types)
+    }
+
+    /// `all_known_types` of an operand, which cannot be `None`: see `generics::without_none`.
+    fn operand_types(
+        session: &mut SessionInfo,
+        evals: &[Evaluation],
+        parent: SymbolKey,
+        context: &Context,
+    ) -> Option<Vec<EvaluationSymbolPtr>> {
+        Evaluation::all_known_types(session, evals, parent, context).map(generics::without_none)
     }
 
     /// Whether the value of `ptr` may be of any type, though one is known: a parameter known by its default, through
@@ -2472,6 +2498,61 @@ impl Evaluation {
                 if session.st()[variable].is_enum_member && SymbolKey::from(session.st()[variable].parent()) == scope)
     }
 
+    /// The types of the object subscripted in `sub`, from those of each of its values, and whether a literal is left out
+    /// that is one of the values too; if so, whether the types cover what it holds (`generics::covers_literal`).
+    fn subscripted_types(
+        session: &mut SessionInfo,
+        values: Vec<Vec<EvaluationSymbolPtr>>,
+        sub: &ruff_python_ast::ExprSubscript,
+    ) -> (Vec<EvaluationSymbolPtr>, Option<bool>) {
+        if let [types] = values.as_slice() && types.len() < 2 {
+            return (values.into_iter().flatten().collect(), None);
+        }
+        let several = values.len() > 1;
+        let is_typed_dict = |session: &SessionInfo, ptr: &EvaluationSymbolPtr| {
+            ptr.has_weak()
+                && ptr.get_weak().instance == Some(true)
+                && ptr.upgrade_weak(session.st()).is_some_and(|symbol| generics::is_typed_dict(session, symbol))
+        };
+        // An attribute assigned in several places: the type it is declared or given with says more than what a
+        // literal holds at first (`self.x: dict[str, X] = {}`, then `self.x = {"a": 1}`).
+        let typed: Vec<EvaluationSymbolPtr> = match several && sub.value.is_attribute_expr() {
+            true => values
+                .iter()
+                .flatten()
+                .filter(|ptr| generics::type_args(ptr).is_some() && !generics::has_literal_items(ptr))
+                .cloned()
+                .collect(),
+            false => vec![],
+        };
+        let mut result: Vec<EvaluationSymbolPtr> = vec![];
+        let mut left_out = None;
+        for types in values {
+            // `movie["key"]` where `movie` is annotated with a `TypedDict` and initialized with a dict literal:
+            // its declared keys say the type, not the open item types of the initializer.
+            let only_typed_dicts = sub.slice.is_string_literal_expr() && types.iter().any(|ptr| is_typed_dict(session, ptr));
+            for ptr in types {
+                if only_typed_dicts && !is_typed_dict(session, &ptr) {
+                    continue;
+                }
+                if !typed.is_empty() && generics::has_literal_items(&ptr) {
+                    let is_covered = typed.iter().any(|declared| generics::covers_literal(session, declared, &ptr));
+                    left_out = Some(is_covered && left_out != Some(false));
+                    continue;
+                }
+                // a class among objects has no items of its own (`type[X] | list[int]`)
+                if several && ptr.has_weak() && ptr.get_weak().instance == Some(false) {
+                    continue;
+                }
+                match result.iter_mut().find(|known| several && generics::is_same_type(session, known, &ptr)) {
+                    Some(known) => generics::open_as(known, &ptr),
+                    None => result.push(ptr),
+                }
+            }
+        }
+        (result, left_out)
+    }
+
     /// Whether `records[index]` is records again: for a model, an integer or a slice (`records[0]`, `records[1:]`); a
     /// string (`records[field_name]`) reads the value of a field, and an index of unknown type says nothing. For
     /// another class, always (`__getitem__ -> Self`).
@@ -2702,10 +2783,13 @@ impl Evaluation {
                 let Some(&class) = session.sync_odoo.get_symbol("", (&[module], &[name]), u32::MAX).last() else {
                     return vec![];
                 };
-                vec![generics::with_type_args(
-                    generics::weak(class, Some(for_annotation)),
-                    args,
-                )]
+                let ptr = generics::weak(class, Some(for_annotation));
+                // `Tuple[()]`
+                vec![if args.is_empty() && name == "tuple" {
+                    generics::as_empty(ptr)
+                } else {
+                    generics::with_type_args(ptr, args)
+                }]
             }
             SpecialForm::Generic
             | SpecialForm::Protocol
@@ -3243,7 +3327,8 @@ impl Evaluation {
     }
 
     /// `typed_dict.get("key")`: the type of the field and `None`, or that of the given default, instead of the value
-    /// type of the mapping. Nothing when the type of the default is not known.
+    /// type of the mapping. Nothing when the type of the default is not known. The item of a dict that is in a literal
+    /// (`movies[0].get("title")`) is of an open union, as the other items of it.
     fn typed_dict_get_results(
         session: &mut SessionInfo,
         base_eval_ptrs: &[EvaluationSymbolPtr],
@@ -3253,16 +3338,37 @@ impl Evaluation {
         context: &mut Context,
         required_dependencies: &mut Vec<Vec<SourceFileKey>>,
     ) -> Option<Vec<Evaluation>> {
-        let [EvaluationSymbolPtr::WEAK(weak)] = base_eval_ptrs else { return None };
-        let Some(SymbolKey::Function(function)) = weak.weak.upgrade(session.st()) else { return None };
-        if session.st()[function].name != "get" {
+        let is_get = |ptr: &EvaluationSymbolPtr| {
+            matches!(ptr.upgrade_weak(session.st()), Some(SymbolKey::Function(function)) if session.st()[function].name == "get")
+        };
+        if !base_eval_ptrs.first().is_some_and(is_get) {
             return None;
         }
+        // that of the `TypedDict`: an imported one is found after the dict written for it
+        let is_typed = |ptr: &&EvaluationSymbolPtr| {
+            let receiver = ptr.has_weak().then(|| ptr.get_weak().context.get(ContextKey::BaseAttr)).flatten();
+            matches!(receiver, Some(ContextValue::SYMBOL(receiver))
+                if receiver.upgrade(session.st()).is_some_and(|class| generics::is_typed_dict(session, class)))
+        };
+        let (typed, written): (Vec<&EvaluationSymbolPtr>, Vec<&EvaluationSymbolPtr>) = base_eval_ptrs.iter().partition(is_typed);
+        let [typed] = typed.as_slice() else { return None };
+        let EvaluationSymbolPtr::WEAK(weak) = typed else { return None };
+        let mut is_open = generics::is_open_union_alternative(typed);
+        // the same method of the dict written for it (`movie: Movie = {"title": "x"}`)
+        for ptr in written.iter() {
+            let values = match ptr.has_weak().then(|| ptr.get_weak().context.get(ContextKey::ReceiverTypeArgs)).flatten() {
+                Some(ContextValue::TypeArgs(args)) if args.iter().flatten().any(generics::is_literal_item) => args.last()?,
+                _ => return None,
+            };
+            // Values of one type say what the item is without the declared type: open as any item of a literal. Of
+            // several only the declared type tells which one it is, as for an index (`movie["title"]`); what it holds is open.
+            is_open |= values.iter().filter(|value| !matches!(value, EvaluationSymbolPtr::NONE)).count() < 2;
+        }
+        let is_known = !generics::is_beside_unknown(typed);
         let Some(ContextValue::SYMBOL(receiver)) = weak.context.get(ContextKey::BaseAttr) else { return None };
         let receiver = receiver.upgrade(session.st())?;
         let SymbolKey::Class(class) = receiver else { return None };
-        if !generics::is_typed_dict(session, class.into())
-            || weak.context.get(ContextKey::IsAttrOfInstance).map(|value| value.as_bool()) != Some(true)
+        if weak.context.get(ContextKey::IsAttrOfInstance).map(|value| value.as_bool()) != Some(true)
         {
             return None;
         }
@@ -3277,6 +3383,13 @@ impl Evaluation {
         };
         let Some(Expr::StringLiteral(key)) = argument(0, "key") else { return None };
         let mut results = Evaluation::typed_dict_field_evaluations(session, class, key.value.to_str(), parent)?;
+        for item in results.iter_mut().map(|eval| eval.symbol.get_mut_symbol_ptr()) {
+            if is_open {
+                generics::open_held(item, is_known);
+            } else if !written.is_empty() {
+                generics::open_items(item, is_known);
+            }
+        }
         let Some(default) = argument(1, "default") else {
             results.push(Evaluation::new_none());
             return Some(results);
@@ -4047,6 +4160,7 @@ impl Evaluation {
                 evals.push(Evaluation::new_constant(odoo, ast.expr().clone(), expr.range));
             }
             ExprOrIdent::Expr(Expr::List(expr)) => {
+                let in_place = context.contains_key(&ContextKey::LiteralInPlace);
                 let mut all_values = true;
                 let mut values: Vec<ruff_python_ast::Expr> = Vec::new();
                 // the elements, for the type of the items (`list[int]`). Out of the validation, those that follow
@@ -4071,7 +4185,7 @@ impl Evaluation {
                     }
                 }
                 let types = types.and_then(|types| Evaluation::merged_item_types(session, types));
-                let args = Evaluation::literal_type_args(types.map(|types| vec![types]));
+                let args = Evaluation::literal_type_args(types.map(|types| vec![types]), in_place);
                 evals.push(Evaluation::new_list(session.sync_odoo, Some(values), expr.range).with_type_args(args));
             },
             ExprOrIdent::Expr(Expr::Tuple(expr)) => {
@@ -4103,7 +4217,11 @@ impl Evaluation {
                         all_values = false;
                     }
                 }
-                evals.push(Evaluation::new_tuple(session.sync_odoo, Some(values), expr.range).with_type_args(args));
+                let mut tuple = Evaluation::new_tuple(session.sync_odoo, Some(values), expr.range).with_type_args(args);
+                if expr.elts.is_empty() {
+                    tuple.symbol.sym = generics::as_empty(tuple.symbol.sym);
+                }
+                evals.push(tuple);
             },
             ExprOrIdent::Expr(Expr::Set(expr)) => {
                 let every_item = is_in_validation || session.sync_odoo.evaluation_search.is_some();
@@ -4121,10 +4239,11 @@ impl Evaluation {
                     }
                 }
                 let types = types.and_then(|types| Evaluation::merged_item_types(session, types));
-                let args = Evaluation::literal_type_args(types.map(|types| vec![types]));
+                let args = Evaluation::literal_type_args(types.map(|types| vec![types]), false);
                 evals.push(Evaluation::new_set(session.sync_odoo, expr.range).with_type_args(args));
             },
             ExprOrIdent::Expr(Expr::Dict(expr)) => {
+                let in_place = context.contains_key(&ContextKey::LiteralInPlace);
                 let mut all_values = true;
                 let mut values: Vec<(ruff_python_ast::Expr, ruff_python_ast::Expr)> = Vec::new();
                 // the keys and the values, for their types (`dict[str, int]`); those of a `**other` mapping too, nothing
@@ -4187,7 +4306,7 @@ impl Evaluation {
                     let values = Evaluation::merged_item_types(session, value_types)?;
                     Some(vec![keys, values])
                 });
-                let args = Evaluation::literal_type_args(args);
+                let args = Evaluation::literal_type_args(args, in_place);
                 evals.push(Evaluation::new_dict(session.sync_odoo, Some(values), expr.range).with_type_args(args));
             },
             ExprOrIdent::Expr(Expr::Call(expr)) => {
@@ -4443,6 +4562,15 @@ impl Evaluation {
                 let overridden_candidates = Evaluation::overridden_model_methods(session, &base_eval_ptrs);
                 let mut call_argument_diagnostics = Vec::new();
                 let mut constructor_diagnostics: Vec<Vec<Diag>> = Vec::new();
+                // the classes a method is called on, when they are several types of a union, and what each says of the
+                // values of the arguments (a field that is missing on one model may be on the one of the value)
+                let union_receivers = Evaluation::union_receivers(&base_eval_ptrs);
+                let mut value_diagnostics: Vec<(Wk<SymbolKey>, Vec<Diag>)> = Vec::new();
+                let is_of_several = Evaluation::is_of_several_types(session, &base_eval_ptrs);
+                let is_open_union = base_eval_ptrs.iter().any(generics::is_open_union_alternative);
+                let is_sure_union = !is_open_union && generics::are_sure(&base_eval_ptrs);
+                // the value may be of a type that is not known: nothing is said of the arguments
+                let is_beside_unknown = base_eval_ptrs.iter().any(generics::is_beside_unknown);
                 for (candidate_index, base_eval_ptr) in base_eval_ptrs.iter().enumerate() {
                     call_argument_diagnostics.push(Vec::new()); //one list per evaluation
                     let EvaluationSymbolPtr::WEAK(base_sym_weak_eval) = base_eval_ptr else {continue};
@@ -4468,8 +4596,11 @@ impl Evaluation {
                                 required_dependencies,
                             );
                             let results = decorators::call_callable(session, base_eval_ptr, &positional);
-                            for result in decorators::followed_results(session, results) {
+                            for mut result in decorators::followed_results(session, results) {
                                 if decorators::is_informative(session, &result) {
+                                    if is_of_several || generics::is_beside_unknown(base_eval_ptr) {
+                                        generics::copy_alternative_to_value(&base_sym_weak_eval.context, &mut result);
+                                    }
                                     let mut eval = Evaluation::eval_from_ptr(&result);
                                     eval.range = Some(expr.range());
                                     evals.push(eval);
@@ -4489,8 +4620,11 @@ impl Evaluation {
                                 required_dependencies,
                             );
                             let results = decorators::call_instance(session, base_eval_ptr, &positional);
-                            for result in decorators::followed_results(session, results) {
+                            for mut result in decorators::followed_results(session, results) {
                                 if decorators::is_informative(session, &result) {
+                                    if is_of_several || generics::is_beside_unknown(base_eval_ptr) {
+                                        generics::copy_alternative_to_value(&base_sym_weak_eval.context, &mut result);
+                                    }
                                     let mut eval = Evaluation::eval_from_ptr(&result);
                                     eval.range = Some(expr.range());
                                     evals.push(eval);
@@ -4700,14 +4834,17 @@ impl Evaluation {
                                             ContextValue::SYMBOL(Wk::from(SymbolKey::Class(model))),
                                         );
                                     }
+                                    let mut instance = EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak {
+                                        weak: base_sym_weak_eval.weak,
+                                        context: instance_context,
+                                        instance: Some(true),
+                                        is_super: false,
+                                    });
+                                    // an object of one of several classes (`type[A] | type[B]`)
+                                    generics::copy_alternative_to_value(&base_sym_weak_eval.context, &mut instance);
                                     evals.push(Evaluation{
                                         symbol: EvaluationSymbol {
-                                            sym: EvaluationSymbolPtr::WEAK(EvaluationSymbolWeak {
-                                                weak: base_sym_weak_eval.weak,
-                                                context: instance_context,
-                                                instance: Some(true),
-                                                is_super: false,
-                                            }),
+                                            sym: instance,
                                             get_symbol_hook: None,
                                         },
                                         value: None,
@@ -4848,11 +4985,16 @@ impl Evaluation {
                                     &mut false,
                                     false,
                                 );
-                                diagnostics.extend(checks.into_iter().filter(|diag| !Evaluation::is_arity_diag(diag)));
+                                let checks = checks.into_iter().filter(|diag| !Evaluation::is_arity_diag(diag));
+                                if !union_receivers.is_empty() {
+                                    value_diagnostics.push((call_parent, checks.collect()));
+                                } else if !is_beside_unknown {
+                                    diagnostics.extend(checks);
+                                }
                             }
                         } else if is_in_validation && !base_sym_weak_eval.context.contains_key(&ContextKey::Dynamic) {
                             let on_instance = base_sym_weak_eval.context.get(ContextKey::IsAttrOfInstance).map(|v| v.as_bool());
-                            call_argument_diagnostics.last_mut().unwrap().extend(Evaluation::validate_call_arguments(session,
+                            let mut checks = Evaluation::validate_call_arguments(session,
                                 wrapper.unwrap_or(f),
                                 f,
                                 expr,
@@ -4863,7 +5005,15 @@ impl Evaluation {
                                 Some(parent),
                                 &mut false,
                                 false,
-                            ));
+                            );
+                            if !union_receivers.is_empty() {
+                                let (arity, values) = checks.into_iter().partition(Evaluation::is_arity_diag);
+                                checks = arity;
+                                if is_sure_union {
+                                    value_diagnostics.push((call_parent, values));
+                                }
+                            }
+                            call_argument_diagnostics.last_mut().unwrap().extend(checks);
                         }
                         // the arguments do not fit it, but fit another candidate: its result is not one
                         if unfit_candidates.contains(&candidate_index) || shadowed_candidates.contains(&candidate_index) {
@@ -4979,6 +5129,10 @@ impl Evaluation {
                                 vec![f]
                             };
                             let mut call_results = vec![];
+                            // Of several overloads, whether the arguments give all the type variables of one, and the
+                            // results of others that have some left in their type arguments.
+                            let mut is_overload_bound = false;
+                            let mut unbound_results: Vec<usize> = vec![];
                             for &overload in overloads.iter() {
                                 let mut results: Vec<EvaluationSymbolPtr> = vec![];
                                 for eval in session.st()[overload].evaluations.clone() {
@@ -5046,8 +5200,44 @@ impl Evaluation {
                                     if !inferred.is_empty() {
                                         results = generics::substitute_all(session, &results, &inferred);
                                     }
+                                    // not a parameter without annotation, `Any`, the item of a literal
+                                    let is_known = |types: &Vec<EvaluationSymbolPtr>| {
+                                        !types.is_empty()
+                                            && types.iter().all(|ptr| {
+                                                matches!(ptr, EvaluationSymbolPtr::NONE)
+                                                    || (matches!(
+                                                        ptr.upgrade_weak(session.st()),
+                                                        Some(SymbolKey::Class(_) | SymbolKey::Function(_))
+                                                    ) && !generics::is_any(session, ptr)
+                                                        && !generics::is_open_union_alternative(ptr))
+                                            })
+                                    };
+                                    if overloads.len() > 1
+                                        && expr.arguments.keywords.iter().all(|keyword| keyword.arg.is_some())
+                                        && positional.iter().chain(keywords.iter().map(|(_, types)| types)).all(is_known)
+                                    {
+                                        is_overload_bound |=
+                                            !results.iter().any(|result| generics::has_type_vars(session, result));
+                                        unbound_results.extend(
+                                            results
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, result)| {
+                                                    generics::type_args(result).is_some()
+                                                        && generics::has_type_vars(session, result)
+                                                })
+                                                .map(|(index, _)| call_results.len() + index),
+                                        );
+                                    }
                                 }
                                 call_results.extend(results);
+                            }
+                            // `os.path.splitext(p: PathLike[AnyStr]) -> tuple[AnyStr, AnyStr]` for a `str`: the overload
+                            // does not take the arguments, another one does
+                            if is_overload_bound {
+                                for index in unbound_results.into_iter().rev() {
+                                    call_results.remove(index);
+                                }
                             }
                             // Several overloads, or a union after substitution (`-> _VT | _T`): see
                             // `merge_alternatives`.
@@ -5101,6 +5291,11 @@ impl Evaluation {
                                 {
                                     continue;
                                 }
+                                // what a method of the types of a union gives (`f()[0].sudo()`) is of a union too, and
+                                // of a type that is not known when the receiver may be of one
+                                if is_of_several || generics::is_beside_unknown(base_eval_ptr) {
+                                    generics::copy_alternative_to_value(&base_sym_weak_eval.context, &mut eval_ptr);
+                                }
                                 evals.push(Evaluation {
                                     symbol: EvaluationSymbol {
                                         sym: eval_ptr,
@@ -5120,13 +5315,15 @@ impl Evaluation {
                 }
                 // A method of the types of a union: at run time the value is of one of them, so the
                 // call is wrong only if the arguments fit none
-                if base_eval_ptrs.iter().any(generics::is_union_alternative)
-                    && (base_eval_ptrs.iter().any(generics::is_open_union_alternative)
-                        || call_argument_diagnostics
-                            .iter()
-                            .any(|diags| !diags.iter().any(Evaluation::is_arity_diag)))
-                {
-                    call_argument_diagnostics.clear();
+                if base_eval_ptrs.iter().any(generics::is_union_alternative) {
+                    if is_open_union || call_argument_diagnostics.iter().any(|diags| !diags.iter().any(Evaluation::is_arity_diag)) {
+                        for diags in call_argument_diagnostics.iter_mut() {
+                            diags.retain(|diag| is_sure_union && !Evaluation::is_arity_diag(diag));
+                        }
+                    }
+                    if !is_beside_unknown {
+                        diagnostics.extend(Evaluation::reported_by_all(&union_receivers, value_diagnostics));
+                    }
                 }
                 diagnostics.extend(Evaluation::process_argument_diagnostics(session, expr, call_argument_diagnostics, base_eval_ptrs.len()));
                 // one of several classes (`klass = A`, `if x: klass = B`): wrong only when the arguments fit none
@@ -5146,6 +5343,8 @@ impl Evaluation {
                 let mut base_count = 0usize;
                 let mut models_without: Vec<String> = vec![];
                 let mut orm_bases = 0usize;
+                // whether a type of a union may have the attribute, though none is found on it
+                let mut may_be_of_another = false;
                 for base_eval in base_evals.iter() {
                     let base_ref = base_eval.symbol.get_symbol(session, Some(context), &mut diagnostics, Some(parent));
                     if base_ref.is_expired_if_weak(session.st())
@@ -5153,6 +5352,11 @@ impl Evaluation {
                     {
                         return AnalyzeAstResult::from_only_diagnostics(diagnostics);
                     }
+                    // the fields of several types of a union (`f()[0].partner_id`): their values are of one too
+                    let of_union = match &base_ref {
+                        EvaluationSymbolPtr::WEAK(weak) if base_evals.len() > 1 => Some(&weak.context),
+                        _ => None,
+                    };
                     let bases = SymbolTable::follow_ref(&base_ref, session, Some(context), false, false, None, None);
                     // `f.cache_clear()` on `@functools.cache def f`: the attributes of what the decorators made of `f`.
                     let bases: Vec<EvaluationSymbolPtr> = bases
@@ -5246,6 +5450,11 @@ impl Evaluation {
                             for diagnostic in attributes_diagnostics.iter_mut() {
                                 diagnostic.set_range(expr.range());
                             }
+                            may_be_of_another |= attributes.is_empty()
+                                && generics::is_union_alternative(ibase)
+                                && (generics::may_have_any_member(session, ibase)
+                                    || !SymbolTable::get_member_symbol(
+                                        session, base_loc, "__getattr__", None, false, false, true, false, false).0.is_empty());
                             diagnostics.extend(attributes_diagnostics);
                             if attributes.is_empty()
                                 && !is_in_validation
@@ -5306,11 +5515,6 @@ impl Evaluation {
                                         if let Some(dynamic) = ibase.get_weak().context.get(ContextKey::Dynamic) {
                                             weak.context.insert(ContextKey::Dynamic, dynamic.clone());
                                         }
-                                        // a member of one type of a union is one alternative too
-                                        let alternative = ibase.get_weak().context.get(ContextKey::UnionAlternative);
-                                        if let Some(alternative) = alternative.cloned() {
-                                            weak.context.insert(ContextKey::UnionAlternative, alternative);
-                                        }
                                         // reached through the class itself (`Model.field`): a descriptor is not
                                         // resolved
                                         if ibase.get_weak().instance == Some(false) {
@@ -5333,6 +5537,11 @@ impl Evaluation {
                                             let args = ContextValue::TypeArgs(args.clone());
                                             weak.context.insert(ContextKey::ReceiverTypeArgs, args);
                                         }
+                                    }
+                                    // a member of one type of a union is one alternative too
+                                    generics::copy_alternative(&ibase.get_weak().context, &mut eval.symbol.sym);
+                                    if let Some(of_union) = of_union {
+                                        generics::copy_alternative_to_value(of_union, &mut eval.symbol.sym);
                                     }
                                     evals.push(eval);
                                 });
@@ -5401,6 +5610,9 @@ impl Evaluation {
                                 }
                         }
                     }
+                }
+                if may_be_of_another {
+                    evals.iter_mut().for_each(|eval| generics::mark_unsure(eval.symbol.get_mut_symbol_ptr()));
                 }
                 // no type of the base has the attribute, and all are records of models known entirely
                 if evals.is_empty() && !models_without.is_empty() && models_without.len() + orm_bases == base_count {
@@ -5573,24 +5785,45 @@ impl Evaluation {
                 }
             },
             ExprOrIdent::Expr(Expr::Subscript(sub)) => 'subscript: {
-                let (eval_left, diags) = Evaluation::eval_from_context(session, &sub.value, parent, max_infer, false, required_dependencies, context);
+                // the item of a literal written here; a slice is another list, which may be changed later
+                let is_item_in_place =
+                    matches!(sub.value.as_ref(), Expr::List(_) | Expr::Dict(_)) && !sub.slice.is_slice_expr();
+                let (eval_left, diags) = if is_item_in_place {
+                    let mut context = context.clone();
+                    context.insert(ContextKey::Range, ContextValue::RANGE(sub.value.range()));
+                    context.insert(ContextKey::LiteralInPlace, ContextValue::BOOLEAN(true));
+                    let value = ExprOrIdent::Expr(&sub.value);
+                    let result =
+                        Evaluation::analyze_ast(session, &value, parent, max_infer, &mut context, false, required_dependencies);
+                    (result.evaluations, result.diagnostics)
+                } else {
+                    Evaluation::eval_from_context(session, &sub.value, parent, max_infer, false, required_dependencies, context)
+                };
                 diagnostics.extend(diags);
-                // of several values (an attribute assigned in several places), the one whose type says what its items
-                // are (`dict[str, X]` before `{}`), whatever the order they were found in
-                let left = match eval_left.len() > 1 {
+                // the types of each of several values (the alternatives a call returns, an attribute assigned in several
+                // places); empty for a value that has no items
+                let values: Vec<Vec<EvaluationSymbolPtr>> = match eval_left.len() > 1 {
                     true => eval_left
                         .iter()
-                        .find(|left| {
+                        .map(|left| {
                             let symbol = left
                                 .symbol
                                 .get_symbol(session, Some(context), &mut vec![], Some(parent));
+                            if symbol.is_expired_if_weak(session.st()) || Evaluation::is_enum_value(session, &symbol, parent) {
+                                return vec![];
+                            }
                             SymbolTable::follow_ref(&symbol, session, None, false, false, None, None)
-                                .iter()
-                                .any(|followed| generics::type_args(followed).is_some())
                         })
-                        .or(eval_left.first()),
-                    false => eval_left.first(),
+                        .collect(),
+                    false => vec![],
                 };
+                // the one that decides whether this is a type (`List[X]`) or an item: the one whose type says what its
+                // items are (`dict[str, X]` before `{}`), whatever the order they were found in
+                let left = values
+                    .iter()
+                    .position(|types| types.iter().any(|followed| generics::type_args(followed).is_some()))
+                    .and_then(|index| eval_left.get(index))
+                    .or(eval_left.first());
                 let base = left
                     .map(|left| {
                         left.symbol
@@ -5694,21 +5927,23 @@ impl Evaluation {
                         break 'subscript;
                     }
                 let bases = SymbolTable::follow_ref(base, session, None, false, false, None, None);
-                // `movie["key"]` where `movie` is annotated with a `TypedDict` and initialized with a dict literal:
-                // its declared keys say the type, not the open item types of the initializer.
-                let is_typed_dict_base = |base: &EvaluationSymbolPtr| {
-                    base.has_weak()
-                        && base.get_weak().instance == Some(true)
-                        && base.upgrade_weak(session.st())
-                            .is_some_and(|symbol| generics::is_typed_dict(session, symbol))
+                let is_class_object = |base: &EvaluationSymbolPtr| base.has_weak() && base.get_weak().instance == Some(false);
+                // an item of an object: any of the values may be the one that is subscripted
+                let values = match values.len() > 1 && !for_annotation && !bases.iter().any(is_class_object) {
+                    true => values,
+                    false => vec![bases],
                 };
-                let bases: Vec<EvaluationSymbolPtr> = if matches!(sub.slice.as_ref(), Expr::StringLiteral(_))
-                    && bases.iter().any(is_typed_dict_base)
-                {
-                    bases.into_iter().filter(is_typed_dict_base).collect()
-                } else {
-                    bases
-                };
+                let (bases, left_out) = Evaluation::subscripted_types(session, values, sub);
+                let of_objects = !bases.iter().any(is_class_object);
+                let is_union = bases.len() > 1 && of_objects;
+                let mut is_open = left_out.is_some() || (is_union && bases.iter().any(generics::is_open_union_alternative));
+                let mut is_sure = left_out != Some(false) && generics::are_sure(&bases);
+                // whether one of the types has an item of unknown type (`tuple` among `tuple[str, int]`)
+                let mut has_unknown = false;
+                // whether one of the types does not say whether it has items, or of which type (`object`, `list`)
+                let mut has_unknown_base = false;
+                // whether a tuple has `None` there
+                let mut has_none = false;
                 let mut type_args: Option<generics::TypeArgs> = None;
                 let first_item = evals.len();
                 let all_parameterized_classes = !bases.is_empty()
@@ -5788,6 +6023,10 @@ impl Evaluation {
                                             generics::with_type_args(new_base, args)
                                         }
                                     }
+                                    // `tuple[()]`
+                                    None if args.is_empty() && generics::is_tuple(session, SymbolKey::Class(class)) => {
+                                        generics::as_empty(new_base)
+                                    }
                                     None => generics::with_type_args(new_base, args),
                                 };
                                 evals.push(Evaluation {
@@ -5803,11 +6042,20 @@ impl Evaluation {
                         }
                         _ => {}
                     }
+                    if matches!(base, EvaluationSymbolPtr::ANY) || (is_union && generics::is_any(session, base)) {
+                        has_unknown = true;
+                        continue;
+                    }
+                    if is_union && generics::lacks_item(session, base, &sub.slice) {
+                        continue;
+                    }
                     if !base.has_weak() {
                         continue;
                     }
+                    let first_of_base = evals.len();
                     let base_is_instance = base.has_weak() && base.get_weak().instance == Some(true);
                     let base_args = generics::type_args(base).cloned();
+                    let base_ptr = base;
                     let base = base.upgrade_weak(session.st()).unwrap();
                     // `movie["key"]`: the type of a `TypedDict` field.
                     if let SymbolKey::Class(class) = base
@@ -5822,6 +6070,11 @@ impl Evaluation {
                         )
                     {
                         for mut eval in evaluations {
+                            // of a dict in a literal (`movies[0]["title"]`): open as its other items
+                            if generics::is_open_union_alternative(base_ptr) {
+                                let is_known = !generics::is_beside_unknown(base_ptr);
+                                generics::open_held(eval.symbol.get_mut_symbol_ptr(), is_known);
+                            }
                             eval.range = Some(sub.range());
                             evals.push(eval);
                         }
@@ -5831,6 +6084,11 @@ impl Evaluation {
                     // `tuple[A, B][1]`: the item at an integer literal index.
                     if let Some(items) = generics::tuple_item(session, tuple_args.as_ref(), &sub.slice) {
                         for item in items {
+                            if matches!(item, EvaluationSymbolPtr::ANY) {
+                                has_unknown = true;
+                                continue;
+                            }
+                            has_none |= matches!(item, EvaluationSymbolPtr::NONE);
                             let mut item_eval = Evaluation::eval_from_ptr(&item);
                             item_eval.range = Some(sub.range());
                             evals.push(item_eval);
@@ -5850,6 +6108,7 @@ impl Evaluation {
                     ).0;
                     let is_slice = matches!(*sub.slice, Expr::Slice(_));
                     let get_item_symbols = Evaluation::select_getitem_overloads(session, get_item_symbols, is_slice);
+                    let has_get_item = !get_item_symbols.is_empty();
                     let mut typed_items: Vec<EvaluationSymbolPtr> = vec![];
                     for get_item in get_item_symbols {
                         let item_bindings = generics::owner_class(session, get_item)
@@ -5857,9 +6116,14 @@ impl Evaluation {
                             .map(|owner| generics::bindings_for(session, base, base_args.as_ref(), owner))
                             .unwrap_or_default();
                         // A method of a stub without type arguments gives no item (see `ensure_evaluations_for_use`).
+                        // In a union, that of a class without type parameters does (`str` in `str | list[str]`): the
+                        // item would else be of a type that is not known.
+                        let is_plain = is_union
+                            && generics::owner_class(session, get_item)
+                                .is_some_and(|owner| !generics::has_type_params(session, owner));
                         let typed = match get_item {
                             SymbolKey::Function(f) => {
-                                SyncOdoo::ensure_evaluations_for_use(session, f, !item_bindings.is_empty())
+                                SyncOdoo::ensure_evaluations_for_use(session, f, !item_bindings.is_empty() || is_plain)
                             }
                             _ => true,
                         };
@@ -5933,6 +6197,14 @@ impl Evaluation {
                         item_eval.range = Some(sub.range());
                         evals.push(item_eval);
                     }
+                    // `tuple` without type arguments, a slice of `tuple[A, B]`, a `__getitem__` that does not say what it
+                    // gives. Not a `list` or a `dict` without them: often the `[]` that is filled later.
+                    has_unknown |= evals.len() == first_of_base
+                        && (tuple_args.is_some()
+                            || generics::is_tuple(session, base)
+                            || (has_get_item && !generics::has_type_params(session, base)));
+                    has_unknown_base |= evals.len() == first_of_base
+                        && (has_get_item || (is_union && generics::may_have_any_member(session, base_ptr)));
                 }
                 // Overloads (`__getitem__(int)`, implementation) may give the same item twice.
                 let mut unique: Vec<Evaluation> = vec![];
@@ -5940,6 +6212,53 @@ impl Evaluation {
                     if !unique.iter().any(|u| u.symbol == eval.symbol) {
                         unique.push(eval);
                     }
+                }
+                // the type of a parameter without annotation (`def f(x: T) -> tuple[A, int] | tuple[T, int]`, `f(param)[0]`)
+                if is_union {
+                    unique.retain(|eval| {
+                        let item = eval.symbol.get_symbol_ptr();
+                        let is_known = !matches!(item.upgrade_weak(session.st()), Some(SymbolKey::Variable(_)))
+                            || !SymbolTable::follow_ref(item, session, None, false, false, None, None)
+                                .iter()
+                                .any(|ptr| matches!(ptr.upgrade_weak(session.st()), Some(SymbolKey::Variable(_))));
+                        has_unknown |= !is_known;
+                        is_known
+                    });
+                }
+                // `None` alone says little: often the value at first (`self.pair = (None, None)`), or that of an early
+                // `return None, None`, beside others that the server does not find
+                if has_none && !has_unknown && unique.iter().all(|eval| matches!(eval.symbol.get_symbol_ptr(), EvaluationSymbolPtr::NONE)) {
+                    unique.clear();
+                }
+                // the items of several types are judged as all there are: not when the value itself may be of one more, that
+                // is not known (`return given`, `return given.compute()` beside `return record, 1`)
+                if is_union && !has_unknown && unique.len() > 1 {
+                    has_unknown = has_unknown_base
+                        || bases.iter().any(generics::is_beside_unknown_value)
+                        || eval_left.iter().any(|left| {
+                            let ptr = left.symbol.get_symbol_ptr();
+                            generics::is_beside_unknown_value(ptr) || Evaluation::may_be_any(session, ptr, 0)
+                        });
+                }
+                if is_union && !unique.is_empty() && has_unknown {
+                    unique.push(Evaluation::eval_from_ptr(&EvaluationSymbolPtr::ANY));
+                    is_open = true;
+                    is_sure = false;
+                }
+                if is_open || (unique.len() > 1 && (is_union || has_none)) {
+                    let items = unique.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+                    unique = generics::union_of_items(session, items, is_open, is_sure)
+                        .into_iter()
+                        .map(|mut item| {
+                            // what the items of a literal hold may change as they do (`self.x["k"][0]`)
+                            if left_out.is_some() {
+                                generics::open_held(&mut item, is_sure);
+                            }
+                            let mut eval = Evaluation::eval_from_ptr(&item);
+                            eval.range = Some(sub.range());
+                            eval
+                        })
+                        .collect();
                 }
                 evals.extend(unique);
             },
@@ -6051,7 +6370,7 @@ impl Evaluation {
                             (left, None)
                         }
                     };
-                    let left_types = Evaluation::all_known_types(session, &left, parent, context);
+                    let left_types = Evaluation::operand_types(session, &left, parent, context);
                     // the operators of a recordset and `"%s" % x` give their type whatever the right operand; with an
                     // unknown left one, it tells nothing: evaluated for the checks and the searches only
                     let alone: Option<Vec<EvaluationSymbolPtr>> = left_types.as_ref().and_then(|types| {
@@ -6080,7 +6399,7 @@ impl Evaluation {
                     };
                     let results = match (left_types, alone) {
                         (_, Some(results)) => results,
-                        (Some(left_types), None) => match Evaluation::all_known_types(session, &right, parent, context)
+                        (Some(left_types), None) => match Evaluation::operand_types(session, &right, parent, context)
                         {
                             Some(right_types) => {
                                 let objects = left_types.iter().chain(right_types.iter());
@@ -6103,10 +6422,16 @@ impl Evaluation {
                 diagnostics.extend(diags);
                 // Each branch is evaluated where it stands, not where the whole ternary does, so
                 // that it sees what its own scope holds there
-                let (body_evals, diags) = Evaluation::eval_from_context(session, &if_expr.body, parent, &if_expr.body.range().end(), false, required_dependencies, context);
+                let (mut body_evals, diags) = Evaluation::eval_from_context(session, &if_expr.body, parent, &if_expr.body.range().end(), false, required_dependencies, context);
                 diagnostics.extend(diags);
-                let (orelse_evals, diags) = Evaluation::eval_from_context(session, &if_expr.orelse, parent, &if_expr.orelse.range().end(), false, required_dependencies, context);
+                let (mut orelse_evals, diags) = Evaluation::eval_from_context(session, &if_expr.orelse, parent, &if_expr.orelse.range().end(), false, required_dependencies, context);
                 diagnostics.extend(diags);
+                // `known() if flag else missing()`: what is not known leaves no other trace
+                if body_evals.is_empty() || orelse_evals.is_empty() {
+                    for eval in body_evals.iter_mut().chain(orelse_evals.iter_mut()) {
+                        generics::mark_beside_unknown_value(eval.symbol.get_mut_symbol_ptr());
+                    }
+                }
                 // `items if flag else []`: the empty container says nothing more than the `list[Item]` of the other
                 // branch (as `items or []`, see `merge_alternatives`)
                 if Evaluation::is_empty_container(&if_expr.orelse)
@@ -7172,6 +7497,60 @@ impl Evaluation {
         fits.into_iter()
             .filter(|(_, fit)| !fit)
             .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The classes that the methods `candidates` are called on, when they are several types of a union; else empty.
+    fn union_receivers(candidates: &[EvaluationSymbolPtr]) -> Vec<Wk<SymbolKey>> {
+        let mut receivers = vec![];
+        if candidates.iter().any(generics::is_union_alternative) {
+            for candidate in candidates.iter().filter(|candidate| candidate.has_weak()) {
+                if let Some(ContextValue::SYMBOL(receiver)) = candidate.get_weak().context.get(ContextKey::BaseAttr)
+                    && !receivers.contains(receiver)
+                {
+                    receivers.push(*receiver);
+                }
+            }
+        }
+        if receivers.len() > 1 { receivers } else { vec![] }
+    }
+
+    /// Whether `candidates`, what is called, are of several types of a union: other classes, or one with other type arguments
+    /// (`list[A] | list[B]`). Several methods of one type (a model that is extended) are not.
+    fn is_of_several_types(session: &SessionInfo, candidates: &[EvaluationSymbolPtr]) -> bool {
+        if !candidates.iter().any(generics::is_union_alternative) {
+            return false;
+        }
+        let of_receiver = |candidate: &EvaluationSymbolPtr, key: ContextKey| candidate.get_weak().context.get(key).cloned();
+        let is_method = |candidate: &EvaluationSymbolPtr| of_receiver(candidate, ContextKey::BaseAttr).is_some();
+        let mut candidates = candidates.iter().filter(|candidate| candidate.has_weak());
+        let Some(first) = candidates.next() else { return false };
+        candidates.any(|other| match is_method(first) && is_method(other) {
+            true => [ContextKey::BaseAttr, ContextKey::ReceiverTypeArgs]
+                .into_iter()
+                .any(|key| of_receiver(first, key) != of_receiver(other, key)),
+            // a class, an object with `__call__`
+            false => !generics::is_same_type(session, first, other),
+        })
+    }
+
+    /// Of the diagnostics of the arguments of a call on each of `receivers`, those that all of them give at the same place:
+    /// the value is of one of them. Told as for the first one.
+    fn reported_by_all(receivers: &[Wk<SymbolKey>], diagnostics: Vec<(Wk<SymbolKey>, Vec<Diag>)>) -> Vec<Diag> {
+        let Some(first) = receivers.first() else { return vec![] };
+        let is_reported = |receiver: &Wk<SymbolKey>, diag: &Diag| {
+            diagnostics
+                .iter()
+                .filter(|(other, _)| other == receiver)
+                .flat_map(|(_, diags)| diags)
+                .any(|other| other.code() == diag.code() && other.range() == diag.range())
+        };
+        diagnostics
+            .iter()
+            .filter(|(receiver, _)| receiver == first)
+            .flat_map(|(_, diags)| diags)
+            .filter(|diag| receivers.iter().all(|receiver| is_reported(receiver, diag)))
+            .cloned()
             .collect()
     }
 

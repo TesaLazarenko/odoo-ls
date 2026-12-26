@@ -24,7 +24,7 @@ use ruff_python_ast::{Alias, ExceptHandler, Expr, Identifier, Stmt};
 use ruff_python_ast::comparable::ComparableExpr;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_text_size::{Ranged, TextRange};
-use crate::core::symbols::SymbolTable;
+use crate::core::symbols::{ClassSymbol, SymbolTable};
 use crate::core::symbols::function_symbol::{Argument, ArgumentType, FunctionSymbol};
 use crate::core::symbols::symbol_keys::{FunctionKey, SymbolKey, VariableKey, Wk};
 use crate::threads::SessionInfo;
@@ -872,33 +872,106 @@ pub fn tuple_type_args(session: &mut SessionInfo, class: SymbolKey, args: Option
     Some(result)
 }
 
-/// The item at index `index` (an integer literal, negative from the end; any other expression is the union
-/// of the element types) of a tuple of several types (`tuple[A, B]`): its alternatives, empty when unknown.
-/// `None` when `args` is not such a tuple or `index` is a slice.
-pub fn tuple_item(session: &SessionInfo, args: Option<&TypeArgs>, index: &ruff_python_ast::Expr) -> Option<Vec<EvaluationSymbolPtr>> {
+/// `1` or `-1` written as a literal.
+fn literal_index(index: &ruff_python_ast::Expr) -> Option<i64> {
     use ruff_python_ast::{Expr, UnaryOp};
+    match index {
+        Expr::NumberLiteral(number) => number.value.as_int()?.as_i64(),
+        Expr::UnaryOp(unary) if unary.op == UnaryOp::USub => literal_index(&unary.operand).map(|value| -value),
+        _ => None,
+    }
+}
+
+/// `ptr`, a container, marked as empty (`ContextKey::KnownEmpty`).
+pub fn as_empty(mut ptr: EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+    if ptr.has_weak() {
+        ptr.get_mut_weak().context.insert(ContextKey::KnownEmpty, ContextValue::BOOLEAN(true));
+    }
+    ptr
+}
+
+pub fn is_known_empty(ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && ptr.get_weak().context.contains_key(&ContextKey::KnownEmpty)
+}
+
+/// Marks `ptr` as a value that may be of a type that is not known (`ContextKey::BesideUnknownValue`).
+pub fn mark_beside_unknown_value(ptr: &mut EvaluationSymbolPtr) {
+    if ptr.has_weak() {
+        ptr.get_mut_weak().context.insert(ContextKey::BesideUnknownValue, ContextValue::BOOLEAN(true));
+    }
+}
+
+pub fn is_beside_unknown_value(ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak() && ptr.get_weak().context.contains_key(&ContextKey::BesideUnknownValue)
+}
+
+/// `object`: a value of this declared type may be of any.
+pub fn is_object(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.upgrade_weak(session.st()).is_some_and(|symbol| matches!(symbol, SymbolKey::Class(_))
+        && session.st().name(symbol) == "object" && session.sync_odoo.match_tree_from_any_entry(symbol, (&["builtins"], &["object"])))
+}
+
+/// Whether an object of `ptr`, one type of a union without a known member (`__getitem__`), may have it: that of a name that is
+/// not found or a type variable, of `object`, of a class with a base that is not known.
+pub fn may_have_any_member(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    match ptr.upgrade_weak(session.st()) {
+        Some(SymbolKey::Variable(_)) => true,
+        Some(SymbolKey::Class(class)) => {
+            is_object(session, ptr) || crate::core::constructors::resolution_order(session, class, 0).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// The sequences that are subscripted with a number or a slice only. Not their subclasses: one may take a key too.
+const SEQUENCES: [(&str, &str); 6] = [
+    ("builtins", "list"),
+    ("builtins", "bytes"),
+    ("builtins", "bytearray"),
+    ("builtins", "range"),
+    ("typing", "Sequence"),
+    ("typing", "MutableSequence"),
+];
+
+/// Whether `ptr`, one type of a union, surely has no item at `index`: the item is that of another type. An empty
+/// container, a tuple of one item at another index, a sequence or a string with the key of a mapping (`x["key"]`).
+pub fn lacks_item(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr, index: &ruff_python_ast::Expr) -> bool {
+    let Some(class) = ptr.upgrade_weak(session.st()) else { return false };
+    if is_known_empty(ptr) {
+        return true;
+    }
+    if index.is_string_literal_expr() {
+        return is_tuple(session, class)
+            || session.sync_odoo.get_ts_string().upgrade(session.st()) == Some(class)
+            || SEQUENCES.iter().any(|&(module, name)| {
+                session.st().name(class) == name && session.sync_odoo.match_tree_from_any_entry(class, (&[module], &[name]))
+            });
+    }
+    match type_args(ptr).map(Vec::as_slice) {
+        Some([only]) if is_tuple(session, class) && !only.iter().any(is_unpacked) =>
+            literal_index(index).is_some_and(|index| !matches!(index, 0 | -1)),
+        _ => false,
+    }
+}
+
+/// The item at index `index` (an integer literal, negative from the end; any other expression is the union
+/// of the element types) of a tuple of several types (`tuple[A, B]`): its alternatives, empty when out of range,
+/// `EvaluationSymbolPtr::ANY` when the type at this index is unknown. `None` when `args` is not such a tuple or
+/// `index` is a slice.
+pub fn tuple_item(session: &SessionInfo, args: Option<&TypeArgs>, index: &ruff_python_ast::Expr) -> Option<Vec<EvaluationSymbolPtr>> {
     let args = args?;
     if args.len() < 2 || (args.len() == 2 && is_ellipsis(session, &args[1])) {
         return None;
     }
-    let literal = |expr: &Expr| match expr {
-        Expr::NumberLiteral(number) => number.value.as_int()?.as_i64(),
-        _ => None,
-    };
-    let index = match index {
-        Expr::Slice(_) => return None,
-        Expr::UnaryOp(unary) if unary.op == UnaryOp::USub => literal(&unary.operand).map(|value| -value),
-        other => literal(other),
-    };
-    let Some(index) = index else {
+    if index.is_slice_expr() {
+        return None;
+    }
+    let Some(index) = literal_index(index) else {
         // A non-literal index: the value may be the item of any position.
         let mut alternatives: Vec<EvaluationSymbolPtr> = vec![];
         for position in args.iter() {
             for alternative in position.iter() {
-                if alternative.has_weak()
-                    && type_var_of(session, alternative).is_none()
-                    && !alternatives.contains(alternative)
-                {
+                if is_item_type(session, alternative) && !alternatives.contains(alternative) {
                     alternatives.push(alternative.clone());
                 }
             }
@@ -907,7 +980,13 @@ pub fn tuple_item(session: &SessionInfo, args: Option<&TypeArgs>, index: &ruff_p
     };
     let index = if index < 0 { args.len() as i64 + index } else { index };
     let Some(alternatives) = usize::try_from(index).ok().and_then(|i| args.get(i)) else { return Some(vec![]) };
-    Some(alternatives.iter().filter(|p| p.has_weak() && type_var_of(session, p).is_none()).cloned().collect())
+    let known: Vec<EvaluationSymbolPtr> = alternatives.iter().filter(|p| is_item_type(session, p)).cloned().collect();
+    Some(if known.is_empty() { vec![EvaluationSymbolPtr::ANY] } else { known })
+}
+
+/// Whether `ptr`, a type argument of a tuple, says what the item is: a type or `None`, no unbound type variable.
+pub fn is_item_type(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    matches!(ptr, EvaluationSymbolPtr::NONE) || (ptr.has_weak() && type_var_of(session, ptr).is_none())
 }
 
 /// The type parameters `params` of `class` bound to its type arguments `args`, by position.
@@ -1565,25 +1644,106 @@ pub fn overload_accepts_call(session: &SessionInfo, f: FunctionKey, call: &ruff_
     accepting_overloads(session, f, call, skip_first).map(|accepted| !accepted.is_empty())
 }
 
+/// Whether `a` and `b` are the same type, whatever they are marked with (`ContextKey::UnionAlternative`) and whatever
+/// name they give it: that of an import, an alias, `module.Class`.
+pub fn is_same_type(session: &SessionInfo, a: &EvaluationSymbolPtr, b: &EvaluationSymbolPtr) -> bool {
+    let (EvaluationSymbolPtr::WEAK(x), EvaluationSymbolPtr::WEAK(y)) = (a, b) else { return a == b };
+    if x.instance != y.instance || x.is_super != y.is_super {
+        return false;
+    }
+    if x.weak == y.weak && x.context.identity_view() == y.context.identity_view() {
+        return true;
+    }
+    let (Some((class, _)), Some((other, _))) = (class_and_instance(session, a), class_and_instance(session, b)) else {
+        return false;
+    };
+    let arguments_are_same = || match (type_args(a), type_args(b)) {
+        (Some(args), Some(others)) => {
+            args.len() == others.len() && args.iter().zip(others).all(|(types, others)| are_same_types(session, types, others))
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    class == other && own_context(session, &x.context) == own_context(session, &y.context) && arguments_are_same()
+}
+
+/// How many different types `types` has whatever they are marked with, at any depth: `list[One]` declared and of a literal is one, and so
+/// are `()` and a tuple whose items are not known.
+pub fn count_types(session: &SessionInfo, types: &[EvaluationSymbolPtr]) -> usize {
+    fn unmarked(ptr: &EvaluationSymbolPtr) -> EvaluationSymbolPtr {
+        let mut ptr = ptr.clone();
+        if ptr.has_weak() {
+            let context = &mut ptr.get_mut_weak().context;
+            for key in [
+                ContextKey::UnionAlternative,
+                ContextKey::SureAlternative,
+                ContextKey::LiteralItem,
+                ContextKey::KnownEmpty,
+                ContextKey::BesideUnknownValue,
+            ] {
+                context.remove(key);
+            }
+            if let Some(args) = type_args(&ptr) {
+                let args = args.iter().map(|types| types.iter().map(unmarked).collect()).collect();
+                ptr = with_type_args(ptr, args);
+            }
+        }
+        ptr
+    }
+    let mut different: Vec<EvaluationSymbolPtr> = vec![];
+    for ptr in types.iter().map(unmarked) {
+        if !different.iter().any(|kept| is_same_type(session, kept, &ptr)) {
+            different.push(ptr);
+        }
+    }
+    different.len()
+}
+
+/// Whether `types` and `others`, those of one type argument, are the same with the same marks: `list[One]` and what
+/// `[One()]` is are two types, more may be put in a literal.
+fn are_same_types(session: &SessionInfo, types: &[EvaluationSymbolPtr], others: &[EvaluationSymbolPtr]) -> bool {
+    let mark = |ptr: &EvaluationSymbolPtr, key: ContextKey| ptr.has_weak().then(|| ptr.get_weak().context.get(key).cloned()).flatten();
+    let is_in = |ptr: &EvaluationSymbolPtr, others: &[EvaluationSymbolPtr]| {
+        others.iter().any(|other| {
+            [ContextKey::UnionAlternative, ContextKey::SureAlternative, ContextKey::LiteralItem]
+                .into_iter()
+                .all(|key| mark(ptr, key) == mark(other, key))
+                && is_same_type(session, ptr, other)
+        })
+    };
+    types == others || (types.iter().all(|ptr| is_in(ptr, others)) && others.iter().all(|ptr| is_in(ptr, types)))
+}
+
+/// What `context` says of a type besides its arguments, without the module that it was read in (`module.Class`).
+fn own_context(session: &SessionInfo, context: &Context) -> Context {
+    let mut context = context.identity_view();
+    context.remove(ContextKey::TypeArgs);
+    let is_of_class = matches!(context.get(ContextKey::BaseAttr),
+        Some(ContextValue::SYMBOL(base)) if matches!(base.upgrade(session.st()), Some(SymbolKey::Class(_))));
+    if !is_of_class {
+        for key in [ContextKey::BaseAttr, ContextKey::BaseIsSelf, ContextKey::IsAttrOfInstance] {
+            context.remove(key);
+        }
+    }
+    context
+}
+
 /// The possible types of a call or an item from several overloads or a substituted union,
 /// as `optional_union` keeps those of an annotation: duplicates are removed; a type variable
 /// left unbound, or several different types (`None` aside), say nothing.
 pub fn merge_alternatives(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
-    let same = |a: &EvaluationSymbolPtr, b: &EvaluationSymbolPtr| match (a, b) {
-        (EvaluationSymbolPtr::WEAK(x), EvaluationSymbolPtr::WEAK(y)) => {
-            x.weak == y.weak && x.instance == y.instance && x.is_super == y.is_super && x.context.identity_view() == y.context.identity_view()
-        }
-        _ => a == b,
-    };
     let mut unique: Vec<EvaluationSymbolPtr> = vec![];
     for alternative in alternatives {
         if type_var_of(session, &alternative).is_some() {
             return vec![];
         }
-        match unique.iter_mut().find(|u| same(u, &alternative)) {
-            // a duplicate from a literal marks the one kept, so the result does not depend on the order
-            Some(kept) => if is_literal_item(&alternative) && kept.has_weak() {
-                kept.get_mut_weak().context.insert(ContextKey::LiteralItem, ContextValue::BOOLEAN(true));
+        match unique.iter_mut().find(|u| is_same_type(session, u, &alternative)) {
+            // a duplicate from a literal or an open union marks the one kept, so the result does not depend on the order
+            Some(kept) => {
+                if is_literal_item(&alternative) && kept.has_weak() {
+                    kept.get_mut_weak().context.insert(ContextKey::LiteralItem, ContextValue::BOOLEAN(true));
+                }
+                open_as(kept, &alternative);
             },
             None => unique.push(alternative),
         }
@@ -1611,21 +1771,173 @@ pub fn merge_alternatives(session: &SessionInfo, alternatives: Vec<EvaluationSym
 /// arguments fit none of them, as without the narrowing that `isinstance`/`match` give at run
 /// time the value may be of any.
 /// A union with `Any` (`X | Any`, typeshed's `X | MaybeNone`) is open: the value may be
-/// anything, and a call on it is not reported.
-pub fn union_of(session: &SessionInfo, alternatives: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
-    let open = alternatives.iter().any(|ptr| is_any(session, ptr));
-    alternatives.into_iter().map(|mut ptr| {
-        if ptr.has_weak() {
-            ptr.get_mut_weak().context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(!open));
+/// anything, and a call on it is not reported. So is one with a type that is of an open union already (the item of a
+/// literal: `Evaluation::literal_type_args`).
+pub fn union_of(session: &SessionInfo, mut alternatives: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
+    let has_unknown = alternatives.iter().any(|ptr| is_any(session, ptr) || is_beside_unknown(ptr));
+    let is_open = has_unknown || alternatives.iter().any(is_open_union_alternative);
+    for ptr in alternatives.iter_mut().filter(|ptr| ptr.has_weak()) {
+        if is_open {
+            mark_open(ptr, !has_unknown);
+        } else {
+            ptr.get_mut_weak().context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(true));
         }
-        ptr
-    }).collect()
+    }
+    alternatives
+}
+
+/// Marks `ptr` as one type of an open union. `is_known`: open only as other values may be put in the literal it is from,
+/// not for a type that is unknown; see `ContextKey::SureAlternative`.
+pub fn mark_open(ptr: &mut EvaluationSymbolPtr, is_known: bool) {
+    if !ptr.has_weak() {
+        return;
+    }
+    let context = &mut ptr.get_mut_weak().context;
+    context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(false));
+    if is_known {
+        context.insert(ContextKey::SureAlternative, ContextValue::BOOLEAN(true));
+    } else {
+        context.remove(ContextKey::SureAlternative);
+    }
+}
+
+/// Takes the mark `ContextKey::SureAlternative` from `ptr`, a member of one type of a closed union: another type of it may
+/// have the member too.
+pub fn mark_unsure(ptr: &mut EvaluationSymbolPtr) {
+    if is_union_alternative(ptr) && !is_open_union_alternative(ptr) {
+        ptr.get_mut_weak().context.remove(ContextKey::SureAlternative);
+    }
+}
+
+/// Marks `ptr` as open when `other`, the same type from another value, is.
+pub fn open_as(ptr: &mut EvaluationSymbolPtr, other: &EvaluationSymbolPtr) {
+    if is_open_union_alternative(other) {
+        let is_known = !is_beside_unknown(other) && !is_beside_unknown(ptr);
+        mark_open(ptr, is_known);
+    }
+}
+
+/// Marks `ptr`, a declared type of what is in a literal (the field of a `TypedDict` in `movies: list[Movie] = [{...}]`), as
+/// open with the items it holds (`list[X]`), as the literal is: an object of a subclass may be put there later.
+pub fn open_held(ptr: &mut EvaluationSymbolPtr, is_known: bool) {
+    let is_unknown = is_beside_unknown(ptr);
+    mark_open(ptr, is_known && !is_unknown);
+    open_items(ptr, is_known);
+}
+
+/// `open_held` for the items of `ptr` alone.
+pub fn open_items(ptr: &mut EvaluationSymbolPtr, is_known: bool) {
+    if let Some(mut args) = type_args(ptr).cloned() {
+        for item in args.iter_mut().flatten() {
+            open_held(item, is_known);
+        }
+        ptr.get_mut_weak().context.insert(ContextKey::TypeArgs, ContextValue::TypeArgs(args));
+    }
+}
+
+/// The items that the types of a union give for one index (`f()[1]`, where `f` returns
+/// `tuple[str, int] | tuple[bool, bool]`), as a union again (see `merge_alternatives`). It is open with `is_open`,
+/// or when one of the items is open already (that of a literal), or an `object`, which says nothing of the value. A type
+/// beside `None` is marked too, for `without_none`.
+/// `is_sure`: the types that give the items are (`are_sure`); see `ContextKey::SureAlternative`.
+pub fn union_of_items(session: &SessionInfo, items: Vec<EvaluationSymbolPtr>, is_open: bool, is_sure: bool) -> Vec<EvaluationSymbolPtr> {
+    let is_sure = is_sure && are_sure(&items);
+    let mut items = merge_alternatives(session, items);
+    let is_union = items.len() > 1;
+    let has_object = is_union && items.iter().any(|item| is_object(session, item));
+    let has_unknown = (is_open && !is_sure) || has_object || items.iter().any(is_beside_unknown);
+    let is_open = is_open || has_object || items.iter().any(is_open_union_alternative);
+    for item in items.iter_mut().filter(|item| item.has_weak()) {
+        if is_open {
+            mark_open(item, !has_unknown);
+        } else if is_union {
+            let context = &mut item.get_mut_weak().context;
+            context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(true));
+            if is_sure {
+                context.insert(ContextKey::SureAlternative, ContextValue::BOOLEAN(true));
+            }
+        }
+    }
+    items
+}
+
+/// Whether each type of `types` that is one of a union is marked with `ContextKey::SureAlternative`.
+pub fn are_sure(types: &[EvaluationSymbolPtr]) -> bool {
+    types
+        .iter()
+        .filter(|ptr| is_union_alternative(ptr))
+        .all(|ptr| ptr.get_weak().context.contains_key(&ContextKey::SureAlternative))
+}
+
+/// Marks `ptr`, that one type of a union leads to (a member of it, the class that a name of it stands for), as that type is
+/// marked in `from`. One of a union itself is only opened, where that type is of an open union.
+pub fn copy_alternative(from: &Context, ptr: &mut EvaluationSymbolPtr) {
+    if !ptr.has_weak() {
+        return;
+    }
+    if is_union_alternative(ptr) {
+        if is_open(from) {
+            let is_known = from.contains_key(&ContextKey::SureAlternative) && !is_beside_unknown(ptr);
+            mark_open(ptr, is_known);
+        }
+        return;
+    }
+    for key in [ContextKey::UnionAlternative, ContextKey::SureAlternative] {
+        if let Some(mark) = from.get(key) {
+            ptr.get_mut_weak().context.insert(key, mark.clone());
+        }
+    }
+}
+
+/// `copy_alternative` for the value that a method or a field of a type of a union gives (`f()[0].sudo()`,
+/// `f()[0].partner_id`). That of an item of a literal is not in the literal: the union is not open for it.
+pub fn copy_alternative_to_value(from: &Context, ptr: &mut EvaluationSymbolPtr) {
+    let is_of_literal = is_open(from) && from.contains_key(&ContextKey::SureAlternative);
+    if is_of_literal && is_union_alternative(ptr) {
+        return;
+    }
+    copy_alternative(from, ptr);
+    if is_of_literal && ptr.has_weak() {
+        ptr.get_mut_weak().context.insert(ContextKey::UnionAlternative, ContextValue::BOOLEAN(true));
+    }
+}
+
+/// Whether `context` is that of one type of an open union (see `union_of`).
+fn is_open(context: &Context) -> bool {
+    matches!(context.get(ContextKey::UnionAlternative), Some(ContextValue::BOOLEAN(false)))
+}
+
+/// The types of a value that is used as `None` cannot be (`for x in value`, `value + 1`, `{**value}`): those of a union
+/// without `None`, as the code has made sure of it (`f()[0]`, where `f` returns `tuple[X, int] | tuple[None, None]`).
+/// `None` beside a type that is not marked as one of a union may be all that is known of the value (the default of a
+/// parameter): it stays.
+pub fn without_none(mut types: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
+    if types.iter().any(is_union_alternative) {
+        types.retain(|ptr| !matches!(ptr, EvaluationSymbolPtr::NONE));
+    }
+    types
 }
 
 /// `union_of` for the types of an annotation, when they are several (`None` aside).
 pub fn annotated_union(session: &SessionInfo, types: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
     if types.iter().filter(|ptr| !matches!(ptr, EvaluationSymbolPtr::NONE)).count() > 1 {
-        return union_of(session, types);
+        return declared_union_of(session, types);
+    }
+    types
+}
+
+/// `union_of` for the types of an annotation: each of them is known by itself (`ContextKey::SureAlternative`), unless one is
+/// `object`, a type variable, or a name that leads to no class.
+fn declared_union_of(session: &SessionInfo, types: Vec<EvaluationSymbolPtr>) -> Vec<EvaluationSymbolPtr> {
+    let mut types = union_of(session, types);
+    let is_known = |ptr: &EvaluationSymbolPtr| {
+        matches!(ptr, EvaluationSymbolPtr::NONE)
+            || (!is_open_union_alternative(ptr) && !is_object(session, ptr) && class_and_instance(session, ptr).is_some())
+    };
+    if types.iter().all(is_known) {
+        for ptr in types.iter_mut().filter(|ptr| ptr.has_weak()) {
+            ptr.get_mut_weak().context.insert(ContextKey::SureAlternative, ContextValue::BOOLEAN(true));
+        }
     }
     types
 }
@@ -1663,14 +1975,172 @@ pub fn is_union_alternative(ptr: &EvaluationSymbolPtr) -> bool {
     ptr.has_weak() && ptr.get_weak().context.get(ContextKey::UnionAlternative).is_some()
 }
 
-/// Whether `ptr` is one type of a union with `Any` (see `union_of`).
+/// Whether `ptr` is one type of an open union (see `union_of`).
 pub fn is_open_union_alternative(ptr: &EvaluationSymbolPtr) -> bool {
-    ptr.has_weak() && matches!(ptr.get_weak().context.get(ContextKey::UnionAlternative), Some(ContextValue::BOOLEAN(false)))
+    ptr.has_weak() && is_open(&ptr.get_weak().context)
+}
+
+/// Whether `ptr` is one type of a union that is open for a type that is not known (`X | Any`).
+pub fn is_beside_unknown(ptr: &EvaluationSymbolPtr) -> bool {
+    is_open_union_alternative(ptr) && !ptr.get_weak().context.contains_key(&ContextKey::SureAlternative)
 }
 
 /// Whether `ptr` is an item type of a literal (see `Evaluation::literal_type_args`).
 pub fn is_literal_item(ptr: &EvaluationSymbolPtr) -> bool {
     ptr.has_weak() && matches!(ptr.get_weak().context.get(ContextKey::LiteralItem), Some(ContextValue::BOOLEAN(true)))
+}
+
+/// Whether `ptr` is a container whose item types come from a literal (`{"a": 1}`).
+pub fn has_literal_items(ptr: &EvaluationSymbolPtr) -> bool {
+    type_args(ptr).is_some_and(|args| args.iter().flatten().any(is_literal_item))
+}
+
+/// Whether a container of type `declared` may hold all that `literal` does: each item type of it is one of
+/// `declared`, or a subclass (`dict[str, Base]` for `{"a": Sub()}`).
+pub fn covers_literal(session: &mut SessionInfo, declared: &EvaluationSymbolPtr, literal: &EvaluationSymbolPtr) -> bool {
+    if matches!((declared, literal), (EvaluationSymbolPtr::NONE, EvaluationSymbolPtr::NONE)) {
+        return true;
+    }
+    let (Some((SymbolKey::Class(class), _)), Some((SymbolKey::Class(value), _))) =
+        (class_and_instance(session, declared), class_and_instance(session, literal))
+    else {
+        return false;
+    };
+    if class != value && !ClassSymbol::inherits(session, value, class, &mut None) {
+        return false;
+    }
+    match (type_args(declared).cloned(), type_args(literal).cloned()) {
+        (None, _) => true,
+        (Some(types), Some(items)) => {
+            types.len() == items.len()
+                && items.iter().zip(&types).all(|(items, types)| {
+                    items.iter().all(|item| types.iter().any(|declared| covers_literal(session, declared, item)))
+                })
+        }
+        (Some(_), None) => false,
+    }
+}
+
+/// Whether each type of `types`, `None` aside, is a `TypedDict`: a dict written for them is one, with the types that its
+/// fields declare.
+pub fn are_typed_dicts(session: &SessionInfo, types: &[EvaluationSymbolPtr]) -> bool {
+    let mut types = types.iter().filter(|ptr| !matches!(ptr, EvaluationSymbolPtr::NONE)).peekable();
+    types.peek().is_some()
+        && types.all(|ptr| {
+            matches!(class_and_instance(session, ptr), Some((class, Some(true))) if is_typed_dict(session, class))
+        })
+}
+
+/// Whether `ptr` is an object of the class `dict`.
+pub fn is_dict_object(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> bool {
+    ptr.has_weak()
+        && ptr.get_weak().instance == Some(true)
+        && ptr.upgrade_weak(session.st()).is_some_and(|class| {
+            session.st().name(class) == "dict"
+                && session.sync_odoo.match_tree_from_any_entry(class, (&["builtins"], &["dict"]))
+        })
+}
+
+/// The items of `value`, given to a name of the types `declared` (`x: dict[str, Base] = {"a": Sub()}`): what is put in it
+/// later is of the declared type. Where that says the same types as `value`, they stay open (`mark_open`) as those of any
+/// literal: an object of a subclass may be put there, and an index is not narrowed. Else (`Any`, a `list` of anything, a
+/// base class, a type that is not found) those of `value` are only what it holds at first, beside a type that is not
+/// known: shown, but nothing is reported for them.
+pub fn fit_declared_items(session: &mut SessionInfo, declared: &[EvaluationSymbolPtr], value: &mut EvaluationSymbolPtr) {
+    fit_items(session, declared, value, true);
+}
+
+/// `is_fixed`: no other object can take the place of `value` (the item of a tuple, not of a list).
+fn fit_items(session: &mut SessionInfo, declared: &[EvaluationSymbolPtr], value: &mut EvaluationSymbolPtr, is_fixed: bool) {
+    let Some(mut args) = type_args(value).cloned() else { return };
+    let Some(class) = value.upgrade_weak(session.st()) else { return };
+    let is_fixed = is_fixed && is_tuple(session, class);
+    let types = declared_items(session, declared, class, args.len());
+    for (index, items) in args.iter_mut().enumerate() {
+        let types: &[EvaluationSymbolPtr] = types.as_ref().map_or(&[], |types| &types[index]);
+        // a dict written for a `TypedDict` is one, its fields say more than the dict does: open as the items of a literal
+        if are_typed_dicts(session, types) && items.iter().all(|item| is_dict_object(session, item)) {
+            *items = types.to_vec();
+            for item in items.iter_mut() {
+                mark_open(item, true);
+            }
+            continue;
+        }
+        let is_same = are_same_classes(session, types, items);
+        for item in items.iter_mut().filter(|item| item.has_weak()) {
+            if !is_same && !is_fixed {
+                mark_open(item, false);
+            }
+            fit_items(session, types, item, is_fixed);
+        }
+    }
+    value.get_mut_weak().context.insert(ContextKey::TypeArgs, ContextValue::TypeArgs(args));
+}
+
+/// The item types that `declared` says for a container of `count` of them and of the class `class`: those of each
+/// declared type that is this class or a base of it. Nothing when one of them does not say it (`list`, `Any`).
+fn declared_items(
+    session: &mut SessionInfo,
+    declared: &[EvaluationSymbolPtr],
+    class: SymbolKey,
+    count: usize,
+) -> Option<TypeArgs> {
+    let SymbolKey::Class(class) = class else { return None };
+    let mut result: Option<TypeArgs> = None;
+    for ptr in declared.iter().filter(|ptr| !matches!(ptr, EvaluationSymbolPtr::NONE)) {
+        let (SymbolKey::Class(container), _) = class_and_instance(session, ptr)? else { return None };
+        if container != class && !ClassSymbol::inherits(session, class, container, &mut None) {
+            // another type of a union (`list[X]` for a dict), unless a dict may be of it
+            if is_typed_dict(session, container.into()) {
+                return None;
+            }
+            continue;
+        }
+        let args = type_args(ptr).filter(|args| args.len() == count)?;
+        for (types, more) in result.get_or_insert_with(|| vec![vec![]; count]).iter_mut().zip(args) {
+            // a type that is not known among several
+            if more.is_empty() {
+                return None;
+            }
+            types.extend(more.iter().cloned());
+        }
+    }
+    result
+}
+
+/// Whether `types` and `items`, `None` aside, are of the same classes, all of them known.
+fn are_same_classes(session: &SessionInfo, types: &[EvaluationSymbolPtr], items: &[EvaluationSymbolPtr]) -> bool {
+    let classes = |ptrs: &[EvaluationSymbolPtr]| -> Option<Vec<(SymbolKey, Option<bool>)>> {
+        ptrs.iter()
+            .filter(|ptr| !matches!(ptr, EvaluationSymbolPtr::NONE))
+            .map(|ptr| class_and_instance(session, ptr))
+            .collect()
+    };
+    let (Some(declared), Some(held)) = (classes(types), classes(items)) else { return false };
+    !held.is_empty()
+        && !types.iter().any(is_open_union_alternative)
+        && declared.iter().all(|class| held.contains(class))
+        && held.iter().all(|class| declared.contains(class))
+}
+
+/// The class of `ptr`, through the imports and the aliases (`Alias = Item`) that lead to it, and whether it is an object of it
+/// or the class itself; nothing for `Any`, a type variable, a name that is not found, an alias of anything but a class.
+fn class_and_instance(session: &SessionInfo, ptr: &EvaluationSymbolPtr) -> Option<(SymbolKey, Option<bool>)> {
+    let mut symbol = ptr.upgrade_weak(session.st())?;
+    // a cycle of names leads to no class
+    for _ in 0..16 {
+        symbol = resolve_imports(session, symbol);
+        let SymbolKey::Variable(variable) = symbol else { break };
+        let [value] = session.st()[variable].evaluations.as_slice() else { return None };
+        let EvaluationSymbolPtr::WEAK(value) = value.symbol.get_symbol_ptr() else { return None };
+        // an object is no alias, one with type arguments (`Items = list[Item]`) is more than the class
+        if value.instance == Some(true) || value.context.contains_key(&ContextKey::TypeArgs) {
+            return None;
+        }
+        symbol = value.weak.upgrade(session.st())?;
+    }
+    let is_class = matches!(symbol, SymbolKey::Class(_)) && !is_any(session, &weak(symbol, None));
+    is_class.then(|| (symbol, ptr.get_weak().instance))
 }
 
 /// Removes and returns the `LiteralItem` mark of `ptr`.
@@ -1748,7 +2218,7 @@ pub fn optional_union(session: &SessionInfo, alternatives: Vec<EvaluationSymbolP
         }
     }
     if types.len() > 1 {
-        return union_of(session, alternatives);
+        return declared_union_of(session, alternatives);
     }
     alternatives
 }

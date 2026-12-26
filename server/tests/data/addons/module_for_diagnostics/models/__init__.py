@@ -24,6 +24,9 @@ from . import reference_values
 from . import format_strings
 from . import missing_members
 from . import for_unpack
+from . import subscript_alternatives
+from . import annotated_records_defs
+from . import annotated_records
 
 from odoo import fields, models
 

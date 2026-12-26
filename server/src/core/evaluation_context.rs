@@ -85,9 +85,23 @@ pub enum ContextKey {
     ReferenceModels,
     /// One of the types of a union (`A | B`): the value may be of another one, see `generics::union_of`.
     UnionAlternative,
+    /// Beside `UnionAlternative`: each type of the union was known by itself (`f()[0]`, where `f` returns
+    /// `tuple[A, int] | tuple[B, int]`), so the checks of the values given to a method are told, when they are the same
+    /// for each type that has the method. Of an open union: it is open only as the literal that the types are from may
+    /// hold other values later (`{'user': record, 'name': 'x'}['user']`); without it, one of the types is not known.
+    SureAlternative,
     /// An item type taken from a list, set or dict literal (`Evaluation::literal_type_args`): what it held at first,
     /// cut when the value leaves its function (`generics::drop_literal_items`).
     LiteralItem,
+    /// The literal that is evaluated is written where its item is read (`[A(), B()][0]`): see
+    /// `Evaluation::literal_type_args`.
+    LiteralInPlace,
+    /// A container known to have no items (`()`, `tuple[()]`, the `[]` or `{}` that a function returns), unlike `tuple` or
+    /// `list` without type arguments, whose items are not known.
+    KnownEmpty,
+    /// The value may be of another type too, which the server does not know: another `return` of the function, or the
+    /// other branch of a ternary, gave nothing. Read for the item of a value of several types (`f()[0]`).
+    BesideUnknownValue,
     /// `*Ts`, `Unpack[Ts]`: a TypeVarTuple unpacked in a type (`tuple[*Ts]`, `*args: *Ts`).
     Unpacked,
     /// The scope of a lazy annotation (`from __future__ import annotations`, Python 3.14+, PEP 695 bounds and
@@ -158,6 +172,7 @@ impl ContextKey {
             | ContextKey::LazyAnnotationSkipStart
             | ContextKey::EnclosingAnnotationClass
             | ContextKey::RuntimeTypeArgs
+            | ContextKey::KnownEmpty
             | ContextKey::Unpacked => true,
             ContextKey::Range
             | ContextKey::ComodelNameArgRange
@@ -172,7 +187,10 @@ impl ContextKey {
             | ContextKey::SearchArgRange
             | ContextKey::SelectionArgRange
             | ContextKey::UnionAlternative
+            | ContextKey::SureAlternative
             | ContextKey::LiteralItem
+            | ContextKey::LiteralInPlace
+            | ContextKey::BesideUnknownValue
             | ContextKey::EMPTY => false,
         }
     }

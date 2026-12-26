@@ -385,7 +385,7 @@ fn accepts_operand(session: &mut SessionInfo, method: FunctionKey, object: &Ptr,
     let mut fit = Fit::No;
     for param in params.iter() {
         let param = &resolved(session, param);
-        let fits = if generics::is_any(session, param) || is_object(session, param) {
+        let fits = if generics::is_any(session, param) || generics::is_object(session, param) {
             if is_stub(session, method) { Fit::Yes } else { accepts_any(session) }
         } else if matches!(param, Ptr::SELF(_)) || is_self(session, param) {
             accepts(session, object, other, several, 0)
@@ -437,11 +437,6 @@ fn is_self(session: &SessionInfo, ptr: &Ptr) -> bool {
         && ["typing", "typing_extensions"].iter().any(|module| session.sync_odoo.match_tree_from_any_entry(symbol, (&[module], &["Self"]))))
 }
 
-fn is_object(session: &SessionInfo, ptr: &Ptr) -> bool {
-    ptr.upgrade_weak(session.st()).is_some_and(|symbol| matches!(symbol, SymbolKey::Class(_))
-        && session.st().name(symbol) == "object" && session.sync_odoo.match_tree_from_any_entry(symbol, (&["builtins"], &["object"])))
-}
-
 /// Whether a value of type `arg` is accepted where `param` is declared. An object declared of a base of `param` may be
 /// one: undecided, unless other overloads follow (they are written from the most specific).
 fn accepts(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &EvaluationSymbolPtr, several: bool, depth: u32) -> Fit {
@@ -463,7 +458,7 @@ fn accepts(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &Evaluat
             (Ptr::NONE, Ptr::NONE) => Fit::Yes,
             (Ptr::NONE, _) => Fit::No,
             _ => match class_of(session, param) {
-                Some(class) if session.st()[class].is_protocol || is_object(session, param) => Fit::Undecided,
+                Some(class) if session.st()[class].is_protocol || generics::is_object(session, param) => Fit::Undecided,
                 Some(_) => Fit::No,
                 None => Fit::Undecided,
             },
@@ -473,7 +468,7 @@ fn accepts(session: &mut SessionInfo, param: &EvaluationSymbolPtr, arg: &Evaluat
         return Fit::Undecided;
     }
     let (Some(param_class), Some(arg_class)) = (class_of(session, param), class_of(session, arg)) else { return Fit::Undecided };
-    if generics::is_any(session, param) || is_object(session, param) {
+    if generics::is_any(session, param) || generics::is_object(session, param) {
         return Fit::Yes;
     }
     let param_args = generics::type_args(param).cloned().filter(|args| !args.is_empty());
@@ -556,7 +551,7 @@ fn accepts_args(session: &mut SessionInfo, param_class: ClassKey, param_args: &g
                 }
                 match accepts(session, wanted, given, false, depth + 1) {
                     // a type variable, `object`: anything; a subclass: as the variance says
-                    Fit::Yes if generics::has_type_vars(session, wanted) || generics::is_any(session, wanted) || is_object(session, wanted) => Fit::Yes,
+                    Fit::Yes if generics::has_type_vars(session, wanted) || generics::is_any(session, wanted) || generics::is_object(session, wanted) => Fit::Yes,
                     Fit::Yes if class_of(session, wanted) == class_of(session, given) => Fit::Yes,
                     Fit::Yes => Fit::Undecided,
                     fit => fit,

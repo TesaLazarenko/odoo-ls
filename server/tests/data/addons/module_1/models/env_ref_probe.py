@@ -78,3 +78,8 @@ class EnvRefProbe(models.Model):
         ref_true = self.env.ref(xml_id, raise_if_not_found=True)
         return (lambda_result, variable_result, ref_variable, ref_unknown, ref_optional,
                 mapped_unknown_field, mapped_keyword, ref_flag, ref_positional, ref_true)
+
+    def xml_id_probe(self):
+        # an index of a call that gives `tuple[str, int] | tuple[Literal[False], Literal[False]]`
+        res_id = self.env["ir.model.data"]._xmlid_to_res_id("base.main_company")
+        return res_id

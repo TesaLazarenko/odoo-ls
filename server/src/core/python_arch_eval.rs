@@ -779,7 +779,7 @@ impl PythonArchEval {
                 session
                     .st_mut()
                     .insert_dependencies(self.file, &deps, self.current_step);
-                let items = Self::items_of(session, &evals).unwrap_or_default();
+                let items = Self::items_of(session, &evals, iter_scope).unwrap_or_default();
                 self.assign_items(session, comprehension, &generator.target, &items);
                 self.sym_stack.push(comprehension);
                 for condition in generator.ifs.iter() {
@@ -940,8 +940,28 @@ impl PythonArchEval {
                         let (eval, diags) = if take_value {
                             value_evaluations.unwrap()
                         } else {
-                            if let Some((val_eval, _diags)) = &value_evaluations {
-                                ann_evaluations.as_mut().unwrap().0.extend(val_eval.clone());
+                            if let Some((mut val_eval, _diags)) = value_evaluations {
+                                let declared = &mut ann_evaluations.as_mut().unwrap().0;
+                                let mut types: Vec<EvaluationSymbolPtr> = vec![];
+                                for eval in declared.iter() {
+                                    let ptr = eval.symbol.get_symbol_ptr();
+                                    // `Rows = list[Any]`, `rows: Rows = [...]`: the type that the name stands for
+                                    match ptr.upgrade_weak(session.st()) {
+                                        Some(SymbolKey::Variable(_)) => {
+                                            types.extend(SymbolTable::follow_ref(ptr, session, None, false, false, None, None));
+                                        }
+                                        _ => types.push(ptr.clone()),
+                                    }
+                                }
+                                // `movie: Movie = {"title": "x"}` too: its other fields are of other types
+                                if generics::are_typed_dicts(session, &types)
+                                    || types.iter().any(|ptr| generics::type_args(ptr).is_some())
+                                {
+                                    for eval in val_eval.iter_mut() {
+                                        generics::fit_declared_items(session, &types, eval.symbol.get_mut_symbol_ptr());
+                                    }
+                                }
+                                declared.extend(val_eval);
                             }
                             ann_evaluations.unwrap()
                         };
@@ -1592,13 +1612,17 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         len: usize,
         after_star: bool,
     ) -> Vec<Evaluation> {
-        let mut result = vec![];
+        let mut result: Vec<Evaluation> = vec![];
+        let mut is_open = false;
+        let mut is_sure = true;
         for evaluation in evaluations {
             let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
             for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
                 if !followed.has_weak() || followed.get_weak().instance != Some(true) {
                     continue;
                 }
+                is_open |= generics::is_open_union_alternative(&followed);
+                is_sure &= generics::are_sure(std::slice::from_ref(&followed));
                 let tuple_args = followed
                     .upgrade_weak(session.st())
                     .and_then(|class| generics::tuple_type_args(session, class, generics::type_args(&followed)));
@@ -1632,7 +1656,17 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 }
             }
         }
+        // several types are those of a union, as those of an index (`pair()[0]`)
+        if result.len() > 1 {
+            return Self::union_of_evaluations(session, &result, is_open, is_sure);
+        }
         result
+    }
+
+    /// `items`, given by the types of a union, as one: see `generics::union_of_items`.
+    fn union_of_evaluations(session: &SessionInfo, items: &[Evaluation], is_open: bool, is_sure: bool) -> Vec<Evaluation> {
+        let items = items.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+        generics::union_of_items(session, items, is_open, is_sure).iter().map(Evaluation::eval_from_ptr).collect()
     }
 
     /// Whether `annotation` is `TypeAlias` (`typing.TypeAlias`, `t.TypeAlias`): the annotation of a type alias.
@@ -1658,37 +1692,39 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         let mut items: Vec<Evaluation> = vec![];
         let mut known = !evaluations.is_empty();
         let ellipsis = session.sync_odoo.get_ts_ellipsis();
+        let mut types = vec![];
         for evaluation in evaluations {
             let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
-            for followed in SymbolTable::follow_ref(&ptr, session, None, false, false, None, None) {
-                if !followed.has_weak() || followed.get_weak().instance != Some(true) {
-                    known = false;
-                    continue;
+            types.extend(SymbolTable::follow_ref(&ptr, session, None, false, false, None, None));
+        }
+        for followed in generics::without_none(types) {
+            if !followed.has_weak() || followed.get_weak().instance != Some(true) {
+                known = false;
+                continue;
+            }
+            let args = followed
+                .upgrade_weak(session.st())
+                .and_then(|class| generics::tuple_type_args(session, class, generics::type_args(&followed)));
+            match args {
+                Some(args) => {
+                    let is_ellipsis = |alternatives: &Vec<EvaluationSymbolPtr>| {
+                        alternatives.iter().all(|a| a.upgrade_weak(session.st()) == ellipsis.upgrade(session.st()))
+                    };
+                    // `tuple[X, ...]`: all are X; `tuple[A, B, C]`: those between the targets before and after
+                    let taken: Vec<EvaluationSymbolPtr> = if args.len() == 2 && is_ellipsis(&args[1]) {
+                        args[0].clone()
+                    } else if args.len() + 1 >= len {
+                        args[index..args.len() + 1 + index - len].iter().flatten().cloned().collect()
+                    } else {
+                        known = false;
+                        continue;
+                    };
+                    items.extend(taken.iter().map(Evaluation::eval_from_ptr));
                 }
-                let args = followed
-                    .upgrade_weak(session.st())
-                    .and_then(|class| generics::tuple_type_args(session, class, generics::type_args(&followed)));
-                match args {
-                    Some(args) => {
-                        let is_ellipsis = |alternatives: &Vec<EvaluationSymbolPtr>| {
-                            alternatives.iter().all(|a| a.upgrade_weak(session.st()) == ellipsis.upgrade(session.st()))
-                        };
-                        // `tuple[X, ...]`: all are X; `tuple[A, B, C]`: those between the targets before and after
-                        let taken: Vec<EvaluationSymbolPtr> = if args.len() == 2 && is_ellipsis(&args[1]) {
-                            args[0].clone()
-                        } else if args.len() + 1 >= len {
-                            args[index..args.len() + 1 + index - len].iter().flatten().cloned().collect()
-                        } else {
-                            known = false;
-                            continue;
-                        };
-                        items.extend(taken.iter().map(Evaluation::eval_from_ptr));
-                    }
-                    _ => match Self::iterable_items(session, &followed) {
-                        Some(found) if !found.is_empty() => items.extend(found),
-                        _ => known = false,
-                    },
-                }
+                _ => match Self::iterable_items(session, &followed) {
+                    Some(found) if !found.is_empty() => items.extend(found),
+                    _ => known = false,
+                },
             }
         }
         let args = if known && !items.is_empty() {
@@ -1715,10 +1751,15 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
             {
                 let len = elts.len();
                 for (index, elt) in elts.iter().enumerate() {
-                    let elements: Vec<Evaluation> = items
+                    let mut elements: Vec<Evaluation> = items
                         .iter()
                         .flat_map(|item| Self::tuple_element(session, item, index, len))
                         .collect();
+                    if elements.len() > 1 {
+                        let is_open = items.iter().any(|item| generics::is_open_union_alternative(item.symbol.get_symbol_ptr()));
+                        let is_sure = items.iter().all(|item| generics::are_sure(std::slice::from_ref(item.symbol.get_symbol_ptr())));
+                        elements = Self::union_of_evaluations(session, &elements, is_open, is_sure);
+                    }
                     self.assign_items(session, scope, elt, &elements);
                 }
             }
@@ -1726,17 +1767,47 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         }
     }
 
-    /// The items of iterating over the value of an expression, when it is one value: see `iterable_items`.
-    fn items_of(session: &mut SessionInfo, evaluations: &[Evaluation]) -> Option<Vec<Evaluation>> {
-        let [evaluation] = evaluations else { return None };
-        let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
-        if ptr.is_expired_if_weak(session.st()) {
+    /// The items of iterating over the value of an expression, when it is one value or that of a union: see
+    /// `iterable_items`.
+    fn items_of(session: &mut SessionInfo, evaluations: &[Evaluation], scope: SymbolKey) -> Option<Vec<Evaluation>> {
+        let mut iterables = vec![];
+        for evaluation in evaluations {
+            let ptr = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            if ptr.is_expired_if_weak(session.st()) {
+                return None;
+            }
+            iterables.extend(SymbolTable::follow_ref(&ptr, session, None, false, false, None, None));
+        }
+        if evaluations.len() == 1 && let [iterable] = iterables.as_slice() {
+            return Self::iterable_items(session, iterable);
+        }
+        if !iterables.iter().any(generics::is_union_alternative) {
             return None;
         }
-        match SymbolTable::follow_ref(&ptr, session, None, false, false, None, None).as_slice() {
-            [iterable] => Self::iterable_items(session, iterable),
-            _ => None,
+        let types = Evaluation::all_known_types(session, evaluations, scope, &Context::default())?;
+        Self::items_of_union(session, types)
+    }
+
+    /// The items of iterating over a value of one of `types`, those of a union (`f()[0]`, where `f` returns
+    /// `tuple[list[A], int] | tuple[list[B], int]`), as a union again. `None` when those of one type are not known.
+    fn items_of_union(session: &mut SessionInfo, types: Vec<EvaluationSymbolPtr>) -> Option<Vec<Evaluation>> {
+        let is_open = types.iter().any(generics::is_open_union_alternative);
+        let is_sure = generics::are_sure(&types);
+        // a number is not iterable: the code has made sure that the value is none (`return False, False`)
+        let numbers = [
+            session.sync_odoo.get_ts_boolean(),
+            session.sync_odoo.get_ts_int(),
+            session.sync_odoo.get_ts_float(),
+        ];
+        let mut items = vec![];
+        for iterable in generics::without_none(types) {
+            if iterable.has_weak() && iterable.get_weak().instance == Some(true) && numbers.contains(&iterable.get_weak().weak) {
+                continue;
+            }
+            let found = Self::iterable_items(session, &iterable).filter(|found| !found.is_empty())?;
+            items.extend(found);
         }
+        Some(Self::union_of_evaluations(session, &items, is_open, is_sure))
     }
 
     /// The items of iterating over `iterable` (an evaluated, followed value), as a `for` gives them: through its
@@ -3140,7 +3211,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         self.diagnostics.extend(diags);
         let evaluations = Self::one_type(session, evaluations, scope);
         // of a function that is evaluated again, the target still has its former values: those of an unknown one go too
-        let items = Self::items_of(session, &evaluations).unwrap_or_default();
+        let items = Self::items_of(session, &evaluations, scope).unwrap_or_default();
         self.assign_items(session, scope, &for_stmt.target, &items);
     }
 
@@ -3246,8 +3317,15 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 if !self.file_mode {
                     deps.push(vec![]);
                 }
-                let (eval, diags) = Evaluation::eval_from_ast(session, value, func, &return_stmt.range.start(), false, &mut deps);
+                let (mut eval, diags) = Evaluation::eval_from_ast(session, value, func, &return_stmt.range.start(), false, &mut deps);
                 session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, self.current_step);
+                // `return []`: nothing in the function puts items there
+                if Evaluation::is_empty_container(value) {
+                    for empty in eval.iter_mut() {
+                        let ptr = empty.symbol.get_mut_symbol_ptr();
+                        *ptr = generics::as_empty(std::mem::take(ptr));
+                    }
+                }
                 self.diagnostics.extend(diags);
                 if !value.is_none_literal_expr() {
                     session.st_mut()[f].none_may_be_unknown = true;
@@ -3481,6 +3559,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         if let Some(returns_ann) = func_stmt.returns.as_ref() {
             // the annotation says what the body returns
             session.st_mut()[func_sym].none_may_be_unknown = false;
+            session.st_mut()[func_sym].has_unknown_exit = false;
             let mut deps = vec![vec![], vec![]];
             let parent: SymbolKey = session.st()[func_sym].parent().into();
             // `def f[T](...) -> T`: the type parameters are declared in the function.
@@ -3593,7 +3672,9 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                     }
                 }
                 let one_model = models.len() == values.len() && models.windows(2).all(|pair| pair[0] == pair[1]);
-                let records = if one_model { values } else { vec![] };
+                // or those of a union (`f()[0]`)
+                let of_union = models.len() == values.len() && values.iter().all(generics::is_union_alternative);
+                let records = if one_model || of_union { values } else { vec![] };
                 (
                     lambda_args.first().copied(),
                     records.iter().map(Evaluation::eval_from_ptr).collect(),
@@ -3619,10 +3700,13 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                 };
                 let items_arg = items_arg.filter(|arg| !arg.is_starred_expr());
                 let mut items = vec![];
-                if let Some(items_arg) = items_arg
-                    && let [iterable] = followed_values(session, items_arg).as_slice()
-                {
-                    items = Self::iterable_items(session, iterable).unwrap_or_default();
+                if let Some(items_arg) = items_arg {
+                    let values = followed_values(session, items_arg);
+                    if let [iterable] = values.as_slice() {
+                        items = Self::iterable_items(session, iterable).unwrap_or_default();
+                    } else if values.iter().any(generics::is_union_alternative) {
+                        items = Self::items_of_union(session, values).unwrap_or_default();
+                    }
                 }
                 (lambda, items)
             }
@@ -3898,6 +3982,16 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
                     Evaluation::new_any()
                 }
             ];
+        }
+        // what the values that are known do not tell; only an item of theirs reads it
+        if func_mut.has_unknown_exit {
+            let is_several = func_mut.evaluations.len() > 1;
+            for evaluation in func_mut.evaluations.iter_mut() {
+                let ptr = evaluation.symbol.get_mut_symbol_ptr();
+                if is_several || generics::type_args(ptr).is_some() {
+                    generics::mark_beside_unknown_value(ptr);
+                }
+            }
         }
     }
 

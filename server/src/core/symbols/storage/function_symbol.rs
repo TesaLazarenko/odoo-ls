@@ -83,6 +83,9 @@ pub struct FunctionSymbol {
     /// The check of a field it only returns (`return 'x' in self.env['m']._fields`): a condition that calls it is that
     /// check. Read by `core::test_guards`.
     pub returned_check: Option<Box<Expr>>,
+    /// Not annotated, one of its exits gives a value that is not known, which `evaluations` do not tell (`return
+    /// given.compute()`, a parameter known by its default): see `ContextKey::BesideUnknownValue`.
+    pub has_unknown_exit: bool,
     /// Where its return annotation is written.
     pub returns_range: Option<TextRange>,
     pub noqas: NoqaInfo,
@@ -130,6 +133,7 @@ impl FunctionSymbol {
             returned_params: vec![],
             none_may_be_unknown: false,
             returned_check: None,
+            has_unknown_exit: false,
             returns_range: None,
             noqas: NoqaInfo::None,
         };
@@ -164,6 +168,12 @@ impl FunctionSymbol {
     pub fn add_return_evaluations(function: FunctionKey, session: &mut SessionInfo, evals: Vec<Evaluation>, direct_display: bool) {
         let mut returned_values: Vec<Evaluation> = vec![];
         let mut literal_item = false;
+        // `def f(records=None): if not records: records = g()[0]; return records`: known by its default only, the value
+        // may be of another type than those of the union that `g()[0]` is
+        let may_be_any = evals.iter().any(|eval| Evaluation::may_be_any(session, eval.symbol.get_symbol_ptr(), 0));
+        let is_unknown = may_be_any
+            || evals.is_empty()
+            || evals.iter().any(|eval| generics::is_beside_unknown_value(eval.symbol.get_symbol_ptr()));
         for new_eval in evals {
             let returned = new_eval.symbol.get_symbol_ptr().upgrade_weak(session.st());
             // A parameter returned directly or through local aliases (`g = func; return g`), even when the
@@ -218,6 +228,9 @@ impl FunctionSymbol {
             }
             for mut out_eval in new_eval.get_eval_out_of_function_scope(session, function) {
                 literal_item |= generics::drop_literal_items(out_eval.symbol.get_mut_symbol_ptr(), direct_display) && !direct_display;
+                if may_be_any && generics::is_union_alternative(out_eval.symbol.get_symbol_ptr()) {
+                    generics::mark_open(out_eval.symbol.get_mut_symbol_ptr(), false);
+                }
                 returned_values.push(out_eval);
             }
         }
@@ -226,6 +239,7 @@ impl FunctionSymbol {
             returned_values = vec![Evaluation::eval_from_ptr(&EvaluationSymbolPtr::ANY)];
         }
         let function_symbol = &mut session.sync_odoo.symbol_table[function];
+        function_symbol.has_unknown_exit |= is_unknown;
         for new_eval in returned_values {
             if !function_symbol.evaluations.contains(&new_eval) {
                 function_symbol.evaluations.push(new_eval);

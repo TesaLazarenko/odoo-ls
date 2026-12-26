@@ -1382,6 +1382,7 @@ impl SymbolTable {
         func.is_wrapper = false;
         func.returned_params.clear();
         func.none_may_be_unknown = false;
+        func.has_unknown_exit = false;
         func.reset_build_status(BuildSteps::ARCH_EVAL, BuildStatus::PENDING);
     }
 
@@ -2053,6 +2054,7 @@ impl SymbolTable {
                         ContextKey::IsAttrOfInstance,
                         ContextKey::ParentInstance,
                         ContextKey::UnionAlternative,
+                        ContextKey::SureAlternative,
                     ] {
                         if let Some(entry) = symbol_context.get(key) {
                             weak.context.insert(key, entry.clone());
@@ -2129,6 +2131,33 @@ impl SymbolTable {
         res
     }
 
+    /// Marks what one type of a union leads to, by its `symbol` and the `instance` and `context` of the pointer to it. Another
+    /// name of the type (an import, an alias) or of the value leaves it what it is; the value of a member
+    /// (`f()[0].partner_id`) is one of those of a union too, though not in the literal that the type is an item of.
+    fn propagate_alternative(
+        session: &SessionInfo,
+        mut next_refs: Vec<EvaluationSymbolPtr>,
+        symbol: SymbolKey,
+        instance: Option<bool>,
+        context: &Context,
+    ) -> Vec<EvaluationSymbolPtr> {
+        if !context.contains_key(&ContextKey::UnionAlternative) {
+            return next_refs;
+        }
+        // only the pointer to a member does not say whether it is an object
+        let is_name = matches!(symbol, SymbolKey::Variable(variable) if session.st()[variable].is_import_variable
+            || instance.is_some()
+            || !context.contains_key(&ContextKey::BaseAttr));
+        for next_ref in next_refs.iter_mut() {
+            if is_name {
+                crate::core::generics::copy_alternative(context, next_ref);
+            } else {
+                crate::core::generics::copy_alternative_to_value(context, next_ref);
+            }
+        }
+        next_refs
+    }
+
     /* /!\ we want to keep instance = True if the evaluation we are following was set to True! */
     fn propagate_instance(next_refs: Vec<EvaluationSymbolPtr>, instance: Option<bool>) -> Vec<EvaluationSymbolPtr> {
         if instance.is_none_or(|instance|!instance) {
@@ -2154,14 +2183,15 @@ impl SymbolTable {
     ====
     next_refs on the 'a' in the print will return a SymbolRef to Test and one to Object
     */
-    fn next_refs(session: &mut SessionInfo, symbol_key: SymbolKey, context: Option<&Context>, symbol_context: &Context, stop_on_type: bool) -> Vec<EvaluationSymbolPtr> {
-        match symbol_key {
+    fn next_refs(session: &mut SessionInfo, symbol_key: SymbolKey, context: Option<&Context>, symbol_context: &Context, instance: Option<bool>, stop_on_type: bool) -> Vec<EvaluationSymbolPtr> {
+        let next_refs = match symbol_key {
             SymbolKey::Class(c) if !stop_on_type => Self::next_refs_class(session, c, context, symbol_context),
             SymbolKey::Variable(v) => Self::next_refs_variable(session, v, context, symbol_context),
             SymbolKey::Function(f) if session.sync_odoo.symbol_table[f].is_property => Self::next_refs_property_function(session, f, context, symbol_context),
             SymbolKey::Function(f) if !stop_on_type => Self::next_refs_decorated_function(session, f, symbol_context),
             _ => vec![],
-        }
+        };
+        Self::propagate_alternative(session, next_refs, symbol_key, instance, symbol_context)
     }
 
     /*
@@ -2207,7 +2237,7 @@ impl SymbolTable {
         }
         let can_eval_external = !session.st().is_external(symbol_key);
         //return a list of all possible evaluation: a weak ptr to the final symbol, and a bool indicating if this is an instance or not
-        let mut work_queue: VecDeque<_> = Self::next_refs(session, symbol_key, context, &w.context, stop_on_type).into_iter().collect();
+        let mut work_queue: VecDeque<_> = Self::next_refs(session, symbol_key, context, &w.context, w.instance, stop_on_type).into_iter().collect();
         if work_queue.is_empty() {
             return default_result;
         }
@@ -2309,6 +2339,7 @@ impl SymbolTable {
                         continue;
                     }
                     // enqueue evaluations to follow, replacing current evaluation
+                    let next_sym_refs = Self::propagate_alternative(session, next_sym_refs, sym_key, next_ref_weak_instance, &next_ref_weak.context);
                     work_queue.extend(Self::propagate_instance(next_sym_refs, next_ref_weak_instance));
                 },
                 SymbolKey::Class(c) if !stop_on_type
@@ -2322,7 +2353,7 @@ impl SymbolTable {
                         results.push(current_eval);
                     } else {
                         // enqueue evaluations to follow, replacing current evaluation
-                        work_queue.extend(next_sym_refs);
+                        work_queue.extend(Self::propagate_alternative(session, next_sym_refs, sym_key, next_ref_weak_instance, &next_ref_weak.context));
                     }
                 },
                 SymbolKey::Function(f) if session.st()[f].is_property => {
@@ -2333,6 +2364,7 @@ impl SymbolTable {
                         results.push(current_eval);
                         continue;
                     }
+                    let next_sym_refs = Self::propagate_alternative(session, next_sym_refs, sym_key, next_ref_weak_instance, &next_ref_weak.context);
                     work_queue.extend(Self::propagate_instance(next_sym_refs, next_ref_weak_instance));
                 },
                 _ => {

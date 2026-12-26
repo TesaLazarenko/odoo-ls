@@ -30,6 +30,7 @@ mod test_lazy_annotations;
 mod test_standalone_file_lifecycle;
 mod test_star_import;
 mod test_static_conditions;
+mod test_subscript_alternatives;
 mod test_type_hints;
 mod test_unicode;
 mod test_unpack;
@@ -174,6 +175,28 @@ fn test_containers() {
         &test_containers::test_unknown_items_give_no_type_arguments,
         &test_containers::test_literal_items_leave_functions_only_in_a_direct_literal,
         &test_containers::test_annotated_returns_are_not_literal_items,
+    ]);
+}
+
+#[test]
+fn test_subscript_alternatives() {
+    let (odoo, config) = setup_server(false);
+    build_once_run_isolated(odoo, config, &[
+        &test_subscript_alternatives::test_index_of_a_call_with_several_types,
+        &test_subscript_alternatives::test_index_of_alternatives_without_an_item,
+        &test_subscript_alternatives::test_index_of_overloaded_calls,
+        &test_subscript_alternatives::test_index_of_an_empty_tuple,
+        &test_subscript_alternatives::test_index_of_none_beside_an_unknown_value,
+        &test_subscript_alternatives::test_index_beside_an_unknown_value,
+        &test_subscript_alternatives::test_key_of_a_mapping_or_a_sequence,
+        &test_subscript_alternatives::test_use_of_the_item,
+        &test_subscript_alternatives::test_index_of_generic_alternatives,
+        &test_subscript_alternatives::test_index_of_an_attribute,
+        &test_subscript_alternatives::test_index_of_a_declared_literal,
+        &test_subscript_alternatives::test_special_forms,
+        &test_subscript_alternatives::test_completion_on_the_item,
+        &test_subscript_alternatives::test_calls_on_the_item,
+        &test_subscript_alternatives::test_calls_on_the_item_of_named_classes,
     ]);
 }
 

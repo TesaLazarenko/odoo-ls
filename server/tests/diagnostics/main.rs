@@ -27,6 +27,7 @@ pub mod type_checking_names;
 pub mod forward_refs;
 pub mod bool_ops;
 pub mod operators;
+pub mod subscript_alternatives;
 pub mod sure_types;
 pub mod iteration;
 pub mod field_lambdas;
