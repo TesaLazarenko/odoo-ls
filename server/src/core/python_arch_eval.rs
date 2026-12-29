@@ -1264,6 +1264,10 @@ impl PythonArchEval {
             !matches!(target, SymbolKey::Class(class) if Evaluation::is_form_class(session, *class))
                 && !session.sync_odoo.match_tree_from_any_entry(*target, (&["builtins"], &["object"]))
         });
+        if !targets.is_empty() {
+            let of_all_models = self.classes_of_all_models(session, &base_evaluations);
+            targets.retain(|target| !of_all_models.contains(target));
+        }
         self.replaces_constructor(session, attr_expr, &targets, scope);
         if targets.is_empty() {
             return None;
@@ -1327,6 +1331,39 @@ impl PythonArchEval {
             evaluations,
             is_instance_attribute: on_instance && plain_functions,
         })
+    }
+
+    /// The classes among the records of `evaluations` that every model inherits: `BaseModel`, for records whose model is
+    /// not known (`for company, taxes in self.grouped('company_id').items(): taxes.group_id = ...`), and the model `base`.
+    /// The assignment sets a field of the model that the records have, and gives no name to the others: the classes of
+    /// models have `__slots__`, so a record takes no new attribute. Only the ORM sets its slots, in the file of `BaseModel`.
+    fn classes_of_all_models(&self, session: &mut SessionInfo, evaluations: &[Evaluation]) -> Vec<SymbolKey> {
+        if session.sync_odoo.config.odoo_path().is_none() {
+            return vec![];
+        }
+        let Some(base_model) = crate::core::python_arch_eval_hooks::get_base_model_symbol(session.sync_odoo) else {
+            return vec![];
+        };
+        if session.st().get_file(base_model) == Some(self.file) {
+            return vec![];
+        }
+        let mut found = vec![];
+        for evaluation in evaluations {
+            let symbol = evaluation.symbol.get_symbol(session, None, &mut vec![], None);
+            for followed in SymbolTable::follow_ref(&symbol, session, None, false, false, None, None) {
+                if followed.has_weak()
+                    && followed.get_weak().instance == Some(true)
+                    && let Some(SymbolKey::Class(class)) = followed.upgrade_weak(session.st())
+                    && match session.st()[class]._model.as_ref() {
+                        Some(model) => model.name == "base",
+                        None => base_model == SymbolKey::Class(class) || Self::is_model_class(session, class),
+                    }
+                {
+                    found.push(SymbolKey::Class(class));
+                }
+            }
+        }
+        found
     }
 
     /// `X.__init__ = f`, `X.__new__.__defaults__ = (None,) * 2`: the calls of `X` are not checked any more.

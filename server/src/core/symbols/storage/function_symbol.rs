@@ -258,6 +258,13 @@ impl FunctionSymbol {
         }
     }
 
+    /// A method that the server adds to a class of Odoo (`PythonArchBuilderHooks::on_class_def`): it is written nowhere,
+    /// has the range of the class and no parameters.
+    pub fn is_added_to_class(symbol_table: &SymbolTable, key: FunctionKey) -> bool {
+        let func = &symbol_table[key];
+        matches!(func.parent(), FileContentParent::Class(class) if symbol_table[class].range == func.range)
+    }
+
     /// Return true if a previous implementation has the @overload decorator or has it itself
     pub fn is_func_overloaded(symbol_table: &SymbolTable, key: FunctionKey) -> bool {
         let func = &symbol_table[key];

@@ -35,6 +35,12 @@ fn test_ols03034_missing_members() {
         ("of_mixed_dict = vals[\"other\"].items()", None),
         ("of_unknown_exit = self.either(func).any_other_member", None),
         ("of_known_exit = self.known().any_other_member", missing("any_other_member")),
+        // Odoo refuses to set a name that is no member on a record, so it gives the name to no model; a class takes any
+        ("record.assigned_on_any_model = 1", None),
+        ("of_any_model = self.parent_id.assigned_on_any_model", missing("assigned_on_any_model")),
+        ("records.assigned_on_any_group = 1", None),
+        ("of_any_group = self.country_id.assigned_on_any_group", missing("assigned_on_any_group")),
+        ("of_patched_class = self.parent_id.patched_on_the_class", None),
     ];
     let failures = case_failures_in(&mut session, "missing_members.py", cases);
     assert!(failures.is_empty(), "missing member diagnostics:\n{}", failures.join("\n"));

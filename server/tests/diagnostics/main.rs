@@ -32,6 +32,7 @@ pub mod operators;
 pub mod subscript_alternatives;
 pub mod sure_types;
 pub mod iteration;
+pub mod field_classes;
 pub mod field_lambdas;
 pub mod narrowing_types;
 pub mod ols01000;

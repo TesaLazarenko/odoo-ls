@@ -7028,7 +7028,7 @@ impl Evaluation {
             session.st()[flags_from].is_class_method,
         );
         let function = &session.st()[function_key];
-        if function.is_property {
+        if function.is_property || FunctionSymbol::is_added_to_class(session.st(), function_key) {
             return vec![];
         }
         // `super().__new__(cls, a, b)` of a named tuple: its fields, not what `tuple` or `object` take

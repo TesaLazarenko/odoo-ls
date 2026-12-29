@@ -80,3 +80,15 @@ class MissingMembersOfPartner(models.Model):
 
     def known(self):
         return self.parent_id
+
+    def of_an_unknown_model(self, record: models.BaseModel):
+        record.assigned_on_any_model = 1
+        for records in self.grouped("parent_id").values():
+            records.assigned_on_any_group = 1
+        of_any_model = self.parent_id.assigned_on_any_model
+        of_patched_class = self.parent_id.patched_on_the_class
+        of_any_group = self.country_id.assigned_on_any_group
+        return of_any_model, of_any_group, of_patched_class
+
+
+models.BaseModel.patched_on_the_class = 1
