@@ -96,6 +96,11 @@ fn classes_of_expr(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, con
     classes_of(session, &evals, scope, context)
 }
 
+/// The classes of the values of `expr`, when they are all known.
+pub(super) fn known_classes(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> Option<Vec<ClassKey>> {
+    classes_of_expr(session, expr, scope, &Context::default())
+}
+
 fn is_named(session: &SessionInfo, class: ClassKey, module: &str, name: &str) -> bool {
     session.st()[class].name == name && session.sync_odoo.match_tree_from_any_entry(class.into(), (&[module], &[name]))
 }

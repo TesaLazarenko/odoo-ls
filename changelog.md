@@ -4,6 +4,7 @@
 
 ### Server
 
+- The parameters written in a call of a query are checked against the placeholders of its text (OLS03047): `cr.execute("... %s ... %s", (a,))`, a missing `%(name)s`, each row of `executemany`, more than one `%s` in `execute_values`, and `SQL(...)` of Odoo. Nothing is said when the text or the parameters are not written there, nor under `assertRaises`.
 - Texts that Odoo cannot translate are reported. Not in tests:
   - a value put into the text before the translation is looked up: `_(f"Hello {name}")` (OLS03040), `_("Hello %s" % name)` (OLS03041), `_("Hello {}".format(name))` (OLS03042), `_("Hello " + name)` (OLS03043), and `_("Yes" if ok else "No")` (OLS03044). `_("Hello %s", name)` is right;
   - `_()` in the body of a file or a class, where the language of the user is not known (OLS03046): `LazyTranslate`, or `_lt` before Odoo 18, is meant for it;

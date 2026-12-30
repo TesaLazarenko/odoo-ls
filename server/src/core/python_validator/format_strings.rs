@@ -124,7 +124,7 @@ fn formatter_of(call: &ExprCall) -> Option<(Formatter, usize)> {
     }
 }
 
-fn plural(count: usize) -> &'static str {
+pub(super) fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 

@@ -63,6 +63,7 @@ pub mod ols03030;
 pub mod ols03031;
 pub mod ols03032;
 pub mod lost_translations;
+pub mod sql_queries;
 pub mod ols03034;
 pub mod orm_call_args;
 pub mod python_types;

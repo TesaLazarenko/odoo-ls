@@ -41,6 +41,7 @@ mod python_types;
 mod record_values;
 mod recordset_args;
 mod selection_values;
+mod sql_calls;
 mod trusted;
 mod value_types;
 pub(crate) use literal_variables::literal_variable;
@@ -809,7 +810,7 @@ impl PythonValidator {
                 DiagnosticCode::OLS03031, DiagnosticCode::OLS03035, DiagnosticCode::OLS03037, DiagnosticCode::OLS03038,
                 DiagnosticCode::OLS01013, DiagnosticCode::OLS01014, DiagnosticCode::OLS01015, DiagnosticCode::OLS01016,
                 DiagnosticCode::OLS01017, DiagnosticCode::OLS03014, DiagnosticCode::OLS03032, DiagnosticCode::OLS03034,
-                DiagnosticCode::OLS03036, DiagnosticCode::OLS05054,
+                DiagnosticCode::OLS03036, DiagnosticCode::OLS03047, DiagnosticCode::OLS05054,
             ].iter().any(|&code| diagnostic.has_code(code))));
         }
     }
@@ -1267,6 +1268,7 @@ impl PythonValidator {
         session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, BuildSteps::VALIDATION);
         self.diagnostics.extend(diags);
         self.diagnostics.extend(format_strings::check_format_strings(session, expr, self.place));
+        self.diagnostics.extend(sql_calls::check_parameters(session, expr, *self.sym_stack.last().unwrap()));
         self.check_asked_groups(session, expr);
     }
 

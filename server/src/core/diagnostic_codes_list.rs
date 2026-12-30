@@ -393,6 +393,12 @@ OLS03045, DiagnosticSetting::Info, "The text of {0} is not translated",
 */
 OLS03046, DiagnosticSetting::Warning, "'_' translates nothing while the module is loaded, use {0}",
 /**
+* The parameters given to a query (`cr.execute`, `cr.executemany`, `cr.execute_values`, `SQL(...)` of Odoo) do not fit the
+* placeholders of its text: another number of them, a name that is missing, or both kinds together. The query raises.
+* Only a literal text with parameters written in the call is checked, and not under `assertRaises`.
+*/
+OLS03047, DiagnosticSetting::Error, "SQL query: {0}",
+/**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */
 OLS03301, DiagnosticSetting::Warning, "Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form",
