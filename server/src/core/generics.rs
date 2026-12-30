@@ -1382,6 +1382,18 @@ fn annotation_name_symbol(session: &SessionInfo, mut scope: SymbolKey, name: &st
     None
 }
 
+/// Whether `annotation`, read in `scope` at `position`, accepts literals only, and not the literal `value`.
+pub fn refuses_literal(session: &SessionInfo, annotation: &Expr, value: &Expr, scope: SymbolKey, position: u32) -> bool {
+    literal_value(value).is_some_and(|given| {
+        // `None` for a parameter that does not say it takes it is common
+        given != LiteralValue::None
+            && annotation_literals(session, annotation, scope, position, &mut vec![], 0).is_some_and(|allowed| {
+                // `None` alone is a name that stands for a class that is not installed (`Bar = None`)
+                !allowed.contains(&given) && allowed.iter().any(|value| *value != LiteralValue::None)
+            })
+    })
+}
+
 /// The `Literal[...]` values `annotation` accepts, `None` when it accepts more than literals (or is not known).
 fn annotation_literals(
     session: &SessionInfo,

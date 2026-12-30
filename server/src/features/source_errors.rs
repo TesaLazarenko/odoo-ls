@@ -1,6 +1,7 @@
 //! Errors of a Python file that its text alone tells: a name that nothing defines, a variable read before it is assigned,
 //! code that never runs, a method defined twice, an `assert` of a tuple. Nothing is evaluated.
 
+use std::cell::OnceCell;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{ExceptHandler, Expr, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -34,10 +35,10 @@ pub enum SourceError {
 }
 
 /// The errors of the file, in the order of their kinds.
-pub fn source_errors(stmts: &[Stmt], text: &str) -> Vec<(TextRange, SourceError)> {
+pub fn source_errors(stmts: &[Stmt], text: &str, scopes: &OnceCell<PythonScopes>) -> Vec<(TextRange, SourceError)> {
     let mut statements = Statements::default();
     statements.visit_all(stmts);
-    let scopes = PythonScopes::names_of(stmts, text);
+    let scopes = scopes.get_or_init(|| PythonScopes::names_of(stmts, text));
     let mut errors = statements.errors;
     let is_in = |ranges: &[TextRange], start: TextSize| ranges.iter().any(|range| range.contains(start));
     for name in scopes.undefined_names() {

@@ -1376,6 +1376,11 @@ impl Evaluation {
         }
         // a module that this one depends on is not found: it may declare the member
         let st = session.st();
+        // `base` is checked before the other modules are loaded, and those extend its models (`web` adds
+        // `search_panel_select_range` to all of them)
+        if of_super && st[from_module].dir_name == "base" {
+            return None;
+        }
         if st[from_module].get_all_depends().iter().any(|depend| !st.module_depends.contains_key(depend)) {
             return None;
         }

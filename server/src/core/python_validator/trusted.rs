@@ -4,7 +4,7 @@
 //! literal, a field, an annotation, the stubs of the standard library, a constructor, and a variable bound once to such.
 
 use ruff_python_ast::Expr;
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::core::evaluation::EvaluationSymbolPtr;
 use crate::core::generics;
@@ -26,19 +26,20 @@ pub(super) fn are_trusted(session: &mut SessionInfo, exprs: &[&Expr], scope: Sym
     let Some(file) = session.st().get_file(scope) else {
         return false;
     };
-    // `# type: ignore`, as for the other type checkers
-    let is_ignored = exprs.iter().any(|expr| {
-        text_of(session, file, |text| {
-            let end = expr.end().to_usize().min(text.len());
-            let line = text.get(end..).and_then(|rest| rest.lines().next()).unwrap_or_default();
-            line.split('#').skip(1).any(|comment| comment.trim_start().starts_with("type: ignore"))
-        })
-        .unwrap_or(false)
-    });
-    if is_ignored {
+    if !exprs.iter().all(|expr| Reader { file, scope }.is_trusted(session, expr, MAX_DEPTH)) {
         return false;
     }
-    exprs.iter().all(|expr| Reader { file, scope }.is_trusted(session, expr, MAX_DEPTH))
+    !exprs.iter().any(|expr| is_ignored(session, file, expr.end()))
+}
+
+/// Whether the line of `end` has `# type: ignore` after it, as for the other type checkers.
+pub(super) fn is_ignored(session: &SessionInfo, file: SourceFileKey, end: TextSize) -> bool {
+    text_of(session, file, |text| {
+        let end = end.to_usize().min(text.len());
+        let line = text.get(end..).and_then(|rest| rest.lines().next()).unwrap_or_default();
+        line.split('#').skip(1).any(|comment| comment.trim_start().starts_with("type: ignore"))
+    })
+    .unwrap_or(false)
 }
 
 #[derive(Clone, Copy)]

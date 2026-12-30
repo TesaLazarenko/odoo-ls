@@ -4,10 +4,12 @@ import ast
 import ctypes
 import json
 import logging
+import os
+import re
 from dataclasses import dataclass
 from datetime import date
 from functools import cached_property
-from typing import NamedTuple
+from typing import Literal, NamedTuple, TypeAlias, TypedDict
 
 from odoo import fields, models
 
@@ -93,6 +95,103 @@ def of_dataclasses(row_id, maker):
     int("5")
     perhaps(row_id).label()
     return one, two, three
+
+
+class Line(TypedDict):
+    label: str
+    amount: int
+
+
+class Reader:
+    def read(self, amount: int, label: str) -> int:
+        return amount
+
+
+class OtherReader(Reader):
+    def read(self, amount: str, label: str) -> int:
+        return 1
+
+
+class Amount:
+    def __init__(self):
+        self.__dict__.update({"value": 1})
+        self.__dict__.pop("other", None)
+
+    def __add__(self, other) -> Reader:
+        return NotImplemented
+
+
+def mode(value: Literal["a", "b"], other: Literal[1] | None = None) -> None: ...
+
+
+def numbers() -> list[int]:
+    return ["x"]
+
+
+def more_numbers() -> list[int]:
+    return [1, 2]
+
+
+def values(row_id):
+    line: Line = {"label": "x", "amount": 1}
+    line["label"]
+    line["labbel"]
+    mode("a")
+    mode("c")
+    mode(row_id)
+    re.sub("a", 5, "x")
+    re.sub("a", "b", "x")
+    re.sub("a", lambda match: "b", "x")
+    ", ".join(["a", "b"])
+    ", ".join(["a", 5])
+    ", ".join([row_id])
+    int([1])
+    int(5.5)
+
+
+try:
+    from missing_library import Missing
+except ImportError:
+    Missing = None
+
+Json: TypeAlias = "int | dict[str, int]"
+
+
+class Wide:
+    def keywords(self, *, amount: int, label: str): ...
+
+    def rest(self, amount: int, *, label: str): ...
+
+    def ignored(self, amount: int): ...
+
+
+class Narrow(Wide):
+    def keywords(self, *, label: str, amount: int): ...
+
+    def rest(self, amount: int, *others: int, label: str): ...
+
+    def ignored(self, amount: str): ...  # type: ignore[override]
+
+
+def with_missing(value: Missing): ...
+
+
+def with_json(value: list[Json]): ...
+
+
+def of_either(line: Line | dict):
+    return line["unknown_key"]
+
+
+def ignored_list() -> list[int]:
+    return ["ignored"]  # type: ignore
+
+
+def reviewed():
+    with_missing("text")
+    os.stat("file").st_birthtime
+    with_json([11])
+    " ".join([3])  # type: ignore
 
 
 def not_reported(tree: ast.AST, groups):

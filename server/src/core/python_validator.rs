@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use crate::core::symbols::storage::function_symbol::ArgumentType;
 use ruff_python_ast::visitor::{walk_expr, Visitor};
 use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, ExprAttribute, ExprStringLiteral, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
@@ -20,7 +21,8 @@ use crate::{constants::*, oyarn};
 use crate::core::symbols::{ModuleSymbol};
 use crate::features::node_index_ast::IndexedModule;
 use crate::features::source_errors::{SourceError, source_errors};
-use crate::features::unused_names::{ImportsOf, unused_names};
+use crate::features::python_scopes::PythonScopes;
+use crate::features::unused_names::{ImportsOf, unused_names_of};
 use crate::threads::SessionInfo;
 use crate::utils::{HashSet, PathSanitizer as _};
 use crate::S;
@@ -152,8 +154,9 @@ impl PythonValidator {
                     let old_noqa = session.current_noqa.clone();
                     session.current_noqa = session.st().get_noqas(symbol);
                     self.validate_body(session, py_ast.get_stmts());
-                    self.report_unused_names(session, file_info_key, &py_ast, shown_unused);
-                    self.report_source_errors(session, file_info_key, &py_ast);
+                    let scopes = OnceCell::new();
+                    self.report_unused_names(session, file_info_key, &py_ast, shown_unused, &scopes);
+                    self.report_source_errors(session, file_info_key, &py_ast, &scopes);
                     session.current_noqa = old_noqa;
                 }
                 let symbol = self.sym_stack[0];
@@ -258,7 +261,13 @@ impl PythonValidator {
     }
 
     /// What the text of the file alone tells: see `source_errors`. Not of a text that cannot be parsed.
-    fn report_source_errors(&mut self, session: &mut SessionInfo, file_info: FileInfoKey, ast: &IndexedModule) {
+    fn report_source_errors(
+        &mut self,
+        session: &mut SessionInfo,
+        file_info: FileInfoKey,
+        ast: &IndexedModule,
+        scopes: &OnceCell<PythonScopes>,
+    ) {
         let symbol = self.sym_stack[0];
         if !session.st().in_workspace(symbol) || !ast.parsed.errors().is_empty() {
             return;
@@ -267,7 +276,7 @@ impl PythonValidator {
         let encoding = session.sync_odoo.encoding;
         // `text = str if PY3 else unicode`
         let is_for_python_2 = ["PY2", "PY3", "version_info"].iter().any(|version| text.contains(version));
-        for (range, error) in source_errors(ast.get_stmts(), &text) {
+        for (range, error) in source_errors(ast.get_stmts(), &text, scopes) {
             let (code, arguments) = match error {
                 SourceError::Undefined(name) => {
                     if is_builtin_name(session, &name) || (is_for_python_2 && PYTHON_2_NAMES.contains(&name.as_str())) {
@@ -303,7 +312,14 @@ impl PythonValidator {
 
     /// OLS02003 and OLS02004. In a text that cannot be parsed the uses may be missing: only what was `shown` already is
     /// reported, if it still looks unused.
-    fn report_unused_names(&mut self, session: &mut SessionInfo, file_info: FileInfoKey, ast: &IndexedModule, shown: Vec<Diag>) {
+    fn report_unused_names(
+        &mut self,
+        session: &mut SessionInfo,
+        file_info: FileInfoKey,
+        ast: &IndexedModule,
+        shown: Vec<Diag>,
+        scopes: &OnceCell<PythonScopes>,
+    ) {
         let symbol = self.sym_stack[0];
         if !session.st().in_workspace(symbol) {
             return;
@@ -324,7 +340,7 @@ impl PythonValidator {
             return;
         }
         let Some(text) = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string()) else { return };
-        let unused = unused_names(ast.get_stmts(), ast.parsed.tokens(), &text, imports, variables);
+        let unused = unused_names_of(ast.get_stmts(), ast.parsed.tokens(), &text, imports, variables, scopes);
         let encoding = session.sync_odoo.encoding;
         for (code, mut names) in [(DiagnosticCode::OLS02003, unused.imports), (DiagnosticCode::OLS02004, unused.variables)] {
             let written = code.to_string();
@@ -654,12 +670,33 @@ impl PythonValidator {
     fn check_override(&mut self, session: &mut SessionInfo, method: SymbolKey, definition: &ruff_python_ast::StmtFunctionDef) {
         let (SymbolKey::Function(method), SymbolKey::Class(class)) = (method, *self.sym_stack.last().unwrap()) else { return };
         let name = definition.name.as_str();
-        if session.st()[class]._model.is_none() || self.current_module.is_none() || name.starts_with("__") || !definition.decorator_list.is_empty() {
+        if name.starts_with("__") || !definition.decorator_list.is_empty() {
+            return;
+        }
+        let is_model = session.st()[class]._model.is_some();
+        if !is_model && (session.st()[class].bases.is_empty() || !definition.parameters.iter_non_variadic_params().any(|parameter| parameter.annotation().is_some())) {
             return;
         }
         let bases = SymbolTable::get_member_symbol(session, class.into(), name, self.current_module, false, false, true, false, true).0;
         let Some(&SymbolKey::Function(base)) = bases.first() else { return };
+        // an extension of the model that is loaded later overrides this method, not the other way round
+        if let Some(model) = session.st()[class]._model.as_ref().map(|model| model.name.to_string())
+            && let Some(SymbolKey::Class(owner)) = crate::core::generics::owner_class(session, base.into())
+            && let Some(model) = session.model_mgr().get_model(&model)
+        {
+            let order = model.classes_in_load_order(session.st());
+            let place = |class: ClassKey| order.iter().position(|&other| other == class);
+            if place(owner).is_some_and(|owner| place(class).is_some_and(|class| class < owner)) {
+                return;
+            }
+        }
         if base == method || session.st()[base].is_overloaded || session.st()[base].is_property || session.st()[base].decorated.is_some() {
+            return;
+        }
+        for index in 1..session.st()[method].args.len().min(session.st()[base].args.len()) {
+            self.diagnostics.extend(python_types::check_overridden_parameter(session, method, base, index));
+        }
+        if !is_model || self.current_module.is_none() {
             return;
         }
         let of_base = &session.st()[base].args;

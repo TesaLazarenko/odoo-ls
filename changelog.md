@@ -12,6 +12,7 @@
   - types of Python: an attribute (OLS01013), an operator (OLS01014), an index, a call or an iteration (OLS01015, OLS01016) that a value does not have, an argument, a returned or an annotated value of another type than declared (OLS01017). `None` and `False` are not looked at;
   - also OLS01017 for the fields of a dataclass and a named tuple, an attribute with an annotation, `range("5")`, `browse("5")` and a tuple unpacked to another number of names; a property without a setter that is assigned (OLS01020);
   - a method of a model that requires more arguments than the one it overrides (OLS02012), a function declared to return a value that may end without one (OLS02010), a call of an `async` function without `await` (OLS02008), a function as a condition (OLS02009), a `Final` name assigned again (OLS02011);
+  - also OLS01017 for an item of a list that is given or returned (`", ".join([1])`), a value that is not one of a `Literal`, a number where a function is expected, and a parameter of an overriding method of another type; OLS01016 for a key that a `TypedDict` has not;
   - OLS01021, disabled by default: an attribute of a value that is declared to be `None` too (`re.match(...).group()`);
   - an undefined name, or a variable read before it is assigned (OLS01018), a statement that always fails (OLS01019, `raise "text"`), code that never runs (hint OLS02005), a function defined again below (OLS02006), an `assert` of a tuple (OLS02007);
   - `"%s %s" % (a,)` and `"{} {}".format(a)` with a wrong number of values (OLS03032).

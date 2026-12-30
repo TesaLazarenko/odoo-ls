@@ -4,6 +4,7 @@
 //! name and where it stands, and the uses that are not written as a name (`__all__`, `locals()`, a doctest). Where it
 //! is not known whether a name is used, nothing is reported.
 
+use std::cell::OnceCell;
 use std::cell::LazyCell;
 
 use ruff_python_ast::token::{TokenKind, Tokens};
@@ -47,13 +48,25 @@ pub enum ImportsOf<'a> {
 
 /// `imports`: what kind of file the imports are of, `None` when they are not looked at. `variables`: whether the variables are.
 pub fn unused_names(stmts: &[Stmt], tokens: &Tokens, text: &str, imports: Option<ImportsOf>, variables: bool) -> UnusedNames {
+    unused_names_of(stmts, tokens, text, imports, variables, &OnceCell::new())
+}
+
+/// `unused_names`, with the scopes of the file, which another check may have made or may use after it.
+pub fn unused_names_of(
+    stmts: &[Stmt],
+    tokens: &Tokens,
+    text: &str,
+    imports: Option<ImportsOf>,
+    variables: bool,
+    scopes: &OnceCell<PythonScopes>,
+) -> UnusedNames {
     let mut uses = Uses { with_variables: variables, ..Default::default() };
     uses.visit_body_with_docstring(stmts);
     let is_checked = |import: &&Import| !import.expected_to_fail && !import.is_reexport() && imports.is_some_and(|of| import.is_of_interest(of));
     if uses.assigned.is_empty() && !uses.imports.iter().any(|import| is_checked(&import)) {
         return UnusedNames::default();
     }
-    let scopes = PythonScopes::names_of(stmts, text);
+    let scopes = scopes.get_or_init(|| PythonScopes::names_of(stmts, text));
     let mut read = scopes.read_names(&uses.also_read, &uses.declared);
     read.extend(uses.read_by_super.iter().filter_map(|start| scopes.at(*start))
         .filter_map(|parameter| Some((scopes.binding(parameter)?, parameter.name.as_str()))));

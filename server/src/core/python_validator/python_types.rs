@@ -8,11 +8,11 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::core::constructors::{ClassParameters, ConstructorField, is_named_tuple, parameters, resolution_order};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
-use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
+use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationValue};
 use crate::core::evaluation_context::Context;
 use crate::core::generics;
 use crate::core::known_value::ast_of;
-use crate::core::python_validator::trusted::are_trusted;
+use crate::core::python_validator::trusted::{are_trusted, is_ignored};
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::storage::function_symbol::{Argument, ArgumentType};
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SymbolKey};
@@ -242,9 +242,11 @@ fn surely_lacks(session: &mut SessionInfo, class: ClassKey, name: &str, is_class
     let Some(order) = resolution_order(session, class, 0) else {
         return false;
     };
+    // (`self.__dict__` is a dict, though that of a class is a `MappingProxyType`; `os.stat` tells
+    // more on some systems)
     // an object declared `TestCase` is always of a subclass, and what is private to the stubs is not told entirely
     let own_name = session.st()[class].name.as_str();
-    if own_name == "TestCase" || (own_name.starts_with('_') && is_stub(session, class)) {
+    if matches!(own_name, "TestCase" | "MappingProxyType" | "stat_result") || (own_name.starts_with('_') && is_stub(session, class)) {
         return false;
     }
     for &class in &order {
@@ -258,7 +260,8 @@ fn surely_lacks(session: &mut SessionInfo, class: ClassKey, name: &str, is_class
         if symbol._model.is_some() || symbol.is_typed_dict || symbol.metaclass.is_some() && !is_stub(session, class) {
             return false;
         }
-        if symbol.uncertain_decorators || symbol.decorated_value.is_some() {
+        // (`@runtime_checkable`, `@final` of the stubs change nothing)
+        if (symbol.uncertain_decorators && !is_stub(session, class)) || symbol.decorated_value.is_some() {
             return false;
         }
         for name in [name, "__getattr__", "__getattribute__"] {
@@ -487,6 +490,28 @@ fn literal_index(index: &Expr) -> Option<i64> {
     }
 }
 
+/// Whether `value` is a variable whose annotation, where it is bound, is the class `declared` alone (`row: Row = {...}`).
+fn is_annotated_only(session: &mut SessionInfo, value: &Expr, declared: ClassKey, scope: SymbolKey) -> bool {
+    let (Expr::Name(name), Some(file)) = (value, session.st().get_file(scope)) else {
+        return false;
+    };
+    let symbols = SymbolTable::infer_name(session.sync_odoo, scope, &name.id, Some(name.start().to_u32())).symbols;
+    let [SymbolKey::Variable(variable)] = symbols[..] else {
+        return false;
+    };
+    let start = session.st()[variable].range.start().to_usize();
+    let class = session.st()[declared].name.to_string();
+    text_of(session, file, |text| {
+        let annotation = text
+            .get(start..)
+            .and_then(|rest| rest.strip_prefix(name.id.as_str()))
+            .and_then(|rest| rest.trim_start().strip_prefix(':'))
+            .and_then(|rest| rest.split('=').next());
+        annotation.is_some_and(|annotation| annotation.trim().trim_matches(['"', '\'']).rsplit('.').next() == Some(class.as_str()))
+    })
+    .unwrap_or(false)
+}
+
 /// The diagnostic of `value[index]` when the value has no items, or none at such an index.
 pub(crate) fn check_item(
     session: &mut SessionInfo,
@@ -498,13 +523,43 @@ pub(crate) fn check_item(
     if values.is_empty() {
         return None;
     }
-    let types = Evaluation::all_known_types(session, values, scope, context)?;
-    let classes = instances(session, &types)?;
-    // a model may have ids of its own (`account.root`)
-    if matches!(&*subscript.value, Expr::Attribute(attribute) if attribute.attr.as_str() == "id")
+    // a dict takes any key, and records are no built-in type: nothing is said of most of the items, which is told soon
+    for value in values {
+        let ptr = value.symbol.get_symbol_ptr();
+        let told = match ptr.upgrade_weak(session.st()) {
+            Some(SymbolKey::Class(class)) => Some(class),
+            Some(SymbolKey::Variable(variable)) => match &session.st()[variable].evaluations[..] {
+                [] => return None,
+                [only] => match only.symbol.get_symbol_ptr().upgrade_weak(session.st()) {
+                    Some(SymbolKey::Class(class)) => Some(class),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if told.is_some_and(|class| session.st()[class]._model.is_some() || matches!(session.st()[class].name.as_str(), "dict" | "defaultdict" | "Environment")) {
+            return None;
+        }
+    }
+    // a model may have ids of its own (`account.root`), and an environment gives the models
+    if matches!(&*subscript.value, Expr::Attribute(attribute) if matches!(attribute.attr.as_str(), "id" | "env"))
         || !are_trusted(session, &[&subscript.value], scope)
     {
         return None;
+    }
+    let types = Evaluation::all_known_types(session, values, scope, context)?;
+    let mut classes = instances(session, &types)?;
+    // `row: Row = {...}`: what is declared, not the dict that is given
+    let is_typed_dict = |session: &SessionInfo, class: ClassKey| generics::is_typed_dict(session, class.into());
+    if let Some(&declared) = classes.iter().find(|&&class| is_typed_dict(session, class))
+        && classes.iter().any(|&class| !is_typed_dict(session, class))
+    {
+        // `row: Row | dict` may be either
+        if !is_annotated_only(session, &subscript.value, declared, scope) {
+            return None;
+        }
+        classes.retain(|&class| is_typed_dict(session, class));
     }
     if let ([class], Expr::StringLiteral(key)) = (&classes[..], &*subscript.slice)
         && resolution_order(session, *class, 0)?.iter().any(|&class| session.st()[class].is_typed_dict)
@@ -581,7 +636,10 @@ pub(crate) fn check_iterated(session: &mut SessionInfo, values: &Expr, scope: Sy
 
 /// Whether an object of `given` surely is none of the declared types.
 fn fits_none(session: &mut SessionInfo, given: ClassKey, declared: &[EvaluationSymbolPtr]) -> bool {
-    !declared.is_empty() && declared.iter().all(|ptr| !may_fit(session, given, ptr, 0))
+    // `return NotImplemented` of `__eq__` and the like
+    !matches!(session.st()[given].name.as_str(), "NotImplementedType" | "_NotImplementedType")
+        && !declared.is_empty()
+        && declared.iter().all(|ptr| !may_fit(session, given, ptr, 0))
 }
 
 fn may_fit(session: &mut SessionInfo, given: ClassKey, declared: &EvaluationSymbolPtr, depth: u32) -> bool {
@@ -590,6 +648,10 @@ fn may_fit(session: &mut SessionInfo, given: ClassKey, declared: &EvaluationSymb
     }
     if depth > 4 || !declared.has_weak() || generics::is_any(session, declared) || generics::is_object(session, declared) {
         return true;
+    }
+    // `Callable[...]`: no object of a built-in type is one (the name of a method, as a string, often stands for it)
+    if generics::signature(declared).is_some() {
+        return builtin(session, given).is_none_or(|kind| kind == Builtin::Str);
     }
     if generics::type_var_of(session, declared).is_some() || generics::is_typing_internal(session, declared) {
         return true;
@@ -626,7 +688,7 @@ fn may_fit(session: &mut SessionInfo, given: ClassKey, declared: &EvaluationSymb
     if matches!(session.st()[class].name.as_str(), "IO" | "TextIO" | "BinaryIO") && !is_stub(session, given) {
         return true;
     }
-    if session.st()[class].uncertain_decorators || session.st()[class].is_typed_dict || session.st()[class].metaclass.is_some() && !is_stub(session, class) {
+    if (session.st()[class].uncertain_decorators && !is_stub(session, class)) || session.st()[class].is_typed_dict || session.st()[class].metaclass.is_some() && !is_stub(session, class) {
         return true;
     }
     let promoted = match session.st()[class].name.as_str() {
@@ -678,12 +740,20 @@ fn check_declared(
     for ptr in declared {
         types.extend(match ptr {
             EvaluationSymbolPtr::NONE => vec![EvaluationSymbolPtr::NONE],
-            _ => SymbolTable::follow_ref(ptr, session, None, false, false, None, None),
+            _ => follow_declared(session, ptr),
         });
     }
     // only `None`: a function that returns nothing
     if types.iter().all(|ptr| matches!(ptr, EvaluationSymbolPtr::NONE)) {
         return None;
+    }
+    if let Some(item) = refused_item(session, &types, value, scope, context) {
+        if !are_trusted(session, &[value, item], scope) {
+            return None;
+        }
+        let given = classes_of_expr(session, item, scope, context)?;
+        let shown = [&format!("An item of {}", what.to_lowercase()), &item_types(session, &types), &describe(session, &given)].map(String::clone);
+        return create_diag(session, DiagnosticCode::OLS01017, &[&shown[0], &shown[1], &shown[2]], item.range());
     }
     let classes = classes_of_expr(session, value, scope, context)?;
     for &class in &classes {
@@ -703,6 +773,92 @@ fn check_declared(
         .collect();
     let shown = [what, &describe(session, &expected), &describe(session, &classes)];
     create_diag(session, DiagnosticCode::OLS01017, &shown, value.range())
+}
+
+/// The types a declared type stands for. An alias written as a string (`Json = "int | list[Json]"`) is not read: any type.
+fn follow_declared(session: &mut SessionInfo, ptr: &EvaluationSymbolPtr) -> Vec<EvaluationSymbolPtr> {
+    if let Some(SymbolKey::Variable(variable)) = ptr.upgrade_weak(session.st())
+        && session.st()[variable].evaluations.iter().any(|eval| {
+            matches!(&eval.value, Some(EvaluationValue::CONSTANT(value)) if value.is_string_literal_expr())
+        })
+    {
+        return vec![EvaluationSymbolPtr::ANY];
+    }
+    SymbolTable::follow_ref(ptr, session, None, false, false, None, None)
+}
+
+/// The types of the items of the containers `types`, each with one type of items (`list[int]`, `Iterable[str]`).
+fn item_ptrs(types: &[EvaluationSymbolPtr]) -> Option<Vec<EvaluationSymbolPtr>> {
+    let mut items = vec![];
+    for ptr in types.iter().filter(|ptr| !matches!(ptr, EvaluationSymbolPtr::NONE)) {
+        let args = generics::type_args(ptr)?;
+        let [item] = &args[..] else { return None };
+        if item.is_empty() {
+            return None;
+        }
+        items.extend(item.iter().cloned());
+    }
+    (!items.is_empty()).then_some(items)
+}
+
+fn item_types(session: &mut SessionInfo, types: &[EvaluationSymbolPtr]) -> String {
+    let mut classes = vec![];
+    for item in item_ptrs(types).unwrap_or_default() {
+        for ptr in follow_declared(session, &item) {
+            if let Some(SymbolKey::Class(class)) = ptr.upgrade_weak(session.st()) {
+                classes.push(class);
+            }
+        }
+    }
+    describe(session, &classes)
+}
+
+/// The first item of the literal `value` (`[1, 2]`) that none of the declared containers `types` holds.
+fn refused_item<'a>(
+    session: &mut SessionInfo,
+    types: &[EvaluationSymbolPtr],
+    value: &'a Expr,
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<&'a Expr> {
+    let items = match value {
+        Expr::List(list) => &list.elts,
+        Expr::Set(set) => &set.elts,
+        _ => return None,
+    };
+    let mut declared = vec![];
+    for item in item_ptrs(types)? {
+        declared.extend(follow_declared(session, &item));
+    }
+    // literals only: the others may be more than is known
+    items.iter().find(|item| {
+        matches!(item, Expr::StringLiteral(_) | Expr::NumberLiteral(_) | Expr::Dict(_) | Expr::List(_))
+            && classes_of_expr(session, item, scope, context)
+                .is_some_and(|classes| classes.iter().all(|&class| fits_none(session, class, &declared)))
+    })
+}
+
+/// Whether the text tells that `value` is of the type `annotation`, or that nothing is said of it: no type is looked up then.
+fn is_plainly_right(annotation: &Expr, value: &Expr) -> bool {
+    let names: &[&str] = match value {
+        Expr::NoneLiteral(_) | Expr::BooleanLiteral(_) => return true,
+        Expr::StringLiteral(_) | Expr::FString(_) => &["str"],
+        Expr::NumberLiteral(_) => &["int", "float"],
+        Expr::Dict(_) => &["dict"],
+        Expr::List(_) => &["list"],
+        _ => &[],
+    };
+    let is_right = |name: &str| matches!(name, "Any" | "object") || (names.contains(&name) && !(name == "int" && is_float(value)));
+    match annotation {
+        Expr::Name(name) => is_right(name.id.as_str()),
+        Expr::Attribute(attribute) => attribute.attr.as_str() == "Any",
+        Expr::BinOp(union) => is_plainly_right(&union.left, value) || is_plainly_right(&union.right, value),
+        _ => false,
+    }
+}
+
+fn is_float(value: &Expr) -> bool {
+    matches!(value, Expr::NumberLiteral(number) if !number.value.is_int())
 }
 
 /// The declared types that the annotation of the parameter tells.
@@ -750,19 +906,81 @@ pub(crate) fn check_callee(
         Some(&SymbolKey::Function(function)) => {
             let chain = generics::overload_chain(session, function);
             let is_one = symbols.iter().all(|symbol| matches!(symbol, SymbolKey::Function(other) if chain.contains(other)));
-            // a method of an object has `self`
-            if !is_one || chain.len() < 2 || generics::owner_class(session, function.into()).is_some() {
+            if !is_one || chain.len() < 2 {
                 return vec![];
             }
-            (chain, 0)
+            // a method of an object has `self`
+            let is_method = generics::owner_class(session, function.into()).is_some();
+            if is_method {
+                let Expr::Attribute(attribute) = &*call.func else { return vec![] };
+                if session.st()[function].is_static
+                    || !matches!(classes_of_expr(session, &attribute.value, scope, context).as_deref(), Some([class]) if builtin(session, *class) == Some(Builtin::Str))
+                {
+                    return vec![];
+                }
+            }
+            (chain, usize::from(is_method))
         }
         _ => return vec![],
     };
     if !overloads.iter().all(|&function| session.st().get_file(function.into()).is_some_and(|file| session.st().file_path(file).ends_with(".pyi"))) {
         return vec![];
     }
+    // those that take this number of arguments
+    let is_by_position = call.arguments.keywords.is_empty();
+    let overloads: Vec<FunctionKey> = overloads
+        .into_iter()
+        .filter(|&overload| {
+            let required = session.st()[overload]
+                .args
+                .iter()
+                .skip(skipped)
+                .filter(|argument| argument.default_value.is_none() && argument.default_range.is_none())
+                .filter(|argument| matches!(argument.arg_type, ArgumentType::ARG | ArgumentType::POS_ONLY | ArgumentType::KWORD_ONLY))
+                .count();
+            let taken = session.st()[overload].args.iter().skip(skipped);
+            let takes_more = taken.clone().any(|argument| matches!(argument.arg_type, ArgumentType::VARARG));
+            let most = taken.filter(|argument| matches!(argument.arg_type, ArgumentType::ARG | ArgumentType::POS_ONLY)).count();
+            !is_by_position || (required <= arguments.len() && (takes_more || arguments.len() <= most))
+        })
+        .collect();
+    // their number is wrong, which has its own report
+    if overloads.is_empty() {
+        return vec![];
+    }
     let mut diagnostics = vec![];
     for (index, value) in arguments.iter().enumerate() {
+        // `", ".join([1, 2])`
+        if value.is_list_expr() {
+            let mut refused = None;
+            for &overload in &overloads {
+                let Some(annotation) = session.st()[overload].args.get(index + skipped).and_then(|parameter| parameter.annotation.clone()) else {
+                    refused = None;
+                    break;
+                };
+                let declared = declared_types(session, overload, &annotation);
+                let mut followed = vec![];
+                for ptr in &declared {
+                    followed.extend(follow_declared(session, ptr));
+                }
+                let item = refused_item(session, &followed, value, scope, context);
+                if item.is_none() {
+                    refused = None;
+                    break;
+                }
+                refused = item.map(|item| (item, followed));
+            }
+            if let Some((item, followed)) = refused {
+                if !are_trusted(session, &[value, item], scope) {
+                    continue;
+                }
+                let given = classes_of_expr(session, item, scope, context).unwrap_or_default();
+                let what = format!("An item of the argument {}", index + 1);
+                let shown = [what, item_types(session, &followed), describe(session, &given)];
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS01017, &[&shown[0], &shown[1], &shown[2]], item.range()));
+                continue;
+            }
+        }
         let Some(classes) = classes_of_expr(session, value, scope, context) else { continue };
         let mut shown = vec![];
         let mut is_refused = true;
@@ -777,7 +995,7 @@ pub(crate) fn check_callee(
             let declared = declared_types(session, overload, &annotation);
             let mut followed = vec![];
             for ptr in &declared {
-                followed.extend(SymbolTable::follow_ref(ptr, session, None, false, false, None, None));
+                followed.extend(follow_declared(session, ptr));
             }
             if followed.is_empty() || !classes.iter().all(|&class| fits_none(session, class, &followed)) {
                 is_refused = false;
@@ -852,6 +1070,46 @@ fn check_fields_of(
         }
     }
     diagnostics
+}
+
+/// The diagnostic of a parameter of `method` declared of a type that does not take what the overridden method `base` does.
+pub(crate) fn check_overridden_parameter(session: &mut SessionInfo, method: FunctionKey, base: FunctionKey, index: usize) -> Option<Diag> {
+    if session.st()[base].is_static != session.st()[method].is_static {
+        return None;
+    }
+    // the same parameter: by position, and by its name for the calls that give it by name
+    let names = [base, method].map(|function| {
+        let argument = session.st()[function].args.get(index)?;
+        let is_by_position = matches!(argument.arg_type, ArgumentType::ARG | ArgumentType::POS_ONLY);
+        let symbol = argument.symbol.upgrade(session.st())?;
+        is_by_position.then(|| session.st().name(symbol).to_string())
+    });
+    if names[0].is_none() || names[0] != names[1] {
+        return None;
+    }
+    let annotations = [base, method].map(|function| session.st()[function].args.get(index).and_then(|argument| argument.annotation.clone()));
+    let [Some(of_base), Some(own)] = annotations else { return None };
+    let mut followed = [vec![], vec![]];
+    for ((function, annotation), followed) in [(base, &of_base), (method, &own)].into_iter().zip(&mut followed) {
+        for ptr in declared_types(session, function, annotation) {
+            followed.extend(follow_declared(session, &ptr));
+        }
+    }
+    let [taken, own_types] = followed;
+    let classes = instances(session, &taken)?;
+    // plain types only: the others are told apart in ways that are not followed here
+    let is_plain = classes.iter().all(|&class| builtin(session, class).is_some());
+    if !is_plain || !classes.iter().all(|&class| fits_none(session, class, &own_types)) {
+        return None;
+    }
+    let file = session.st().get_file(method.into())?;
+    if is_ignored(session, file, own.end()) {
+        return None;
+    }
+    let own_classes = instances(session, &own_types)?;
+    let name = session.st().name(session.st()[method].args[index].symbol.upgrade(session.st())?).to_string();
+    let shown = [format!("The parameter '{name}' of the overridden method"), describe(session, &classes), describe(session, &own_classes)];
+    create_diag(session, DiagnosticCode::OLS01017, &[&shown[0], &shown[1], &shown[2]], own.range())
 }
 
 /// The diagnostic of `target = value`: an attribute declared of another type or that is a property without a setter, or a
@@ -957,17 +1215,28 @@ pub(crate) fn check_argument(
         return create_diag(session, DiagnosticCode::OLS01017, &["The argument 'ids'", "'int'", "'str'"], value.range());
     }
     let annotation = parameter.annotation.clone()?;
+    if is_plainly_right(&annotation, value) {
+        return None;
+    }
     // `Command.set("xml_id")` in the data of a chart template
     if let Some(SymbolKey::Class(owner)) = generics::owner_class(session, function.into())
         && session.st()[owner].name == "Command"
     {
         return None;
     }
-    if value.is_starred_expr() || session.st()[function].is_overloaded || session.st()[function].decorated.is_some() {
+    if value.is_starred_expr() || session.st()[function].is_overloaded || session.st()[function].decorated.is_some() || !are_trusted(session, &[value], scope) {
         return None;
     }
     let variable = parameter.symbol.upgrade(session.st())?;
     let position = session.st()[function].body_range.start();
+    if generics::refuses_literal(session, &annotation, value, function.into(), position.to_u32()) {
+        let name = format!("The argument '{}'", session.st().name(variable));
+        let given = match value {
+            Expr::StringLiteral(text) => format!("'{}'", text.value.to_str()),
+            _ => "another value".to_string(),
+        };
+        return create_diag(session, DiagnosticCode::OLS01017, &[&name, "'Literal'", &given], value.range());
+    }
     let (evals, _) = Evaluation::eval_annotation_of_function(
         session, &annotation, function, function, &position, &mut vec![vec![], vec![], vec![]]);
     let declared: Vec<EvaluationSymbolPtr> = evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
