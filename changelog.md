@@ -2,6 +2,10 @@
 
 ## [Unreleased] - fork: memory
 
+### Builds
+
+- The tags of the fork (`1.9.0-rc78`) publish a GitHub release with the server for Linux and Windows, x86_64 and ARM 64-bit, together with `typeshed` and `additional_stubs`. Each package is checked on its own architecture before that. The README tells how to install it.
+
 ### Server
 
 - Values put into the text of an SQL query, where a quote in them changes the query, are reported, not in tests:

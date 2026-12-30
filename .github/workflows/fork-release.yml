@@ -1,0 +1,158 @@
+name: Fork release
+
+# Builds the server for each platform. A tag as 1.9.0-rc78 also publishes a GitHub release;
+# 1.9.0-rc78-test-build only builds, the packages are then the artifacts of the run.
+# Build-release.yml of the original project handles the tags without a suffix.
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+-rc[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-rc[0-9]+-test-build'
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each one is built and checked on its own architecture. Ubuntu 22.04 keeps the needed glibc at 2.35.
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { name: linux-aarch64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { name: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { name: windows-aarch64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Read MSRV
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' server/Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        working-directory: server
+        env:
+          # jemalloc takes the page size of the build machine and stops on a system with larger pages:
+          # ARM Linux has 4, 16 and 64 KB ones
+          JEMALLOC_SYS_WITH_LG_PAGE: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '16' || '' }}
+        run: |
+          [ -n "$JEMALLOC_SYS_WITH_LG_PAGE" ] || unset JEMALLOC_SYS_WITH_LG_PAGE
+          cargo build --locked --release --bin odoo_ls_server --target ${{ matrix.target }}
+
+      - name: Collect the package
+        run: |
+          mkdir -p dist/typeshed
+          exe=odoo_ls_server; [ "$RUNNER_OS" != Windows ] || exe=odoo_ls_server.exe
+          cp "server/target/${{ matrix.target }}/release/$exe" dist/
+          cp -r server/additional_stubs dist/
+          cp -r server/typeshed/stdlib server/typeshed/stubs server/typeshed/LICENSE dist/typeshed/
+          git -C server/typeshed rev-parse HEAD > dist/typeshed/odools_commit_hash.txt
+          cp LICENSE COPYRIGHT dist/
+          # --version gives the number of the original project
+          echo "$GITHUB_REF_NAME ${{ matrix.name }} $GITHUB_SHA" > dist/VERSION
+
+      - name: Checkout Odoo for the check
+        uses: actions/checkout@v6
+        with:
+          repository: odoo/odoo
+          ref: '18.0'
+          path: community
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /odoo/
+            !/odoo/addons/*/
+            /odoo/addons/base/
+            /addons/web/
+
+      - name: Install Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check the package
+        run: python .github/scripts/smoke.py dist community
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: odoo-ls-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: build
+    if: ${{ !endsWith(github.ref_name, '-test-build') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Download the packages
+        uses: actions/download-artifact@v8
+        with:
+          path: packages
+
+      # The names have no version: releases/latest/download/<name> then always gives the newest build
+      - name: Pack
+        run: |
+          mkdir assets
+          for dir in packages/odoo-ls-*; do
+            name=$(basename "$dir")
+            rm -rf "$dir/logs"
+            case $name in
+              *-windows-*) (cd "$dir" && zip -qr "$GITHUB_WORKSPACE/assets/$name.zip" .) ;;
+              *) chmod +x "$dir/odoo_ls_server"   # artifacts do not keep the permissions
+                 tar -czf "assets/$name.tar.gz" --owner=0 --group=0 -C "$dir" . ;;
+            esac
+          done
+          (cd assets && sha256sum odoo-ls-* > SHA256SUMS)
+          ls -l assets
+          [ "$(ls assets/odoo-ls-* | wc -l)" = 4 ]
+
+      - name: Write the notes
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          previous=$(git describe --tags --abbrev=0 --match '[0-9]*-rc*' --exclude '*-test-build' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          {
+            echo "How to install: [README]($url/README.md#install-this-build). All changes: [changelog]($url/changelog.md)."
+            if [ -n "$previous" ]; then
+              printf '\n### Since %s\n\n' "$previous"
+              git log --reverse --no-merges --format='- %s' "$previous..$GITHUB_REF_NAME"
+            fi
+          } > notes.md
+          cat notes.md
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md assets/*

@@ -7,11 +7,78 @@ Please consult the readme of each directory to learn more about each project.
 
 ## Table of Contents
 
+- [Install this build](#install-this-build)
 - [List of projects](#list-of-projects)
 - [State of the project](#state-of-the-project)
 - [Wiki](#wiki)
 - [Contributing](#contributing)
 - [License](#license)
+
+## Install this build
+
+This repository is a fork of [odoo/odoo-ls](https://github.com/odoo/odoo-ls) with more checks and fixes, listed in the [changelog](changelog.md).
+Its builds are on the [releases page](https://github.com/TesaLazarenko/odoo-ls/releases):
+
+| System | Processor | File |
+| --- | --- | --- |
+| Linux, glibc 2.35 or newer (Ubuntu 22.04, Debian 12) | Intel, AMD | `odoo-ls-linux-x86_64.tar.gz` |
+| Linux, glibc 2.35 or newer | ARM 64-bit | `odoo-ls-linux-aarch64.tar.gz` |
+| Windows | Intel, AMD | `odoo-ls-windows-x86_64.zip` |
+| Windows 11 | ARM 64-bit | `odoo-ls-windows-aarch64.zip` |
+
+Each archive has the server and the folders `typeshed` and `additional_stubs`. Keep them next to the server: without them it finds almost no errors.
+
+### 1. Download
+
+The commands put the newest build into the folder `.odools` of your home directory. Run them again to update, with the editor closed.
+
+Linux:
+
+```sh
+mkdir -p ~/.odools
+curl -fL "https://github.com/TesaLazarenko/odoo-ls/releases/latest/download/odoo-ls-linux-$(uname -m).tar.gz" | tar -xz -C ~/.odools
+cat ~/.odools/VERSION
+```
+
+Windows (PowerShell):
+
+```powershell
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
+Invoke-WebRequest "https://github.com/TesaLazarenko/odoo-ls/releases/latest/download/odoo-ls-windows-$arch.zip" -OutFile "$env:TEMP\odoo-ls.zip"
+Expand-Archive -Force "$env:TEMP\odoo-ls.zip" "$HOME\.odools"
+Get-Content "$HOME\.odools\VERSION"
+```
+
+The Windows builds are not signed, so Windows may ask before the first start. `SHA256SUMS` on the releases page has the checksums.
+The file `VERSION` names the build. `odoo_ls_server --version` prints the number of the original project.
+
+### 2. Describe the project
+
+Put a file `odools.toml` into the root of your project:
+
+```toml
+[[config]]
+name = "default"
+odoo_path = "/path/to/odoo"
+addons_paths = ["${workspaceFolder}/addons"]
+python_path = "/path/to/venv/bin/python"
+```
+
+On Windows write the paths with `/`, as in `C:/odoo`. All the keys are in the [wiki](https://github.com/odoo/odoo-ls/wiki/3.-Configuration-files).
+
+### 3. Connect the editor
+
+- **PyCharm**: install the [Odoo plugin](https://github.com/odoo/odoo-pycharm). It starts the server from `.odools` in your home directory; another folder can be chosen in Settings → Tools → Odoo. A plugin newer than the server puts its own server there: repeat step 1 after an update of the plugin.
+- **Neovim**: install [odoo-neovim](https://github.com/odoo/odoo-neovim) and give it the path: `opts = { cmd = { vim.fn.expand("~/.odools/odoo_ls_server") } }`.
+- **VS Code**: the [Odoo extension](https://marketplace.visualstudio.com/items?itemName=Odoo.odoo) has no setting for another server. Close VS Code and copy everything from `.odools` into the folder of the extension, `~/.vscode/extensions/odoo.odoo-<version>`. Repeat it after an update of the extension.
+
+### Without an editor
+
+The server can check a project from the command line and write its reports to a JSON file:
+
+```sh
+~/.odools/odoo_ls_server --parse --config-path odools.toml -t "$PWD" -o odools.json
+```
 
 ## List of projects
 
