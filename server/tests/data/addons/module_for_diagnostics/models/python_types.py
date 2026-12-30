@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from functools import cached_property
+from numbers import Number
 from typing import Literal, NamedTuple, TypeAlias, TypedDict
 
 from odoo import fields, models
@@ -211,10 +212,31 @@ class EmptyFields(models.Model):
         self.note.lower() if self.note else ""
         if self.label:
             self.label.upper()
+        for record in self.filtered("label"):
+            record.label.lower()
         text = perhaps(flag)
         if text is not None:
             text.label()
         text.label()  # after the check
+
+
+def narrowed_to_abstract(size: int):
+    assert isinstance(size, Number)
+    range(size)
+
+
+def narrowed_in_try(either: str | int):
+    try:
+        assert isinstance(either, int)
+    except AssertionError:
+        either + "in the handler"
+
+
+def narrowed_after_closure(either: str | int):
+    render = lambda: either + "in a closure"
+    if isinstance(either, str):
+        return render()
+    assert isinstance(either, int)
 
 
 def not_reported(tree: ast.AST, groups):

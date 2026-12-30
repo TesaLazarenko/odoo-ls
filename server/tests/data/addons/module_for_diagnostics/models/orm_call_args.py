@@ -95,3 +95,19 @@ class OrmFieldParameters(models.Model):
     good_ids = fields.Many2many("res.partner", "good_rel", domain="[('name', '=', partner_id)]")
     wrong_id = fields.Many2one("res.partner", domain="[('naem', '=', partner_id)]")
     list_id = fields.Many2one("res.partner", domain=[("nmea", "=", "a")])
+
+
+class OrmNamedMembers(models.Model):
+    _name = "module_for_diagnostics.orm_named_members"
+    _description = "Names of members in strings"
+
+    size = fields.Integer()
+
+    def go(self):
+        optional = (
+            "listed_member",
+        )
+        if any(name in self._fields for name in optional):
+            self.listed_member
+        self.mapped("typo_member")
+        self.typo_member

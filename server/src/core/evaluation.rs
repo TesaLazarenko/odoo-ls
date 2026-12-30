@@ -8337,13 +8337,36 @@ impl EvaluationSymbolPtr {
     }
 }
 
-/// Whether `text` has `name` as a string where it may stand for a member that is set or asked for at run time:
-/// `hasattr(self, 'name')`, `'name' in self._fields`, or anywhere in a file that sets or reads attributes by name. A key
-/// of values, a domain or a path of fields tells nothing of it.
+/// Whether `text` has `name` as a string that may stand for a member set or asked for at run time (`hasattr(self, 'name')`,
+/// `'name' in self._fields`, a list of names given to a function). Only a string that is surely data tells nothing of it:
+/// a key of values, a field in a domain or in a path, a subscript.
 fn names_member_as_string(text: &str, name: &str) -> bool {
-    let is_dynamic = ["setattr(", "getattr(", "__dict__", "_add_field"].iter().any(|word| text.contains(word));
-    let quoted = [format!("'{name}'"), format!("\"{name}\"")];
-    text.lines().filter(|line| quoted.iter().any(|name| line.contains(name.as_str()))).any(|line| {
-        is_dynamic || ["hasattr(", " in ", "for ", "_fields."].iter().any(|word| line.contains(word))
+    const DYNAMIC: [&str; 9] =
+        ["setattr(", "getattr(", "attrgetter(", "__dict__", "vars(", "patch", "_add_field", "fields_get", "ir.model.fields"];
+    const TAKING_FIELDS: [&str; 7] = ["mapped", "filtered", "sorted", "grouped", "read", "search_read", "_read_group"];
+    let is_dynamic = DYNAMIC.iter().any(|word| text.contains(word));
+    [format!("'{name}'"), format!("\"{name}\"")].iter().any(|quoted| {
+        text.match_indices(quoted.as_str()).any(|(at, _)| {
+            let (before, after) = (text[..at].trim_end(), text[at + quoted.len()..].trim_start());
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            // the function whose first argument starts here: `mapped(`
+            let function_of = |before: &str| before.strip_suffix('(').map(|rest| rest[rest.trim_end_matches(is_word).len()..].to_string());
+            let takes_fields = |before: &str| function_of(before).is_some_and(|function| TAKING_FIELDS.contains(&function.as_str()));
+            let is_key = after.starts_with(':') && before.ends_with(['{', ',']);
+            // `("name", "=", value)`
+            let is_in_domain = before.ends_with('(')
+                && function_of(before).is_some_and(|function| function.is_empty())
+                && after.strip_prefix(',').is_some_and(|rest| {
+                    let operator = rest.trim_start().trim_start_matches(['"', '\'']);
+                    ["=", "!", "<", ">", "in\"", "in'", "not in", "like", "ilike", "not like", "not ilike", "child_of", "parent_of", "any"]
+                        .iter()
+                        .any(|word| operator.starts_with(word))
+                });
+            let is_subscript = after.starts_with(']') && before.strip_suffix('[').is_some_and(|rest| rest.ends_with(|c: char| is_word(c) || c == ')' || c == ']'));
+            // `read(["name"])`, `search_read(domain, ["name"])`
+            let line = &text[text[..at].rfind('\n').map_or(0, |end| end + 1)..at];
+            let is_read = before.ends_with('[') && ["read(", "_read_group("].iter().any(|function| line.contains(function));
+            is_dynamic || !(is_key || is_in_domain || is_subscript || is_read || takes_fields(before))
+        })
     })
 }

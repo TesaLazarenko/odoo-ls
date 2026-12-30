@@ -103,6 +103,9 @@ fn test_python_types() {
         ("with_json([11])", None),
         ("os.stat(\"file\").st_birthtime", None),
         ("\" \".join([3])  # type: ignore", None),
+        ("range(size)", None),
+        ("either + \"in the handler\"", None),
+        ("render = lambda: either + \"in a closure\"", None),
     ];
     let failures = case_failures_in(&mut session, "python_types.py", cases);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -118,6 +121,7 @@ fn test_optional_values() {
     let cases: &[(&str, Option<(&str, &str)>)] = &[("perhaps(row_id).label()", Some(("OLS01021", "label"))), ("Shelf().label()", None),
         ("self.note.upper()", Some(("OLS01021", "upper"))), ("self.title.upper()", None),
         ("self.note.lower() if self.note else \"\"", None), ("self.label.upper()", None),
+        ("record.label.lower()", None),
         ("text.label()  # after the check", Some(("OLS01021", "label"))),
         ("def with_default(size: int = None, label: str | None = None): ...", Some(("OLS01022", "size: int = None")))];
     let failures = case_failures_in(&mut session, "python_types.py", cases);

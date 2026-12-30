@@ -3,12 +3,13 @@
 //! That is good for the completion, not for an error. A type is trusted here when it comes from what is declared: a
 //! literal, a field, an annotation, the stubs of the standard library, a constructor, and a variable bound once to such.
 
-use ruff_python_ast::Expr;
-use ruff_text_size::{Ranged, TextSize};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Expr, Stmt};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::core::evaluation::EvaluationSymbolPtr;
 use crate::core::generics;
-use crate::core::known_value::{Bound, binding_in};
+use crate::core::known_value::{Bound, ast_of, binding_in};
 use crate::core::python_validator::python_types::{text_of, values_of_expr};
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::symbol_keys::{SourceFileKey, SymbolKey};
@@ -91,8 +92,15 @@ impl Reader {
         let scope = session.st().get_scope_symbol(self.file, position, false);
         let symbols = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(position)).symbols;
         // `if text is not None: ...`: the name is bound where it was before
-        let symbols: Vec<SymbolKey> = match symbols.iter().any(|&symbol| session.st().is_narrowing_symbol(symbol)) {
-            true => session.st().declared_symbols(&symbols).into_iter().collect(),
+        let is_narrowed = symbols.iter().any(|&symbol| session.st().is_narrowing_symbol(symbol));
+        let symbols: Vec<SymbolKey> = match is_narrowed {
+            true => {
+                let declared: Vec<SymbolKey> = session.st().declared_symbols(&symbols).into_iter().collect();
+                if !declared.iter().all(|&symbol| self.is_only_checked_for_none(session, scope, symbol, name)) {
+                    return false;
+                }
+                declared
+            }
             false => symbols.to_vec(),
         };
         let [symbol] = symbols[..] else {
@@ -122,7 +130,7 @@ impl Reader {
         if matches!(owner, SymbolKey::Class(_)) {
             return false;
         }
-        let count = session.st().all_symbols(owner).into_iter().filter(|&other| session.st().name(other) == name && !session.st().is_narrowing_symbol(other)).count();
+        let count = session.st().all_symbols(owner).into_iter().filter(|&other| session.st().name(other) == name && !(is_narrowed && session.st().is_narrowing_symbol(other))).count();
         if count != 1 {
             return false;
         }
@@ -134,6 +142,44 @@ impl Reader {
             Some(Bound::Typed) => true,
             _ => false,
         }
+    }
+
+    /// Whether all that narrows `name`, bound as `symbol`, are plain checks (`if x is not None`, `if not x`) in the scope
+    /// itself. `isinstance` may tell another class than the declared one (`Number` for an `int`), a function inside runs
+    /// at another time, and what a `try` or a `with` had checked may not hold after an exception.
+    fn is_only_checked_for_none(self, session: &mut SessionInfo, scope: SymbolKey, symbol: SymbolKey, name: &str) -> bool {
+        if session.st().parent(symbol) != Some(scope) {
+            return false;
+        }
+        let mut checks: Vec<TextRange> = vec![];
+        for other in session.st().all_symbols(scope) {
+            if let SymbolKey::Variable(variable) = other
+                && session.st().name(other) == name
+            {
+                // `x += y` may give another type
+                if session.st()[variable].augmented_from.is_some() {
+                    return false;
+                }
+                checks.extend(session.st()[variable].narrowing_check_range);
+            }
+        }
+        let is_plain = text_of(session, self.file, |text| {
+            // the range is of the name: neither `isinstance(x`, `type(x` nor `match x`
+            checks.iter().all(|check| {
+                let before = text.get(..check.start().to_usize()).unwrap_or_default().trim_end();
+                let is_argument = before.strip_suffix(['(', ',']).is_some_and(|rest| rest.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                !is_argument && !before.ends_with("match")
+            })
+        });
+        if is_plain != Some(true) {
+            return false;
+        }
+        let Some(ast) = ast_of(session, self.file) else {
+            return false;
+        };
+        let mut finder = InTry { checks, found: false };
+        finder.visit_body(ast.get_stmts());
+        !finder.found
     }
 
     /// Whether the member `name` of the values of `base` says its type.
@@ -211,4 +257,22 @@ fn is_record_method(session: &SessionInfo, function: SymbolKey) -> bool {
 
 fn is_in_stub(session: &SessionInfo, symbol: SymbolKey) -> bool {
     session.st().get_file(symbol).is_some_and(|file| session.st().file_path(file).ends_with(".pyi"))
+}
+
+/// Whether one of `checks` is in a `try` or a `with`, or a function inside binds a name of the outer one (`nonlocal`).
+struct InTry {
+    checks: Vec<TextRange>,
+    found: bool,
+}
+
+impl<'a> Visitor<'a> for InTry {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let holds = self.checks.iter().any(|check| stmt.range().contains_range(*check));
+        self.found |= holds && matches!(stmt, Stmt::Try(_) | Stmt::With(_)) || matches!(stmt, Stmt::Nonlocal(_));
+        if !self.found && (holds || matches!(stmt, Stmt::FunctionDef(_))) {
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, _: &'a Expr) {}
 }

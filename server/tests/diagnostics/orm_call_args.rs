@@ -55,6 +55,9 @@ fn test_orm_call_args() {
         ("good_ids = fields.Many2many(\"res.partner\", \"good_rel\", domain=\"[('name', '=', partner_id)]\")", None),
         ("wrong_id = fields.Many2one(\"res.partner\", domain=\"[('naem', '=', partner_id)]\")", Some(("OLS03014", "naem"))),
         ("list_id = fields.Many2one(\"res.partner\", domain=[(\"nmea\", \"=\", \"a\")])", Some(("OLS03011", "\"nmea\""))),
+        // a list of names may be read at run time, a path of `mapped` is only data
+        ("self.listed_member", None),
+        ("self.typo_member", Some(("OLS03034", "typo_member"))),
     ];
     let failures = case_failures_in(&mut session, "orm_call_args.py", cases);
     assert!(failures.is_empty(), "{}", failures.join("\n"));

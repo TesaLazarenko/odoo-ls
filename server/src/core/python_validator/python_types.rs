@@ -1286,7 +1286,7 @@ const EMPTY_FIELDS: &[&str] = &["Char", "Text", "Html", "Selection", "Date", "Da
 /// Whether `value` is a field that is not required, and nothing before in the function tests or assigns the same field.
 fn may_be_empty(session: &mut SessionInfo, value: &Expr, scope: SymbolKey, context: &Context) -> bool {
     let Expr::Attribute(field) = value else { return false };
-    let (Some(path), Some(file)) = (dotted_path(field), session.st().get_file(scope)) else {
+    let (Some(_), Some(file)) = (dotted_path(field), session.st().get_file(scope)) else {
         return false;
     };
     let records = values_of_expr(session, &field.value, scope);
@@ -1314,7 +1314,7 @@ fn may_be_empty(session: &mut SessionInfo, value: &Expr, scope: SymbolKey, conte
         return false;
     }
     let Some(ast) = ast_of(session, file) else { return false };
-    let mut finder = Tested { path, value: value.range(), until: value.start(), found: false };
+    let mut finder = Tested { name: field.attr.to_string(), value: value.range(), until: value.start(), found: false };
     finder.visit_body(ast.get_stmts());
     !finder.found
 }
@@ -1340,10 +1340,10 @@ impl<'a> Visitor<'a> for FieldCall {
     }
 }
 
-/// Whether the attribute `path` is read alone, as in a condition or an argument, or is assigned before `value` in the
-/// function: only `path.x` is not.
+/// Whether a field `name`, of whatever records, is read alone, as in a condition or an argument, is assigned or is named
+/// in a string (`filtered("name")`) before `value` in the function: only `records.name.x` is not. Or `value` is in a `try`.
 struct Tested {
-    path: String,
+    name: String,
     value: TextRange,
     /// What is after this does not count.
     until: TextSize,
@@ -1352,8 +1352,10 @@ struct Tested {
 
 impl<'a> Visitor<'a> for Tested {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let holds = stmt.range().contains_range(self.value);
+        self.found |= holds && matches!(stmt, Stmt::Try(_));
         let is_definition = matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_));
-        if stmt.start() <= self.until && (!is_definition || stmt.range().contains_range(self.value)) {
+        if stmt.start() <= self.until && (!is_definition || holds) {
             visitor::walk_stmt(self, stmt);
         }
     }
@@ -1367,17 +1369,21 @@ impl<'a> Visitor<'a> for Tested {
         if expr.start() >= self.until {
             return;
         }
-        if let Expr::Attribute(attribute) = expr {
-            if dotted_path(attribute).is_some_and(|path| path == self.path) {
+        match expr {
+            Expr::Attribute(attribute) if attribute.attr.as_str() == self.name => {
                 self.found = true;
                 return;
             }
             // `path.x`
-            if let Expr::Attribute(value) = &*attribute.value
-                && dotted_path(value).is_some_and(|path| path == self.path)
-            {
-                return self.visit_expr(&value.value);
+            Expr::Attribute(attribute) => {
+                if let Expr::Attribute(value) = &*attribute.value
+                    && value.attr.as_str() == self.name
+                {
+                    return self.visit_expr(&value.value);
+                }
             }
+            Expr::StringLiteral(text) => self.found |= text.value.to_str() == self.name,
+            _ => {}
         }
         visitor::walk_expr(self, expr);
     }
