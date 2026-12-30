@@ -361,6 +361,38 @@ OLS03038, DiagnosticSetting::Error, "{0} is not a command of the field '{1}'",
 */
 OLS03039, DiagnosticSetting::Error, "'{0}' is not a value of 'ondelete' of a {1}",
 /**
+* A translation (`_()`, `_lt()`, `env._()`) is given an f-string with values. Odoo looks a translation up by the text it is
+* given, and the translation files hold the text of the source: this one is never found. Also the reason of OLS03041 to
+* OLS03043. Not told in tests.
+*/
+OLS03040, DiagnosticSetting::Warning, "The text is never translated: give the values of the f-string as arguments of the translation",
+/**
+* A translation is given a text whose values are put in with `%` before: `_("Hello %s" % name)`.
+*/
+OLS03041, DiagnosticSetting::Warning, "The text is never translated: '%' puts the values in before the translation, give them as its arguments",
+/**
+* A translation is given a text whose values are put in with `format` before: `_("Hello {}".format(name))`.
+*/
+OLS03042, DiagnosticSetting::Warning, "The text is never translated: 'format' puts the values in before the translation, give them as its arguments",
+/**
+* A translation is given a text joined with a value: `_("Hello " + name)`.
+*/
+OLS03043, DiagnosticSetting::Warning, "The text is never translated: it is joined with a value before the translation, give the value as an argument",
+/**
+* A translation is given one of two texts: `_("Yes" if ok else "No")`. The translation files get them joined ("YesNo").
+*/
+OLS03044, DiagnosticSetting::Warning, "The texts are never translated: translate each of them, not the choice between them",
+/**
+* The text of an error that Odoo shows to the user (`UserError`, `ValidationError`, `AccessError`, `MissingError`) is
+* written there and is not translated. Not told in tests, nor for a text without words.
+*/
+OLS03045, DiagnosticSetting::Info, "The text of {0} is not translated",
+/**
+* `_()` of Odoo is called while the module is loaded, in the body of the file or of a class: the language of the user is
+* not known then, and it gives the text as written. `LazyTranslate`, `_lt` before Odoo 18, translates when the text is shown.
+*/
+OLS03046, DiagnosticSetting::Warning, "'_' translates nothing while the module is loaded, use {0}",
+/**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */
 OLS03301, DiagnosticSetting::Warning, "Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form",

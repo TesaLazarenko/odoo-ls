@@ -4,6 +4,10 @@
 
 ### Server
 
+- Texts that Odoo cannot translate are reported. Not in tests:
+  - a value put into the text before the translation is looked up: `_(f"Hello {name}")` (OLS03040), `_("Hello %s" % name)` (OLS03041), `_("Hello {}".format(name))` (OLS03042), `_("Hello " + name)` (OLS03043), and `_("Yes" if ok else "No")` (OLS03044). `_("Hello %s", name)` is right;
+  - `_()` in the body of a file or a class, where the language of the user is not known (OLS03046): `LazyTranslate`, or `_lt` before Odoo 18, is meant for it;
+  - the text of `UserError`, `ValidationError`, `AccessError` and `MissingError` without a translation, as information (OLS03045).
 - The server now finds most errors that mypy with an Odoo plugin finds, in the editor and with `--parse`, and says nothing where a type is not certain:
   - names of fields given to `mapped`, `filtered`, `sorted`, `grouped`, `read`, `search_read`, `_read_group` and the like (OLS03014), an unknown aggregate (OLS03036, `amount:summ`);
   - values and domains held in a variable, joined (`domain + [...]`, `Domain(...) & ...`), or given by commands (`[(0, 0, {...})]`), a value that a field cannot be compared with in a domain (OLS03037, `('date', '=', '2024-02-30')`), a wrong command (OLS03038);

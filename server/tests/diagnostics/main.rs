@@ -62,6 +62,7 @@ pub mod ols03025_to_27;
 pub mod ols03030;
 pub mod ols03031;
 pub mod ols03032;
+pub mod lost_translations;
 pub mod ols03034;
 pub mod orm_call_args;
 pub mod python_types;
@@ -290,7 +291,7 @@ pub(crate) fn case_failures_in(session: &mut SessionInfo, file: &str, cases: &[(
         .join("data")
         .join("addons")
         .join("module_for_diagnostics")
-        .join("models")
+        .join(if file.contains('/') { "" } else { "models" })
         .join(file)
         .sanitize();
     let diagnostics = get_diagnostics_for_path(session, &path);

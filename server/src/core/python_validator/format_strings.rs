@@ -307,9 +307,159 @@ fn check_format_method(session: &SessionInfo, call: &ExprCall, diagnostics: &mut
     }
 }
 
+/// The operands of `a + b + c`.
+fn joined<'a>(expr: &'a Expr, operands: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::BinOp(operation) if operation.op == Operator::Add => {
+            joined(&operation.left, operands);
+            joined(&operation.right, operands);
+        }
+        _ => operands.push(expr),
+    }
+}
+
+/// Whether `expr` is `"...".format(...)`.
+fn is_format_of_text(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call(call) if matches!(&*call.func, Expr::Attribute(method)
+        if method.attr.as_str() == "format" && method.value.is_string_literal_expr()))
+}
+
+/// Why a translation of `text` is never found: its text is not the one of the source.
+fn lost_translation(text: &Expr) -> Option<DiagnosticCode> {
+    match text {
+        Expr::FString(string) => string.value.elements().any(|element| element.is_interpolation()).then_some(DiagnosticCode::OLS03040),
+        Expr::BinOp(operation) if operation.op == Operator::Mod => operation.left.is_string_literal_expr().then_some(DiagnosticCode::OLS03041),
+        Expr::BinOp(operation) if operation.op == Operator::Add => {
+            let mut operands = vec![];
+            joined(text, &mut operands);
+            let texts = operands.iter().filter(|operand| operand.is_string_literal_expr()).count();
+            (texts > 0 && texts < operands.len()).then_some(DiagnosticCode::OLS03043)
+        }
+        Expr::If(choice) => (choice.body.is_string_literal_expr() && choice.orelse.is_string_literal_expr()).then_some(DiagnosticCode::OLS03044),
+        _ => is_format_of_text(text).then_some(DiagnosticCode::OLS03042),
+    }
+}
+
+/// The name of the function or of the method that is called.
+fn called_name(call: &ExprCall) -> Option<&str> {
+    match &*call.func {
+        Expr::Name(name) => Some(name.id.as_str()),
+        Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+        _ => None,
+    }
+}
+
+/// What a text written in the code is made of: its literal parts, and whether a part of it is translated.
+#[derive(Default)]
+struct WrittenText {
+    has_words: bool,
+    is_translated: bool,
+}
+
+impl WrittenText {
+    /// The names of `%(name)s` and `{name}` are no words.
+    fn read(&mut self, text: &str) {
+        let mut previous = None;
+        let mut closing = None;
+        let mut letters = 0;
+        for c in text.chars() {
+            if closing.is_some() {
+                if closing == Some(c) {
+                    closing = None;
+                }
+            } else {
+                match c {
+                    '(' if previous == Some('%') => closing = Some(')'),
+                    '{' => closing = Some('}'),
+                    _ => {}
+                }
+                letters = if c.is_alphabetic() { letters + 1 } else { 0 };
+                self.has_words |= letters > 1;
+            }
+            previous = Some(c);
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for WrittenText {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            Expr::StringLiteral(text) => self.read(text.value.to_str()),
+            Expr::FString(string) => string.value.elements().filter_map(|element| element.as_literal()).for_each(|text| self.read(text)),
+            Expr::Call(call) => self.is_translated |= matches!(called_name(call), Some("_" | "_lt")),
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The diagnostic of `UserError("...")`: its text is written there, and no part of it is translated.
+fn check_error_text(session: &SessionInfo, call: &ExprCall, diagnostics: &mut Vec<Diag>) {
+    let Some(name @ ("UserError" | "ValidationError" | "AccessError" | "MissingError")) = called_name(call) else { return };
+    let Some(text) = call.arguments.args.first() else { return };
+    let is_written = match text {
+        Expr::StringLiteral(_) | Expr::FString(_) => true,
+        Expr::BinOp(operation) if operation.op == Operator::Mod => operation.left.is_string_literal_expr(),
+        Expr::BinOp(operation) if operation.op == Operator::Add => {
+            let mut operands = vec![];
+            joined(text, &mut operands);
+            operands.iter().any(|operand| matches!(operand, Expr::StringLiteral(_) | Expr::FString(_)))
+        }
+        _ => is_format_of_text(text),
+    };
+    if !is_written {
+        return;
+    }
+    // of `"..." % values` and `"...".format(values)`, the words are those of the text
+    let words = match text {
+        Expr::BinOp(operation) if operation.op == Operator::Mod => &operation.left,
+        Expr::Call(call) => &call.func,
+        _ => text,
+    };
+    let (mut written, mut all) = (WrittenText::default(), WrittenText::default());
+    written.visit_expr(words);
+    all.visit_expr(text);
+    if written.has_words && !all.is_translated {
+        diagnostics.extend(create_diag(session, DiagnosticCode::OLS03045, &[name], text.range()));
+    }
+}
+
+/// Where the checked expression stands.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place {
+    /// In a test, whose texts nobody translates
+    pub is_test: bool,
+    /// In a module of Odoo
+    pub in_module: bool,
+    /// Run while the file is loaded, with `_` of Odoo
+    pub is_loading: bool,
+}
+
 struct FormatCalls<'a, 's> {
     session: &'a SessionInfo<'s>,
+    place: Place,
     diagnostics: Vec<Diag>,
+}
+
+impl FormatCalls<'_, '_> {
+    fn check_translation(&mut self, call: &ExprCall) {
+        if self.place.is_test {
+            return;
+        }
+        if self.place.in_module {
+            check_error_text(self.session, call, &mut self.diagnostics);
+        }
+        if !matches!(formatter_of(call), Some((Formatter::Translation, _))) {
+            return;
+        }
+        let Some(text) = call.arguments.args.first() else { return };
+        if let Some(code) = lost_translation(text) {
+            self.diagnostics.extend(create_diag(self.session, code, &[], text.range()));
+        } else if self.place.is_loading && text.is_string_literal_expr() && matches!(&*call.func, Expr::Name(name) if name.id.as_str() == "_") {
+            let lazy = if self.session.sync_odoo.version.major < 18 { "'_lt'" } else { "'LazyTranslate'" };
+            self.diagnostics.extend(create_diag(self.session, DiagnosticCode::OLS03046, &[lazy], call.range()));
+        }
+    }
 }
 
 impl<'ast> Visitor<'ast> for FormatCalls<'_, '_> {
@@ -317,17 +467,26 @@ impl<'ast> Visitor<'ast> for FormatCalls<'_, '_> {
         if let Expr::Call(call) = expr {
             check_call(self.session, call, &mut self.diagnostics);
             check_format_method(self.session, call, &mut self.diagnostics);
+            self.check_translation(call);
         }
         if let Expr::BinOp(operation) = expr {
             check_percent(self.session, operation, &mut self.diagnostics);
+        }
+        if expr.is_lambda_expr() {
+            // it runs later
+            let place = self.place;
+            self.place.is_loading = false;
+            walk_expr(self, expr);
+            self.place = place;
+            return;
         }
         walk_expr(self, expr);
     }
 }
 
-/// The diagnostics of the format strings of the calls in `expr`: see `check_call`.
-pub(crate) fn check_format_strings(session: &SessionInfo, expr: &Expr) -> Vec<Diag> {
-    let mut visitor = FormatCalls { session, diagnostics: vec![] };
+/// The diagnostics of the format strings of the calls in `expr` (see `check_call`), and of the texts that are not translated.
+pub(crate) fn check_format_strings(session: &SessionInfo, expr: &Expr, place: Place) -> Vec<Diag> {
+    let mut visitor = FormatCalls { session, place, diagnostics: vec![] };
     visitor.visit_expr(expr);
     visitor.diagnostics
 }

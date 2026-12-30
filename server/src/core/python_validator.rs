@@ -65,6 +65,28 @@ pub struct PythonValidator {
     values: Option<ValuesVariables>,
     /// The annotation of what the function returns, unless it is a generator.
     returns: Option<Expr>,
+    place: format_strings::Place,
+}
+
+/// Whether a Python file is one of tests: in a folder `tests` or in a module `test_*`, or named `test_*.py`.
+fn is_test_file(symbol_table: &SymbolTable, file: SourceFileKey, module: Option<ModuleKey>) -> bool {
+    let paths = symbol_table.paths(file.into());
+    let Some(path) = paths.first() else { return false };
+    // the folders above the module say nothing
+    let inside = match module {
+        Some(module) if symbol_table[module].dir_name.starts_with("test_") => return true,
+        Some(module) => path.strip_prefix(symbol_table[module].path.as_str()).unwrap_or(path),
+        None => path.rmatch_indices('/').nth(1).map_or(path.as_str(), |(index, _)| &path[index..]),
+    };
+    let mut parts = inside.rsplit('/');
+    parts.next().is_some_and(|name| name.starts_with("test_") && name.ends_with(".py")) || parts.any(|folder| folder == "tests")
+}
+
+/// Whether the file imports `_` from Odoo: `from odoo import _`, `from odoo.tools.translate import _`.
+fn imports_translation(statements: &[Stmt]) -> bool {
+    statements.iter().any(|statement| matches!(statement, Stmt::ImportFrom(import)
+        if import.module.as_ref().is_some_and(|module| matches!(module.as_str(), "odoo" | "odoo.tools" | "odoo.tools.translate"))
+            && import.names.iter().any(|alias| alias.name.as_str() == "_" && alias.asname.is_none())))
 }
 
 /// `self.assertRaises(...)`, `pytest.raises(...)`.
@@ -92,17 +114,24 @@ It will validate this node and run a validator on all subsymbol and dependencies
 It will try to inference the return type of functions if it is not annotated; */
 impl PythonValidator {
     pub fn new(symbol_table: &SymbolTable, entry_point: EntryPointKey, symbol: PythonBuildableSymbolKey) -> Self {
+        let file = symbol_table.get_file(symbol.into()).unwrap();
+        let current_module = symbol_table.find_module(symbol);
         Self {
             entry_point,
-            file: symbol_table.get_file(symbol.into()).unwrap(),
+            file,
             file_mode: true,
             sym_stack: vec![symbol.into()],
             diagnostics: vec![],
             safe_imports: vec![false],
-            current_module: symbol_table.find_module(symbol),
+            current_module,
             file_info: None,
             values: None,
             returns: None,
+            place: format_strings::Place {
+                is_test: is_test_file(symbol_table, file, current_module),
+                in_module: current_module.is_some(),
+                is_loading: false,
+            },
         }
     }
 
@@ -153,6 +182,7 @@ impl PythonValidator {
                 if let Some(py_ast) = session.file_mgr()[file_info_key].file_info_ast.ast.as_py_ast().cloned() {
                     let old_noqa = session.current_noqa.clone();
                     session.current_noqa = session.st().get_noqas(symbol);
+                    self.place.is_loading = imports_translation(py_ast.get_stmts());
                     self.validate_body(session, py_ast.get_stmts());
                     let scopes = OnceCell::new();
                     self.report_unused_names(session, file_info_key, &py_ast, shown_unused, &scopes);
@@ -1236,7 +1266,7 @@ impl PythonValidator {
         let (_, diags) = Evaluation::eval_from_ast(session, expr, *self.sym_stack.last().unwrap(), max_infer, false, &mut deps);
         session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, BuildSteps::VALIDATION);
         self.diagnostics.extend(diags);
-        self.diagnostics.extend(format_strings::check_format_strings(session, expr));
+        self.diagnostics.extend(format_strings::check_format_strings(session, expr, self.place));
         self.check_asked_groups(session, expr);
     }
 
