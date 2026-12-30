@@ -31,6 +31,19 @@ fn test_source_errors() {
         ("print(\"{0} {0} {{}}\".format(name))", None),
         ("print(\"{key}\".format(other=two))", Some(("OLS03032", "\"{key}\""))),
         ("raise \"text\"", Some(("OLS01019", "raise \"text\""))),
+        ("LIMIT: Final = 5", None),
+        ("LIMIT = 6", Some(("OLS02011", "LIMIT"))),
+        ("await work()", None),
+        ("work()", Some(("OLS02008", "work()"))),
+        ("task = work()", None),
+        ("if check():", None),
+        ("if check and value:", Some(("OLS02009", "check"))),
+        ("return 1 if value else 2", None),
+        ("def some_paths(flag) -> int:", Some(("OLS02010", "some_paths"))),
+        ("def all_paths(flag) -> int:", None),
+        ("def none_too(flag) -> int | None:", None),
+        ("Square()", None),
+        ("Shape()", Some(("OLS01019", "Shape()"))),
     ];
     let failures = case_failures_in(&mut session, "source_errors.py", cases);
     assert!(failures.is_empty(), "{}", failures.join("\n"));

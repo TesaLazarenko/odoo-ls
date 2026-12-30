@@ -72,8 +72,8 @@ pub fn test_xml_lsp_module_is_valid(mut session: SessionInfo) {
     let found: Vec<String> = diagnostics.iter()
         .flat_map(|(path, diags)| diags.iter().map(move |d| format!("{}:{}: {:?} {}", path.rsplit('/').next().unwrap(), d.range.start.line + 1, d.code, d.message)))
         .collect();
-    // two cases call what does not exist on purpose: a method of `super()`, `with_context` of the module `json`
-    let found: Vec<String> = found.into_iter().filter(|report| !report.contains("'ctx_post'") && !report.contains("module 'json'")).collect();
+    // three cases call what does not exist on purpose: a method of `super()`, `with_context` of the module `json` and of a class
+    let found: Vec<String> = found.into_iter().filter(|report| !report.contains("'ctx_post'") && !report.contains("module 'json'") && !report.contains("class 'other'")).collect();
     assert!(found.is_empty(), "the module has diagnostics: {found:#?}");
 }
 

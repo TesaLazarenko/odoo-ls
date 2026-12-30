@@ -501,6 +501,16 @@ impl Binding {
     }
 }
 
+/// Whether an expression has a call that may check a type: `isinstance(x, A)`, `callable(x)`, `is_name(x)`.
+struct Calls(bool);
+
+impl<'a> Visitor<'a> for Calls {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        self.0 |= matches!(expr, Expr::Call(call) if call.func.is_name_expr() || matches!(&*call.func, Expr::Attribute(called) if called.attr.starts_with("is")));
+        visitor::walk_expr(self, expr);
+    }
+}
+
 impl<'a> Visitor<'a> for Binding {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         if !self.holds(stmt) {
@@ -558,7 +568,13 @@ impl<'a> Visitor<'a> for Binding {
 
     fn visit_comprehension(&mut self, comprehension: &'a Comprehension) {
         if self.is_name(&comprehension.target) {
-            self.bound = (!comprehension.is_async).then(|| Bound::Item(comprehension.iter.clone()));
+            // `for x in values if isinstance(x, A)`: only some of the items
+            let is_checked = comprehension.ifs.iter().any(|condition| {
+                let mut calls = Calls(false);
+                calls.visit_expr(condition);
+                calls.0
+            });
+            self.bound = (!comprehension.is_async && !is_checked).then(|| Bound::Item(comprehension.iter.clone()));
         } else {
             visitor::walk_comprehension(self, comprehension);
         }

@@ -3,17 +3,18 @@
 //! annotation says. Odoo code is mostly not annotated, and a variable often holds one value or another: an error is
 //! reported only when every type the value may have is known, and none of them fits.
 
-use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprBinOp, ExprCompare, ExprSubscript, Number, Operator, ExprUnaryOp, UnaryOp};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprBinOp, ExprCall, ExprCompare, ExprSubscript, Number, Operator, ExprUnaryOp, Stmt, UnaryOp};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::core::constructors::resolution_order;
+use crate::core::constructors::{ClassParameters, ConstructorField, is_named_tuple, parameters, resolution_order};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
 use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
 use crate::core::evaluation_context::Context;
 use crate::core::generics;
+use crate::core::known_value::ast_of;
 use crate::core::python_validator::trusted::are_trusted;
 use crate::core::symbols::SymbolTable;
-use crate::core::symbols::storage::function_symbol::Argument;
+use crate::core::symbols::storage::function_symbol::{Argument, ArgumentType};
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SymbolKey};
 use crate::threads::SessionInfo;
 
@@ -79,7 +80,7 @@ fn classes_of(session: &mut SessionInfo, evals: &[Evaluation], scope: SymbolKey,
 
 /// The values of `expr`, which has been checked already: checking it again in each expression that has it would double
 /// the work per level of nested calls.
-fn values_of_expr(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> Vec<Evaluation> {
+pub(super) fn values_of_expr(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> Vec<Evaluation> {
     let mut dependencies = vec![vec![], vec![], vec![]];
     let is_nested = std::mem::replace(&mut session.sync_odoo.evaluates_unchecked, true);
     let (evals, _) = Evaluation::eval_from_ast(session, expr, scope, &expr.start(), false, &mut dependencies);
@@ -220,6 +221,10 @@ fn stub_module_without(
     }
     // declared for another platform or version, or a module of the package that is not imported here
     let text = std::fs::read_to_string(&path).ok()?;
+    // `logging.RUNBOT = 25`: a level that the project adds
+    if session.st().name(module) == "logging" && !name.contains(|c: char| c.is_lowercase()) {
+        return None;
+    }
     let is_declared = text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == name);
     let folder = path.strip_suffix("/__init__.pyi");
     let is_submodule = folder.is_some_and(|folder| {
@@ -237,8 +242,18 @@ fn surely_lacks(session: &mut SessionInfo, class: ClassKey, name: &str, is_class
     let Some(order) = resolution_order(session, class, 0) else {
         return false;
     };
+    // an object declared `TestCase` is always of a subclass, and what is private to the stubs is not told entirely
+    let own_name = session.st()[class].name.as_str();
+    if own_name == "TestCase" || (own_name.starts_with('_') && is_stub(session, class)) {
+        return false;
+    }
     for &class in &order {
         let symbol = &session.st()[class];
+        // the class has the members of its metaclass (`ctypes.c_int.from_address`)
+        let metaclass = symbol.metaclass.as_ref().and_then(|metaclass| metaclass.upgrade(session.st()));
+        if is_class_object && metaclass.is_some_and(|metaclass| !matches!(session.st().name(metaclass).as_str(), "ABCMeta" | "EnumMeta" | "EnumType")) {
+            return false;
+        }
         // a model has its own check
         if symbol._model.is_some() || symbol.is_typed_dict || symbol.metaclass.is_some() && !is_stub(session, class) {
             return false;
@@ -263,6 +278,7 @@ fn surely_lacks(session: &mut SessionInfo, class: ClassKey, name: &str, is_class
                 return false;
             }
             let class_name = session.st()[class].name.to_string();
+            let body = session.st()[class].range;
             let has_dynamic = text_of(session, file, |text| {
                 // an object declared of a base (`cr: BaseCursor`) is of one of its subclasses
                 let is_base = text.lines().filter(|line| line.trim_start().starts_with("class ")).any(|line| {
@@ -282,9 +298,9 @@ fn surely_lacks(session: &mut SessionInfo, class: ClassKey, name: &str, is_class
                 if is_of_self {
                     return true;
                 }
-                ["setattr(self", "self.__dict__", "vars(self)", "__setattr__", &format!("'{name}'"), &format!("\"{name}\"")]
-                    .iter()
-                    .any(|part| text.contains(part))
+                let of_class = text.get(body.start().to_usize()..body.end().to_usize()).unwrap_or(text);
+                [format!("'{name}'"), format!("\"{name}\""), format!("setattr({class_name}")].iter().any(|part| text.contains(part))
+                    || ["setattr(self", "self.__dict__", "vars(self)", "__setattr__"].iter().any(|part| of_class.contains(part))
             });
             if has_dynamic.unwrap_or(true) {
                 return false;
@@ -310,7 +326,7 @@ fn is_stub(session: &SessionInfo, class: ClassKey) -> bool {
 }
 
 /// What `read` tells of the text of `file`, if it is open or loaded.
-fn text_of<T>(session: &SessionInfo, file: crate::core::symbols::symbol_keys::SourceFileKey, read: impl Fn(&str) -> T) -> Option<T> {
+pub(super) fn text_of<T>(session: &SessionInfo, file: crate::core::symbols::symbol_keys::SourceFileKey, read: impl Fn(&str) -> T) -> Option<T> {
     let path = session.st().file_path(file).to_string();
     let info = session.file_mgr().get_file_info(&path)?;
     let document = session.file_mgr()[info].text_document()?;
@@ -589,6 +605,10 @@ fn may_fit(session: &mut SessionInfo, given: ClassKey, declared: &EvaluationSymb
     let (Some(order), Some(declared_order)) = (resolution_order(session, given, 0), resolution_order(session, class, 0)) else {
         return true;
     };
+    // `product_qty: fields.Float` stands for the value of the field
+    if declared_order.iter().any(|&class| session.st()[class].name == "Field") {
+        return true;
+    }
     // one container in place of another works most of the time (a tuple for a list, a set, records)
     let is_container = |session: &mut SessionInfo, class: ClassKey| {
         ["__iter__", "__contains__"].iter().all(|name| !surely_lacks(session, class, name, false))
@@ -685,6 +705,241 @@ fn check_declared(
     create_diag(session, DiagnosticCode::OLS01017, &shown, value.range())
 }
 
+/// The declared types that the annotation of the parameter tells.
+fn declared_types(session: &mut SessionInfo, function: FunctionKey, annotation: &Expr) -> Vec<EvaluationSymbolPtr> {
+    let position = session.st()[function].body_range.start();
+    let (evals, _) = Evaluation::eval_annotation_of_function(
+        session, annotation, function, function, &position, &mut vec![vec![], vec![], vec![]]);
+    evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect()
+}
+
+/// The diagnostics of the positional arguments of a call that no overload of the function takes (`range("5")`), or that
+/// the fields of a dataclass do not.
+pub(crate) fn check_callee(
+    session: &mut SessionInfo,
+    call: &ExprCall,
+    callee: &[Evaluation],
+    scope: SymbolKey,
+    context: &Context,
+) -> Vec<Diag> {
+    let arguments = &call.arguments.args;
+    if arguments.is_empty() || arguments.iter().any(Expr::is_starred_expr) {
+        return vec![];
+    }
+    let mut types = vec![];
+    for eval in callee {
+        let ptr = eval.symbol.get_symbol(session, Some(context), &mut vec![], Some(scope));
+        types.extend(SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None));
+    }
+    let mut symbols: Vec<SymbolKey> = types.iter().filter_map(|ptr| ptr.upgrade_weak(session.st())).collect();
+    symbols.dedup();
+    let (overloads, skipped) = match symbols.last() {
+        Some(&SymbolKey::Class(class)) if symbols.len() == 1 && types.iter().all(|ptr| ptr.has_weak() && ptr.get_weak().instance == Some(false)) => {
+            if let Some(ClassParameters::Fields(fields)) = parameters(session, class) {
+                return check_fields_of(session, class, &fields, call, scope, context);
+            }
+            if !matches!(session.st()[class].name.as_str(), "int" | "float" | "range") || !is_stub(session, class) {
+                return vec![];
+            }
+            let constructor = ["__new__", "__init__"].iter().find_map(|name| {
+                session.st().get_symbol(class.into(), (&[] as &[&str], &[name]), u32::MAX).last().copied()
+            });
+            let Some(SymbolKey::Function(constructor)) = constructor else { return vec![] };
+            (generics::overload_chain(session, constructor), 1)
+        }
+        Some(&SymbolKey::Function(function)) => {
+            let chain = generics::overload_chain(session, function);
+            let is_one = symbols.iter().all(|symbol| matches!(symbol, SymbolKey::Function(other) if chain.contains(other)));
+            // a method of an object has `self`
+            if !is_one || chain.len() < 2 || generics::owner_class(session, function.into()).is_some() {
+                return vec![];
+            }
+            (chain, 0)
+        }
+        _ => return vec![],
+    };
+    if !overloads.iter().all(|&function| session.st().get_file(function.into()).is_some_and(|file| session.st().file_path(file).ends_with(".pyi"))) {
+        return vec![];
+    }
+    let mut diagnostics = vec![];
+    for (index, value) in arguments.iter().enumerate() {
+        let Some(classes) = classes_of_expr(session, value, scope, context) else { continue };
+        let mut shown = vec![];
+        let mut is_refused = true;
+        for &overload in &overloads {
+            let parameter = session.st()[overload].args.get(index + skipped);
+            // no such parameter: this overload takes fewer arguments
+            let Some(parameter) = parameter else { continue };
+            let (Some(annotation), true) = (parameter.annotation.clone(), matches!(parameter.arg_type, ArgumentType::ARG | ArgumentType::POS_ONLY)) else {
+                is_refused = false;
+                break;
+            };
+            let declared = declared_types(session, overload, &annotation);
+            let mut followed = vec![];
+            for ptr in &declared {
+                followed.extend(SymbolTable::follow_ref(ptr, session, None, false, false, None, None));
+            }
+            if followed.is_empty() || !classes.iter().all(|&class| fits_none(session, class, &followed)) {
+                is_refused = false;
+                break;
+            }
+            shown = followed;
+        }
+        if !is_refused || shown.is_empty() || !are_trusted(session, &[value], scope) {
+            continue;
+        }
+        let expected: Vec<ClassKey> = shown
+            .iter()
+            .filter_map(|ptr| match ptr.upgrade_weak(session.st()) {
+                Some(SymbolKey::Class(class)) => Some(class),
+                _ => None,
+            })
+            .collect();
+        let what = format!("The argument {}", index + 1);
+        let shown: [&str; 3] = [&what, &describe(session, &expected), &describe(session, &classes)];
+        diagnostics.extend(create_diag(session, DiagnosticCode::OLS01017, &shown, value.range()));
+    }
+    diagnostics
+}
+
+/// The types that `name: annotation` of `class` or of a class it inherits says.
+fn declared_attribute(session: &mut SessionInfo, class: ClassKey, name: &str) -> Option<Vec<EvaluationSymbolPtr>> {
+    for class in resolution_order(session, class, 0)? {
+        let members = session.st().get_symbol(class.into(), (&[] as &[&str], &[name]), u32::MAX);
+        let [SymbolKey::Variable(variable)] = members[..] else {
+            if members.is_empty() {
+                continue;
+            }
+            return None;
+        };
+        if session.st().is_external(class.into()) {
+            return None;
+        }
+        let at = session.st()[variable].range.start();
+        let file = session.st().get_file(class.into())?;
+        let annotation = annotation_at(ast_of(session, file)?.get_stmts(), at)?;
+        let (evals, _) = Evaluation::eval_annotation(session, &annotation, SymbolKey::Class(class), &at, &mut vec![vec![], vec![], vec![]]);
+        return Some(evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect());
+    }
+    None
+}
+
+/// The annotation of the name at `at`, declared in the body of a class.
+fn annotation_at(body: &[Stmt], at: TextSize) -> Option<Expr> {
+    body.iter().find(|stmt| stmt.range().contains(at)).and_then(|stmt| match stmt {
+        Stmt::AnnAssign(assign) if assign.target.start() == at => Some((*assign.annotation).clone()),
+        Stmt::ClassDef(class) => annotation_at(&class.body, at),
+        Stmt::FunctionDef(function) => annotation_at(&function.body, at),
+        _ => None,
+    })
+}
+
+fn check_fields_of(
+    session: &mut SessionInfo,
+    class: ClassKey,
+    fields: &[ConstructorField],
+    call: &ExprCall,
+    scope: SymbolKey,
+    context: &Context,
+) -> Vec<Diag> {
+    let positional = fields.iter().filter(|field| !field.kw_only).map(|field| field.name.as_str());
+    let mut given: Vec<(&str, &Expr)> = positional.zip(&call.arguments.args).collect();
+    given.extend(call.arguments.keywords.iter().filter_map(|keyword| Some((keyword.arg.as_ref()?.as_str(), &keyword.value))));
+    let mut diagnostics = vec![];
+    for (name, value) in given {
+        if let Some(declared) = declared_attribute(session, class, name) {
+            diagnostics.extend(check_declared(session, &declared, value, &format!("The argument '{name}'"), scope, context));
+        }
+    }
+    diagnostics
+}
+
+/// The diagnostic of `target = value`: an attribute declared of another type or that is a property without a setter, or a
+/// wrong number of names for a tuple.
+pub(crate) fn check_assigned(session: &mut SessionInfo, target: &Expr, value: &Expr, scope: SymbolKey) -> Option<Diag> {
+    let context = Context::default();
+    match target {
+        Expr::Attribute(attribute) => {
+            if matches!(&*attribute.value, Expr::Name(name) if matches!(name.id.as_str(), "self" | "cls")) {
+                return None;
+            }
+            let classes = classes_of_expr(session, &attribute.value, scope, &context)?;
+            let [class] = classes[..] else { return None };
+            // the fields of records have their own check
+            if session.st()[class]._model.is_some() || is_stub(session, class) || session.st().is_external(class.into()) {
+                return None;
+            }
+            let name = attribute.attr.as_str();
+            let member = session.st().get_symbol(class.into(), (&[] as &[&str], &[name]), u32::MAX);
+            if let [SymbolKey::Function(function)] = member[..] {
+                let file = session.st().get_file(class.into())?;
+                // (a `cached_property` can be assigned)
+                let is_read_only = text_of(session, file, |text| {
+                    let before = text.find(&format!("def {name}(")).map(|at| text[..at].trim_end());
+                    before.is_some_and(|before| before.ends_with("@property"))
+                        && !text.contains(&format!("@{name}.setter"))
+                        && !text.contains("__setattr__")
+                })?;
+                if !session.st()[function].is_property || !is_read_only || !are_trusted(session, &[&attribute.value], scope) {
+                    return None;
+                }
+                return create_diag(session, DiagnosticCode::OLS01020, &[name, &describe(session, &classes)], attribute.attr.range());
+            }
+            let declared = declared_attribute(session, class, name)?;
+            if !are_trusted(session, &[&attribute.value], scope) {
+                return None;
+            }
+            check_declared(session, &declared, value, &format!("The attribute '{name}'"), scope, &context)
+        }
+        Expr::Tuple(names) if !names.iter().any(Expr::is_starred_expr) && !value.is_tuple_expr() && !value.is_list_expr() => {
+            let evals = values_of_expr(session, value, scope);
+            let types = Evaluation::all_known_types(session, &evals, scope, &context)?;
+            let [ptr] = &types[..] else { return None };
+            let class = *instances(session, &types)?.first()?;
+            let count = if is_named_tuple(session, class) {
+                match parameters(session, class)? {
+                    ClassParameters::Fields(fields) => fields.len(),
+                    _ => return None,
+                }
+            } else {
+                let items = generics::type_args(ptr).filter(|_| builtin(session, class) == Some(Builtin::Tuple))?;
+                if items.len() < 2 || items.iter().any(|item| item.iter().any(generics::is_unpacked) || generics::is_ellipsis(session, item)) {
+                    return None;
+                }
+                items.len()
+            };
+            if count == names.len() || !are_trusted(session, &[value], scope) {
+                return None;
+            }
+            let shown = ["The value", &format!("'tuple' of {count} items"), &format!("{} names", names.len())];
+            create_diag(session, DiagnosticCode::OLS01017, &shown, value.range())
+        }
+        _ => None,
+    }
+}
+
+/// The diagnostic of `value.name` when the value is declared to be None too. Disabled by default.
+pub(crate) fn check_optional(
+    session: &mut SessionInfo,
+    expr: &ExprAttribute,
+    bases: &[Evaluation],
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<Diag> {
+    let name = expr.attr.as_str();
+    // tells first whether the code is enabled
+    let diagnostic = create_diag(session, DiagnosticCode::OLS01021, &[name], expr.attr.range())?;
+    if !expr.ctx.is_load() || name.starts_with("__") {
+        return None;
+    }
+    let types = Evaluation::all_known_types(session, bases, scope, context)?;
+    let is_none = |ptr: &EvaluationSymbolPtr| matches!(ptr, EvaluationSymbolPtr::NONE);
+    if !types.iter().any(is_none) || types.iter().all(is_none) || !are_trusted(session, &[&expr.value], scope) {
+        return None;
+    }
+    Some(diagnostic)
+}
+
 /// The diagnostic of the argument `value` given to `parameter` of `function`, when its annotation says another type.
 pub(crate) fn check_argument(
     session: &mut SessionInfo,
@@ -693,6 +948,14 @@ pub(crate) fn check_argument(
     value: &Expr,
     scope: SymbolKey,
 ) -> Option<Diag> {
+    // `browse("x")`: an id is a number
+    if value.is_string_literal_expr()
+        && session.st()[function].name == "browse"
+        && let Some(SymbolKey::Class(owner)) = generics::owner_class(session, function.into())
+        && session.st()[owner].name == "BaseModel"
+    {
+        return create_diag(session, DiagnosticCode::OLS01017, &["The argument 'ids'", "'int'", "'str'"], value.range());
+    }
     let annotation = parameter.annotation.clone()?;
     // `Command.set("xml_id")` in the data of a chart template
     if let Some(SymbolKey::Class(owner)) = generics::owner_class(session, function.into())

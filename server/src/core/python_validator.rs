@@ -1,3 +1,4 @@
+use crate::core::symbols::storage::function_symbol::ArgumentType;
 use ruff_python_ast::visitor::{walk_expr, Visitor};
 use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, ExprAttribute, ExprStringLiteral, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -43,7 +44,7 @@ mod value_types;
 pub(crate) use literal_variables::literal_variable;
 pub(crate) use order::{validate_order_arg, validate_sorted_key};
 pub(crate) use record_values::{guarded_field, is_checked_other_model, validate_record_values_arg, CallSite};
-pub(crate) use python_types::{check_attribute, check_compared_types, check_item, check_argument, check_operation, check_unary, check_use};
+pub(crate) use python_types::{check_attribute, check_compared_types, check_item, check_argument, check_callee, check_operation, check_optional, check_unary, check_use};
 pub(crate) use recordset_args::{validate_recordset_arg, FieldNames};
 pub(crate) use selection_values::{check_comparison, check_searched, declared_values, pair_keys};
 pub(crate) use value_types::{check_compared_value, is_python_float, is_python_int};
@@ -280,6 +281,10 @@ impl PythonValidator {
                     let line = text[..at.to_usize()].matches('\n').count() + 1;
                     (DiagnosticCode::OLS02006, vec![name, line.to_string()])
                 }
+                SourceError::NotAwaited(name) => (DiagnosticCode::OLS02008, vec![name]),
+                SourceError::AlwaysTrue(name) => (DiagnosticCode::OLS02009, vec![name]),
+                SourceError::MayEnd(name) => (DiagnosticCode::OLS02010, vec![name]),
+                SourceError::FinalAssigned(name) => (DiagnosticCode::OLS02011, vec![name]),
                 SourceError::Refused(why) => (DiagnosticCode::OLS01019, vec![why]),
                 SourceError::AssertedTuple => (DiagnosticCode::OLS02007, vec![]),
             };
@@ -385,6 +390,7 @@ impl PythonValidator {
                     }
                     let sym = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &f.name, &f.range);
                     if let Some(sym) = sym {
+                        self.check_override(session, sym, f);
                         // Normally already done by the function queues of the BuildScheduler (see
                         // `BuildScheduler::queue_functions`) - this is a safety net for functions that
                         // were not queued (e.g. validating a single function directly).
@@ -644,6 +650,29 @@ impl PythonValidator {
         }
     }
 
+    /// A method of a model that requires more arguments than the one it overrides: who calls it does not know them.
+    fn check_override(&mut self, session: &mut SessionInfo, method: SymbolKey, definition: &ruff_python_ast::StmtFunctionDef) {
+        let (SymbolKey::Function(method), SymbolKey::Class(class)) = (method, *self.sym_stack.last().unwrap()) else { return };
+        let name = definition.name.as_str();
+        if session.st()[class]._model.is_none() || self.current_module.is_none() || name.starts_with("__") || !definition.decorator_list.is_empty() {
+            return;
+        }
+        let bases = SymbolTable::get_member_symbol(session, class.into(), name, self.current_module, false, false, true, false, true).0;
+        let Some(&SymbolKey::Function(base)) = bases.first() else { return };
+        if base == method || session.st()[base].is_overloaded || session.st()[base].is_property || session.st()[base].decorated.is_some() {
+            return;
+        }
+        let of_base = &session.st()[base].args;
+        if of_base.iter().any(|argument| matches!(argument.arg_type, ArgumentType::VARARG | ArgumentType::KWARG)) || of_base.is_empty() {
+            return;
+        }
+        let taken = of_base.len();
+        let positional = definition.parameters.posonlyargs.iter().chain(&definition.parameters.args);
+        if let Some(required) = positional.skip(taken).find(|parameter| parameter.default.is_none()) {
+            self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS02012, &[name, required.name().as_str()], required.range()));
+        }
+    }
+
     /// `record.name = value` of a name that the model has not: Odoo refuses it. On `self` it declares the attribute here.
     fn check_assigned_member(&mut self, session: &mut SessionInfo, attribute: &ExprAttribute) {
         if matches!(&*attribute.value, Expr::Name(name) if matches!(name.id.as_str(), "self" | "cls")) {
@@ -688,6 +717,8 @@ impl PythonValidator {
         self.validate_expr(session, &assign.value, &assign.range.start());
         for target in assign.targets.iter() {
             self.check_stored_value(session, target, &assign.value, assign.range.start());
+            let scope = *self.sym_stack.last().unwrap();
+            self.diagnostics.extend(python_types::check_assigned(session, target, &assign.value, scope));
         }
         self.check_values_call(session, &assign.value, assign.range.start());
     }

@@ -1896,7 +1896,12 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
         if let Some(items) = Self::iteration_items(session, &eval_iter, &iter_bindings, iterable, next) {
             return Some(items);
         }
-        if next == "__anext__" || Self::returns_iterator(session, &eval_iter) {
+        // (`reversed` of the stubs, which is its own iterator)
+        let is_own_iterator = matches!(eval_iter.symbol.get_symbol_ptr(), EvaluationSymbolPtr::SELF(_))
+            && eval_iter.symbol.get_symbol_hook.is_none()
+            && !matches!(symbol_type, SymbolKey::Class(class) if session.st()[class]._model.is_some())
+            && !SymbolTable::get_member_symbol(session, symbol_type, next, None, true, false, false, false, false).0.is_empty();
+        if next == "__anext__" || is_own_iterator || Self::returns_iterator(session, &eval_iter) {
             // An iterator whose items are unknown (`[]`, `list` without type arguments): the iterator is not the item.
             return Some(vec![]);
         }

@@ -6,9 +6,10 @@
 use ruff_python_ast::Expr;
 use ruff_text_size::Ranged;
 
-use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
+use crate::core::evaluation::EvaluationSymbolPtr;
 use crate::core::generics;
 use crate::core::known_value::{Bound, binding_in};
+use crate::core::python_validator::python_types::{text_of, values_of_expr};
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::symbol_keys::{SourceFileKey, SymbolKey};
 use crate::threads::SessionInfo;
@@ -25,6 +26,18 @@ pub(super) fn are_trusted(session: &mut SessionInfo, exprs: &[&Expr], scope: Sym
     let Some(file) = session.st().get_file(scope) else {
         return false;
     };
+    // `# type: ignore`, as for the other type checkers
+    let is_ignored = exprs.iter().any(|expr| {
+        text_of(session, file, |text| {
+            let end = expr.end().to_usize().min(text.len());
+            let line = text.get(end..).and_then(|rest| rest.lines().next()).unwrap_or_default();
+            line.split('#').skip(1).any(|comment| comment.trim_start().starts_with("type: ignore"))
+        })
+        .unwrap_or(false)
+    });
+    if is_ignored {
+        return false;
+    }
     exprs.iter().all(|expr| Reader { file, scope }.is_trusted(session, expr, MAX_DEPTH))
 }
 
@@ -62,8 +75,7 @@ impl Reader {
     }
 
     fn types(self, session: &mut SessionInfo, expr: &Expr) -> Vec<EvaluationSymbolPtr> {
-        let mut dependencies = vec![vec![], vec![], vec![]];
-        let (evals, _) = Evaluation::eval_from_ast(session, expr, self.scope, &expr.start(), false, &mut dependencies);
+        let evals = values_of_expr(session, expr, self.scope);
         let mut types = vec![];
         for eval in evals {
             let ptr = eval.symbol.get_symbol(session, None, &mut vec![], Some(self.scope));

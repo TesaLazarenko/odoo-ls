@@ -97,6 +97,14 @@ OLS01018, DiagnosticSetting::Error, "{0}",
 */
 OLS01019, DiagnosticSetting::Error, "This always fails: {0}",
 /**
+* The attribute is a property without a setter. Assigning it raises AttributeError.
+*/
+OLS01020, DiagnosticSetting::Error, "'{0}' of {1} is a property without a setter: it cannot be assigned",
+/**
+* A function is declared to return a value or None (`-> str | None`, `re.match`), and the attribute is read without a check. Disabled by default.
+*/
+OLS01021, DiagnosticSetting::Disabled, "The value may be None, which has no '{0}'",
+/**
 * Check your python environment, the effective your sys.path and your addon paths.
 */
 OLS02001, DiagnosticSetting::Warning, "{0} not found",
@@ -127,6 +135,26 @@ OLS02006, DiagnosticSetting::Warning, "'{0}' is defined again on line {1}: this 
 * `assert (condition, "message")` tests a tuple that is not empty: it never fails.
 */
 OLS02007, DiagnosticSetting::Warning, "An assert of a tuple is always true: remove the parentheses",
+/**
+* The function is `async def`: calling it without `await` only makes a coroutine, and nothing runs.
+*/
+OLS02008, DiagnosticSetting::Warning, "'{0}' is async: without 'await' the call does nothing",
+/**
+* A function in a condition is always true: the parentheses of the call are missing.
+*/
+OLS02009, DiagnosticSetting::Warning, "'{0}' is a function: the condition is always true",
+/**
+* The function is declared to return a value, and gives None when it comes to its end.
+*/
+OLS02010, DiagnosticSetting::Warning, "'{0}' is declared to return a value, but may end without a return",
+/**
+* The name is declared `Final`, and is assigned again.
+*/
+OLS02011, DiagnosticSetting::Warning, "'{0}' is Final, but is assigned again",
+/**
+* The method overrides another one of the model, and requires an argument that those who call it do not give.
+*/
+OLS02012, DiagnosticSetting::Warning, "'{0}' requires the argument '{1}', which the method it overrides does not take",
 /**
 * With the Environment (often via self.env, or in @api.returns, you are trying to get a recordset of a model that is not defined in the current module or in the dependencies of the current module.
 * Even if it could work, this is strongly not recommended, as the model you are referring to could be not available on a live database.

@@ -182,7 +182,7 @@ def exact_type(x: A | B, y: B, z: B):
 
 
 # a function that may return
-if Args:
+if Args:  # OLS02009
     def fail(message) -> None: ...
 else:
     def fail(message) -> NoReturn: ...
@@ -203,7 +203,7 @@ def no_return(flag):
     y = A()
     if flag:
         y = B()
-        die()
+        die()  # OLS02008
     y.go()  # OLS01009
     z = A()
     if flag:

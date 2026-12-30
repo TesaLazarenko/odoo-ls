@@ -4391,6 +4391,7 @@ impl Evaluation {
                     diagnostics.extend(diags);
                     diagnostics.extend(python_validator::check_use(
                         session, &base_evals, &expr.func, "__call__", "a call", expr.range(), parent, context));
+                    diagnostics.extend(python_validator::check_callee(session, expr, &base_evals, parent, context));
                 }
                 // `typing.cast(T, v)` / `typing_extensions.cast(T, v)`: the value `v` has the type written for `T`,
                 // a name or a string annotation. The generic stub call would give `Any`.
@@ -5697,6 +5698,8 @@ impl Evaluation {
                 }
                 if evals.is_empty() && diagnostics.is_empty() && is_in_validation && !for_annotation {
                     diagnostics.extend(python_validator::check_attribute(session, expr, &base_evals, parent, context));
+                } else if is_in_validation && !for_annotation {
+                    diagnostics.extend(python_validator::check_optional(session, expr, &base_evals, parent, context));
                 }
                 if !for_annotation
                     && let Some(narrowed) =

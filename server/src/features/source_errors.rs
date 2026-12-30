@@ -2,7 +2,7 @@
 //! code that never runs, a method defined twice, an `assert` of a tuple. Nothing is evaluated.
 
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{ExceptHandler, Expr, Stmt};
+use ruff_python_ast::{ExceptHandler, Expr, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::core::python_validator::expects_exception;
@@ -23,6 +23,14 @@ pub enum SourceError {
     AssertedTuple,
     /// What Python refuses whatever the values are: `raise "text"`, `with 5:`, `a, b = 1, 2, 3`.
     Refused(String),
+    /// `work()` of an `async def work()`, without `await`.
+    NotAwaited(String),
+    /// `if check:` of a function `check`.
+    AlwaysTrue(String),
+    /// A function that returns a value on some of its paths only, and is declared to return one.
+    MayEnd(String),
+    /// A name declared `Final` that is bound again.
+    FinalAssigned(String),
 }
 
 /// The errors of the file, in the order of their kinds.
@@ -74,7 +82,105 @@ pub fn source_errors(stmts: &[Stmt], text: &str) -> Vec<(TextRange, SourceError)
         });
         (!is_used).then_some((first.1, SourceError::DefinedAgain(first.0, second.start())))
     }));
+    // the names that the file binds once, to a function or a class
+    let mut bindings: HashMap<&str, usize> = HashMap::default();
+    for occurrence in scopes.occurrences().filter(|occurrence| occurrence.binds) {
+        *bindings.entry(&occurrence.name).or_default() += 1;
+    }
+    let is_only = |name: &str| bindings.get(name) == Some(&1);
+    for (range, name, is_method) in statements.dropped_calls {
+        if statements.coroutines.contains(&(name.clone(), is_method)) && is_only(&name) {
+            errors.push((range, SourceError::NotAwaited(name)));
+        }
+    }
+    for (range, name) in statements.conditions {
+        if statements.functions.contains(&name) && is_only(&name) {
+            errors.push((range, SourceError::AlwaysTrue(name)));
+        }
+    }
+    for (range, name) in statements.calls {
+        if let Some(method) = statements.abstract_classes.get(&name)
+            && is_only(&name)
+            && !is_in(&statements.guarded, range.start())
+        {
+            errors.push((range, SourceError::Refused(format!("'{name}' is abstract, '{method}' is not implemented"))));
+        }
+    }
+    for declared in scopes.occurrences().filter(|occurrence| occurrence.binds && statements.finals.contains(&occurrence.range)) {
+        let scope = scopes.binding(declared);
+        for other in scopes.occurrences() {
+            if other.binds && other.name == declared.name && other.range.start() > declared.range.start() && scopes.binding(other) == scope {
+                errors.push((other.range, SourceError::FinalAssigned(other.name.clone())));
+            }
+        }
+    }
     errors
+}
+
+/// Whether the annotation says that a value is always returned.
+fn says_value(annotation: &Expr) -> bool {
+    match annotation {
+        Expr::Name(name) => !matches!(name.id.as_str(), "None" | "Any" | "NoReturn" | "Never" | "object" | "Optional" | "Generator" | "Iterator" | "Iterable"),
+        Expr::Attribute(attribute) => !matches!(attribute.attr.as_str(), "Any" | "NoReturn" | "Never" | "Optional" | "Generator" | "Iterator" | "Iterable"),
+        Expr::Subscript(subscript) => says_value(&subscript.value) && !is_named(&subscript.value, "Union"),
+        Expr::BinOp(union) => says_value(&union.left) && says_value(&union.right),
+        // a string may hold anything
+        _ => false,
+    }
+}
+
+/// `name` or `module.name`
+fn is_named(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Name(read) => read.id.as_str() == name,
+        Expr::Attribute(attribute) => attribute.attr.as_str() == name,
+        _ => false,
+    }
+}
+
+/// Whether the run may come to the end of `body`. When that is not told, it does not.
+fn may_end(body: &[Stmt]) -> bool {
+    !body.iter().any(|stmt| match stmt {
+        Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_) | Stmt::Match(_) => true,
+        Stmt::If(if_) => {
+            let has_else = if_.elif_else_clauses.last().is_some_and(|clause| clause.test.is_none());
+            has_else && !may_end(&if_.body) && if_.elif_else_clauses.iter().all(|clause| !may_end(&clause.body))
+        }
+        Stmt::With(with) => !may_end(&with.body),
+        Stmt::Try(try_) => {
+            let handlers = try_.handlers.iter().all(|ExceptHandler::ExceptHandler(handler)| !may_end(&handler.body));
+            (!try_.finalbody.is_empty() && !may_end(&try_.finalbody)) || (handlers && (!may_end(&try_.body) || (!try_.orelse.is_empty() && !may_end(&try_.orelse))))
+        }
+        Stmt::While(while_) => matches!(&*while_.test, Expr::BooleanLiteral(value) if value.value) || matches!(&*while_.test, Expr::NumberLiteral(_)),
+        Stmt::Assert(assert) => matches!(&*assert.test, Expr::BooleanLiteral(value) if !value.value),
+        Stmt::Expr(expr) => matches!(&*expr.value, Expr::Call(call) if ["exit", "_exit", "abort", "fail", "error", "skipTest", "assert_never"]
+            .iter().any(|name| is_named(&call.func, name))),
+        _ => false,
+    })
+}
+
+/// What the `return` statements of a function give, without the functions in it.
+#[derive(Default)]
+struct Returns {
+    gives_value: bool,
+    is_generator: bool,
+}
+
+impl<'a> Visitor<'a> for Returns {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => return,
+            Stmt::Return(return_) => self.gives_value |= return_.value.is_some(),
+            _ => {}
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        self.is_generator |= matches!(expr, Expr::Yield(_) | Expr::YieldFrom(_));
+        if !expr.is_lambda_expr() {
+            visitor::walk_expr(self, expr);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -91,6 +197,18 @@ struct Statements {
     declared: HashSet<String>,
     /// The name of a function with its range, and the range of the next one of that name in the same body.
     defined_twice: Vec<((String, TextRange), TextRange)>,
+    functions: HashSet<String>,
+    /// The names of `async def`, with whether they are methods.
+    coroutines: HashSet<(String, bool)>,
+    /// The classes with a base `ABC` and an abstract method of their own.
+    abstract_classes: HashMap<String, String>,
+    /// The calls of names, and those whose result nothing takes (`self.name()` too).
+    calls: Vec<(TextRange, String)>,
+    dropped_calls: Vec<(TextRange, String, bool)>,
+    /// The names that are conditions.
+    conditions: Vec<(TextRange, String)>,
+    /// `NAME: Final = value`
+    finals: HashSet<TextRange>,
 }
 
 impl Statements {
@@ -98,6 +216,79 @@ impl Statements {
         self.check_body(body);
         for stmt in body {
             self.visit_stmt(stmt);
+        }
+    }
+
+    /// `check`, `not check`, `check and other` as a condition
+    fn add_condition(&mut self, test: &Expr) {
+        match test {
+            Expr::Name(name) => self.conditions.push((name.range, name.id.to_string())),
+            Expr::UnaryOp(operation) if operation.op == UnaryOp::Not => self.add_condition(&operation.operand),
+            Expr::BoolOp(operation) => operation.values.iter().for_each(|value| self.add_condition(value)),
+            _ => {}
+        }
+    }
+
+    fn add_definition(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::FunctionDef(function) => {
+                if function.decorator_list.is_empty() {
+                    self.functions.insert(function.name.to_string());
+                }
+                let mut returns = Returns::default();
+                function.body.iter().for_each(|stmt| returns.visit_stmt(stmt));
+                if returns.gives_value && !returns.is_generator
+                    && function.returns.as_deref().is_some_and(says_value)
+                    && may_end(&function.body)
+                {
+                    self.errors.push((function.name.range(), SourceError::MayEnd(function.name.to_string())));
+                }
+                // `async def` with a `yield` gives an iterator
+                if function.is_async && function.decorator_list.is_empty() && !returns.is_generator {
+                    self.coroutines.insert((function.name.to_string(), false));
+                }
+            }
+            Stmt::ClassDef(class) => {
+                let methods = || class.body.iter().filter_map(Stmt::as_function_def_stmt);
+                for method in methods().filter(|method| method.is_async && method.decorator_list.is_empty()) {
+                    self.coroutines.insert((method.name.to_string(), true));
+                }
+                let is_abstract = class.bases().iter().any(|base| is_named(base, "ABC"))
+                    || class.keywords().iter().any(|keyword| is_named(&keyword.value, "ABCMeta"));
+                if is_abstract
+                    && let Some(method) = methods().find(|method| {
+                        method.decorator_list.iter().any(|decorator| is_named(&decorator.expression, "abstractmethod"))
+                    })
+                {
+                    self.abstract_classes.insert(class.name.to_string(), method.name.to_string());
+                }
+            }
+            Stmt::AnnAssign(assign) if assign.value.is_some() => {
+                let is_final = match &*assign.annotation {
+                    Expr::Subscript(subscript) => is_named(&subscript.value, "Final"),
+                    annotation => is_named(annotation, "Final"),
+                };
+                if is_final && assign.target.is_name_expr() {
+                    self.finals.insert(assign.target.range());
+                }
+            }
+            Stmt::Expr(expr) => {
+                if let Expr::Call(call) = &*expr.value {
+                    match &*call.func {
+                        Expr::Name(name) => self.dropped_calls.push((call.range(), name.id.to_string(), false)),
+                        Expr::Attribute(method) if is_named(&method.value, "self") && method.value.is_name_expr() => {
+                            self.dropped_calls.push((call.range(), method.attr.to_string(), true));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Stmt::If(if_) => {
+                self.add_condition(&if_.test);
+                if_.elif_else_clauses.iter().filter_map(|clause| clause.test.as_ref()).for_each(|test| self.add_condition(test));
+            }
+            Stmt::While(while_) => self.add_condition(&while_.test),
+            _ => {}
         }
     }
 
@@ -155,6 +346,7 @@ impl<'a> Visitor<'a> for Statements {
     }
 
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        self.add_definition(stmt);
         match stmt {
             Stmt::Try(try_stmt) if try_stmt.handlers.iter().any(handles_name_error) => {
                 self.guarded.extend(try_stmt.body.iter().map(Ranged::range));
@@ -206,6 +398,11 @@ impl<'a> Visitor<'a> for Statements {
             && let Expr::Name(name) = &*named.target
         {
             self.named.insert(name.id.to_string());
+        }
+        match expr {
+            Expr::Call(call) if let Expr::Name(name) = &*call.func => self.calls.push((call.range(), name.id.to_string())),
+            Expr::If(ternary) => self.add_condition(&ternary.test),
+            _ => {}
         }
         visitor::walk_expr(self, expr);
     }

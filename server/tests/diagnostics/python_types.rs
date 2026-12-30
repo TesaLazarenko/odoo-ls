@@ -1,3 +1,4 @@
+use odoo_ls_server::core::diagnostics::{DiagnosticCode, DiagnosticSetting};
 use super::case_failures_in;
 use crate::common::{create_init_session, setup_server};
 
@@ -46,7 +47,45 @@ fn test_python_types() {
         ("value.upper()", None),
         ("value + 5", None),
         ("for item in self.count:", Some(("OLS01015", "self.count"))),
+        ("Row(\"a\", 1)", None),
+        ("Row(1)", Some(("OLS01017", "1"))),
+        ("Row(\"a\", size=\"b\")", Some(("OLS01017", "\"b\""))),
+        ("Row(\"a\", maker())", None),
+        ("Spec(5.0, \"a\")", None),
+        ("Row(\"a\").size = 5", None),
+        ("Row(\"a\").size = \"five\"", Some(("OLS01017", "\"five\""))),
+        ("Row(\"a\").is_big = True", Some(("OLS01020", "is_big"))),
+        ("Row(\"a\").kept = 2", None),
+        ("one, two = pair()", None),
+        ("one, two, three = pair()", Some(("OLS01017", "pair()"))),
+        ("range(row_id)", None),
+        ("range(5)", None),
+        ("range(\"5\")", Some(("OLS01017", "\"5\""))),
+        ("int(\"5\")", None),
+        ("perhaps(row_id).label()", None),
+        ("def attributes(self, given, more):", Some(("OLS02012", "more"))),
+        ("def operators(self, given, more=None):", None),
+        ("self.browse(\"5\")", Some(("OLS01017", "\"5\""))),
+        ("self.browse(5)", None),
+        ("item.title", None),
+        ("ctypes.c_int16.from_address(1)", None),
+        ("logging.RUNBOT", None),
+        ("logging.warnig(\"a\")", Some(("OLS01013", "warnig"))),
+        ("Shelf().labl()  # type: ignore", None),
+        ("names = [node.id for node in ast.walk(tree) if isinstance(node, ast.Name)]", None),
+        ("others = [node.idd for node in ast.walk(tree)]", Some(("OLS01013", "idd"))),
     ];
+    let failures = case_failures_in(&mut session, "python_types.py", cases);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// OLS01021 is disabled by default: a value that a function declares to be None too.
+#[test]
+fn test_optional_values() {
+    let (mut odoo, mut config) = setup_server(true);
+    config.set_diagnostic_setting(DiagnosticCode::OLS01021, DiagnosticSetting::Warning);
+    let mut session = create_init_session(&mut odoo, config);
+    let cases: &[(&str, Option<(&str, &str)>)] = &[("perhaps(row_id).label()", Some(("OLS01021", "label"))), ("Shelf().label()", None)];
     let failures = case_failures_in(&mut session, "python_types.py", cases);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

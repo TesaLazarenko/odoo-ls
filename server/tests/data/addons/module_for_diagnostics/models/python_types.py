@@ -1,7 +1,13 @@
 # Errors of Python itself, asserted by tests/diagnostics/python_types.rs: one case per statement, found by its line,
 # which must stay unique and ASCII-only.
+import ast
+import ctypes
 import json
+import logging
+from dataclasses import dataclass
 from datetime import date
+from functools import cached_property
+from typing import NamedTuple
 
 from odoo import fields, models
 
@@ -40,6 +46,65 @@ def gives_right() -> int:
 
 def base() -> Base:
     return Derived()
+
+
+@dataclass
+class Row:
+    title: str
+    size: int = 0
+
+    @property
+    def is_big(self) -> bool:
+        return self.size > 9
+
+    @cached_property
+    def kept(self) -> int:
+        return 1
+
+
+class Spec(NamedTuple):
+    quantity: fields.Float
+    label: str
+
+
+def pair() -> tuple[int, str]:
+    return 1, "a"
+
+
+def perhaps(flag) -> Shelf | None:
+    return Shelf() if flag else None
+
+
+def of_dataclasses(row_id, maker):
+    Row("a", 1)
+    Row(1)
+    Row("a", size="b")
+    Row("a", maker())
+    Spec(5.0, "a")
+    Row("a").size = 5
+    Row("a").size = "five"
+    Row("a").is_big = True
+    Row("a").kept = 2
+    one, two = pair()
+    one, two, three = pair()
+    range(row_id)
+    range(5)
+    range("5")
+    int("5")
+    perhaps(row_id).label()
+    return one, two, three
+
+
+def not_reported(tree: ast.AST, groups):
+    for item in reversed(list(groups)):
+        item.title
+    ctypes.c_int16.from_address(1)
+    logging.RUNBOT
+    logging.warnig("a")
+    Shelf().labl()  # type: ignore
+    names = [node.id for node in ast.walk(tree) if isinstance(node, ast.Name)]
+    others = [node.idd for node in ast.walk(tree)]
+    return names, others
 
 
 class PythonTypes(models.Model):
@@ -107,3 +172,15 @@ class PythonTypes(models.Model):
 
     def is_date(self, other: date) -> bool:
         return other == self.day
+
+
+class PythonTypesOverride(models.Model):
+    _inherit = "module_for_diagnostics.python_types"
+
+    def attributes(self, given, more):
+        self.browse("5")
+        return super().attributes(given)
+
+    def operators(self, given, more=None):
+        self.browse(5)
+        return super().operators(given)

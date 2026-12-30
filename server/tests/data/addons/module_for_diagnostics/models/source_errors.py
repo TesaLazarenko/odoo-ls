@@ -1,6 +1,8 @@
 # Errors that the text of a file tells, asserted by tests/diagnostics/source_errors.rs: one case per statement, found
 # by its line, which must stay unique and ASCII-only.
 import os
+from abc import ABC, abstractmethod
+from typing import Final
 
 from odoo import _
 
@@ -61,3 +63,61 @@ def statements(name):
     if name:
         raise "text"
     return first, rest
+
+
+LIMIT: Final = 5
+LIMIT = 6
+
+
+async def work():
+    return 1
+
+
+async def awaits():
+    await work()
+    work()
+    task = work()
+    return task
+
+
+def check():
+    return True
+
+
+def conditions(value):
+    if check():
+        pass
+    if check and value:
+        pass
+    return 1 if value else 2
+
+
+def some_paths(flag) -> int:
+    if flag:
+        return 1
+
+
+def all_paths(flag) -> int:
+    if flag:
+        return 1
+    raise ValueError(flag)
+
+
+def none_too(flag) -> int | None:
+    if flag:
+        return 1
+
+
+class Shape(ABC):
+    @abstractmethod
+    def area(self): ...
+
+
+class Square(Shape):
+    def area(self):
+        return 1
+
+
+def shapes():
+    Square()
+    Shape()
