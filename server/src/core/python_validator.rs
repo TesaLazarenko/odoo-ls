@@ -407,6 +407,9 @@ impl PythonValidator {
                     let sym = session.st().get_positioned_symbol(*self.sym_stack.last().unwrap(), &f.name, &f.range);
                     if let Some(sym) = sym {
                         self.check_override(session, sym, f);
+                        if let SymbolKey::Function(function) = sym {
+                            self.diagnostics.extend(python_types::check_defaults(session, function, f));
+                        }
                         // Normally already done by the function queues of the BuildScheduler (see
                         // `BuildScheduler::queue_functions`) - this is a safety net for functions that
                         // were not queued (e.g. validating a single function directly).

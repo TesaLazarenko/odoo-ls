@@ -113,8 +113,13 @@ fn test_python_types() {
 fn test_optional_values() {
     let (mut odoo, mut config) = setup_server(true);
     config.set_diagnostic_setting(DiagnosticCode::OLS01021, DiagnosticSetting::Warning);
+    config.set_diagnostic_setting(DiagnosticCode::OLS01022, DiagnosticSetting::Warning);
     let mut session = create_init_session(&mut odoo, config);
-    let cases: &[(&str, Option<(&str, &str)>)] = &[("perhaps(row_id).label()", Some(("OLS01021", "label"))), ("Shelf().label()", None)];
+    let cases: &[(&str, Option<(&str, &str)>)] = &[("perhaps(row_id).label()", Some(("OLS01021", "label"))), ("Shelf().label()", None),
+        ("self.note.upper()", Some(("OLS01021", "upper"))), ("self.title.upper()", None),
+        ("self.note.lower() if self.note else \"\"", None), ("self.label.upper()", None),
+        ("text.label()  # after the check", Some(("OLS01021", "label"))),
+        ("def with_default(size: int = None, label: str | None = None): ...", Some(("OLS01022", "size: int = None")))];
     let failures = case_failures_in(&mut session, "python_types.py", cases);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -101,9 +101,13 @@ OLS01019, DiagnosticSetting::Error, "This always fails: {0}",
 */
 OLS01020, DiagnosticSetting::Error, "'{0}' of {1} is a property without a setter: it cannot be assigned",
 /**
-* A function is declared to return a value or None (`-> str | None`, `re.match`), and the attribute is read without a check. Disabled by default.
+* A function is declared to return a value or None (`-> str | None`, `re.match`), or a field that is not required may be empty (False), and the attribute is read without a check. Disabled by default.
 */
-OLS01021, DiagnosticSetting::Disabled, "The value may be None, which has no '{0}'",
+OLS01021, DiagnosticSetting::Disabled, "The value may be {1}, which has no '{0}'",
+/**
+* The default of a parameter is None, which its annotation does not tell (`value: str = None`). Disabled by default.
+*/
+OLS01022, DiagnosticSetting::Disabled, "The default of '{0}' is None, but it is declared {1}",
 /**
 * Check your python environment, the effective your sys.path and your addon paths.
 */

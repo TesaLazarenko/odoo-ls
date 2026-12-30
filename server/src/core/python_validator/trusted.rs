@@ -90,6 +90,11 @@ impl Reader {
         // the scope of a lambda or a comprehension is not that of the statement
         let scope = session.st().get_scope_symbol(self.file, position, false);
         let symbols = SymbolTable::infer_name(session.sync_odoo, scope, name, Some(position)).symbols;
+        // `if text is not None: ...`: the name is bound where it was before
+        let symbols: Vec<SymbolKey> = match symbols.iter().any(|&symbol| session.st().is_narrowing_symbol(symbol)) {
+            true => session.st().declared_symbols(&symbols).into_iter().collect(),
+            false => symbols.to_vec(),
+        };
         let [symbol] = symbols[..] else {
             return false;
         };
@@ -117,7 +122,7 @@ impl Reader {
         if matches!(owner, SymbolKey::Class(_)) {
             return false;
         }
-        let count = session.st().all_symbols(owner).into_iter().filter(|&other| session.st().name(other) == name).count();
+        let count = session.st().all_symbols(owner).into_iter().filter(|&other| session.st().name(other) == name && !session.st().is_narrowing_symbol(other)).count();
         if count != 1 {
             return false;
         }

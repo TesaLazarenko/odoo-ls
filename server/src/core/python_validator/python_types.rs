@@ -3,7 +3,8 @@
 //! annotation says. Odoo code is mostly not annotated, and a variable often holds one value or another: an error is
 //! reported only when every type the value may have is known, and none of them fits.
 
-use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprBinOp, ExprCall, ExprCompare, ExprSubscript, Number, Operator, ExprUnaryOp, Stmt, UnaryOp};
+use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprBinOp, ExprCall, ExprCompare, ExprSubscript, Number, Operator, ExprUnaryOp, Stmt, StmtFunctionDef, UnaryOp};
+use ruff_python_ast::visitor::{self, Visitor};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::core::constructors::{ClassParameters, ConstructorField, is_named_tuple, parameters, resolution_order};
@@ -14,6 +15,7 @@ use crate::core::generics;
 use crate::core::known_value::ast_of;
 use crate::core::python_validator::trusted::{are_trusted, is_ignored};
 use crate::core::symbols::SymbolTable;
+use crate::core::type_narrowing::dotted_path;
 use crate::core::symbols::storage::function_symbol::{Argument, ArgumentType};
 use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SymbolKey};
 use crate::threads::SessionInfo;
@@ -982,6 +984,7 @@ pub(crate) fn check_callee(
             }
         }
         let Some(classes) = classes_of_expr(session, value, scope, context) else { continue };
+        let is_float = is_float(value);
         let mut shown = vec![];
         let mut is_refused = true;
         for &overload in &overloads {
@@ -997,7 +1000,15 @@ pub(crate) fn check_callee(
             for ptr in &declared {
                 followed.extend(follow_declared(session, ptr));
             }
-            if followed.is_empty() || !classes.iter().all(|&class| fits_none(session, class, &followed)) {
+            // `open(5.5)`: a float elsewhere may well be given for an `int`, but not to these functions
+            let refuses_float = is_float
+                && followed.iter().all(|ptr| match ptr.upgrade_weak(session.st()) {
+                    Some(SymbolKey::Class(class)) => {
+                        is_stub(session, class) && matches!(session.st()[class].name.as_str(), "int" | "str" | "bytes" | "PathLike")
+                    }
+                    _ => false,
+                });
+            if followed.is_empty() || !(refuses_float || classes.iter().all(|&class| fits_none(session, class, &followed))) {
                 is_refused = false;
                 break;
             }
@@ -1186,9 +1197,12 @@ pub(crate) fn check_optional(
 ) -> Option<Diag> {
     let name = expr.attr.as_str();
     // tells first whether the code is enabled
-    let diagnostic = create_diag(session, DiagnosticCode::OLS01021, &[name], expr.attr.range())?;
+    let diagnostic = create_diag(session, DiagnosticCode::OLS01021, &[name, "None"], expr.attr.range())?;
     if !expr.ctx.is_load() || name.starts_with("__") {
         return None;
+    }
+    if may_be_empty(session, &expr.value, scope, context) {
+        return create_diag(session, DiagnosticCode::OLS01021, &[name, "False"], expr.attr.range());
     }
     let types = Evaluation::all_known_types(session, bases, scope, context)?;
     let is_none = |ptr: &EvaluationSymbolPtr| matches!(ptr, EvaluationSymbolPtr::NONE);
@@ -1264,4 +1278,141 @@ pub(crate) fn check_annotated(session: &mut SessionInfo, annotation: &Expr, valu
         Evaluation::eval_annotation(session, annotation, scope, &annotation.start(), &mut vec![vec![], vec![], vec![]]);
     let declared: Vec<EvaluationSymbolPtr> = evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
     check_declared(session, &declared, value, "The value", scope, &Context::default())
+}
+
+/// The fields that give `False` for no value.
+const EMPTY_FIELDS: &[&str] = &["Char", "Text", "Html", "Selection", "Date", "Datetime"];
+
+/// Whether `value` is a field that is not required, and nothing before in the function tests or assigns the same field.
+fn may_be_empty(session: &mut SessionInfo, value: &Expr, scope: SymbolKey, context: &Context) -> bool {
+    let Expr::Attribute(field) = value else { return false };
+    let (Some(path), Some(file)) = (dotted_path(field), session.st().get_file(scope)) else {
+        return false;
+    };
+    let records = values_of_expr(session, &field.value, scope);
+    let Some(types) = Evaluation::all_known_types(session, &records, scope, context) else { return false };
+    let [ptr] = &types[..] else { return false };
+    let Some(SymbolKey::Class(class)) = ptr.upgrade_weak(session.st()) else { return false };
+    if session.st()[class]._model.is_none() || !are_trusted(session, &[value], scope) {
+        return false;
+    }
+    let module = session.st().find_module(scope);
+    let (members, _) = SymbolTable::get_member_symbol(session, class.into(), &field.attr, module, false, true, false, true, false);
+    if members.is_empty() || !members.iter().all(|&member| SymbolTable::is_specific_field(session, member, EMPTY_FIELDS)) {
+        return false;
+    }
+    // required, or given by the code: `required=True`, `default=`, `compute=`
+    let is_given = members.iter().any(|&member| {
+        let Some(file) = session.st().get_file(member) else { return true };
+        let range = session.st().range(member);
+        let Some(ast) = ast_of(session, file) else { return true };
+        let mut finder = FieldCall { at: range.start(), is_given: true };
+        finder.visit_body(ast.get_stmts());
+        finder.is_given
+    });
+    if is_given {
+        return false;
+    }
+    let Some(ast) = ast_of(session, file) else { return false };
+    let mut finder = Tested { path, value: value.range(), until: value.start(), found: false };
+    finder.visit_body(ast.get_stmts());
+    !finder.found
+}
+
+/// Whether the field assigned at `at` has an argument that gives it a value.
+struct FieldCall {
+    at: TextSize,
+    is_given: bool,
+}
+
+impl<'a> Visitor<'a> for FieldCall {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if !stmt.range().contains(self.at) {
+            return;
+        }
+        if let Stmt::Assign(assign) = stmt
+            && let Expr::Call(call) = &*assign.value
+        {
+            const GIVING: &[&str] = &["required", "default", "compute", "related"];
+            self.is_given = call.arguments.keywords.iter().any(|keyword| keyword.arg.as_ref().is_none_or(|name| GIVING.contains(&name.as_str())));
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+}
+
+/// Whether the attribute `path` is read alone, as in a condition or an argument, or is assigned before `value` in the
+/// function: only `path.x` is not.
+struct Tested {
+    path: String,
+    value: TextRange,
+    /// What is after this does not count.
+    until: TextSize,
+    found: bool,
+}
+
+impl<'a> Visitor<'a> for Tested {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let is_definition = matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_));
+        if stmt.start() <= self.until && (!is_definition || stmt.range().contains_range(self.value)) {
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        // `self.x.upper() if self.x else ""`, `[line.x.upper() for line in lines if line.x]`
+        let is_tested_after = matches!(expr, Expr::If(_) | Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_));
+        if is_tested_after && expr.range().contains_range(self.value) {
+            self.until = expr.end();
+        }
+        if expr.start() >= self.until {
+            return;
+        }
+        if let Expr::Attribute(attribute) = expr {
+            if dotted_path(attribute).is_some_and(|path| path == self.path) {
+                self.found = true;
+                return;
+            }
+            // `path.x`
+            if let Expr::Attribute(value) = &*attribute.value
+                && dotted_path(value).is_some_and(|path| path == self.path)
+            {
+                return self.visit_expr(&value.value);
+            }
+        }
+        visitor::walk_expr(self, expr);
+    }
+}
+
+/// The diagnostics of the parameters of `function` whose default is `None`, which the annotation does not tell.
+pub(crate) fn check_defaults(session: &mut SessionInfo, function: FunctionKey, definition: &StmtFunctionDef) -> Vec<Diag> {
+    // tells first whether the code is enabled
+    if create_diag(session, DiagnosticCode::OLS01022, &["", ""], definition.name.range()).is_none() {
+        return vec![];
+    }
+    let mut diagnostics = vec![];
+    for parameter in definition.parameters.iter_non_variadic_params() {
+        let (Some(annotation), Some(Expr::NoneLiteral(_))) = (parameter.annotation(), parameter.default.as_deref()) else { continue };
+        let mut classes = vec![];
+        let mut takes_none = false;
+        for ptr in declared_types(session, function, annotation) {
+            for ptr in follow_declared(session, &ptr) {
+                match ptr.upgrade_weak(session.st()) {
+                    Some(SymbolKey::Class(class))
+                        if !generics::is_any(session, &ptr)
+                            && !generics::is_object(session, &ptr)
+                            && !generics::is_typing_internal(session, &ptr)
+                            && generics::type_var_of(session, &ptr).is_none()
+                            && !session.st()[class].is_protocol
+                            && session.st()[class].name != "NoneType" => classes.push(class),
+                    _ => takes_none = true,
+                }
+            }
+        }
+        if takes_none || classes.is_empty() {
+            continue;
+        }
+        let shown = describe(session, &classes);
+        diagnostics.extend(create_diag(session, DiagnosticCode::OLS01022, &[parameter.name().as_str(), &shown], parameter.range()));
+    }
+    diagnostics
 }

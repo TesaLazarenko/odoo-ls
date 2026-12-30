@@ -1365,7 +1365,7 @@ impl Evaluation {
             {
                 let text = document.contents();
                 // `Form` of the tests gives proxies of the fields, not records
-                if text.contains("Form(") || text.contains("Form.") || text.contains(&format!("'{name}'")) || text.contains(&format!("\"{name}\"")) {
+                if text.contains("Form(") || text.contains("Form.") || names_member_as_string(text, name) {
                     return None;
                 }
             }
@@ -8335,4 +8335,15 @@ impl EvaluationSymbolPtr {
             _ => panic!("Not an EvaluationSymbolWeak")
         }
     }
+}
+
+/// Whether `text` has `name` as a string where it may stand for a member that is set or asked for at run time:
+/// `hasattr(self, 'name')`, `'name' in self._fields`, or anywhere in a file that sets or reads attributes by name. A key
+/// of values, a domain or a path of fields tells nothing of it.
+fn names_member_as_string(text: &str, name: &str) -> bool {
+    let is_dynamic = ["setattr(", "getattr(", "__dict__", "_add_field"].iter().any(|word| text.contains(word));
+    let quoted = [format!("'{name}'"), format!("\"{name}\"")];
+    text.lines().filter(|line| quoted.iter().any(|name| line.contains(name.as_str()))).any(|line| {
+        is_dynamic || ["hasattr(", " in ", "for ", "_fields."].iter().any(|word| line.contains(word))
+    })
 }

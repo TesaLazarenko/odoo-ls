@@ -194,6 +194,29 @@ def reviewed():
     " ".join([3])  # type: ignore
 
 
+def with_default(size: int = None, label: str | None = None): ...
+
+
+class EmptyFields(models.Model):
+    _name = "module_for_diagnostics.empty_fields"
+    _description = "Fields that may be empty"
+
+    note = fields.Char()
+    title = fields.Char(required=True)
+    label = fields.Char()
+
+    def read_them(self, flag):
+        self.note.upper()
+        self.title.upper()
+        self.note.lower() if self.note else ""
+        if self.label:
+            self.label.upper()
+        text = perhaps(flag)
+        if text is not None:
+            text.label()
+        text.label()  # after the check
+
+
 def not_reported(tree: ast.AST, groups):
     for item in reversed(list(groups)):
         item.title
