@@ -44,7 +44,7 @@ class A:
         self.m(1).move_to_end()  # OLS01007
         self.v.move_to_end()  # OLS01007
         self.v.popitem()
-        self.v()
+        self.v()  # OLS01015
 
 
 class Controller:

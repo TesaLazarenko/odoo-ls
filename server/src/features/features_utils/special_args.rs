@@ -284,6 +284,13 @@ fn collect_values<'a>(value: &'a Expr, list: bool, dicts: &mut Vec<&'a ExprDict>
 }
 
 /// The commands of `value`, a list of them.
+pub(crate) fn commands_of(value: &Expr) -> Vec<&Expr> {
+    let mut commands = vec![];
+    collect_commands(value, &mut commands);
+    commands
+}
+
+/// Adds the commands of `value`, a list of them.
 fn collect_commands<'a>(value: &'a Expr, commands: &mut Vec<&'a Expr>) {
     fn add<'a>(item: &'a Expr, commands: &mut Vec<&'a Expr>) {
         match item {
@@ -316,7 +323,7 @@ fn collect_commands<'a>(value: &'a Expr, commands: &mut Vec<&'a Expr>) {
 
 /// The values of the record of a command: `(0, 0, values)`, `(1, id, values)`, `Command.create(values)`,
 /// `Command.update(id, values)`.
-fn command_values(command: &Expr) -> Option<&Expr> {
+pub(crate) fn command_values(command: &Expr) -> Option<&Expr> {
     match command {
         Expr::Tuple(tuple) => match tuple.elts.as_slice() {
             [Expr::NumberLiteral(code), _, values] if matches!(&code.value, ruff_python_ast::Number::Int(int) if matches!(int.as_u8(), Some(0 | 1))) => Some(values),

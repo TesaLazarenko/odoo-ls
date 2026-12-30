@@ -1,4 +1,5 @@
-use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
+use ruff_python_ast::visitor::{walk_expr, Visitor};
+use ruff_python_ast::{Alias, AnyRootNodeRef, ExceptHandler, Expr, ExprAttribute, ExprStringLiteral, Identifier, Pattern, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtMatch, StmtRaise, StmtTry, StmtTypeAlias, StmtWith};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use lsp_types::DiagnosticTag;
 use tracing::{trace, warn};
@@ -17,9 +18,10 @@ use crate::core::symbols::symbol_keys::{ClassKey, ModelSymbolKey, ModuleKey, Pyt
 use crate::{constants::*, oyarn};
 use crate::core::symbols::{ModuleSymbol};
 use crate::features::node_index_ast::IndexedModule;
+use crate::features::source_errors::{SourceError, source_errors};
 use crate::features::unused_names::{ImportsOf, unused_names};
 use crate::threads::SessionInfo;
-use crate::utils::{PathSanitizer as _};
+use crate::utils::{HashSet, PathSanitizer as _};
 use crate::S;
 
 use super::evaluation::{Evaluation, EvaluationSymbolPtr, EvaluationSymbolWeak, EvaluationValue};
@@ -28,15 +30,23 @@ use super::import_resolver::manual_import;
 use super::python_arch_eval::PythonArchEval;
 use value_types::ValuesVariables;
 
+mod definitions;
 mod format_strings;
+mod literal_variables;
 mod order;
+mod python_types;
 mod record_values;
+mod recordset_args;
 mod selection_values;
+mod trusted;
 mod value_types;
+pub(crate) use literal_variables::literal_variable;
 pub(crate) use order::{validate_order_arg, validate_sorted_key};
 pub(crate) use record_values::{guarded_field, is_checked_other_model, validate_record_values_arg, CallSite};
+pub(crate) use python_types::{check_attribute, check_compared_types, check_item, check_argument, check_operation, check_unary, check_use};
+pub(crate) use recordset_args::{validate_recordset_arg, FieldNames};
 pub(crate) use selection_values::{check_comparison, check_searched, declared_values, pair_keys};
-pub(crate) use value_types::{is_python_float, is_python_int};
+pub(crate) use value_types::{check_compared_value, is_python_float, is_python_int};
 
 #[derive(Debug)]
 pub struct PythonValidator {
@@ -50,10 +60,12 @@ pub struct PythonValidator {
     file_info: Option<FileInfoKey>,
     /// In an override of a method of the ORM, the variables that hold the values it is given.
     values: Option<ValuesVariables>,
+    /// The annotation of what the function returns, unless it is a generator.
+    returns: Option<Expr>,
 }
 
 /// `self.assertRaises(...)`, `pytest.raises(...)`.
-fn expects_exception(context: &Expr) -> bool {
+pub(crate) fn expects_exception(context: &Expr) -> bool {
     let Expr::Call(call) = context else { return false };
     let name = match call.func.as_ref() {
         Expr::Name(name) => name.id.as_str(),
@@ -61,6 +73,15 @@ fn expects_exception(context: &Expr) -> bool {
         _ => return false,
     };
     matches!(name, "assertRaises" | "assertRaisesRegex" | "raises")
+}
+
+/// Whether the type of an `except` clause is or has one of `names`.
+fn names_one_of(type_: &Expr, names: &[&str]) -> bool {
+    match type_ {
+        Expr::Name(name) => names.contains(&name.id.as_str()),
+        Expr::Tuple(types) => types.iter().any(|type_| names_one_of(type_, names)),
+        _ => false,
+    }
 }
 
 /* PythonValidator operate on a single Symbol. Unlike other steps, it can be done on symbol containing code (file and functions only. Not class, variable, namespace).
@@ -78,6 +99,7 @@ impl PythonValidator {
             current_module: symbol_table.find_module(symbol),
             file_info: None,
             values: None,
+            returns: None,
         }
     }
 
@@ -130,6 +152,7 @@ impl PythonValidator {
                     session.current_noqa = session.st().get_noqas(symbol);
                     self.validate_body(session, py_ast.get_stmts());
                     self.report_unused_names(session, file_info_key, &py_ast, shown_unused);
+                    self.report_source_errors(session, file_info_key, &py_ast);
                     session.current_noqa = old_noqa;
                 }
                 let symbol = self.sym_stack[0];
@@ -172,9 +195,13 @@ impl PythonValidator {
                         };
                         let body = &definition.body;
                         self.values = value_types::values_variables(session, f, definition, self.file);
+                        self.returns = definition.returns.as_deref().filter(|_| !PythonArchEval::body_has_yield(definition)).cloned();
                         let old_noqa = session.current_noqa.clone();
                         session.current_noqa = session.st().get_noqas(symbol);
                         self.validate_body(session, body);
+                        // a variable may be given to several calls, with the same error for each
+                        let mut reported = HashSet::default();
+                        self.diagnostics.retain(|diagnostic| reported.insert((diagnostic.range(), diagnostic.code().to_string(), diagnostic.message().to_string())));
                         session.current_noqa = old_noqa;
                         match stmt {
                             AnyRootNodeRef::Stmt(Stmt::FunctionDef(_)) => {
@@ -225,6 +252,46 @@ impl PythonValidator {
                     && ! session.file_mgr()[file].opened {
                         session.file_mgr_mut()[file].evict_ast();
                     }
+            }
+        }
+    }
+
+    /// What the text of the file alone tells: see `source_errors`. Not of a text that cannot be parsed.
+    fn report_source_errors(&mut self, session: &mut SessionInfo, file_info: FileInfoKey, ast: &IndexedModule) {
+        let symbol = self.sym_stack[0];
+        if !session.st().in_workspace(symbol) || !ast.parsed.errors().is_empty() {
+            return;
+        }
+        let Some(text) = session.file_mgr()[file_info].text_document().map(|text| text.contents().to_string()) else { return };
+        let encoding = session.sync_odoo.encoding;
+        // `text = str if PY3 else unicode`
+        let is_for_python_2 = ["PY2", "PY3", "version_info"].iter().any(|version| text.contains(version));
+        for (range, error) in source_errors(ast.get_stmts(), &text) {
+            let (code, arguments) = match error {
+                SourceError::Undefined(name) => {
+                    if is_builtin_name(session, &name) || (is_for_python_2 && PYTHON_2_NAMES.contains(&name.as_str())) {
+                        continue;
+                    }
+                    (DiagnosticCode::OLS01018, vec![format!("'{name}' is not defined")])
+                }
+                SourceError::ReadBeforeAssigned(name) => (DiagnosticCode::OLS01018, vec![format!("'{name}' is read before it is assigned")]),
+                SourceError::Unreachable => (DiagnosticCode::OLS02005, vec![]),
+                SourceError::DefinedAgain(name, at) => {
+                    let line = text[..at.to_usize()].matches('\n').count() + 1;
+                    (DiagnosticCode::OLS02006, vec![name, line.to_string()])
+                }
+                SourceError::Refused(why) => (DiagnosticCode::OLS01019, vec![why]),
+                SourceError::AssertedTuple => (DiagnosticCode::OLS02007, vec![]),
+            };
+            if session.file_mgr()[file_info].is_silenced_at(range.start(), code, ast.parsed.tokens(), encoding) {
+                continue;
+            }
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            if let Some(mut report) = create_diag(session, code, &arguments, range) {
+                if code == DiagnosticCode::OLS02005 {
+                    report.add_tag(DiagnosticTag::UNNECESSARY);
+                }
+                self.diagnostics.push(report);
             }
         }
     }
@@ -394,7 +461,11 @@ impl PythonValidator {
                 },
                 Stmt::For(f) => {
                     self.validate_target(session, &f.target);
-                    self.validate_type_checking_only_expr(session, &f.iter, &f.iter.start());
+                    self.validate_expr(session, &f.iter, &f.iter.start());
+                    let scope = *self.sym_stack.last().unwrap();
+                    if !f.is_async {
+                        self.diagnostics.extend(python_types::check_iterated(session, &f.iter, scope));
+                    }
                     self.validate_body(session, &f.body);
                     self.validate_body(session, &f.orelse);
                 },
@@ -438,6 +509,7 @@ impl PythonValidator {
             // The class's noqa also applies to the checks of the model it defines (e.g. `_order`)
             session.current_noqa = session.st().get_noqas(sym).clone();
             self.check_model(session, sym.unwrap_class_key());
+            self.diagnostics.extend(definitions::check_fields(session, sym.unwrap_class_key(), &c.body, self.current_module));
             self.sym_stack.push(sym);
             self.validate_body(session, &c.body);
             self.sym_stack.pop();
@@ -454,8 +526,16 @@ impl PythonValidator {
             }
         }
         self.safe_imports.push(safe_import);
+        let start = self.diagnostics.len();
         self.validate_body(session, &node.body);
         self.safe_imports.pop();
+        // code that asks whether the attribute is there
+        if node.handlers.iter().flat_map(ExceptHandler::as_except_handler).any(|handler| {
+            handler.type_.as_deref().is_none_or(|type_| names_one_of(type_, &["AttributeError", "Exception"]))
+        }) {
+            let inside = self.diagnostics.split_off(start);
+            self.diagnostics.extend(inside.into_iter().filter(|diagnostic| !diagnostic.has_code(DiagnosticCode::OLS01013)));
+        }
         for handler in node.handlers.iter().flat_map(ExceptHandler::as_except_handler) {
             if let Some(type_expr) = handler.type_.as_ref() {
                 self.validate_expr(session, type_expr, &type_expr.start());
@@ -540,6 +620,8 @@ impl PythonValidator {
         if let Some(value) = assign.value.as_ref() {
             self.validate_expr(session, value, &assign.range.start());
             self.check_stored_value(session, &assign.target, value, assign.range.start());
+            let scope = *self.sym_stack.last().unwrap();
+            self.diagnostics.extend(python_types::check_annotated(session, &assign.annotation, value, scope));
             self.check_values_call(session, value, assign.range.start());
         }
     }
@@ -562,10 +644,34 @@ impl PythonValidator {
         }
     }
 
+    /// `record.name = value` of a name that the model has not: Odoo refuses it. On `self` it declares the attribute here.
+    fn check_assigned_member(&mut self, session: &mut SessionInfo, attribute: &ExprAttribute) {
+        if matches!(&*attribute.value, Expr::Name(name) if matches!(name.id.as_str(), "self" | "cls")) {
+            return;
+        }
+        let Some(from_module) = self.current_module else { return };
+        let scope = *self.sym_stack.last().unwrap();
+        let start = attribute.value.start();
+        let name = attribute.attr.as_str();
+        let Some(models) = value_types::record_models(session, &attribute.value, scope, start) else { return };
+        let mut missing = None;
+        for model in models {
+            let ModelSymbolKey::Class(class) = model else { return };
+            let Some(model) = Evaluation::model_missing_member(session, class, name, scope, from_module, start, false) else { return };
+            missing.get_or_insert(model);
+        }
+        if let Some(model) = missing {
+            self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS03034, &[name, &model], attribute.attr.range()));
+        }
+    }
+
     /// What the target of an assignment evaluates: `x.y` in `x.y.z = 1`, `x` and `k` in `x[k] = 1`.
     fn validate_target(&mut self, session: &mut SessionInfo, target: &Expr) {
         match target {
-            Expr::Attribute(attribute) => self.validate_expr(session, &attribute.value, &attribute.value.start()),
+            Expr::Attribute(attribute) => {
+                self.validate_expr(session, &attribute.value, &attribute.value.start());
+                self.check_assigned_member(session, attribute);
+            },
             Expr::Subscript(subscript) => {
                 self.validate_expr(session, &subscript.value, &subscript.value.start());
                 self.validate_expr(session, &subscript.slice, &subscript.slice.start());
@@ -598,7 +704,12 @@ impl PythonValidator {
         // a test of what the code raises gives wrong values on purpose
         if stmt_with.items.iter().any(|item| expects_exception(&item.context_expr)) {
             let inside = self.diagnostics.split_off(start);
-            self.diagnostics.extend(inside.into_iter().filter(|diagnostic| !diagnostic.has_code(DiagnosticCode::OLS03031) && !diagnostic.has_code(DiagnosticCode::OLS03035)));
+            self.diagnostics.extend(inside.into_iter().filter(|diagnostic| ![
+                DiagnosticCode::OLS03031, DiagnosticCode::OLS03035, DiagnosticCode::OLS03037, DiagnosticCode::OLS03038,
+                DiagnosticCode::OLS01013, DiagnosticCode::OLS01014, DiagnosticCode::OLS01015, DiagnosticCode::OLS01016,
+                DiagnosticCode::OLS01017, DiagnosticCode::OLS03014, DiagnosticCode::OLS03032, DiagnosticCode::OLS03034,
+                DiagnosticCode::OLS03036, DiagnosticCode::OLS05054,
+            ].iter().any(|&code| diagnostic.has_code(code))));
         }
     }
 
@@ -1055,6 +1166,26 @@ impl PythonValidator {
         session.sync_odoo.symbol_table.insert_dependencies(self.file, &deps, BuildSteps::VALIDATION);
         self.diagnostics.extend(diags);
         self.diagnostics.extend(format_strings::check_format_strings(session, expr));
+        self.check_asked_groups(session, expr);
+    }
+
+    /// The external id of `user.has_group("module.group")`: Odoo answers no for one that does not exist.
+    fn check_asked_groups(&mut self, session: &mut SessionInfo, expr: &Expr) {
+        let mut asked = AskedGroups::default();
+        asked.visit_expr(expr);
+        for group in asked.groups {
+            let name = group.value.to_str();
+            // a group of a module that may not be there is asked for on purpose
+            let is_of_dependency = name.split_once('.').is_some_and(|(module, id)| {
+                !id.contains('.') && self.current_module.is_some_and(|current| ModuleSymbol::is_in_deps(session.st(), current, &oyarn!("{module}")))
+            });
+            if is_of_dependency
+                && !SyncOdoo::defer_xml_id(session, name, self.file, BuildSteps::ARCH_EVAL)
+                && !SyncOdoo::is_group_xml_id(session, self.file, name, TextRange::default(), &mut vec![])
+            {
+                self.diagnostics.extend(create_diag(session, DiagnosticCode::OLS05054, &[name], group.range()));
+            }
+        }
     }
 
     /// Expressions evaluated where a `def`/`class` stands, in a `for` iterable or in a match pattern: only
@@ -1079,6 +1210,11 @@ impl PythonValidator {
         if let Some(value) = stmt_return.value.as_ref() {
             self.validate_expr(session, value, &stmt_return.range.start());
             self.check_values_call(session, value, stmt_return.range.start());
+            if let Some(&SymbolKey::Function(function)) = self.sym_stack.last()
+                && let Some(annotation) = self.returns.clone()
+            {
+                self.diagnostics.extend(python_types::check_returned(session, function, &annotation, value));
+            }
         }
     }
 
@@ -1150,4 +1286,43 @@ impl PythonValidator {
             self.validate_expr(session, msg, &stmt_assert.range.start());
         }
     }
+}
+
+/// The literals given to `has_group`.
+#[derive(Default)]
+struct AskedGroups<'a> {
+    groups: Vec<&'a ExprStringLiteral>,
+}
+
+impl<'a> Visitor<'a> for AskedGroups<'a> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr
+            && matches!(&*call.func, Expr::Attribute(method) if method.attr.as_str() == "has_group")
+            && let [Expr::StringLiteral(group)] = &call.arguments.args[..]
+        {
+            self.groups.push(group);
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The names that Python 3 has not any more.
+const PYTHON_2_NAMES: &[&str] = &[
+    "unicode", "basestring", "long", "xrange", "unichr", "raw_input", "reduce", "file", "cmp", "execfile", "reload", "buffer",
+    "StandardError", "apply", "intern", "coerce",
+];
+
+/// Whether Python gives the name to every file.
+fn is_builtin_name(session: &SessionInfo, name: &str) -> bool {
+    const OF_MODULE: &[&str] = &[
+        "__name__", "__file__", "__doc__", "__package__", "__path__", "__spec__", "__loader__", "__builtins__", "__class__",
+        "__annotations__", "__module__", "__qualname__", "__dict__", "__debug__", "__cached__", "WindowsError", "reveal_type",
+    ];
+    // (when they are not found, no name is told)
+    OF_MODULE.contains(&name)
+        || session.sync_odoo.get_symbol("", (&["builtins"], &[]), u32::MAX).first()
+            // (the names that the stub of the builtins imports for itself are none)
+            .is_none_or(|&builtins| session.st().get_symbol(builtins, (&[] as &[&str], &[name]), u32::MAX).iter().any(|symbol| {
+                !matches!(symbol, SymbolKey::Variable(variable) if session.st()[*variable].is_import_variable)
+            }))
 }

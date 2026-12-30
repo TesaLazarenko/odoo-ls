@@ -1,0 +1,735 @@
+//! Errors of Python itself in the values of code: an attribute that a value has not (`"abc".uper()`), operands that an
+//! operator does not take (`"x" + 5`), an item of what has none, an argument or a returned value of another type than the
+//! annotation says. Odoo code is mostly not annotated, and a variable often holds one value or another: an error is
+//! reported only when every type the value may have is known, and none of them fits.
+
+use ruff_python_ast::{CmpOp, Expr, ExprAttribute, ExprBinOp, ExprCompare, ExprSubscript, Number, Operator, ExprUnaryOp, UnaryOp};
+use ruff_text_size::{Ranged, TextRange};
+
+use crate::core::constructors::resolution_order;
+use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
+use crate::core::evaluation::{Evaluation, EvaluationSymbolPtr};
+use crate::core::evaluation_context::Context;
+use crate::core::generics;
+use crate::core::python_validator::trusted::are_trusted;
+use crate::core::symbols::SymbolTable;
+use crate::core::symbols::storage::function_symbol::Argument;
+use crate::core::symbols::symbol_keys::{ClassKey, FunctionKey, SymbolKey};
+use crate::threads::SessionInfo;
+
+/// The types whose operators are known here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Builtin {
+    Number,
+    /// `float` and `complex` have no index.
+    Float,
+    Str,
+    Bytes,
+    List,
+    Tuple,
+    Dict,
+    Set,
+    Date,
+    Datetime,
+    Timedelta,
+}
+
+/// The class of `types`, instances of classes known with all their bases. `None` when one is something else.
+/// `None` values are left out: code often tells them apart in ways that are not followed here.
+fn instances(session: &SessionInfo, types: &[EvaluationSymbolPtr]) -> Option<Vec<ClassKey>> {
+    let mut classes = vec![];
+    for ptr in types {
+        if matches!(ptr, EvaluationSymbolPtr::NONE) || generics::is_known_false(ptr) {
+            continue;
+        }
+        if generics::may_be_of_unknown_type(ptr)
+            || generics::is_beside_unknown(ptr)
+            || generics::is_object(session, ptr)
+            || !ptr.has_weak()
+            || ptr.get_weak().instance != Some(true)
+            || ptr.get_weak().is_super
+        {
+            return None;
+        }
+        let Some(SymbolKey::Class(class)) = ptr.upgrade_weak(session.st()) else {
+            return None;
+        };
+        resolution_order(session, class, 0)?;
+        match session.st()[class].name.as_str() {
+            // `False` stands for no value, as `None`
+            "bool" => continue,
+            // types that stand for others, and what a `Binary` field gives, which may be anything
+            "_Alias" | "function" | "TypeVar" | "bytes" | "tzinfo" | "BaseModel" | "type" | "Reader" | "frozendict" => return None,
+            // a value declared as one of these often has more than it says
+            "Collection" | "Iterable" | "Sequence" | "Mapping" | "Container" => return None,
+            _ => classes.push(class),
+        }
+    }
+    (!classes.is_empty()).then_some(classes)
+}
+
+/// The classes of the values of `evals`, when they are all known.
+fn classes_of(session: &mut SessionInfo, evals: &[Evaluation], scope: SymbolKey, context: &Context) -> Option<Vec<ClassKey>> {
+    if evals.is_empty() {
+        return None;
+    }
+    let types = Evaluation::all_known_types(session, evals, scope, context)?;
+    instances(session, &types)
+}
+
+/// The values of `expr`, which has been checked already: checking it again in each expression that has it would double
+/// the work per level of nested calls.
+fn values_of_expr(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> Vec<Evaluation> {
+    let mut dependencies = vec![vec![], vec![], vec![]];
+    let is_nested = std::mem::replace(&mut session.sync_odoo.evaluates_unchecked, true);
+    let (evals, _) = Evaluation::eval_from_ast(session, expr, scope, &expr.start(), false, &mut dependencies);
+    session.sync_odoo.evaluates_unchecked = is_nested;
+    evals
+}
+
+/// The classes of the values of the expression `expr`.
+fn classes_of_expr(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey, context: &Context) -> Option<Vec<ClassKey>> {
+    let evals = values_of_expr(session, expr, scope);
+    classes_of(session, &evals, scope, context)
+}
+
+fn is_named(session: &SessionInfo, class: ClassKey, module: &str, name: &str) -> bool {
+    session.st()[class].name == name && session.sync_odoo.match_tree_from_any_entry(class.into(), (&[module], &[name]))
+}
+
+/// The built-in type `class` is, not a subclass, which may define the operators itself.
+fn builtin(session: &SessionInfo, class: ClassKey) -> Option<Builtin> {
+    let (module, type_) = match session.st()[class].name.as_str() {
+        "int" | "bool" => ("builtins", Builtin::Number),
+        "float" => ("builtins", Builtin::Float),
+        "str" => ("builtins", Builtin::Str),
+        "bytes" => ("builtins", Builtin::Bytes),
+        "list" => ("builtins", Builtin::List),
+        "tuple" => ("builtins", Builtin::Tuple),
+        "dict" => ("builtins", Builtin::Dict),
+        "set" | "frozenset" => ("builtins", Builtin::Set),
+        "date" => ("datetime", Builtin::Date),
+        "datetime" => ("datetime", Builtin::Datetime),
+        "timedelta" => ("datetime", Builtin::Timedelta),
+        _ => return None,
+    };
+    is_named(session, class, module, session.st()[class].name.as_str()).then_some(type_)
+}
+
+fn builtins(session: &SessionInfo, classes: &[ClassKey]) -> Option<Vec<Builtin>> {
+    classes.iter().map(|&class| builtin(session, class)).collect()
+}
+
+/// `'str'`, `'str' or 'int'`
+fn describe(session: &SessionInfo, classes: &[ClassKey]) -> String {
+    let mut names: Vec<String> = vec![];
+    for &class in classes {
+        let symbol = &session.st()[class];
+        let name = format!("'{}'", symbol._model.as_ref().map_or(symbol.name.as_str(), |model| model.name.as_str()));
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join(" or ")
+}
+
+/// The diagnostic of `value.name` when no value has the attribute, `bases` being the values.
+pub(crate) fn check_attribute(
+    session: &mut SessionInfo,
+    expr: &ExprAttribute,
+    bases: &[Evaluation],
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<Diag> {
+    let name = expr.attr.as_str();
+    // (an empty name is of a text that is being written; `_Class__name` is a private attribute; Odoo gives `runbot` to the loggers)
+    if name.is_empty() || !expr.ctx.is_load() || name.starts_with("__") || (name.starts_with('_') && name.contains("__")) || name == "runbot" {
+        return None;
+    }
+    // `hasattr(value, "name")`
+    let is_asked = |session: &SessionInfo| session.st().get_file(scope).is_some_and(|file| names_as_string(session, file, name));
+    // (`os.path` is one of two modules)
+    let without: Option<Vec<String>> = bases.iter().map(|base| stub_module_without(session, base, name, scope, context)).collect();
+    if let Some(module) = without.and_then(|modules| modules.into_iter().next()) {
+        if is_asked(session) {
+            return None;
+        }
+        return create_diag(session, DiagnosticCode::OLS01013, &[name, &format!("module '{module}'")], expr.attr.range());
+    }
+    // `self` may be an object of a subclass that has it
+    if matches!(&*expr.value, Expr::Name(value) if matches!(value.id.as_str(), "self" | "cls")) {
+        return None;
+    }
+    let types = Evaluation::all_known_types(session, bases, scope, context)?;
+    let is_class_object = types.iter().all(|ptr| ptr.has_weak() && ptr.get_weak().instance == Some(false));
+    let classes = match is_class_object {
+        true => types
+            .iter()
+            .map(|ptr| match ptr.upgrade_weak(session.st()) {
+                Some(SymbolKey::Class(class)) => {
+                    let symbol = &session.st()[class];
+                    (symbol.metaclass.is_none() && symbol._model.is_none()).then_some(class)
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?,
+        false => instances(session, &types)?,
+    };
+    for &class in &classes {
+        if !surely_lacks(session, class, name, is_class_object) {
+            return None;
+        }
+    }
+    if is_asked(session) || !are_trusted(session, &[&expr.value], scope) {
+        return None;
+    }
+    let owner = describe(session, &classes);
+    let owner = if is_class_object { format!("class {owner}") } else { owner };
+    create_diag(session, DiagnosticCode::OLS01013, &[name, &owner], expr.attr.range())
+}
+
+/// The name of the module `base` when it is a stub that does not declare `name`: the stubs tell all of their module.
+fn stub_module_without(
+    session: &mut SessionInfo,
+    base: &Evaluation,
+    name: &str,
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<String> {
+    let ptr = base.symbol.get_symbol(session, Some(context), &mut vec![], Some(scope));
+    if name.starts_with('_') {
+        return None;
+    }
+    let [followed] = &SymbolTable::follow_ref(&ptr, session, Some(context), false, false, None, None)[..] else {
+        return None;
+    };
+    let module = followed.upgrade_weak(session.st())?;
+    if !matches!(module, SymbolKey::File(_) | SymbolKey::PythonPackage(_)) {
+        return None;
+    }
+    let file = session.st().get_file(module)?;
+    let path = session.st().file_path(file).replace('\\', "/");
+    // the others may be stubs of another version than the one installed
+    if !path.ends_with(".pyi") || !path.contains("/typeshed/stdlib/") {
+        return None;
+    }
+    for name in [name, "__getattr__"] {
+        if !SymbolTable::get_member_symbol(session, module, name, None, false, false, false, true, false).0.is_empty() {
+            return None;
+        }
+    }
+    // declared for another platform or version, or a module of the package that is not imported here
+    let text = std::fs::read_to_string(&path).ok()?;
+    let is_declared = text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == name);
+    let folder = path.strip_suffix("/__init__.pyi");
+    let is_submodule = folder.is_some_and(|folder| {
+        std::path::Path::new(&format!("{folder}/{name}.pyi")).exists() || std::path::Path::new(&format!("{folder}/{name}")).exists()
+    });
+    (!is_declared && !is_submodule).then(|| session.st().name(module).to_string())
+}
+
+/// Whether the objects of `class` (or the class itself) cannot have the attribute `name`.
+fn surely_lacks(session: &mut SessionInfo, class: ClassKey, name: &str, is_class_object: bool) -> bool {
+    // what a class has of its metaclass (`type`, `ABCMeta`)
+    if is_class_object && matches!(name, "mro" | "register") {
+        return false;
+    }
+    let Some(order) = resolution_order(session, class, 0) else {
+        return false;
+    };
+    for &class in &order {
+        let symbol = &session.st()[class];
+        // a model has its own check
+        if symbol._model.is_some() || symbol.is_typed_dict || symbol.metaclass.is_some() && !is_stub(session, class) {
+            return false;
+        }
+        if symbol.uncertain_decorators || symbol.decorated_value.is_some() {
+            return false;
+        }
+        for name in [name, "__getattr__", "__getattribute__"] {
+            let is_of_object = session.st()[class].name == "object";
+            if !(is_of_object && name.starts_with("__"))
+                && !session.st().get_symbol(class.into(), (&[] as &[&str], &[name]), u32::MAX).is_empty()
+            {
+                return false;
+            }
+        }
+        if !is_stub(session, class) {
+            let Some(file) = session.st().get_file(class.into()) else {
+                return false;
+            };
+            // a library that is not annotated, or code that adds attributes in its own way
+            if session.st().is_external(file.into()) {
+                return false;
+            }
+            let class_name = session.st()[class].name.to_string();
+            let has_dynamic = text_of(session, file, |text| {
+                // an object declared of a base (`cr: BaseCursor`) is of one of its subclasses
+                let is_base = text.lines().filter(|line| line.trim_start().starts_with("class ")).any(|line| {
+                    line.split_once('(').is_some_and(|(_, bases)| bases.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == class_name))
+                });
+                if is_base {
+                    return true;
+                }
+                // (`self.name = value` in a method that is not evaluated yet)
+                let is_of_self = text.match_indices(&format!("self.{name}")).any(|(at, found)| {
+                    let rest = &text[at + found.len()..];
+                    let next = rest.trim_start_matches(' ');
+                    // bound: `self.name = x`, `self.name: int`, `self.name, self.other = x`, `for self.name in x`
+                    !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                        && (next.starts_with([':', ',', ')', '=']) && !next.starts_with("==") || next.starts_with("in "))
+                });
+                if is_of_self {
+                    return true;
+                }
+                ["setattr(self", "self.__dict__", "vars(self)", "__setattr__", &format!("'{name}'"), &format!("\"{name}\"")]
+                    .iter()
+                    .any(|part| text.contains(part))
+            });
+            if has_dynamic.unwrap_or(true) {
+                return false;
+            }
+        }
+    }
+    // what the stubs do not tell of their classes: the private attributes, those of the subclasses
+    if is_stub(session, class) && !name.starts_with("__") {
+        if name.starts_with('_') {
+            return false;
+        }
+        let of_library = session.st().get_file(class.into()).map(|file| session.st().file_path(file).to_string());
+        if !of_library.is_some_and(|path| path.replace('\\', "/").contains("/typeshed/stdlib/")) {
+            return false;
+        }
+    }
+    let class: SymbolKey = class.into();
+    SymbolTable::get_member_symbol(session, class, name, None, false, false, false, true, false).0.is_empty()
+}
+
+fn is_stub(session: &SessionInfo, class: ClassKey) -> bool {
+    session.st().get_file(class.into()).is_some_and(|file| session.st().file_path(file).ends_with(".pyi"))
+}
+
+/// What `read` tells of the text of `file`, if it is open or loaded.
+fn text_of<T>(session: &SessionInfo, file: crate::core::symbols::symbol_keys::SourceFileKey, read: impl Fn(&str) -> T) -> Option<T> {
+    let path = session.st().file_path(file).to_string();
+    let info = session.file_mgr().get_file_info(&path)?;
+    let document = session.file_mgr()[info].text_document()?;
+    Some(read(document.contents()))
+}
+
+/// Whether the code of `file` has the name as a string: `hasattr(value, "name")`
+fn names_as_string(session: &SessionInfo, file: crate::core::symbols::symbol_keys::SourceFileKey, name: &str) -> bool {
+    text_of(session, file, |text| {
+        ["hasattr(", "getattr("].iter().any(|function| {
+            text.split(function).skip(1).any(|call| {
+                let call = call.split(')').next().unwrap_or_default();
+                call.contains(&format!("'{name}'")) || call.contains(&format!("\"{name}\""))
+            })
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// Whether `left op right` raises for these types.
+fn is_refused(left: Builtin, op: Operator, right: Builtin) -> bool {
+    use Builtin::*;
+    let number = |type_: Builtin| matches!(type_, Number | Float);
+    let sequence = |type_: Builtin| matches!(type_, Str | Bytes | List | Tuple);
+    let moment = |type_: Builtin| matches!(type_, Date | Datetime);
+    let taken = match op {
+        Operator::Add => {
+            (number(left) && number(right))
+                || (sequence(left) && left == right)
+                || (moment(left) && right == Timedelta)
+                || (left == Timedelta && (moment(right) || right == Timedelta))
+        }
+        Operator::Sub => {
+            (number(left) && number(right))
+                || (left == Set && right == Set)
+                || (moment(left) && (right == left || right == Timedelta))
+                || (left == Timedelta && right == Timedelta)
+        }
+        Operator::Mult => {
+            (number(left) && number(right))
+                || (sequence(left) && right == Number)
+                || (left == Number && sequence(right))
+                || (left == Timedelta && number(right))
+                || (number(left) && right == Timedelta)
+        }
+        Operator::Div | Operator::FloorDiv => {
+            (number(left) && number(right)) || (left == Timedelta && (number(right) || right == Timedelta))
+        }
+        Operator::Mod => {
+            matches!(left, Str | Bytes) || (number(left) && number(right)) || (left == Timedelta && right == Timedelta)
+        }
+        Operator::Pow => number(left) && number(right),
+        Operator::BitOr => (left == right && matches!(left, Number | Set | Dict)) || (left == Number && right == Number),
+        Operator::BitAnd | Operator::BitXor => left == right && matches!(left, Number | Set),
+        Operator::LShift | Operator::RShift => left == Number && right == Number,
+        Operator::MatMult => return false,
+    };
+    !taken
+}
+
+/// The diagnostic of `left op right` when the operator takes none of the values.
+pub(crate) fn check_operation(
+    session: &mut SessionInfo,
+    operation: &ExprBinOp,
+    left: &[Evaluation],
+    right: &[Evaluation],
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<Diag> {
+    let left = classes_of(session, left, scope, context)?;
+    let right = classes_of(session, right, scope, context)?;
+    let (lefts, rights) = (builtins(session, &left)?, builtins(session, &right)?);
+    if !lefts.iter().all(|&left| rights.iter().all(|&right| is_refused(left, operation.op, right))) {
+        return None;
+    }
+    if !are_trusted(session, &[&operation.left, &operation.right], scope) {
+        return None;
+    }
+    let shown = [operation.op.as_str(), &describe(session, &left), &describe(session, &right)];
+    create_diag(session, DiagnosticCode::OLS01014, &shown, operation.range())
+}
+
+/// The diagnostic of `-value` for a value that is no number.
+pub(crate) fn check_unary(
+    session: &mut SessionInfo,
+    operation: &ExprUnaryOp,
+    operand: &[Evaluation],
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<Diag> {
+    let classes = classes_of(session, operand, scope, context)?;
+    let op = operation.op;
+    let is_taken = |type_: &Builtin| match op {
+        UnaryOp::Not => true,
+        UnaryOp::Invert => matches!(type_, Builtin::Number),
+        UnaryOp::UAdd | UnaryOp::USub => matches!(type_, Builtin::Number | Builtin::Float | Builtin::Timedelta),
+    };
+    if builtins(session, &classes)?.iter().any(is_taken) || !are_trusted(session, &[&operation.operand], scope) {
+        return None;
+    }
+    create_diag(session, DiagnosticCode::OLS01015, &[&describe(session, &classes), &format!("the operator '{}'", op.as_str())], operation.range())
+}
+
+/// The diagnostics of `a < b` and `a in b` for values that are not compared so. `date < datetime` has its own check.
+pub(crate) fn check_compared_types(
+    session: &mut SessionInfo,
+    compare: &ExprCompare,
+    scope: SymbolKey,
+    context: &Context,
+) -> Vec<Diag> {
+    let mut diagnostics = vec![];
+    for (index, &op) in compare.ops.iter().enumerate() {
+        let is_order = matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE);
+        if !is_order && !matches!(op, CmpOp::In | CmpOp::NotIn) {
+            continue;
+        }
+        let operands = &compare.operands;
+        let (left, right) = (&operands[index], &operands[index + 1]);
+        let Some(rights) = classes_of_expr(session, right, scope, context) else { continue };
+        let Some(right_types) = builtins(session, &rights) else { continue };
+        if !is_order {
+            let has_items = |type_: &Builtin| {
+                matches!(type_, Builtin::Str | Builtin::Bytes | Builtin::List | Builtin::Tuple | Builtin::Dict | Builtin::Set)
+            };
+            if !right_types.iter().any(has_items) && are_trusted(session, &[right], scope) {
+                let shown = describe(session, &rights);
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS01015, &[&shown, "the operator 'in'"], right.range()));
+            }
+            continue;
+        }
+        let Some(lefts) = classes_of_expr(session, left, scope, context) else { continue };
+        let Some(left_types) = builtins(session, &lefts) else { continue };
+        let is_refused = |left: Builtin, right: Builtin| {
+            let number = |type_: Builtin| matches!(type_, Builtin::Number | Builtin::Float);
+            let moment = |type_: Builtin| matches!(type_, Builtin::Date | Builtin::Datetime);
+            (left != right && !(number(left) && number(right)) && !(moment(left) && moment(right))) || left == Builtin::Dict
+        };
+        if left_types.iter().all(|&left| right_types.iter().all(|&right| is_refused(left, right)))
+            && are_trusted(session, &[left, right], scope)
+        {
+            let shown = [op.as_str(), &describe(session, &lefts), &describe(session, &rights)];
+            let range = TextRange::new(left.start(), right.end());
+            diagnostics.extend(create_diag(session, DiagnosticCode::OLS01014, &shown, range));
+        }
+    }
+    diagnostics
+}
+
+/// The integer an index is written as.
+fn literal_index(index: &Expr) -> Option<i64> {
+    match index {
+        Expr::NumberLiteral(number) => match &number.value {
+            Number::Int(value) => value.as_i64(),
+            _ => None,
+        },
+        Expr::UnaryOp(operation) if operation.op == UnaryOp::USub => literal_index(&operation.operand).map(|value| -value),
+        _ => None,
+    }
+}
+
+/// The diagnostic of `value[index]` when the value has no items, or none at such an index.
+pub(crate) fn check_item(
+    session: &mut SessionInfo,
+    subscript: &ExprSubscript,
+    values: &[Evaluation],
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<Diag> {
+    if values.is_empty() {
+        return None;
+    }
+    let types = Evaluation::all_known_types(session, values, scope, context)?;
+    let classes = instances(session, &types)?;
+    // a model may have ids of its own (`account.root`)
+    if matches!(&*subscript.value, Expr::Attribute(attribute) if attribute.attr.as_str() == "id")
+        || !are_trusted(session, &[&subscript.value], scope)
+    {
+        return None;
+    }
+    if let ([class], Expr::StringLiteral(key)) = (&classes[..], &*subscript.slice)
+        && resolution_order(session, *class, 0)?.iter().any(|&class| session.st()[class].is_typed_dict)
+    {
+        let name = key.value.to_str();
+        let (keys, _) = SymbolTable::get_member_symbol(session, (*class).into(), name, None, false, false, false, true, false);
+        if keys.iter().any(|key| matches!(key, SymbolKey::Variable(_))) {
+            return None;
+        }
+        let shown = describe(session, &classes);
+        return create_diag(session, DiagnosticCode::OLS01016, &[&format!("key '{name}'"), &shown], key.range());
+    }
+    let kinds = builtins(session, &classes)?;
+    if !kinds.iter().any(|kind| matches!(kind, Builtin::Str | Builtin::Bytes | Builtin::List | Builtin::Tuple | Builtin::Dict)) {
+        let shown = describe(session, &classes);
+        return create_diag(session, DiagnosticCode::OLS01015, &[&shown, "an index"], subscript.range());
+    }
+    // only the statement of a load: `items["x"] = 1` is checked too, as the types are the same
+    let index = &*subscript.slice;
+    if index.is_string_literal_expr() && kinds.iter().all(|kind| *kind != Builtin::Dict && *kind != Builtin::Set) {
+        let shown = describe(session, &classes);
+        return create_diag(session, DiagnosticCode::OLS01016, &["item at a string index", &shown], subscript.range());
+    }
+    if let (Some(index_value), [ptr]) = (literal_index(index), &types[..])
+        && kinds[..] == [Builtin::Tuple]
+        && let Some(items) = generics::type_args(ptr)
+        && items.len() > 1
+        && !items.iter().any(|item| item.iter().any(generics::is_unpacked) || generics::is_ellipsis(session, item))
+    {
+        let length = items.len() as i64;
+        if index_value >= length || index_value < -length {
+            let shown = format!("'tuple' of {length} items");
+            return create_diag(session, DiagnosticCode::OLS01016, &[&format!("item {index_value}"), &shown], subscript.range());
+        }
+    }
+    None
+}
+
+/// The diagnostic of `number()` and `for x in number`: `used_as` is what the value is not.
+pub(crate) fn check_use(
+    session: &mut SessionInfo,
+    values: &[Evaluation],
+    expr: &Expr,
+    method: &str,
+    used_as: &str,
+    range: TextRange,
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<Diag> {
+    let classes = classes_of(session, values, scope, context)?;
+    for &class in &classes {
+        let other = (method == "__iter__").then_some("__getitem__");
+        // a class of the code may get the method in another way
+        if !is_stub(session, class) {
+            return None;
+        }
+        for name in [Some(method), other].into_iter().flatten() {
+            if !surely_lacks(session, class, name, false) {
+                return None;
+            }
+        }
+    }
+    if !are_trusted(session, &[expr], scope) {
+        return None;
+    }
+    create_diag(session, DiagnosticCode::OLS01015, &[&describe(session, &classes), used_as], range)
+}
+
+/// The diagnostic of `for x in values` when the values are not iterable.
+pub(crate) fn check_iterated(session: &mut SessionInfo, values: &Expr, scope: SymbolKey) -> Option<Diag> {
+    let evals = values_of_expr(session, values, scope);
+    check_use(session, &evals, values, "__iter__", "iteration", values.range(), scope, &Context::default())
+}
+
+/// Whether an object of `given` surely is none of the declared types.
+fn fits_none(session: &mut SessionInfo, given: ClassKey, declared: &[EvaluationSymbolPtr]) -> bool {
+    !declared.is_empty() && declared.iter().all(|ptr| !may_fit(session, given, ptr, 0))
+}
+
+fn may_fit(session: &mut SessionInfo, given: ClassKey, declared: &EvaluationSymbolPtr, depth: u32) -> bool {
+    if matches!(declared, EvaluationSymbolPtr::NONE) {
+        return false;
+    }
+    if depth > 4 || !declared.has_weak() || generics::is_any(session, declared) || generics::is_object(session, declared) {
+        return true;
+    }
+    if generics::type_var_of(session, declared).is_some() || generics::is_typing_internal(session, declared) {
+        return true;
+    }
+    let symbol = declared.upgrade_weak(session.st());
+    let Some(SymbolKey::Class(class)) = symbol else {
+        return true;
+    };
+    // `type[X]`, a class object
+    if declared.get_weak().instance != Some(true) {
+        return true;
+    }
+    let (Some(order), Some(declared_order)) = (resolution_order(session, given, 0), resolution_order(session, class, 0)) else {
+        return true;
+    };
+    // one container in place of another works most of the time (a tuple for a list, a set, records)
+    let is_container = |session: &mut SessionInfo, class: ClassKey| {
+        ["__iter__", "__contains__"].iter().all(|name| !surely_lacks(session, class, name, false))
+            && !matches!(builtin(session, class), Some(Builtin::Str | Builtin::Bytes))
+    };
+    if matches!(session.st()[class].name.as_str(), "bool" | "function" | "_Alias" | "TypeVar" | "bytes" | "InitVar")
+        || (is_container(session, given) && is_container(session, class))
+    {
+        return true;
+    }
+    if order.contains(&class) || (session.st()[class]._model.is_some() && session.st()[given]._model.is_some()) {
+        return true;
+    }
+    // a file object of the code has the methods that are used, and seldom inherits `IO`
+    if matches!(session.st()[class].name.as_str(), "IO" | "TextIO" | "BinaryIO") && !is_stub(session, given) {
+        return true;
+    }
+    if session.st()[class].uncertain_decorators || session.st()[class].is_typed_dict || session.st()[class].metaclass.is_some() && !is_stub(session, class) {
+        return true;
+    }
+    let promoted = match session.st()[class].name.as_str() {
+        "float" | "complex" | "Number" | "Real" | "Decimal" | "Integral" | "Rational" => {
+            order.iter().any(|&class| matches!(builtin(session, class), Some(Builtin::Number | Builtin::Float)))
+        }
+        "int" => builtin(session, given) == Some(Builtin::Float),
+        "BaseModel" | "Model" => session.st()[given]._model.is_some(),
+        _ => false,
+    };
+    if promoted {
+        return true;
+    }
+    if !session.st()[class].is_protocol {
+        // the abstract classes that register others (`numbers`, `collections.abc`)
+        return false;
+    }
+    // a protocol: what has all its members
+    for class in declared_order {
+        if !session.st()[class].is_protocol {
+            continue;
+        }
+        let names: Vec<String> = session.st().all_symbols(class.into()).into_iter().map(|symbol| session.st().name(symbol).to_string()).collect();
+        for name in names {
+            if matches!(name.as_str(), "__slots__" | "__module__" | "__doc__" | "__match_args__" | "__class_getitem__" | "__hash__") {
+                continue;
+            }
+            if surely_lacks(session, given, &name, false) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The diagnostic of `value`, given to what is declared as `declared` (`what`: the parameter `x`, the returned value).
+fn check_declared(
+    session: &mut SessionInfo,
+    declared: &[EvaluationSymbolPtr],
+    value: &Expr,
+    what: &str,
+    scope: SymbolKey,
+    context: &Context,
+) -> Option<Diag> {
+    if declared.is_empty() {
+        return None;
+    }
+    let mut types = vec![];
+    for ptr in declared {
+        types.extend(match ptr {
+            EvaluationSymbolPtr::NONE => vec![EvaluationSymbolPtr::NONE],
+            _ => SymbolTable::follow_ref(ptr, session, None, false, false, None, None),
+        });
+    }
+    // only `None`: a function that returns nothing
+    if types.iter().all(|ptr| matches!(ptr, EvaluationSymbolPtr::NONE)) {
+        return None;
+    }
+    let classes = classes_of_expr(session, value, scope, context)?;
+    for &class in &classes {
+        if !fits_none(session, class, &types) {
+            return None;
+        }
+    }
+    if !are_trusted(session, &[value], scope) {
+        return None;
+    }
+    let expected: Vec<ClassKey> = types
+        .iter()
+        .filter_map(|ptr| match ptr.upgrade_weak(session.st()) {
+            Some(SymbolKey::Class(class)) => Some(class),
+            _ => None,
+        })
+        .collect();
+    let shown = [what, &describe(session, &expected), &describe(session, &classes)];
+    create_diag(session, DiagnosticCode::OLS01017, &shown, value.range())
+}
+
+/// The diagnostic of the argument `value` given to `parameter` of `function`, when its annotation says another type.
+pub(crate) fn check_argument(
+    session: &mut SessionInfo,
+    function: FunctionKey,
+    parameter: &Argument,
+    value: &Expr,
+    scope: SymbolKey,
+) -> Option<Diag> {
+    let annotation = parameter.annotation.clone()?;
+    // `Command.set("xml_id")` in the data of a chart template
+    if let Some(SymbolKey::Class(owner)) = generics::owner_class(session, function.into())
+        && session.st()[owner].name == "Command"
+    {
+        return None;
+    }
+    if value.is_starred_expr() || session.st()[function].is_overloaded || session.st()[function].decorated.is_some() {
+        return None;
+    }
+    let variable = parameter.symbol.upgrade(session.st())?;
+    let position = session.st()[function].body_range.start();
+    let (evals, _) = Evaluation::eval_annotation_of_function(
+        session, &annotation, function, function, &position, &mut vec![vec![], vec![], vec![]]);
+    let declared: Vec<EvaluationSymbolPtr> = evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+    let name = session.st().name(variable).to_string();
+    check_declared(session, &declared, value, &format!("The argument '{name}'"), scope, &Context::default())
+}
+
+/// The diagnostic of `return value` in `function`, when its annotation says another type.
+pub(crate) fn check_returned(
+    session: &mut SessionInfo,
+    function: FunctionKey,
+    annotation: &Expr,
+    value: &Expr,
+) -> Option<Diag> {
+    let position = session.st()[function].body_range.start();
+    let (evals, _) = Evaluation::eval_annotation_of_function(
+        session, annotation, function, function, &position, &mut vec![vec![], vec![], vec![]]);
+    let declared: Vec<EvaluationSymbolPtr> = evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+    check_declared(session, &declared, value, "The returned value", function.into(), &Context::default())
+}
+
+/// The diagnostic of `name: annotation = value`, when the annotation says another type.
+pub(crate) fn check_annotated(session: &mut SessionInfo, annotation: &Expr, value: &Expr, scope: SymbolKey) -> Option<Diag> {
+    let (evals, _) =
+        Evaluation::eval_annotation(session, annotation, scope, &annotation.start(), &mut vec![vec![], vec![], vec![]]);
+    let declared: Vec<EvaluationSymbolPtr> = evals.iter().map(|eval| eval.symbol.get_symbol_ptr().clone()).collect();
+    check_declared(session, &declared, value, "The value", scope, &Context::default())
+}

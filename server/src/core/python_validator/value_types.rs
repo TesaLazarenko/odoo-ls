@@ -76,7 +76,7 @@ pub(crate) fn check_field_value(
         return Some(diagnostic);
     }
     let model_name = model_name_of(session, model)?;
-    let fields = field_definitions(session, model, from_module, name)?;
+    let fields = field_definitions(session, model, from_module, name, false)?;
     let mut givens = vec![];
     if !givens_of(session, value, scope, max_infer, &mut givens) || givens.is_empty() {
         return None;
@@ -106,6 +106,158 @@ pub(crate) fn check_field_value(
         &[name, &model_name, &field.class_name, &refused],
         value.range(),
     )
+}
+
+/// Operators of a domain that compare the value itself, not a pattern, a tree or another domain.
+const COMPARING: &[&str] = &["=", "!=", "=?", "==", "<>", "<", ">", "<=", ">=", "in", "not in"];
+
+/// The diagnostic of the domain leaf `(name, operator, value)`, `name` being a field of `model`, when the database
+/// cannot compare them. `searches`: the domain goes to the database, not to a loop over records (`filtered_domain`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_compared_value(
+    session: &mut SessionInfo,
+    model: ModelSymbolKey,
+    from_module: Option<ModuleKey>,
+    name: &str,
+    operator: &Expr,
+    value: &Expr,
+    scope: SymbolKey,
+    searches: bool,
+) -> Option<Diag> {
+    let Expr::StringLiteral(operator) = operator else {
+        return None;
+    };
+    let operator = operator.value.to_str();
+    if !COMPARING.contains(&operator) {
+        return None;
+    }
+    let model_name = model_name_of(session, model)?;
+    let fields = field_definitions(session, model, from_module, name, true)?;
+    // a method of the field may get the value (`search=`), and read it in its own way
+    if !fields.iter().all(|field| field.column || field.kind == FieldKind::X2many) {
+        return None;
+    }
+    let version = session.sync_odoo.version;
+    let lists = matches!(operator, "in" | "not in");
+    let items = match value {
+        Expr::List(_) | Expr::Tuple(_) if lists || matches!(operator, "=" | "!=") => elements(value),
+        _ => None,
+    };
+    let is_list = items.is_some();
+    for item in items.unwrap_or(std::slice::from_ref(value)) {
+        let mut givens = vec![];
+        if !givens_of(session, item, scope, item.start(), &mut givens) {
+            continue;
+        }
+        // no value
+        givens.retain(|given| !matches!(given.type_, Type::None | Type::Bool) && given.truth != Truth::False);
+        let needs_list = lists && !is_list && searches && version < (18, 2);
+        let is_refused = |field: &FieldDefinition, given: &Given| {
+            is_incomparable(field.kind, given, version)
+                || (needs_list && is_no_list(field.kind, &given.type_))
+        };
+        if givens.is_empty() || !givens.iter().all(|given| fields.iter().all(|field| is_refused(field, given))) {
+            continue;
+        }
+        if may_be_redefined(session, model, from_module, name, &fields) {
+            return None;
+        }
+        let field = &fields[0];
+        let refused = describe(field, &givens);
+        let of_list = !givens.iter().all(|given| is_incomparable(field.kind, given, version));
+        let refused = if of_list { format!("{refused}: `{operator}` takes a list or a tuple") } else { refused };
+        return create_diag(
+            session,
+            DiagnosticCode::OLS03037,
+            &[name, &model_name, &field.class_name, &refused],
+            item.range(),
+        );
+    }
+    None
+}
+
+/// Whether a column of the kind `field` cannot be compared with `given`.
+fn is_incomparable(field: FieldKind, given: &Given, version: OdooVersion) -> bool {
+    match (field, &given.type_) {
+        // records in place of their ids: `Domain` reads the ids itself
+        (_, Type::Record(_)) => version < (18, 2),
+        (FieldKind::Integer | FieldKind::Float, Type::Str) => unreadable(given, is_python_float),
+        (FieldKind::Integer | FieldKind::Float, Type::Date | Type::Datetime | Type::Dict) => true,
+        (FieldKind::Date | FieldKind::Datetime, Type::Str) => {
+            given.text.as_deref().is_some_and(|text| !is_searched_date(text, version))
+        }
+        (FieldKind::Date | FieldKind::Datetime, Type::Int | Type::Float | Type::Dict) => true,
+        (FieldKind::Many2one | FieldKind::X2many, Type::Date | Type::Datetime | Type::Dict) => true,
+        _ => false,
+    }
+}
+
+/// Before 18.2 a search raises on `in` with a value that is neither a list nor a tuple. A relation also takes a name.
+fn is_no_list(field: FieldKind, type_: &Type) -> bool {
+    let is_one = matches!(type_, Type::Int | Type::Float | Type::Date | Type::Datetime);
+    match field {
+        FieldKind::X2many => false,
+        FieldKind::Many2one => is_one || *type_ == Type::Set,
+        _ => is_one || matches!(type_, Type::Str | Type::Set),
+    }
+}
+
+/// Whether a domain may compare a date with `text`: a date of the calendar, a word PostgreSQL reads, and since 19.0
+/// the relative dates of `parse_date` (`today -7d =monday`).
+fn is_searched_date(text: &str, version: OdooVersion) -> bool {
+    let text = text.trim();
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 && text[digits..].starts_with('-') {
+        return is_calendar_date(text, version >= (19, 0));
+    }
+    if version >= (19, 0) {
+        return is_relative_date(text);
+    }
+    digits > 0
+        // the versions between 18.0 and 19.0 changed this one by one
+        || (version > (18, 0) && is_relative_date(text))
+        || ["today", "now", "yesterday", "tomorrow", "epoch", "infinity", "-infinity"].contains(&text.to_lowercase().as_str())
+}
+
+/// Whether `text` starts with a day of the calendar (`2026-01-31`); what follows it is the time.
+fn is_calendar_date(text: &str, padded: bool) -> bool {
+    let day = text.split([' ', 'T']).next().unwrap_or_default();
+    // the day of a week: `2026-W05-1`
+    if day.contains('W') {
+        return true;
+    }
+    let parts: Vec<&str> = day.split('-').collect();
+    let numbers: Vec<_> = parts.iter().map(|part| part.parse::<u32>()).collect();
+    let [Ok(year), Ok(month), Ok(day)] = numbers[..] else {
+        return false;
+    };
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 if is_leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return false,
+    };
+    (1..=last).contains(&day) && (!padded || parts.iter().map(|part| part.len()).eq([4, 2, 2]))
+}
+
+/// `today -7d =monday +3H`
+fn is_relative_date(text: &str) -> bool {
+    const WEEKDAYS: &[&str] =
+        &["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "week_start"];
+    let mut terms = text.split_whitespace().peekable();
+    if terms.peek().is_none() {
+        return false;
+    }
+    terms.next_if(|term| matches!(*term, "today" | "now"));
+    terms.all(|term| {
+        let Some(rest) = term.strip_prefix(['+', '-', '=']) else {
+            return false;
+        };
+        let number = rest.strip_suffix(['d', 'w', 'm', 'y', 'H', 'M', 'S']);
+        WEEKDAYS.contains(&rest) || number.is_some_and(|number| number.parse::<u32>().is_ok())
+    })
 }
 
 /// The diagnostics of `target = value` when `target` is a field of records.
@@ -559,6 +711,8 @@ enum FieldKind {
     Datetime,
     Many2one,
     X2many,
+    /// A field of Odoo that takes any value.
+    Any,
 }
 
 /// A definition of a field.
@@ -573,12 +727,13 @@ struct FieldDefinition {
 }
 
 /// The definitions of the field `name` of `model`. `None` when there is none, or when one of them is
-/// of a field that takes any value, or of which this is not known.
+/// of a field that takes any value (unless `any`), or of which this is not known.
 fn field_definitions(
     session: &mut SessionInfo,
     model: ModelSymbolKey,
     from_module: Option<ModuleKey>,
     name: &str,
+    any: bool,
 ) -> Option<Vec<FieldDefinition>> {
     let symbols = SymbolTable::get_member_symbol(
         session,
@@ -615,7 +770,11 @@ fn field_definitions(
                 if !SymbolTable::is_field_class(session, class) {
                     return None;
                 }
-                let kind = field_kind(session, class_key)?;
+                let kind = match field_kind(session, class_key) {
+                    Some(kind) => kind,
+                    None if any && is_of_odoo_fields(session, class_key) => FieldKind::Any,
+                    None => return None,
+                };
                 let comodel = target
                     .get_weak()
                     .context
@@ -1242,7 +1401,7 @@ fn describe(field: &FieldDefinition, givens: &[Given]) -> String {
             FieldKind::Float => Some("a number"),
             FieldKind::Date => Some("a date ('YYYY-MM-DD')"),
             FieldKind::Datetime => Some("a datetime ('YYYY-MM-DD HH:MM:SS')"),
-            FieldKind::Many2one | FieldKind::X2many => None,
+            FieldKind::Many2one | FieldKind::X2many | FieldKind::Any => None,
         };
         if let Some(expected) = expected {
             let shown: String = text.chars().take(40).collect();

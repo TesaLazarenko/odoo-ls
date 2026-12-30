@@ -43,6 +43,7 @@ pub mod semantic_tokens;
 pub mod semantic_tokens_delta;
 pub mod pull_diagnostics;
 pub mod python_scopes;
+pub mod source_errors;
 pub mod unused_names;
 pub mod formatting;
 pub mod workspace_symbols;

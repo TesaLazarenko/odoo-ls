@@ -286,6 +286,8 @@ pub struct SyncOdoo {
     pub encoding: PositionEncoding,
     pub opened_files: Vec<String>,
     pub symbol_table: SymbolTable,
+    /// The expressions evaluated now were checked before: they give no diagnostics.
+    pub evaluates_unchecked: bool,
     pub evaluation_search: Option<ReferenceTarget>, //If set, any evaluation will be check against this value. If evaluation matches, location is kept in evaluation_locations
     /// With the start of the expression of an attribute, when the location is that of its name only (`a.b.name`).
     pub evaluation_locations: Vec<(Location, Option<Position>)>,
@@ -431,6 +433,7 @@ impl Clone for SyncOdoo {
             encoding: self.encoding,
             opened_files: self.opened_files.clone(),
             symbol_table: self.symbol_table.clone(),
+            evaluates_unchecked: false,
             evaluation_search: self.evaluation_search.clone(),
             evaluation_locations: self.evaluation_locations.clone(),
             evaluation_index: vec![],
@@ -665,6 +668,7 @@ impl SyncOdoo {
             encoding: PositionEncoding::Utf16,
             opened_files: vec![],
             symbol_table: SymbolTable::new(),
+            evaluates_unchecked: false,
             evaluation_search: None,
             evaluation_locations: vec![],
             evaluation_index: vec![],
@@ -840,6 +844,7 @@ impl SyncOdoo {
             import_cache: _,
             diagnostics_refresh_pending: _,
             symbol_table: _,
+            evaluates_unchecked: _,
             evaluation_search: _,
             evaluation_locations: _,
             evaluation_index: _,

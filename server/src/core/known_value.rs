@@ -464,8 +464,16 @@ pub(crate) fn ast_of(session: &mut SessionInfo, file: SourceFileKey) -> Option<A
     session.file_mgr()[info].file_info_ast.ast.as_py_ast().cloned()
 }
 
+/// What binds the name at `at` in `file`.
+pub(crate) fn binding_in(session: &mut SessionInfo, file: SourceFileKey, at: TextSize) -> Option<Bound> {
+    let ast = ast_of(session, file)?;
+    let mut finder = Binding { at, in_class: false, bound: None };
+    finder.visit_body(ast.get_stmts());
+    finder.bound
+}
+
 /// What a statement binds a name to.
-enum Bound {
+pub(crate) enum Bound {
     Value(Expr),
     /// One of the records of this.
     Item(Expr),

@@ -24,7 +24,7 @@ def probes(x):
     cast_union = cast("Item | None", x)
     cast_list = cast("list[Item]", x)
     cast_box = cast("Box", x)
-    cast_unknown = cast(Unknown, x)
+    cast_unknown = cast(Unknown, x)  # OLS01018
     cast_item
     cast_str
     cast_typing

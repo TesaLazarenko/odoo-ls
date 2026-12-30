@@ -16,6 +16,7 @@ use crate::core::symbols::storage::SymbolTable;
 use crate::core::symbols::FunctionSymbol;
 use crate::core::python_validator::{self, CallSite};
 use crate::core::runtime_fields::RuntimeFields;
+use crate::features::ast_utils::{AstUtils, DomainCall};
 use crate::features::features_utils::SpecialArg;
 use crate::features::references::ReferenceTarget;
 use crate::threads::SessionInfo;
@@ -24,7 +25,7 @@ use itertools::FoldWhile::{Continue, Done};
 use itertools::Itertools;
 use lsp_types::Location;
 use ruff_python_ast::{
-    Comprehension, Expr, ExprCall, FStringPartRef, Identifier, Number, Parameter, UnaryOp,
+    Comprehension, Expr, ExprCall, ExprList, ExprTuple, FStringPartRef, Identifier, Number, Operator, Parameter, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::cmp::{max, min};
@@ -1332,14 +1333,17 @@ impl Evaluation {
     /// it), every class of the model and of the models it inherits is known with all its bases, none takes any
     /// attribute (`__getattr__`), the name is not that of a manual field nor written as a string in the file
     /// (`hasattr(self, 'name')`), and the code at `offset` of `scope` is not behind a check of the member.
-    fn model_missing_member(
+    pub(crate) fn model_missing_member(
         session: &mut SessionInfo,
         class: ClassKey,
         name: &str,
         scope: SymbolKey,
         from_module: ModuleKey,
         offset: TextSize,
+        // `super().name`: the class whose own definition is not looked at
+        of_super: bool,
     ) -> Option<String> {
+        let own_class = class;
         let model_name = session.st()[class]._model.as_ref()?.name.to_string();
         // what Odoo sets on the class of the registry when it builds the model
         const REGISTRY_ATTRIBUTES: [&str; 10] = [
@@ -1398,7 +1402,9 @@ impl Evaluation {
             }
             // declared in a class the lookup does not reach from here (`super()` in the module `base` for a
             // method `web` adds to the model `base`)
-            if !session.st().get_symbol(class.into(), (&[] as &[&str], &[name]), u32::MAX).is_empty() {
+            if !(of_super && class == own_class)
+                && !session.st().get_symbol(class.into(), (&[] as &[&str], &[name]), u32::MAX).is_empty()
+            {
                 return None;
             }
             let symbol = &session.st()[class];
@@ -4151,7 +4157,7 @@ impl Evaluation {
         }
         // in validation, or in the ARCH/ARCH_EVAL of a function, for what is evaluated in its file (its decorators).
         // Not its body: it is evaluated again by the function validation, that would report the same diagnostics.
-        let is_in_validation = match parent_file_or_func.typ() {
+        let is_in_validation = !session.sync_odoo.evaluates_unchecked && match parent_file_or_func.typ() {
             SymType::FILE | SymType::PACKAGE(_) | SymType::FUNCTION => {
                 session.st().build_status(parent_file_or_func.unwrap_buildable_key(), BuildSteps::VALIDATION) == BuildStatus::IN_PROGRESS
                 || session.sync_odoo.functions_in_build.last().is_some_and(|&function| {
@@ -4383,6 +4389,8 @@ impl Evaluation {
                 let (base_evals, diags) = Evaluation::eval_from_context(session, &expr.func, parent, max_infer, false, required_dependencies, context);
                 if is_in_validation {
                     diagnostics.extend(diags);
+                    diagnostics.extend(python_validator::check_use(
+                        session, &base_evals, &expr.func, "__call__", "a call", expr.range(), parent, context));
                 }
                 // `typing.cast(T, v)` / `typing_extensions.cast(T, v)`: the value `v` has the type written for `T`,
                 // a name or a string annotation. The generic stub call would give `Any`.
@@ -5131,7 +5139,7 @@ impl Evaluation {
                                 vec![g, f]
                             }
                             None if !loose_results.is_empty() => vec![],
-                            None => vec![f],
+                            None => vec![Evaluation::overridden_mapped(session, f, expr).unwrap_or(f)],
                         };
                         for f in candidates {
                             if evals.len() > first_result {
@@ -5669,7 +5677,7 @@ impl Evaluation {
                                         if orm_class {
                                             orm_bases += 1;
                                         } else if let Some(model_name) = Evaluation::model_missing_member(
-                                            session, class, &expr.attr, parent, from_module, expr.range().start())
+                                            session, class, &expr.attr, parent, from_module, expr.range().start(), is_super)
                                         {
                                             crate::core::model::ModelReader::note_out_of_dependencies(session, base_loc, expr.attr.as_str());
                                             models_without.push(model_name);
@@ -5686,6 +5694,9 @@ impl Evaluation {
                 if evals.is_empty() && !models_without.is_empty() && models_without.len() + orm_bases == base_count {
                     let names = [expr.attr.as_str(), models_without[0].as_str()];
                     diagnostics.extend(create_diag(session, DiagnosticCode::OLS03034, &names, expr.attr.range()));
+                }
+                if evals.is_empty() && diagnostics.is_empty() && is_in_validation && !for_annotation {
+                    diagnostics.extend(python_validator::check_attribute(session, expr, &base_evals, parent, context));
                 }
                 if !for_annotation
                     && let Some(narrowed) =
@@ -5868,6 +5879,9 @@ impl Evaluation {
                     Evaluation::eval_from_context(session, &sub.value, parent, max_infer, false, required_dependencies, context)
                 };
                 diagnostics.extend(diags);
+                if is_in_validation && !for_annotation {
+                    diagnostics.extend(python_validator::check_item(session, sub, &eval_left, parent, context));
+                }
                 // the types of each of several values (the alternatives a call returns, an attribute assigned in several
                 // places); empty for a value that has no items
                 let values: Vec<Vec<EvaluationSymbolPtr>> = match eval_left.len() > 1 {
@@ -6470,6 +6484,9 @@ impl Evaluation {
                     } else {
                         vec![]
                     };
+                    if is_in_validation {
+                        diagnostics.extend(python_validator::check_operation(session, operator, &left, &right, parent, context));
+                    }
                     let results = match (left_types, alone) {
                         (_, Some(results)) => results,
                         (Some(left_types), None) => match Evaluation::operand_types(session, &right, parent, context)
@@ -6550,6 +6567,10 @@ impl Evaluation {
                 };
                 let (bases, diags) = Evaluation::eval_from_context(session, &unary_operator.operand, parent, max_infer, false, required_dependencies, context);
                 diagnostics.extend(diags);
+                if is_in_validation {
+                    diagnostics.extend(python_validator::check_unary(
+                        session, unary_operator, &bases, parent, context));
+                }
                 for base in bases.into_iter(){
                     let base_sym_weak_eval= base.symbol.get_symbol_weak_transformed(session, Some(context), &mut diagnostics, None);
                     let base_eval_ptrs = SymbolTable::follow_ref(&base_sym_weak_eval, session, Some(context), true, false, None, None);
@@ -6657,6 +6678,7 @@ impl Evaluation {
                     }
                     if is_in_validation {
                         diagnostics.extend(python_validator::check_comparison(session, compare_expr, parent, *max_infer));
+                        diagnostics.extend(python_validator::check_compared_types(session, compare_expr, parent, context));
                     }
                 }
             },
@@ -7086,6 +7108,7 @@ impl Evaluation {
                 Expr::Attribute(method) => Some(&method.value),
                 _ => None,
             },
+            searches: function_name != "filtered_domain",
         };
         //validate pos args first
         let mut arg_index = 0;
@@ -7443,6 +7466,22 @@ impl Evaluation {
         shadowed
     }
 
+    /// `BaseModel.mapped` for a call with a path (`mapped("partner_id")`) of a model's own `mapped`: the override ends with
+    /// `super().mapped(func)`, which tells nothing, and what it returns before that is for a special case.
+    fn overridden_mapped(session: &mut SessionInfo, function: FunctionKey, call: &ExprCall) -> Option<FunctionKey> {
+        if session.st()[function].name != "mapped" || !matches!(call.arguments.args.first(), Some(Expr::StringLiteral(_))) {
+            return None;
+        }
+        let Some(SymbolKey::Class(owner)) = generics::owner_class(session, function.into()) else { return None };
+        session.st()[owner]._model.as_ref()?;
+        let base = crate::core::python_arch_eval_hooks::get_base_model_symbol(session.sync_odoo)?;
+        let (members, _) = SymbolTable::get_member_symbol(session, base, "mapped", None, true, false, true, false, false);
+        members.into_iter().find_map(|member| match member {
+            SymbolKey::Function(function) => Some(function),
+            _ => None,
+        })
+    }
+
     /// The result of a call of an overloaded `function` whose hook gave nothing (`BaseModel.mapped(lambda ...)`,
     /// `Environment.ref(xml_id)` of an unknown record): what the `@overload` stubs of the call annotate
     /// (`list[Any] | BaseModel`, `BaseModel`, `BaseModel | None`). The overloads that fit the call are taken, minus
@@ -7660,11 +7699,35 @@ impl Evaluation {
             },
             None => {}
         }
+        // the type of an argument is told only when it is matched with its parameter, and by every candidate alike
+        let is_arity_wrong = diagnostics.iter().flatten().any(Self::is_arity_diag);
+        let type_errors: Vec<Diag> = match diagnostics.split_first() {
+            Some((first, others)) if !is_arity_wrong => {
+                let is_type_error = |diag: &&Diag| diag.code() == DiagnosticCode::OLS01017.to_string();
+                first
+                    .iter()
+                    .filter(is_type_error)
+                    .filter(|diag| others.iter().all(|other| other.iter().filter(is_type_error).any(|same| same.range() == diag.range())))
+                    .cloned()
+                    .collect()
+            }
+            _ => vec![],
+        };
+        filtered_diagnostics.extend(type_errors);
+        let diagnostics = diagnostics
+            .into_iter()
+            .map(|diags| diags.into_iter().filter(|diag| diag.code() != DiagnosticCode::OLS01017.to_string()).collect::<Vec<_>>());
         // // we add the rest of the diagnostics as is; a field missing on one model of a union of models is a
         // warning (another model may accept it), not an error
         let union_of_models = eval_count > 1;
-        for eval_diag in diagnostics {
-            filtered_diagnostics.extend(eval_diag.into_iter().filter(|d| !Self::is_arity_diag(d)).map(|diag| {
+        let diagnostics: Vec<Vec<Diag>> = diagnostics.collect();
+        // the values in a variable may be those of one of the models only: `if a: Model = ...; vals = {...}`
+        let is_of_all = |diag: &Diag| {
+            expr_call.range().contains_range(diag.range())
+                || diagnostics.iter().all(|other| other.iter().any(|same| same.range() == diag.range()))
+        };
+        for eval_diag in diagnostics.clone() {
+            filtered_diagnostics.extend(eval_diag.into_iter().filter(|d| !Self::is_arity_diag(d) && is_of_all(d)).map(|diag| {
                 if union_of_models && matches!(diag.code(), "OLS03011" | "OLS03014") {
                     diag.with_severity(lsp_types::DiagnosticSeverity::WARNING)
                 } else {
@@ -7675,17 +7738,80 @@ impl Evaluation {
         filtered_diagnostics
     }
 
+    /// `part`: whether `value` is all that the method gets, or a piece of it, whose operators may join what is elsewhere.
     /// `call`: where the domain is, for the runtime checks of optional modules and of models (`test_guards`,
     /// `model_names`).
-    fn validate_domain(
+    pub(crate) fn validate_domain(
         session: &mut SessionInfo,
         model: Option<ModelSymbolKey>,
         from_module: Option<ModuleKey>,
         value: &Expr,
         call: CallSite,
+        part: DomainPart,
     ) -> Vec<Diag> {
         let mut diagnostics = vec![];
+        let is_whole = matches!(part, DomainPart::Whole);
+        let follow = match part {
+            DomainPart::Whole => 3,
+            DomainPart::Part(follow) => follow,
+        };
+        // the domains `value` is made of
+        let mut parts: Vec<&Expr> = vec![];
+        match value {
+            Expr::BinOp(operation) if matches!(operation.op, Operator::Add | Operator::BitAnd | Operator::BitOr) => {
+                parts.extend([&*operation.left, &*operation.right]);
+            }
+            Expr::BoolOp(operation) => parts.extend(&operation.values),
+            Expr::If(ternary) => parts.extend([&*ternary.body, &*ternary.orelse]),
+            Expr::Named(named) => parts.push(&named.value),
+            Expr::Starred(starred) => parts.push(&starred.value),
+            Expr::UnaryOp(operation) if operation.op == UnaryOp::Invert => parts.push(&operation.operand),
+            Expr::Call(domain_call) => match AstUtils::domain_call(domain_call) {
+                Some(DomainCall::Domain) => match &domain_call.arguments.args[..] {
+                    [domain] => parts.push(domain),
+                    [field, operator, compared] => Evaluation::validate_tuple_search_domain(
+                        session, model, from_module, call, field, operator, compared, &mut diagnostics),
+                    _ => {}
+                },
+                Some(DomainCall::Operator) => match domain_call.arguments.args.first() {
+                    Some(Expr::List(list)) => parts.extend(&list.elts),
+                    Some(Expr::Tuple(tuple)) => parts.extend(&tuple.elts),
+                    _ => {}
+                },
+                None => {}
+            },
+            Expr::Name(name) => {
+                if follow > 0
+                    && let Some(variable) = call.file.and_then(|file| python_validator::literal_variable(session, file, name))
+                {
+                    let part = DomainPart::Part(follow - 1);
+                    for value in &variable.values {
+                        diagnostics.extend(Evaluation::validate_domain(session, model, from_module, value, call, part));
+                    }
+                    for item in &variable.items {
+                        if let Expr::Tuple(ExprTuple { elts, .. }) | Expr::List(ExprList { elts, .. }) = item
+                            && let [field, operator, compared] = &elts[..]
+                        {
+                            Evaluation::validate_tuple_search_domain(
+                                session, model, from_module, call, field, operator, compared, &mut diagnostics);
+                        }
+                    }
+                }
+                return diagnostics;
+            }
+            _ => {}
+        }
+        if !parts.is_empty() {
+            for value in parts {
+                let part = DomainPart::Part(follow);
+                diagnostics.extend(Evaluation::validate_domain(session, model, from_module, value, call, part));
+            }
+            return diagnostics;
+        }
         if value.is_literal_expr() {
+            if !is_whole {
+                return diagnostics;
+            }
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS03006, &[], value.range()));
             return diagnostics;
         }
@@ -7701,7 +7827,9 @@ impl Evaluation {
                             .is_some_and(|s| matches!(s.value.to_str(), "&" | "|" | "!"))
                 }) =>
             {
-                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03006, &[], value.range()));
+                if is_whole {
+                    diagnostics.extend(create_diag(session, DiagnosticCode::OLS03006, &[], value.range()));
+                }
                 return diagnostics;
             }
             Expr::Tuple(tuple) => &tuple.elts,
@@ -7772,7 +7900,7 @@ impl Evaluation {
                 }
             }
         }
-        if need_tuple > 0 && operands_known {
+        if need_tuple > 0 && operands_known && is_whole {
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS03010, &[], value.range()));
         }
         diagnostics
@@ -7851,6 +7979,8 @@ impl Evaluation {
             match s.value.to_str() {
                 "=" | "!=" | ">" | ">=" | "<" | "<=" | "=?" | "=like" | "like" | "not like" | "ilike" |
                 "not ilike" | "=ilike" | "in" | "not in" | "child_of" | "parent_of" | "any" | "not any" => {},
+                // the same without the access rights of the comodel
+                "any!" | "not any!" if session.sync_odoo.version >= (19, 0) => {},
                 "not =like" | "not =ilike" if session.sync_odoo.version >= (18, 2) => {},
                 "access" => {
                     if session.sync_odoo.version < (19, 3) {
@@ -7915,7 +8045,20 @@ impl Evaluation {
                 if index == split_expr.len() - 1
                     && let Some(base_model) = base_symbol.as_model_symbol_key()
                 {
-                    diagnostics.extend(python_validator::check_searched(session, base_model, field_name, elt2, elt3));
+                    let selected = python_validator::check_searched(session, base_model, field_name, elt2, elt3);
+                    if selected.is_empty() && let Some(scope) = call.scope {
+                        diagnostics.extend(python_validator::check_compared_value(
+                            session, base_model, from_module, field_name, elt2, elt3, scope, call.searches));
+                    }
+                    diagnostics.extend(selected);
+                    // `("line_ids", "any", [("qty", ">", 1)])`: a domain on the comodel
+                    if matches!(elt2, Expr::StringLiteral(operator) if matches!(operator.value.to_str(), "any" | "not any" | "any!" | "not any!"))
+                        && let Some(comodel) = deep_field_walker.get_model_symbol(session).and_then(|comodel| comodel.as_model_symbol_key())
+                    {
+                        let call = CallSite { receiver: None, ..call };
+                        diagnostics.extend(Evaluation::validate_domain(
+                            session, Some(comodel), from_module, elt3, call, DomainPart::Part(3)));
+                    }
                 }
                 let mut access_field_valid = *field_name == "id";
                 for symbol in field_symbols {
@@ -7992,7 +8135,7 @@ impl Evaluation {
     ) -> Vec<Diag> {
         let param = function_arg.symbol.upgrade(session.st());
         match SpecialArg::classify_call_argument(session, function_key.into(), param, None) {
-            Some(SpecialArg::Domain) => Evaluation::validate_domain(session, model, from_module, arg, call),
+            Some(SpecialArg::Domain) => Evaluation::validate_domain(session, model, from_module, arg, call, DomainPart::Whole),
             Some(SpecialArg::Order) => {
                 python_validator::validate_order_arg(session, model, from_module, arg)
             }
@@ -8012,11 +8155,28 @@ impl Evaluation {
             Some(SpecialArg::Field(_)) => vec![],
             None => match crate::features::features_utils::RecordsetArg::classify(session, function_key.into(), param, 0, None) {
                 Some(crate::features::features_utils::RecordsetArg::Order) => python_validator::validate_sorted_key(session, model, from_module, call, arg),
-                _ => vec![],
+                Some(kind) => {
+                    let (Some(model), Some(param)) = (model, param) else { return vec![] };
+                    let method = session.st()[function_key].name.to_string();
+                    let parameter = session.st()[param].name.to_string();
+                    let names = python_validator::FieldNames { model, from_module, call };
+                    python_validator::validate_recordset_arg(session, kind, &method, &parameter, names, arg)
+                }
+                None => call.scope.and_then(|scope| {
+                    python_validator::check_argument(session, function_key, function_arg, arg, scope)
+                }).into_iter().collect(),
             },
         }
     }
 
+}
+
+/// What a domain that is checked is of the one a method gets.
+#[derive(Clone, Copy)]
+pub(crate) enum DomainPart {
+    Whole,
+    /// With the number of variables that may still be followed.
+    Part(usize),
 }
 
 impl EvaluationSymbol {

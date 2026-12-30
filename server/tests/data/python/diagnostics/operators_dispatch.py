@@ -42,7 +42,7 @@ def lists(a: list[A], b: list[B], other, d: dict[str, A], e: dict[str, B]):
 
 def literals(other):
     (2 * timedelta(1)).total_seconds(1) # OLS01007
-    (2 * timedelta(1)).bit_length(1)
+    (2 * timedelta(1)).bit_length(1) # OLS01013
     n = 3
     (n * timedelta(1)).total_seconds(1) # OLS01007
     (2 * [1]).index(1, 2, 3, 4) # OLS01007

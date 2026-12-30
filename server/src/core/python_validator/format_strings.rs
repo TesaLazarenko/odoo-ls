@@ -1,5 +1,5 @@
 use ruff_python_ast::visitor::{walk_expr, Visitor};
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::{Expr, ExprBinOp, ExprCall, ExprStringLiteral, Operator};
 use ruff_text_size::Ranged;
 
 use crate::core::diagnostics::{create_diag, Diag, DiagnosticCode};
@@ -214,6 +214,99 @@ fn check_call(session: &SessionInfo, call: &ExprCall, diagnostics: &mut Vec<Diag
     }
 }
 
+/// The diagnostic of `"..." % values` and `_("...") % values`, when the values are written there.
+fn check_percent(session: &SessionInfo, operation: &ExprBinOp, diagnostics: &mut Vec<Diag>) {
+    if operation.op != Operator::Mod {
+        return;
+    }
+    let message = match &*operation.left {
+        Expr::StringLiteral(message) => message,
+        Expr::Call(call) if matches!(formatter_of(call), Some((Formatter::Translation, _))) && call.arguments.len() == 1 => {
+            let Some(Expr::StringLiteral(message)) = call.arguments.args.first() else { return };
+            message
+        }
+        _ => return,
+    };
+    let mut fails = |what: &str| diagnostics.extend(create_diag(session, DiagnosticCode::OLS03032, &[what], message.range()));
+    let placeholders = match parse_format(message.value.to_str()) {
+        Ok(placeholders) => placeholders,
+        Err(error) => return fails(&error),
+    };
+    let key = placeholders.iter().find_map(|placeholder| placeholder.key.as_deref());
+    match (&*operation.right, key) {
+        (Expr::Tuple(values), Some(key)) if !values.is_empty() => fails(&format!("'%({key})s' takes a mapping, a tuple is given")),
+        (Expr::Tuple(values), None) if !values.iter().any(Expr::is_starred_expr) => {
+            let expected: usize = placeholders.iter().map(|placeholder| placeholder.values).sum();
+            if expected != values.len() {
+                fails(&format!("it takes {expected} argument{}, {} given", plural(expected), values.len()));
+            }
+        }
+        (Expr::Dict(dict), Some(_)) => {
+            let Some(names) = dict.iter_keys().map(|key| Some(key?.as_string_literal_expr()?.value.to_str())).collect::<Option<Vec<_>>>() else { return };
+            let mut missing: Vec<&str> = placeholders.iter().filter_map(|placeholder| placeholder.key.as_deref()).filter(|key| !names.contains(key)).collect();
+            missing.sort_unstable();
+            missing.dedup();
+            for key in missing {
+                fails(&format!("no argument '{key}' for '%({key})s'"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The fields of the format string of `str.format`: how many positional values it needs, and the names. `None` when it is
+/// not read (a field inside a field, a mix that Python refuses).
+fn format_fields(text: &str) -> Option<(usize, Vec<String>)> {
+    let (mut automatic, mut highest, mut names) = (0, 0, vec![]);
+    let mut rest = text;
+    while let Some(index) = rest.find(['{', '}']) {
+        let tail = &rest[index + 1..];
+        if tail.starts_with(&rest[index..=index]) {
+            rest = &tail[1..];
+            continue;
+        }
+        if rest[index..].starts_with('}') {
+            return None;
+        }
+        let end = tail.find(['{', '}'])?;
+        if tail[end..].starts_with('{') {
+            return None;
+        }
+        let name = tail[..end].split(['.', '[', '!', ':']).next().unwrap_or_default();
+        match name.parse::<usize>() {
+            _ if name.is_empty() => automatic += 1,
+            Ok(number) => highest = highest.max(number + 1),
+            Err(_) => names.push(name.to_string()),
+        }
+        rest = &tail[end + 1..];
+    }
+    Some((automatic.max(highest), names))
+}
+
+/// The diagnostic of `"...".format(...)` that lacks a value.
+fn check_format_method(session: &SessionInfo, call: &ExprCall, diagnostics: &mut Vec<Diag>) {
+    let Expr::Attribute(method) = &*call.func else { return };
+    let Expr::StringLiteral(message @ ExprStringLiteral { value, .. }) = &*method.value else { return };
+    let arguments = &call.arguments;
+    if method.attr.as_str() != "format"
+        || arguments.args.iter().any(Expr::is_starred_expr)
+        || arguments.keywords.iter().any(|keyword| keyword.arg.is_none())
+    {
+        return;
+    }
+    let Some((expected, names)) = format_fields(value.to_str()) else { return };
+    let given = arguments.args.len();
+    let mut fails = |what: &str| diagnostics.extend(create_diag(session, DiagnosticCode::OLS03032, &[what], message.range()));
+    if expected > given {
+        fails(&format!("it takes {expected} argument{}, {given} given", plural(expected)));
+    }
+    for name in names {
+        if !arguments.keywords.iter().any(|keyword| keyword.arg.as_ref().is_some_and(|given| given.as_str() == name)) {
+            fails(&format!("no argument '{name}' for '{{{name}}}'"));
+        }
+    }
+}
+
 struct FormatCalls<'a, 's> {
     session: &'a SessionInfo<'s>,
     diagnostics: Vec<Diag>,
@@ -223,6 +316,10 @@ impl<'ast> Visitor<'ast> for FormatCalls<'_, '_> {
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if let Expr::Call(call) = expr {
             check_call(self.session, call, &mut self.diagnostics);
+            check_format_method(self.session, call, &mut self.diagnostics);
+        }
+        if let Expr::BinOp(operation) = expr {
+            check_percent(self.session, operation, &mut self.diagnostics);
         }
         walk_expr(self, expr);
     }

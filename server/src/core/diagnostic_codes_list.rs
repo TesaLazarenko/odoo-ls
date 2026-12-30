@@ -69,6 +69,34 @@ OLS01011, DiagnosticSetting::Error, "{0} got some positional-only arguments pass
  */
 OLS01012, DiagnosticSetting::Warning, "{0} is defined only under TYPE_CHECKING: NameError when this code runs",
 /**
+* A value (of a type known for sure) or a module of the standard library does not have the attribute. It raises AttributeError.
+*/
+OLS01013, DiagnosticSetting::Warning, "'{0}' is not an attribute of {1}",
+/**
+* An operator is given two values that it does not take together (`"x" + 5`). It raises TypeError.
+*/
+OLS01014, DiagnosticSetting::Warning, "The operator '{0}' does not take {1} and {2}",
+/**
+* A value is used as what it is not: a number that is called, iterated or given an index. It raises TypeError.
+*/
+OLS01015, DiagnosticSetting::Warning, "{0} does not support {1}",
+/**
+* A value has no such item: a key that its `TypedDict` does not declare, an index out of a tuple, a string index of a list.
+*/
+OLS01016, DiagnosticSetting::Warning, "There is no {0} in {1}",
+/**
+* An argument, a returned value or a variable has a value of another type than its annotation says.
+*/
+OLS01017, DiagnosticSetting::Warning, "{0} is declared {1}, but is given {2}",
+/**
+* A name that is read is defined nowhere: not in the file, nor is it a builtin; or a variable of a function is read above every statement that assigns it. It raises NameError.
+*/
+OLS01018, DiagnosticSetting::Error, "{0}",
+/**
+* Python refuses the statement whatever the values are: `raise "text"`, `with 5:`, a wrong number of values to unpack. It raises TypeError or ValueError.
+*/
+OLS01019, DiagnosticSetting::Error, "This always fails: {0}",
+/**
 * Check your python environment, the effective your sys.path and your addon paths.
 */
 OLS02001, DiagnosticSetting::Warning, "{0} not found",
@@ -87,6 +115,18 @@ OLS02003, DiagnosticSetting::Hint, "'{0}' is imported but never used in this fil
 * Not reported: names that start with `_`, `context` (Odoo reads the language of a translation from it), parameters that get no other value, names unpacked from several values, the names of `for` and `match`. A variable that is needed all the same is kept with `# noqa: F841` or with a name that starts with `_`.
 */
 OLS02004, DiagnosticSetting::Disabled, "'{0}' is assigned but never used",
+/**
+* Code after a `return`, a `raise`, a `continue` or a `break` of the same block never runs: editors show it greyed out.
+*/
+OLS02005, DiagnosticSetting::Hint, "This code never runs",
+/**
+* A function or a method is defined again below in the same block, with no use between: only the last one stays. A test method that is hidden so never runs.
+*/
+OLS02006, DiagnosticSetting::Warning, "'{0}' is defined again on line {1}: this definition is lost",
+/**
+* `assert (condition, "message")` tests a tuple that is not empty: it never fails.
+*/
+OLS02007, DiagnosticSetting::Warning, "An assert of a tuple is always true: remove the parentheses",
 /**
 * With the Environment (often via self.env, or in @api.returns, you are trying to get a recordset of a model that is not defined in the current module or in the dependencies of the current module.
 * Even if it could work, this is strongly not recommended, as the model you are referring to could be not available on a live database.
@@ -271,6 +311,23 @@ OLS03034, DiagnosticSetting::Warning, "'{0}' is not a member of model '{1}'",
 * on a field of an abstract model.
 */
 OLS03035, DiagnosticSetting::Warning, "'{0}' is not a value of the selection field '{1}' of model '{2}'",
+/**
+* An aggregate of `_read_group` (`"amount:sum"`) ends with a function that Odoo does not know. It raises on it.
+*/
+OLS03036, DiagnosticSetting::Error, "'{0}' is not an aggregate function",
+/**
+* A domain compares a field with a value that the database cannot compare it with: a text that is no number or no date,
+* records in place of their ids, or before 18.2 a single value after `in`. The search raises.
+*/
+OLS03037, DiagnosticSetting::Error, "Field '{0}' of model '{1}' is {2}: it cannot be compared with {3}",
+/**
+* A command given to a One2many or Many2many field starts with a number that is none of `Command` (0 to 6).
+*/
+OLS03038, DiagnosticSetting::Error, "{0} is not a command of the field '{1}'",
+/**
+* The parameter `ondelete` of a field takes one of a few values: "set null", "restrict" and "cascade" (the last two only for a Many2many).
+*/
+OLS03039, DiagnosticSetting::Error, "'{0}' is not a value of 'ondelete' of a {1}",
 /**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */

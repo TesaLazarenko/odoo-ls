@@ -29,10 +29,10 @@ const METHOD: &str = "    def _late_compute(self): ...\n";
 const ORDER: &str = "    _order = 'late'\n";
 
 /// The files that report without the field `late` of `z.root`, that they have only through other models,
-const HEIRS: [&str; 19] = [
+const HEIRS: [&str; 20] = [
     "ws/z_a/deep.py", "ws/z_a/deleg.py", "ws/z_a/diamond.py", "ws/z_a/heir_own.py", "ws/z_a/leaf.py", "ws/z_a/leaf.xml",
     "ws/z_a/loop_b.py", "ws/z_a/more_leaf.py", "ws/z_a/more_mid.py", "ws/z_a/own_leaf.py", "ws/z_a/path_leaf.py",
-    "ws/z_a/path_leaf_search.py", "ws/z_a/related.py", "ws/z_a/use_deep.py", "ws/z_a/use_heir_own.py", "ws/z_a/use_leaf.py", "ws/z_a/z.leaf.csv", "ws/z_c/far.py", "ws/z_c/use_far.py",
+    "ws/z_a/path_leaf_mapped.py", "ws/z_a/path_leaf_search.py", "ws/z_a/related.py", "ws/z_a/use_deep.py", "ws/z_a/use_heir_own.py", "ws/z_a/use_leaf.py", "ws/z_a/z.leaf.csv", "ws/z_c/far.py", "ws/z_c/use_far.py",
 ];
 /// and those whose model names `z.root` itself, or that come to it by a path of fields.
 const CHILDREN: [&str; 5] = ["ws/z_a/loop_a.py", "ws/z_a/mid.py", "ws/z_a/own.py", "ws/z_a/path_root.py", "ws/z_a/path_root_search.py"];
@@ -112,6 +112,8 @@ fn files_with(more: &[(&'static str, String)]) -> Files {
         // the models at the end of a path of fields are named by the file of `z.holder` only
         ("ws/z_a/holder.py", class("_name = 'z.holder'", "    leaf_id = fields.Many2one('z.leaf')\n    root_id = fields.Many2one('z.root')\n")),
         ("ws/z_a/path_leaf.py", path("z.path.leaf", "leaf_id")),
+        ("ws/z_a/path_leaf_mapped.py", class("_name = 'z.path.leaf.mapped'",
+            "    def use(self):\n        self.env['z.holder'].search([]).mapped('leaf_id.late')\n")),
         ("ws/z_a/path_leaf_search.py", path_search("z.path.leaf.search", "leaf_id")),
         ("ws/z_a/path_root.py", path("z.path.root", "root_id")),
         ("ws/z_a/path_root_search.py", path_search("z.path.root.search", "root_id")),
@@ -303,7 +305,7 @@ fn test_inheritance_changes() {
 fn test_model_in_the_middle_goes_and_comes_back() {
     let mid = "ws/z_a/mid.py";
     let below = vec!["ws/z_a/deleg.py", "ws/z_a/diamond.py", "ws/z_a/leaf.py", "ws/z_a/leaf.xml", "ws/z_a/more_mid.py", "ws/z_a/own_leaf.py",
-        "ws/z_a/path_leaf.py", "ws/z_a/path_leaf_search.py", "ws/z_a/related.py", "ws/z_a/use_deep.py", "ws/z_a/use_leaf.py", "ws/z_a/z.leaf.csv", "ws/z_c/far.py", "ws/z_c/use_far.py"];
+        "ws/z_a/path_leaf.py", "ws/z_a/path_leaf_mapped.py", "ws/z_a/path_leaf_search.py", "ws/z_a/related.py", "ws/z_a/use_deep.py", "ws/z_a/use_leaf.py", "ws/z_a/z.leaf.csv", "ws/z_c/far.py", "ws/z_c/use_far.py"];
     check(&[("ws/z_a/more_root.py", root_with(FIELD))], &[
         (mid, class("_name = 'z.gone'; _inherit = 'z.root'", ORDER), below.clone()),
         (mid, class("_name = 'z.mid'; _inherit = 'z.root'", ORDER), below),
@@ -315,7 +317,7 @@ fn test_model_in_the_middle_goes_and_comes_back() {
 fn test_inheritance_named_in_another_file() {
     let (names, mid) = ("ws/z_a/a_names.py", "ws/z_a/mid.py");
     let below_mid = vec!["ws/z_a/deep.py", "ws/z_a/deleg.py", "ws/z_a/leaf.py", "ws/z_a/leaf.xml", "ws/z_a/mid.py", "ws/z_a/more_leaf.py",
-        "ws/z_a/more_mid.py", "ws/z_a/own_leaf.py", "ws/z_a/path_leaf.py", "ws/z_a/path_leaf_search.py", "ws/z_a/related.py", "ws/z_a/use_deep.py", "ws/z_a/use_leaf.py", "ws/z_a/z.leaf.csv",
+        "ws/z_a/more_mid.py", "ws/z_a/own_leaf.py", "ws/z_a/path_leaf.py", "ws/z_a/path_leaf_mapped.py", "ws/z_a/path_leaf_search.py", "ws/z_a/related.py", "ws/z_a/use_deep.py", "ws/z_a/use_leaf.py", "ws/z_a/z.leaf.csv",
         "ws/z_c/far.py", "ws/z_c/use_far.py"];
     let named = class("_name = 'z.mid'; _inherit = PARENT", ORDER).replace("models\n", "models\nfrom .a_names import PARENT\n");
     check(&[("ws/z_a/more_root.py", root_with(FIELD)), (mid, named)], &[(names, S!("PARENT = 'z.other'\n"), below_mid)]);
@@ -416,7 +418,7 @@ fn readers(prefix: &str, holder: &str, field: &str) -> Vec<(&'static str, String
         ("second_comprehension", format!("return [other.write({{'nope': 1}}) for other in {records}.other_id]")),
         ("method", format!("{records}._late_other().write({{'nope': 1}})")),
         ("arity", format!("{records}._late_other(1)")),
-        ("mapped", format!("{holder}.mapped('{field}.other_id').write({{'nope': 1}})")),
+        ("mapped", format!("others = {holder}.mapped('{field}.other_id')\nothers.write({{'nope': 1}})")),
         ("mapped_loop", format!("for other in {holder}.mapped('{field}.other_id'):\n    other.write({{'nope': 1}})")),
         // reports without it, that `alias_id` is not known, and something else with it
         ("alias", format!("{records}.alias_id.write({{'nope': 1}})")),

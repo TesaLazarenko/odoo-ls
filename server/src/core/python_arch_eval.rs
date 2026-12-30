@@ -3966,7 +3966,7 @@ fn  _visit_ann_assign(&mut self, session: &mut SessionInfo, ann_assign_stmt: &St
     }
 
     /// Whether the body of `func_stmt` yields (not in a nested function, lambda or class).
-    fn body_has_yield(func_stmt: &StmtFunctionDef) -> bool {
+    pub(crate) fn body_has_yield(func_stmt: &StmtFunctionDef) -> bool {
         use ruff_python_ast::visitor::{self, Visitor};
         struct Yields(bool);
         impl<'a> Visitor<'a> for Yields {

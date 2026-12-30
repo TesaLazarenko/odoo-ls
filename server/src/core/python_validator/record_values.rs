@@ -1,15 +1,18 @@
 use crate::constants::{BuildSteps, OYarn, SymType};
 use crate::core::diagnostics::{Diag, DiagnosticCode, create_diag};
+use crate::core::evaluation_utils::DeepFieldEvalWalker;
 use crate::core::model_names::{self, ModelNames};
 use crate::core::odoo::{SyncOdoo, Unloaded, may_be_added_field};
 use crate::core::python_arch_eval_hooks::get_base_model_symbol;
+use crate::core::python_validator::literal_variables::literal_variable;
+use crate::core::python_validator::recordset_args::depend_on;
 use crate::core::python_validator::value_types::{Access, check_field_value};
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::symbol_keys::{ModelSymbolKey, ModuleKey, SourceFileKey, SymbolKey};
 use crate::core::test_guards::{self, Failure};
-use crate::features::features_utils::SpecialArg;
+use crate::features::features_utils::{SpecialArg, command_values, commands_of};
 use crate::threads::SessionInfo;
-use ruff_python_ast::Expr;
+use ruff_python_ast::{Expr, ExprNumberLiteral, ExprStringLiteral, Number, Operator};
 use ruff_text_size::{Ranged, TextSize};
 
 /// Where a method of the ORM is called: its file, for the checks before the call, the scope its arguments are
@@ -19,13 +22,16 @@ pub(crate) struct CallSite<'a> {
     pub file: Option<SourceFileKey>,
     pub scope: Option<SymbolKey>,
     pub receiver: Option<&'a Expr>,
+    /// Whether the records are searched in the database (`search`), not in a loop over them (`filtered_domain`).
+    pub searches: bool,
 }
 
 /// Validate the field *key/name* given to `create`, `write`, `update`, `new`, `copy` or `copy_data` called on `model`.
 /// Each string key of a dict of values must be a field of the model, if the model is known, and the field must take
 /// its value (`check_field_value`). A key that is no field is not reported when an override of the method takes it
 /// out of the values itself (`taken_by_override`), when the code only runs where the field exists (`guarded_field`),
-/// or for a manual field (`x_name`).
+/// or for a manual field (`x_name`). The values may be in a local variable (`literal_variable`), and those of the records
+/// of commands (`{"line_ids": [Command.create({...})]}`) are of the comodel.
 pub(crate) fn validate_record_values_arg(
     session: &mut SessionInfo<'_>,
     special_arg: SpecialArg,
@@ -38,53 +44,195 @@ pub(crate) fn validate_record_values_arg(
     let Some(model) = model else {
         return vec![];
     };
+    let place = ValuesPlace { from_module, call };
+    let mut given = GivenValues::default();
+    given.add(session, call.file, value, special_arg == SpecialArg::RecordValuesList, MAX_VARIABLES);
     let mut diagnostics = vec![];
-    for dict in special_arg.values_dicts(value) {
-        for item in dict.iter() {
-            let Some(Expr::StringLiteral(field_name)) = item.key.as_ref() else {
-                continue;
-            };
-            let name = field_name.value.to_str();
-            let is_empty = SymbolTable::get_member_symbol(
-                session,
-                model.into(),
-                name,
-                from_module,
-                false,
-                true,
-                false,
-                false,
-                false,
-            )
-            .0
-            .is_empty();
-            let offset = field_name.range().start();
-            if is_empty
-                && !taken_by_override(session, model, from_module, method, name)
-                && !guarded_field(session, model, from_module, call, Some(method), name, offset)
-                && !may_be_added_field(session, model.into(), name)
-                && let Some(diagnostic) = create_diag(session, DiagnosticCode::OLS03014, &[], field_name.range())
-            {
-                let fields = SymbolTable::all_fields(model.into(), session, from_module)
-                    .into_keys()
-                    .map(|f| f.to_string());
-                diagnostics.push(diagnostic.with_suggestions(name, fields));
-            } else if !is_empty && let Some(scope) = call.scope {
-                let access = Access::of_method(method);
-                diagnostics.extend(check_field_value(
-                    session,
-                    model,
-                    from_module,
-                    name,
-                    &item.value,
-                    scope,
-                    item.value.start(),
-                    access,
-                ));
-            }
+    for (key, value) in given.items {
+        if !given.removed.iter().any(|removed| removed == key.value.to_str()) {
+            place.check_item(session, model, method, &key, &value, &mut diagnostics);
         }
     }
     diagnostics
+}
+
+/// How many variables are followed from one to another.
+const MAX_VARIABLES: usize = 3;
+
+/// The items of the dicts of values given to a method.
+#[derive(Default)]
+struct GivenValues {
+    items: Vec<(ExprStringLiteral, Expr)>,
+    removed: Vec<String>,
+}
+
+impl GivenValues {
+    /// Adds the values of `value`, the values of one record, or of a `list` of them.
+    fn add(&mut self, session: &mut SessionInfo<'_>, file: Option<SourceFileKey>, value: &Expr, list: bool, follow: usize) {
+        match value {
+            Expr::Dict(dict) => {
+                for item in dict.iter() {
+                    match item.key.as_ref() {
+                        Some(Expr::StringLiteral(key)) => self.items.push((key.clone(), item.value.clone())),
+                        Some(_) => {}
+                        None => self.add(session, file, &item.value, false, follow),
+                    }
+                }
+            }
+            Expr::If(ternary) => {
+                self.add(session, file, &ternary.body, list, follow);
+                self.add(session, file, &ternary.orelse, list, follow);
+            }
+            Expr::BoolOp(operation) => {
+                operation.values.iter().for_each(|value| self.add(session, file, value, list, follow));
+            }
+            Expr::Named(named) => self.add(session, file, &named.value, list, follow),
+            Expr::BinOp(operation)
+                if matches!((operation.op, list), (Operator::BitOr, _) | (Operator::Add, true)) =>
+            {
+                self.add(session, file, &operation.left, list, follow);
+                self.add(session, file, &operation.right, list, follow);
+            }
+            Expr::List(items) if list => {
+                for item in &items.elts {
+                    match item {
+                        Expr::Starred(starred) => self.add(session, file, &starred.value, true, follow),
+                        _ => self.add(session, file, item, false, follow),
+                    }
+                }
+            }
+            Expr::ListComp(comprehension) if list => self.add(session, file, &comprehension.elt, false, follow),
+            // `dict(vals, name="x")`
+            Expr::Call(call) if matches!(&*call.func, Expr::Name(function) if function.id == "dict") => {
+                call.arguments.args.iter().for_each(|value| self.add(session, file, value, false, follow));
+            }
+            Expr::Name(name) if follow > 0 => {
+                let Some(variable) = file.and_then(|file| literal_variable(session, file, name)) else {
+                    return;
+                };
+                for value in &variable.values {
+                    self.add(session, file, value, list, follow - 1);
+                }
+                for item in variable.items.iter().filter(|_| list) {
+                    self.add(session, file, item, false, follow - 1);
+                }
+                self.items.extend(variable.set);
+                self.removed.extend(variable.removed);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where values are given, for the checks of them.
+#[derive(Clone, Copy)]
+struct ValuesPlace<'a> {
+    from_module: Option<ModuleKey>,
+    call: CallSite<'a>,
+}
+
+impl ValuesPlace<'_> {
+    /// Adds the diagnostics of `{key: value}` given to `method` of `model`.
+    fn check_item(
+        &self,
+        session: &mut SessionInfo<'_>,
+        model: ModelSymbolKey,
+        method: &str,
+        key: &ExprStringLiteral,
+        value: &Expr,
+        diagnostics: &mut Vec<Diag>,
+    ) {
+        let (from_module, call) = (self.from_module, self.call);
+        let name = key.value.to_str();
+        let symbols =
+            SymbolTable::get_member_symbol(session, model.into(), name, from_module, false, true, false, false, false).0;
+        if !symbols.is_empty() {
+            if let Some(scope) = call.scope {
+                let access = Access::of_method(method);
+                let start = value.start();
+                diagnostics.extend(check_field_value(session, model, from_module, name, value, scope, start, access));
+            }
+            self.check_commands(session, model, name, value, diagnostics);
+            return;
+        }
+        let offset = key.range().start();
+        if !taken_by_override(session, model, from_module, method, name)
+            && !guarded_field(session, model, from_module, call, Some(method), name, offset)
+            && !may_be_added_field(session, model.into(), name)
+            && let Some(diagnostic) = create_diag(session, DiagnosticCode::OLS03014, &[], key.range())
+        {
+            let fields = SymbolTable::all_fields(model.into(), session, from_module).into_keys().map(|f| f.to_string());
+            diagnostics.push(diagnostic.with_suggestions(name, fields));
+        }
+    }
+
+    /// Adds the diagnostics of the commands `value` given to the relational field `name` of `model`.
+    fn check_commands(
+        &self,
+        session: &mut SessionInfo<'_>,
+        model: ModelSymbolKey,
+        name: &str,
+        value: &Expr,
+        diagnostics: &mut Vec<Diag>,
+    ) {
+        let commands = commands_of(value);
+        if commands.is_empty() {
+            return;
+        }
+        let mut walker = DeepFieldEvalWalker::new(model.into(), self.from_module);
+        walker.get_model_fields(session, model.into(), name);
+        if !walker.last_field_has_type(session, &["many2many", "one2many"], &["One2many", "Many2many"]) {
+            return;
+        }
+        let comodel = walker.get_model_symbol(session).and_then(|comodel| comodel.as_model_symbol_key());
+        depend_on(session, self.call.file, comodel);
+        // the checks of the records the method is called on tell nothing of those of the comodel
+        let place = ValuesPlace { call: CallSite { receiver: None, ..self.call }, ..*self };
+        for command in commands {
+            if let Some(code) = wrong_command_code(command) {
+                let shown = format!("({code}, ...)");
+                diagnostics.extend(create_diag(session, DiagnosticCode::OLS03038, &[&shown, name], command.range()));
+                continue;
+            }
+            let (Some(comodel), Some((method, values))) = (comodel, values_of_command(command)) else {
+                continue;
+            };
+            let mut given = GivenValues::default();
+            given.add(session, place.call.file, values, false, MAX_VARIABLES);
+            for (key, value) in given.items {
+                if !given.removed.iter().any(|removed| removed == key.value.to_str()) {
+                    place.check_item(session, comodel, method, &key, &value, diagnostics);
+                }
+            }
+        }
+    }
+}
+
+/// The code of the command `(code, ...)` when it is a number that is none of `Command`.
+fn wrong_command_code(command: &Expr) -> Option<String> {
+    let Expr::Tuple(tuple) = command else {
+        return None;
+    };
+    match tuple.elts.first()? {
+        Expr::NumberLiteral(ExprNumberLiteral { value: Number::Int(code), .. }) if code.as_u8().is_none_or(|code| code > 6) => {
+            Some(code.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The method that a command calls on the comodel, with the values it gives.
+fn values_of_command(command: &Expr) -> Option<(&'static str, &Expr)> {
+    let values = command_values(command)?;
+    let updates = match command {
+        Expr::Tuple(tuple) => matches!(
+            tuple.elts.first(),
+            Some(Expr::NumberLiteral(ExprNumberLiteral { value: Number::Int(code), .. })) if code.as_u8() == Some(1)
+        ),
+        Expr::Call(call) => matches!(&*call.func, Expr::Attribute(method) if method.attr.as_str() == "update"),
+        _ => false,
+    };
+    Some((if updates { "write" } else { "create" }, values))
 }
 
 /// Whether an override of `method` of `model` takes the key `key` out of the values itself (`account.payment.create`:

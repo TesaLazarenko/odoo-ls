@@ -6,7 +6,7 @@ def fwd(x: "Item") -> "Item":
     return x
 
 
-fwd(1).need() # OLS01007
+fwd(1).need() # OLS01007, OLS01017
 
 
 class Holder:
@@ -25,7 +25,7 @@ def unions(x: "Item | None", y: Optional["Item"], z: "Item" | None, w: list["Ite
     v[0].need() # OLS01007
 
 
-def unknown(x: "Lator", y: "Lator" | None, z: "not python (", n: "None"):
+def unknown(x: "Lator", y: "Lator" | None, z: "not python (", n: "None"):  # OLS01018
     x.need()
     y.need()
     z.need()

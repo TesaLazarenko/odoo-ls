@@ -4,6 +4,15 @@
 
 ### Server
 
+- The server now finds most errors that mypy with an Odoo plugin finds, in the editor and with `--parse`, and says nothing where a type is not certain:
+  - names of fields given to `mapped`, `filtered`, `sorted`, `grouped`, `read`, `search_read`, `_read_group` and the like (OLS03014), an unknown aggregate (OLS03036, `amount:summ`);
+  - values and domains held in a variable, joined (`domain + [...]`, `Domain(...) & ...`), or given by commands (`[(0, 0, {...})]`), a value that a field cannot be compared with in a domain (OLS03037, `('date', '=', '2024-02-30')`), a wrong command (OLS03038);
+  - `super().method()` that no class before defines and `record.name = value` of an unknown name (OLS03034), an unknown group in `has_group` (OLS05054);
+  - parameters of fields: `currency_field`, `domain` (a list or a string), `ondelete` (OLS03039);
+  - types of Python: an attribute (OLS01013), an operator (OLS01014), an index, a call or an iteration (OLS01015, OLS01016) that a value does not have, an argument, a returned or an annotated value of another type than declared (OLS01017). `None` and `False` are not looked at;
+  - an undefined name, or a variable read before it is assigned (OLS01018), a statement that always fails (OLS01019, `raise "text"`), code that never runs (hint OLS02005), a function defined again below (OLS02006), an `assert` of a tuple (OLS02007);
+  - `"%s %s" % (a,)` and `"{} {}".format(a)` with a wrong number of values (OLS03032).
+- The operators `any!` and `not any!` of a domain are accepted from Odoo 19.
 - A field set on records whose model the server does not know (`for company, taxes in self.grouped('company_id').items(): taxes.tax_group_id = group`) is no longer offered on every model, and OLS03034 reports it on the models that do not have it. Before, `self.env['res.country'].` offered `tax_group_id`, and on Odoo 20 about 40 such names, `state` and `company_id` among them. An attribute set on the class itself (`models.BaseModel.x = ...`) still belongs to all models.
 - `super().__init__(string=string, **kwargs)` in a class that inherits `fields.Char`, `fields.Json` or another field class of Odoo is no longer reported as OLS01007 (`__init__ takes 0 positional arguments but 1 was given`).
 - New errors in XML views: OLS05086, a field that the model does not have (`<field name>`, also in the list of a relational field, and the fields named in `invisible`, `readonly`, `required`, domains, `group_by` and `xpath`), and OLS05087, a method that a `type="object"` button calls and the model does not have. Odoo refuses to load such a view. Nothing is reported when the model, one of its bases or a module of `depends` is not found. A quick fix offers the closest name.

@@ -86,6 +86,10 @@ impl Diag {
         &self.code
     }
 
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     pub fn add_tag(&mut self, tag: DiagnosticTag) {
         self.tags.push(tag);
     }

@@ -353,7 +353,7 @@ pub fn test_pep649_closure_annotations_on_python_314(mut session: SessionInfo) {
         hover_line_ends_with(&result_hover, "result: int"),
         "the return annotation typed through the closure alias: {result_hover}"
     );
-    let (forward_line, forward_text) = line_of(&fixture, "forward_result = outer_forward()(1)");
+    let (forward_line, forward_text) = line_of(&fixture, "forward_result = outer_forward()(None)");
     let forward_hover = hover_at(&mut session, &fixture, forward_line, word_column(&forward_text, "forward_result"));
     assert!(
         hover_line_ends_with(&forward_hover, "forward_result: ForwardAlias"),

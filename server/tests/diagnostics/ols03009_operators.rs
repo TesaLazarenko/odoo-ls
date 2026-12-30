@@ -33,7 +33,8 @@ pub fn test_ols03009_version_operators(mut session: SessionInfo) {
         cases.push((version, ["not =like", "not =ilike"], version < (18, 2)));
     }
     for version in session_versions(&session, &[OdooVersion::new(19, 0, 0)], "test_ols03009_version_operators") {
-        cases.push((version, ["any!", "not any!"], true));
+        // the ORM and its modules write them in domains
+        cases.push((version, ["any!", "not any!"], version < (19, 0)));
     }
     let mut failures = vec![];
     for (version, operators, invalid) in cases {

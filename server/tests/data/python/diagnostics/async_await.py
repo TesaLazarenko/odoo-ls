@@ -17,7 +17,7 @@ def awaitable() -> Awaitable[Item]: ...
 async def asyncs():
     (await fetch()).ping()  # OLS01007
     (await awaitable()).ping()  # OLS01007
-    fetch().ping()
+    fetch().ping()  # OLS01013
     async for a in agen():
         a.ping()  # OLS01007
     t = asyncio.create_task(fetch())

@@ -9,6 +9,7 @@ fn test_ols03034_missing_members() {
     let (mut odoo, config) = setup_server(true);
     let mut session = create_init_session(&mut odoo, config);
     let missing = |pointed: &'static str| Some(("OLS03034", pointed));
+    let tells_groups = session.sync_odoo.version >= (19, 0);
     let cases: &[(&str, Option<(&str, &str)>)] = &[
         // an abstract model runs on the records of the models that inherit it
         ("on_mixin = self.total_of_the_concrete_model", None),
@@ -38,7 +39,8 @@ fn test_ols03034_missing_members() {
         // Odoo refuses to set a name that is no member on a record, so it gives the name to no model; a class takes any
         ("record.assigned_on_any_model = 1", None),
         ("of_any_model = self.parent_id.assigned_on_any_model", missing("assigned_on_any_model")),
-        ("records.assigned_on_any_group = 1", None),
+        // `grouped` tells its type since 19.0
+        ("records.assigned_on_any_group = 1", if tells_groups { missing("assigned_on_any_group") } else { None }),
         ("of_any_group = self.country_id.assigned_on_any_group", missing("assigned_on_any_group")),
         ("of_patched_class = self.parent_id.patched_on_the_class", None),
     ];

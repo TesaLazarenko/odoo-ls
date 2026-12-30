@@ -266,6 +266,23 @@ impl PythonScopes {
             .min_by_key(|occurrence| occurrence.range.len().to_usize())
     }
 
+    /// Every name written in the file.
+    pub fn occurrences(&self) -> impl Iterator<Item = &Occurrence> {
+        self.occurrences.iter()
+    }
+
+    /// Whether the name is written in the scope `scope` itself, not in one inside.
+    pub fn is_directly_in(&self, occurrence: &Occurrence, scope: usize) -> bool {
+        occurrence.scope == scope
+    }
+
+    /// The names read that nothing of the file binds: builtins, or errors. None is told of a file with a star import.
+    pub fn undefined_names(&self) -> impl Iterator<Item = &Occurrence> {
+        self.occurrences.iter().filter(|occurrence| {
+            !self.star_import && !occurrence.binds && !occurrence.attribute && occurrence.kind == NameKind::Plain && self.binding(occurrence).is_none()
+        })
+    }
+
     /// The scope that binds the name. `None` for a name that nothing of the file binds (a builtin, a star import).
     pub fn binding(&self, occurrence: &Occurrence) -> Option<usize> {
         if occurrence.attribute {

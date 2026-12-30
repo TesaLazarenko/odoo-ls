@@ -46,7 +46,7 @@ def unresolved_type(x: Base):
 
 # an undefined name changes nothing; classes narrow
 def undefined_type(x: Base):
-    if isinstance(x, Undefined):
+    if isinstance(x, Undefined):  # OLS01018
         x.process(1)  # OLS01007
 
 
@@ -112,7 +112,7 @@ def aliased_exception():
 def undefined_exception():
     try:
         pass
-    except (MyError, Undefined) as e:
+    except (MyError, Undefined) as e:  # OLS01018
         e.explain()
 
 
@@ -226,7 +226,7 @@ def waiting() -> list[Awaitable[First]]: ...
 
 def not_awaited():
     for item in waiting():
-        item.need()
+        item.need()  # OLS01013
 
 
 # keyword-only parameters are typed by their annotations, or by their defaults

@@ -57,10 +57,24 @@ pub fn of_class(class_def: &StmtClassDef) -> Option<ValuesKeys> {
         let Stmt::FunctionDef(function) = stmt else { continue };
         let Some(group) = Group::of(function.name.id.as_str()) else { continue };
         overrides = true;
-        let mut reads = Reads::new(function);
-        reads.visit_body(&function.body);
-        keys.0[group as usize].extend(reads.keys);
-        used[group as usize].extend(reads.used);
+        // the override, and the methods of the class it gives the values to (`self._update_values(vals)`)
+        let mut readers = vec![(function, 1)];
+        let mut next = 0;
+        while let Some(&(function, parameter)) = readers.get(next) {
+            next += 1;
+            let mut reads = Reads::new(function, parameter);
+            reads.visit_body(&function.body);
+            keys.0[group as usize].extend(reads.keys);
+            used[group as usize].extend(reads.used);
+            for (name, parameter) in reads.given_to {
+                let called = class_def.body.iter().filter_map(Stmt::as_function_def_stmt).find(|method| method.name.id == name);
+                if let Some(called) = called
+                    && !readers.iter().any(|&(reader, given)| reader.name.id == called.name.id && given == parameter)
+                {
+                    readers.push((called, parameter));
+                }
+            }
+        }
     }
     if !overrides {
         return None;
@@ -92,14 +106,17 @@ struct Reads {
     keys: HashSet<OYarn>,
     /// The names and attributes used.
     used: HashSet<String>,
+    /// The methods called on `self` with the values, with the parameter that gets them.
+    given_to: Vec<(String, usize)>,
 }
 
 impl Reads {
-    fn new(function: &StmtFunctionDef) -> Reads {
+    /// The reads of the values that `function` gets as its parameter `parameter` (0 is `self`).
+    fn new(function: &StmtFunctionDef, parameter: usize) -> Reads {
         let parameters = &function.parameters;
-        let values = parameters.posonlyargs.iter().chain(parameters.args.iter()).nth(1)
+        let values = parameters.posonlyargs.iter().chain(parameters.args.iter()).nth(parameter)
             .map(|parameter| parameter.parameter.name.to_string());
-        let mut reads = Reads { values: values.into_iter().collect(), keys: HashSet::default(), used: HashSet::default() };
+        let mut reads = Reads { values: values.into_iter().collect(), keys: HashSet::default(), used: HashSet::default(), given_to: vec![] };
         // the names assigned the values, whatever the order (`for vals in vals_list`, `vals = dict(vals)`)
         loop {
             let known = reads.values.len();
@@ -128,6 +145,12 @@ impl<'a> Visitor<'a> for Reads {
                     && let Some(key) = call.arguments.args.first()
                 {
                     self.add(key);
+                }
+                if let Expr::Attribute(method) = call.func.as_ref()
+                    && matches!(&*method.value, Expr::Name(name) if matches!(name.id.as_str(), "self" | "cls"))
+                    && let Some(position) = call.arguments.args.iter().position(|arg| is_values(arg, &self.values))
+                {
+                    self.given_to.push((method.attr.to_string(), position + 1));
                 }
             },
             Expr::Subscript(subscript) if subscript.ctx != ExprContext::Store && is_values(&subscript.value, &self.values) => {

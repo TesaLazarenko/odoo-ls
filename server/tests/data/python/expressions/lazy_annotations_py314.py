@@ -19,4 +19,4 @@ def outer_forward():
 
     return f
 
-forward_result = outer_forward()(1)
+forward_result = outer_forward()(None)
