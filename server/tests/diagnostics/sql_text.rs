@@ -27,6 +27,8 @@ const REPORTED: &[(&str, &str)] = &[
     ("k5", "d"), ("k6", "e"), ("k9", "h"),
     ("f2", "b"), ("f5", "d"), ("f6", "d"),
     ("o2", "text"),
+    ("d4", "name"), ("d6", "name"), ("d8", "name"), ("d10", "name"), ("d13", "name"), ("d14", "name"), ("d17", "name"), ("d18", "name"),
+    ("g3", "page"), ("g8", "kw"), ("g9", "kw"), ("g11", "text"), ("g14", "kw"),
 ];
 
 /// Queries whose text is in a variable, by the line of the call.
@@ -53,7 +55,7 @@ fn test_sql_text() {
             },
         };
         let wrong = expected.remove(mark).map(|shown| {
-            let is_browser = "bkfro".contains(&mark[..1]) && mark != "r4" || mark == "cr.execute(q)";
+            let is_browser = "bkfrog".contains(&mark[..1]) && mark != "r4" || mark == "cr.execute(q)";
             let pointed = statement.split("(").next().unwrap_or_default();
             shown_names.push((line, shown));
             (if is_browser { "OLS03049" } else { "OLS03048" }, pointed)
@@ -112,10 +114,17 @@ fn test_sql_text_after_edits() {
     check(&mut session, "a number", &[]);
     edit(&mut session, &base, base_text.replace("<int:number>", "<string:number>"), 3);
     check(&mut session, "a text in the route", &["OLS03048", "OLS03049"]);
-    edit(&mut session, &base, base_text.clone(), 4);
+    // through the class of a third file, that does not have the method
+    edit(&mut session, &used, used_text.replace("(SqlBaseController)", "(SqlMiddleController)"), 2);
+    check(&mut session, "through a third file", &["OLS03048", "OLS03049"]);
+    edit(&mut session, &base, base_text.replace("<int:number>", "<float:number>"), 4);
+    check(&mut session, "a number through a third file", &["OLS03048"]);
+    edit(&mut session, &base, base_text.replace("<int:number>", "<string:number>"), 5);
+    check(&mut session, "a text through a third file", &["OLS03048", "OLS03049"]);
+    edit(&mut session, &base, base_text.clone(), 6);
     check(&mut session, "as written again", &["OLS03048"]);
-    edit(&mut session, &used, used_text.replace("'{self.title}'\")", "'{self.title}'\")  # pylint: disable=sql-injection"), 2);
+    edit(&mut session, &used, used_text.replace("'{self.title}'\")", "'{self.title}'\")  # pylint: disable=sql-injection"), 3);
     check(&mut session, "with a comment", &[]);
-    edit(&mut session, &used, used_text.clone(), 3);
+    edit(&mut session, &used, used_text.clone(), 4);
     check(&mut session, "without the comment", &["OLS03048"]);
 }

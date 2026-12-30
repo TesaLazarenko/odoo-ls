@@ -42,6 +42,9 @@ const CHECKED_FIELDS: &[(&str, &[&str])] = &[
 /// How many `related` fields are followed.
 const MAX_RELATED: usize = 8;
 
+/// How many loops inside each other are read twice.
+const MAX_LOOPS: usize = 5;
+
 #[derive(Clone, PartialEq, Debug)]
 enum Origin<'a> {
     /// What the browser sent, as it is called in the code.
@@ -60,7 +63,8 @@ struct Source<'a> {
 
 type Sources<'a> = Vec<Source<'a>>;
 
-/// The variables, and the paths of them that the code sets or checks (`self.name`, `kw["q"]`). No sources: safe.
+/// The variables, and the paths of them that the code sets or checks (`self.name`, `kw["q"]`). No sources: safe. Of a dict with
+/// items of its own here the variable has the keys, `x[*]` the values whose keys are not known.
 type State<'a> = HashMap<String, Sources<'a>>;
 
 fn add<'a>(into: &mut Sources<'a>, from: Sources<'a>) {
@@ -114,6 +118,9 @@ fn key_of(expr: &Expr) -> Option<String> {
 fn item_key(base: &str, item: &str) -> String {
     format!("{base}[{item}]")
 }
+
+/// The values of a dict whose keys are not known.
+const ANY_ITEM: &str = "*";
 
 fn called_name(call: &ExprCall) -> Option<&str> {
     match &*call.func {
@@ -177,6 +184,11 @@ fn is_number_letter(letter: char) -> bool {
     matches!(letter, 'd' | 'i' | 'u' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X' | 'o')
 }
 
+/// `request.env`, `Model._fields`: the names of the models or the fields, which the code declares.
+fn is_registry(expr: &Expr) -> bool {
+    matches!(expr, Expr::Attribute(attribute) if matches!(attribute.attr.as_str(), "env" | "_fields" | "registry" | "pool"))
+}
+
 /// What a parameter of a route is, by its converter.
 #[derive(Clone, PartialEq, Debug)]
 enum RouteParameter {
@@ -190,15 +202,41 @@ fn is_route(decorator: &Decorator) -> bool {
     matches!(&decorator.expression, Expr::Call(call) if called_name(call) == Some("route"))
 }
 
-/// The parameters that the addresses of `definition` name. `None` when no address is written there.
-fn route_parameters(definition: &StmtFunctionDef) -> Option<HashMap<String, RouteParameter>> {
+/// The parameters of a route.
+#[derive(Default)]
+struct Route {
+    /// Those that its addresses name.
+    named: HashMap<String, RouteParameter>,
+    /// An address is not written there: the types of the other parameters are not known.
+    is_unread: bool,
+}
+
+/// The written parts of the addresses in `expr`: `f"{API}/<int:number>"`, `API + "/<int:number>"`. False when one has none.
+fn read_addresses(expr: &Expr, addresses: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::StringLiteral(address) => addresses.push(address.value.to_string()),
+        Expr::FString(address) => {
+            let literals = address.value.elements().filter_map(|element| Some(&*element.as_literal()?.value));
+            addresses.push(literals.collect::<Vec<_>>().join(" "));
+        }
+        Expr::BinOp(operation) if operation.op == Operator::Add => {
+            let left = read_addresses(&operation.left, addresses);
+            return read_addresses(&operation.right, addresses) || left;
+        }
+        Expr::List(_) | Expr::Tuple(_) => {
+            let unread = items(expr).unwrap_or_default().iter().filter(|address| !read_addresses(address, addresses)).count();
+            return unread == 0;
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The route that `definition` declares. `None` when it is that of the method it overrides.
+fn declared_route(definition: &StmtFunctionDef) -> Option<Route> {
     let call = definition.decorator_list.iter().find(|decorator| is_route(decorator))?.expression.as_call_expr()?;
-    let addresses: Vec<&str> = match call.arguments.find_argument_value("route", 0)? {
-        Expr::StringLiteral(address) => vec![address.value.to_str()],
-        Expr::List(list) => list.elts.iter().filter_map(|address| Some(address.as_string_literal_expr()?.value.to_str())).collect(),
-        Expr::Tuple(tuple) => tuple.elts.iter().filter_map(|address| Some(address.as_string_literal_expr()?.value.to_str())).collect(),
-        _ => vec![],
-    };
+    let mut addresses = vec![];
+    let is_unread = !read_addresses(call.arguments.find_argument_value("route", 0)?, &mut addresses);
     let mut parameters: HashMap<String, RouteParameter> = HashMap::default();
     for part in addresses.iter().flat_map(|address| address.split('<').skip(1)) {
         let Some((inside, _)) = part.split_once('>') else { continue };
@@ -215,11 +253,11 @@ fn route_parameters(definition: &StmtFunctionDef) -> Option<HashMap<String, Rout
             _ => parameters.insert(name.to_string(), parameter),
         };
     }
-    Some(parameters)
+    Some(Route { named: parameters, is_unread })
 }
 
 /// The parameters of the route that `function` overrides with `@route()`.
-fn inherited_parameters(session: &mut SessionInfo, function: FunctionKey) -> Option<HashMap<String, RouteParameter>> {
+fn inherited_route(session: &mut SessionInfo, function: FunctionKey) -> Option<Route> {
     let mut current = function;
     let mut visited = HashSet::default();
     while visited.insert(current) {
@@ -233,8 +271,8 @@ fn inherited_parameters(session: &mut SessionInfo, function: FunctionKey) -> Opt
         let index = session.st()[base].node_index.load();
         index.as_u32()?;
         let AnyRootNodeRef::Stmt(Stmt::FunctionDef(definition)) = ast.get_by_index(index) else { return None };
-        if let Some(parameters) = route_parameters(definition) {
-            return Some(parameters);
+        if let Some(route) = declared_route(definition) {
+            return Some(route);
         }
         current = base;
     }
@@ -265,14 +303,16 @@ pub(super) fn check(session: &mut SessionInfo, function: FunctionKey, definition
     let Some(file) = session.st().get_file(function.into()) else { return vec![] };
     let mut state = State::default();
     let mut route_models = HashMap::default();
+    let parameters = &definition.parameters;
     if definition.decorator_list.iter().any(is_route) {
-        let routed = route_parameters(definition).or_else(|| inherited_parameters(session, function)).unwrap_or_default();
-        let parameters = &definition.parameters;
+        let route = declared_route(definition).or_else(|| inherited_route(session, function)).unwrap_or_default();
+        let is_rest = |name: &str| parameters.kwarg.as_ref().is_some_and(|rest| rest.name.as_str() == name);
         let named = parameters.iter_non_variadic_params().map(|parameter| parameter.name().as_str());
         let variadic = parameters.vararg.iter().chain(&parameters.kwarg).map(|parameter| parameter.name.as_str());
         for name in named.chain(variadic).filter(|&name| name != "self") {
-            match routed.get(name) {
+            match route.named.get(name) {
                 Some(RouteParameter::Number) => {}
+                None if route.is_unread && !is_rest(name) => {}
                 Some(RouteParameter::Records(model)) => {
                     route_models.insert(name.to_string(), model.clone());
                 }
@@ -282,7 +322,8 @@ pub(super) fn check(session: &mut SessionInfo, function: FunctionKey, definition
             }
         }
     }
-    let mut pass = Pass { session, file, ast, state, route_models, loops: vec![], reported: HashSet::default(), diagnostics: vec![] };
+    let given = parameters.iter().map(|parameter| parameter.name().to_string()).filter(|name| !matches!(name.as_str(), "self" | "cls")).collect();
+    let mut pass = Pass { session, file, ast, state, given, route_models, loops: vec![], reported: HashSet::default(), diagnostics: vec![] };
     let _ = pass.body(&definition.body);
     pass.diagnostics
 }
@@ -299,6 +340,8 @@ struct Pass<'a, 's, 'o> {
     file: SourceFileKey,
     ast: &'a IndexedModule,
     state: State<'a>,
+    /// The parameters of the function: what they hold is known only once they are assigned.
+    given: HashSet<String>,
     /// The records that the route gives, by the parameter.
     route_models: HashMap<String, String>,
     /// The loops around.
@@ -420,8 +463,8 @@ impl<'a> Pass<'a, '_, '_> {
                 return self.go_on(ends);
             }
             Stmt::For(for_) => {
-                let values = self.eval(&for_.iter);
-                return self.repeated(&for_.body, &for_.orelse, None, |pass| pass.assign(&for_.target, None, values.clone()));
+                self.eval(&for_.iter);
+                return self.repeated(&for_.body, &for_.orelse, None, |pass| pass.assign_items(&for_.target, &for_.iter));
             }
             Stmt::While(while_) => {
                 return self.repeated(&while_.body, &while_.orelse, Some(&while_.test), |pass| pass.checked(&while_.test, true));
@@ -487,7 +530,9 @@ impl<'a> Pass<'a, '_, '_> {
     /// The body of a loop, twice: what the first turn leaves reaches the second. `test`: of a `while`.
     fn repeated(&mut self, body: &'a [Stmt], orelse: &'a [Stmt], test: Option<&'a Expr>, start: impl Fn(&mut Self)) -> Flow {
         let mut breaks = vec![];
-        for _ in 0..2 {
+        // a second turn at each level of deep loops would take long
+        let turns = if self.loops.len() < MAX_LOOPS { 2 } else { 1 };
+        for _ in 0..turns {
             if let Some(test) = test {
                 self.eval(test);
             }
@@ -525,25 +570,130 @@ impl<'a> Pass<'a, '_, '_> {
             }
             Expr::Starred(starred) => self.assign(&starred.value, None, value),
             _ => {
-                let Some(key) = key_of(target) else { return };
-                self.state.retain(|other, _| !other.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with(['.', '['])));
-                if let Some(Expr::Dict(dict)) = given {
-                    let mut others = vec![];
-                    for item in &dict.items {
-                        let value = self.eval(&item.value);
-                        match item.key.as_ref().and_then(Expr::as_string_literal_expr) {
-                            Some(name) => {
-                                self.state.insert(item_key(&key, name.value.to_str()), value);
-                            }
-                            None => add(&mut others, value),
-                        }
+                let Some(key) = key_of(target) else {
+                    // `parts[field] = value`
+                    if let Expr::Subscript(subscript) = target
+                        && let Some(base) = key_of(&subscript.value)
+                    {
+                        let keys = self.eval(&subscript.slice);
+                        add(self.state.entry(item_key(&base, ANY_ITEM)).or_default(), value);
+                        add(self.state.entry(base).or_default(), keys);
                     }
-                    self.state.insert(key, others);
                     return;
+                };
+                // the value may be read from what it replaces: `vals = dict(vals)`
+                let items = given.and_then(|given| self.dict_items(given));
+                self.state.retain(|other, _| !other.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with(['.', '['])));
+                match items {
+                    Some((keys, items)) => {
+                        for (item, value) in items {
+                            self.state.insert(item_key(&key, &item), value);
+                        }
+                        self.state.insert(key, keys);
+                    }
+                    None => {
+                        self.state.insert(key, value);
+                    }
                 }
-                self.state.insert(key, value);
             }
         }
+    }
+
+    /// The keys and the items of a dict: written there, or a copy of a variable with known items.
+    fn dict_items(&mut self, given: &'a Expr) -> Option<(Sources<'a>, Vec<(String, Sources<'a>)>)> {
+        let copied = match given {
+            Expr::Dict(dict) => {
+                let mut keys = vec![];
+                let mut items = vec![(ANY_ITEM.to_string(), vec![])];
+                for item in &dict.items {
+                    let value = self.eval(&item.value);
+                    match (&item.key, item.key.as_ref().and_then(Expr::as_string_literal_expr)) {
+                        (_, Some(name)) => items.push((name.value.to_string(), value)),
+                        (Some(key), None) => {
+                            add(&mut keys, self.eval(key));
+                            add(&mut items[0].1, value);
+                        }
+                        // `**others`
+                        (None, None) => {
+                            add(&mut keys, self.iterated(&item.value));
+                            add(&mut items[0].1, value);
+                        }
+                    }
+                }
+                return Some((keys, items));
+            }
+            Expr::Call(call) => match (&*call.func, &*call.arguments.args) {
+                (Expr::Attribute(method), []) if method.attr.as_str() == "copy" => &*method.value,
+                (Expr::Name(function), [copied]) if function.id.as_str() == "dict" && call.arguments.keywords.is_empty() => copied,
+                _ => return None,
+            },
+            _ => given,
+        };
+        let name = copied.as_name_expr()?.id.as_str();
+        if !self.has_items(name) {
+            return None;
+        }
+        let items = self.state.iter().filter_map(|(key, value)| {
+            let item = key.strip_prefix(name)?.strip_prefix('[')?.strip_suffix(']')?;
+            Some((item.to_string(), value.clone()))
+        });
+        let items = items.collect();
+        Some((self.state.get(name).cloned().unwrap_or_default(), items))
+    }
+
+    /// Whether the variable is a dict whose items are followed.
+    fn has_items(&self, name: &str) -> bool {
+        self.state.contains_key(&item_key(name, ANY_ITEM))
+    }
+
+    /// What a loop over `expr` gives, or `", ".join(expr)`: the keys of a dict.
+    fn iterated(&mut self, expr: &'a Expr) -> Sources<'a> {
+        match expr {
+            Expr::Name(name) if self.has_items(name.id.as_str()) => self.state.get(name.id.as_str()).cloned().unwrap_or_default(),
+            Expr::Dict(_) => self.dict_items(expr).map(|(keys, _)| keys).unwrap_or_default(),
+            Expr::Call(call) => match (&*call.func, &*call.arguments.args) {
+                (Expr::Attribute(method), []) if method.attr.as_str() == "keys" => self.iterated(&method.value),
+                (Expr::Name(function), [of]) if is_copy_of_items(function.id.as_str()) => self.iterated(of),
+                _ => self.eval(expr),
+            },
+            _ => self.eval(expr),
+        }
+    }
+
+    /// Binds the target of a loop over `iter`, each name to its own part: `for index, (key, value) in enumerate(vals.items())`.
+    fn assign_items(&mut self, target: &'a Expr, iter: &'a Expr) {
+        if let Some(targets) = items(target).filter(|targets| !targets.iter().any(Expr::is_starred_expr)) {
+            match iter {
+                Expr::Call(call) => match (&*call.func, &*call.arguments.args, targets) {
+                    (Expr::Attribute(method), [], [key, value]) if method.attr.as_str() == "items" => {
+                        let keys = self.iterated(&method.value);
+                        let values = self.eval(&method.value);
+                        self.assign(key, None, keys);
+                        return self.assign(value, None, values);
+                    }
+                    (Expr::Name(function), [of, ..], [index, value]) if function.id.as_str() == "enumerate" => {
+                        self.assign_items(value, of);
+                        return self.assign(index, None, vec![]);
+                    }
+                    (Expr::Name(function), of, _) if function.id.as_str() == "zip" && of.len() == targets.len() => {
+                        return targets.iter().zip(of).for_each(|(target, of)| self.assign_items(target, of));
+                    }
+                    (Expr::Name(function), [of], _) if is_copy_of_items(function.id.as_str()) => return self.assign_items(target, of),
+                    _ => {}
+                },
+                // `[("name", name), ("city", city)]`
+                Expr::List(_) | Expr::Tuple(_) => {
+                    let rows: Option<Vec<&'a [Expr]>> = items(iter).unwrap_or_default().iter().map(|row| items(row).filter(|row| row.len() == targets.len())).collect();
+                    if let Some(rows) = rows {
+                        let columns: Vec<Sources> = (0..targets.len()).map(|column| self.eval_all(rows.iter().map(|row| &row[column]))).collect();
+                        return targets.iter().zip(columns).for_each(|(target, column)| self.assign(target, None, column));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let values = self.iterated(iter);
+        self.assign(target, None, values);
     }
 
     /// Marks what is safe when `test` is `truth`.
@@ -556,6 +706,8 @@ impl<'a> Pass<'a, '_, '_> {
     /// The variables that `test` finds among constants, or plain, when it is `truth`.
     fn safe_if(&self, test: &Expr, truth: bool) -> Vec<String> {
         match test {
+            // an empty value does no harm: `if order and order not in (...): raise`
+            Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_) if !truth => key_of(test).into_iter().collect(),
             Expr::UnaryOp(not) if not.op == UnaryOp::Not => self.safe_if(&not.operand, !truth),
             Expr::BoolOp(operation) => {
                 let mut parts = operation.values.iter().map(|value| self.safe_if(value, truth));
@@ -572,6 +724,8 @@ impl<'a> Pass<'a, '_, '_> {
                 let is_among = match operator {
                     CmpOp::In | CmpOp::Eq => truth,
                     CmpOp::NotIn | CmpOp::NotEq => !truth,
+                    CmpOp::Is if other.is_none_literal_expr() => truth,
+                    CmpOp::IsNot if other.is_none_literal_expr() => !truth,
                     _ => false,
                 };
                 if !is_among {
@@ -580,7 +734,7 @@ impl<'a> Pass<'a, '_, '_> {
                 let is_equality = matches!(operator, CmpOp::Eq | CmpOp::NotEq);
                 // `"asc" == q`
                 let sides = if is_equality { vec![(value, other), (other, value)] } else { vec![(value, other)] };
-                sides.into_iter().filter(|(_, among)| self.is_known(among)).filter_map(|(value, _)| key_of(value)).collect()
+                sides.into_iter().filter(|(_, among)| (!is_equality && is_registry(among)) || self.is_known(among)).filter_map(|(value, _)| key_of(value)).collect()
             }
             Expr::Call(call) if truth => {
                 let first = call.arguments.args.first();
@@ -590,8 +744,11 @@ impl<'a> Pass<'a, '_, '_> {
                         Some(Expr::Name(type_)) if matches!(type_.id.as_str(), "int" | "float" | "bool") => first,
                         _ => None,
                     },
-                    // a pattern that the code checks the value by
-                    (_, Some("match" | "fullmatch")) => call.arguments.args.last(),
+                    // a pattern that the code checks the value by: `re.match(pattern, q, flags)`, `PATTERN.match(q)`
+                    (Expr::Name(_), Some("match" | "fullmatch")) => call.arguments.args.get(1),
+                    (Expr::Attribute(method), Some("match" | "fullmatch")) => {
+                        call.arguments.args.get(usize::from(is_name(&method.value, "re")))
+                    }
                     _ => None,
                 };
                 value.and_then(key_of).into_iter().collect()
@@ -602,10 +759,11 @@ impl<'a> Pass<'a, '_, '_> {
 
     /// Whether nothing unsafe is in `expr`, which values are compared with.
     fn is_known(&self, expr: &Expr) -> bool {
-        struct Unsafe<'p, 'a>(&'p State<'a>, bool);
+        struct Unsafe<'p, 'a>(&'p State<'a>, &'p HashSet<String>, bool);
         impl<'e> Visitor<'e> for Unsafe<'_, '_> {
             fn visit_expr(&mut self, expr: &'e Expr) {
-                self.1 |= browser_data(expr).is_some()
+                self.2 |= browser_data(expr).is_some()
+                    || matches!(expr, Expr::Name(name) if self.1.contains(name.id.as_str()) && !self.0.contains_key(name.id.as_str()))
                     || key_of(expr).is_some_and(|key| self.0.get(&key).is_some_and(|sources| !sources.is_empty()));
                 visitor::walk_expr(self, expr);
             }
@@ -616,9 +774,9 @@ impl<'a> Pass<'a, '_, '_> {
         {
             return false;
         }
-        let mut finder = Unsafe(&self.state, false);
+        let mut finder = Unsafe(&self.state, &self.given, false);
         finder.visit_expr(expr);
-        !finder.1
+        !finder.2
     }
 
     /// The unsafe parts of a variable, with those of its items.
@@ -635,6 +793,9 @@ impl<'a> Pass<'a, '_, '_> {
     /// The value `base` itself, not that of its items.
     fn container(&mut self, base: &'a Expr) -> Sources<'a> {
         match base {
+            Expr::Name(name) if self.has_items(name.id.as_str()) => {
+                self.state.get(&item_key(name.id.as_str(), ANY_ITEM)).cloned().unwrap_or_default()
+            }
             Expr::Name(name) => self.state.get(name.id.as_str()).cloned().unwrap_or_default(),
             _ => self.eval(base),
         }
@@ -708,6 +869,15 @@ impl<'a> Pass<'a, '_, '_> {
                     return sources;
                 }
                 add(&mut sources, self.eval(&operation.right));
+                // a text has no such operators: `(page - 1) * 20`
+                let is_number = match operation.op {
+                    Operator::Sub => operation.left.is_number_literal_expr() || operation.right.is_number_literal_expr(),
+                    Operator::Div | Operator::FloorDiv | Operator::Pow | Operator::LShift | Operator::RShift => true,
+                    _ => false,
+                };
+                if is_number {
+                    return vec![];
+                }
                 if operation.op == Operator::Add { inserted(sources) } else { sources }
             }
             Expr::BoolOp(operation) => {
@@ -790,8 +960,7 @@ impl<'a> Pass<'a, '_, '_> {
     fn comprehension(&mut self, generators: &'a [Comprehension], parts: &[&'a Expr]) -> Sources<'a> {
         let around = self.state.clone();
         for generator in generators {
-            let values = self.eval(&generator.iter);
-            self.assign(&generator.target, None, values);
+            self.assign_items(&generator.target, &generator.iter);
             for test in &generator.ifs {
                 self.eval(test);
                 self.checked(test, true);
@@ -873,7 +1042,8 @@ impl<'a> Pass<'a, '_, '_> {
             return sources;
         }
         let of_receiver = receiver.map(|receiver| self.eval(receiver)).unwrap_or_default();
-        let given: Vec<Sources> = arguments.args.iter().map(|argument| self.eval(argument)).collect();
+        let takes_items = name == "join" || (receiver.is_none() && is_copy_of_items(name));
+        let given: Vec<Sources> = arguments.args.iter().map(|argument| if takes_items { self.iterated(argument) } else { self.eval(argument) }).collect();
         let named: Vec<Sources> = arguments.keywords.iter().map(|keyword| self.eval(&keyword.value)).collect();
         if is_query_name(name) {
             self.check_query(call, &given, &named);
@@ -906,12 +1076,22 @@ impl<'a> Pass<'a, '_, '_> {
             },
             "strip" | "lstrip" | "rstrip" | "lower" | "upper" | "title" | "capitalize" | "casefold" | "swapcase" | "split" | "rsplit"
             | "splitlines" | "partition" | "rpartition" | "encode" | "decode" | "removeprefix" | "removesuffix" | "ljust" | "rjust" | "center"
-            | "zfill" | "copy" | "pop" | "popitem" | "values" | "items" | "keys" | "read" | "getlist" | "to_dict" => of_receiver,
+            | "zfill" | "copy" | "pop" | "popitem" | "values" | "items" | "read" | "getlist" | "to_dict" => of_receiver,
+            "keys" => self.iterated(receiver),
             "replace" | "setdefault" => all(of_receiver),
             "loads" | "dumps" | "unquote" | "unquote_plus" | "ustr" => all(vec![]),
             "append" | "appendleft" | "add" | "insert" | "extend" | "update" => {
                 if let Some(key) = key_of(receiver) {
                     let more = all(vec![]);
+                    // `vals.update(name=name)`, `vals.update({"name": name})`
+                    if name == "update" && self.has_items(&key) {
+                        for argument in &arguments.args {
+                            let keys = self.iterated(argument);
+                            add(self.state.entry(key.clone()).or_default(), keys);
+                        }
+                        add(self.state.entry(item_key(&key, ANY_ITEM)).or_default(), more);
+                        return vec![];
+                    }
                     add(self.state.entry(key).or_default(), more);
                 }
                 vec![]
@@ -986,6 +1166,11 @@ fn class_of(model: ModelSymbolKey) -> Option<ClassKey> {
         ModelSymbolKey::Class(class) => Some(class),
         _ => None,
     }
+}
+
+/// The functions that give the items of what they are given.
+fn is_copy_of_items(function: &str) -> bool {
+    matches!(function, "list" | "tuple" | "set" | "frozenset" | "sorted" | "reversed" | "iter")
 }
 
 fn items(expr: &Expr) -> Option<&[Expr]> {

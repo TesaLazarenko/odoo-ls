@@ -1,6 +1,8 @@
 # Values put into the text of SQL queries, asserted by tests/diagnostics/sql_text.rs: one case per statement, found by its
 # line, which must stay unique and ASCII-only.
 import json
+import re
+
 from psycopg2 import sql
 
 from odoo import fields, http, models
@@ -9,6 +11,8 @@ from odoo.tools import SQL
 
 ORDERS = {"name": "name", "date": "create_date"}
 DIRECTIONS = ("asc", "desc")
+API = "/api"
+ADDRESS = "/y/<int:text>"
 
 
 class SqlText(models.Model):
@@ -111,6 +115,38 @@ class SqlText(models.Model):
             cr.execute(f"v15 {late}")
             late = "'%s'" % record.name
 
+    def dicts(self, names, q, flag):
+        cr = self.env.cr
+        vals = {"name": self.name, "count": 1}
+        cr.execute("d1 (%s) VALUES (%s)" % (", ".join(vals), ", ".join(["%s"] * len(vals))), list(vals.values()))
+        cr.execute("d2 " + ", ".join(f"{k} = %s" for k in vals), list(vals.values()))
+        cr.execute("d3 " + ", ".join(vals.keys()))
+        cr.execute("d4 " + ", ".join(vals.values()))
+        cr.execute("d5 " + ", ".join(f"{k} = %s" for k, v in vals.items()))
+        cr.execute("d6 " + ", ".join(f"{k} = {v}" for k, v in sorted(vals.items())))
+        cr.execute("d7 " + ", ".join(f"{c} = %s" for c, v in [("name", self.name), ("note", self.note)]))
+        cr.execute("d8 " + ", ".join(f"{c} = '{v}'" for c, v in [("name", self.name), ("note", self.note)]))
+        cr.execute("d9 " + ", ".join(f"x{i} = %s" for i, n in enumerate(self.mapped("name"))))
+        cr.execute("d10 " + ", ".join(f"x{i} = {n}" for i, n in enumerate(self.mapped("name"))))
+        cr.execute("d11 " + ", ".join(f"{c} = %s" for c, v in zip(DIRECTIONS, self.mapped("name"))))
+        other = dict(vals)
+        cr.execute("d12 " + ", ".join(other))
+        cr.execute("d13 %s" % other["name"])
+        parts = {}
+        for field in ("name", "note"):
+            parts[field] = "%s = '%s'" % (field, self[field])
+            parts[field + "x"] = "'%s'" % self.name
+        cr.execute("d14 " + " AND ".join(parts.values()))
+        cr.execute("d15 " + " AND ".join(parts))
+        parts.update(note=self.note)
+        cr.execute("d16 " + " AND ".join(parts))
+        if self.name in names:
+            cr.execute(f"d17 {self.name}")
+        if self.name == q:
+            cr.execute(f"d18 {self.name}")
+        if self.name in ("a", "b"):
+            cr.execute(f"d19 {self.name}")
+
     def comments(self):
         cr = self.env.cr
         cr.execute(f"c1 {self.name}")  # pylint: disable=sql-injection
@@ -186,6 +222,40 @@ class SqlController(http.Controller):
         if h not in ("asc", "desc") and a:
             return
         cr.execute(f"k9 {h}")
+
+    @http.route("/given")
+    def given(self, order=None, page=1, model=None, field=None, q=None, way=None, **kw):
+        cr = request.env.cr
+        if order and order not in ("asc", "desc"):
+            raise ValueError()
+        cr.execute(f"g1 {order or 'asc'}")
+        cr.execute(f"g2 OFFSET {(page - 1) * 20}")
+        cr.execute(f"g3 OFFSET {page * 20}")
+        if model not in request.env:
+            raise ValueError()
+        cr.execute(f"g4 {model.replace('.', '_')}")
+        if field not in request.env[model]._fields:
+            raise ValueError()
+        cr.execute(f"g5 {field}")
+        if not re.match(r"^[a-z_]+$", q, re.I):
+            raise ValueError()
+        cr.execute(f"g6 {q}")
+        if way is not None and way not in DIRECTIONS:
+            return
+        cr.execute(f"g7 {way}")
+        cr.execute("g8 " + ", ".join(kw))
+        cr.execute("g9 " + ", ".join(f"{k} = %s" for k, v in kw.items()))
+
+    @http.route(f"{API}/partner/<int:number>")
+    def prefixed(self, number, text=""):
+        request.env.cr.execute(f"g10 {number}")
+        request.env.cr.execute(f"g11 {text}")
+
+    @http.route([API + "/x/<int:number>", ADDRESS])
+    def unread(self, number, text="", **kw):
+        request.env.cr.execute(f"g12 {number}")
+        request.env.cr.execute(f"g13 {text}")
+        request.env.cr.execute(f"g14 {kw['x']}")
 
     @http.route("/flows")
     def flows(self, a, b, c, d):

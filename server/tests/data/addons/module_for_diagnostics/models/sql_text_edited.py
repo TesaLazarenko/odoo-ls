@@ -3,6 +3,7 @@ from odoo import http, models
 from odoo.http import request
 
 from .sql_text_base import SqlBaseController
+from .sql_text_middle import SqlMiddleController  # noqa: F401
 
 
 class SqlTextEdited(models.Model):

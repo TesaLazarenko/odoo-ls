@@ -51,4 +51,5 @@ from . import lost_translations
 from . import sql_queries
 from . import sql_text
 from . import sql_text_base
+from . import sql_text_middle
 from . import sql_text_edited
