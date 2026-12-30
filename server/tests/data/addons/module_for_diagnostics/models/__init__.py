@@ -49,3 +49,6 @@ from . import python_types
 from . import source_errors
 from . import lost_translations
 from . import sql_queries
+from . import sql_text
+from . import sql_text_base
+from . import sql_text_edited

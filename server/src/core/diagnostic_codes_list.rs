@@ -399,6 +399,17 @@ OLS03046, DiagnosticSetting::Warning, "'_' translates nothing while the module i
 */
 OLS03047, DiagnosticSetting::Error, "SQL query: {0}",
 /**
+* A text field of a record (`Char`, `Text`, `Html`) is put into the text of a query, by an f-string, `%`, `.format`, `+` or
+* `join`. A quote in it breaks the query, or changes what it does: SQL injection. Not told in tests.
+* `# pylint: disable=sql-injection` and `# noqa: S608` turn it off, for a line or, on a line of their own, for the rest of the block.
+*/
+OLS03048, DiagnosticSetting::Warning, "SQL injection: the field '{0}' is put into the text of the query, give it as a parameter",
+/**
+* What the browser sent (a parameter of a method with `@route`, `request.params`, `request.httprequest.args`...) is put into
+* the text of a query, without a check among constants before. Not told in tests; turned off as OLS03048.
+*/
+OLS03049, DiagnosticSetting::Warning, "SQL injection: '{0}' comes from the browser and is put into the text of the query, give it as a parameter",
+/**
 * Form is no longer available on odoo.tests.common, thus it should not be imported from there.
 */
 OLS03301, DiagnosticSetting::Warning, "Deprecation Warning: Since 17.0: odoo.tests.common.Form is deprecated, use odoo.tests.Form",

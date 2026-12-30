@@ -42,6 +42,7 @@ mod record_values;
 mod recordset_args;
 mod selection_values;
 mod sql_calls;
+mod sql_text;
 mod trusted;
 mod value_types;
 pub(crate) use literal_variables::literal_variable;
@@ -234,6 +235,9 @@ impl PythonValidator {
                         let old_noqa = session.current_noqa.clone();
                         session.current_noqa = session.st().get_noqas(symbol);
                         self.validate_body(session, body);
+                        if !self.place.is_test && session.st().in_workspace(self.file.into()) {
+                            self.diagnostics.extend(sql_text::check(session, f, definition, &py_ast));
+                        }
                         // a variable may be given to several calls, with the same error for each
                         let mut reported = HashSet::default();
                         self.diagnostics.retain(|diagnostic| reported.insert((diagnostic.range(), diagnostic.code().to_string(), diagnostic.message().to_string())));

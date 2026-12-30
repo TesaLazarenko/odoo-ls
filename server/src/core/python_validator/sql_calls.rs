@@ -2,11 +2,12 @@
 //! parameters that the placeholders of the text do not take.
 
 use ruff_python_ast::visitor::{walk_expr, Visitor};
-use ruff_python_ast::{Expr, ExprCall};
+use ruff_python_ast::{Expr, ExprCall, ExprName};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::format_strings::{parse_format, plural, Placeholder};
 use super::python_types::{known_classes, values_of_expr};
+use crate::core::known_value::{binding_in, Bound};
 use crate::core::diagnostics::{create_diag, Diag, DiagnosticCode};
 use crate::core::symbols::SymbolTable;
 use crate::core::symbols::symbol_keys::{ClassKey, SymbolKey};
@@ -23,12 +24,27 @@ pub(super) enum QueryCall {
     Mogrify,
     /// `SQL(code, *args, **kwargs)` of `odoo.tools`
     Sql,
+    /// `SQL(text)` of `psycopg2.sql`
+    PsycopgSql,
 }
 
 fn is_in_file(session: &SessionInfo, class: ClassKey, parts: &[&str]) -> bool {
     session.st().get_file(class.into()).is_some_and(|file| {
         session.st().paths(file.into()).iter().any(|path| parts.iter().any(|part| path.contains(part)))
     })
+}
+
+/// What the variable `name` is bound to, when that is one value: `cursor = self.env.cr`.
+fn assigned_value(session: &mut SessionInfo, name: &ExprName, scope: SymbolKey) -> Option<Expr> {
+    let symbols = SymbolTable::infer_name(session.sync_odoo, scope, &name.id, Some(name.start().to_u32())).symbols;
+    let [SymbolKey::Variable(variable)] = symbols[..] else { return None };
+    let file = session.st().get_file(variable.into())?;
+    let at = session.st()[variable].range.start();
+    match binding_in(session, file, at) {
+        // `cr = cr or self.env.cr` binds it to itself
+        Some(Bound::Value(value @ Expr::Attribute(_))) => Some(value),
+        _ => None,
+    }
 }
 
 /// Whether `expr` is a cursor of Odoo or of psycopg2: by its type, and by its name where the type is not known (`env.cr` has
@@ -41,11 +57,11 @@ fn is_cursor(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> bool {
         });
     }
     match expr {
-        Expr::Name(name) => matches!(name.id.as_str(), "cr" | "_cr"),
+        Expr::Name(name) => matches!(name.id.as_str(), "cr" | "_cr") || assigned_value(session, name, scope).is_some_and(|value| is_cursor(session, &value, scope)),
         Expr::Attribute(attribute) => match attribute.attr.as_str() {
             "_cr" => true,
             "cr" => match &*attribute.value {
-                Expr::Name(name) => name.id.as_str() == "env",
+                Expr::Name(name) => matches!(name.id.as_str(), "env" | "request"),
                 Expr::Attribute(owner) => owner.attr.as_str() == "env",
                 _ => false,
             },
@@ -55,16 +71,26 @@ fn is_cursor(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> bool {
     }
 }
 
-/// Whether `expr` is the class `SQL` of Odoo, not the one of psycopg2.
-fn is_sql_class(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> bool {
+/// Which class `SQL` the expression `expr` is, of Odoo or of psycopg2.
+fn sql_class(session: &mut SessionInfo, expr: &Expr, scope: SymbolKey) -> Option<QueryCall> {
     let values = values_of_expr(session, expr, scope);
-    values.iter().any(|evaluation| {
+    values.iter().find_map(|evaluation| {
         let value = evaluation.symbol.get_symbol_ptr().clone();
-        SymbolTable::follow_ref(&value, session, None, false, false, None, None).iter().any(|target| {
-            matches!(target.upgrade_weak(session.st()), Some(SymbolKey::Class(class))
-                if session.st()[class].name == "SQL" && is_in_file(session, class, &["odoo/tools/sql"]))
+        SymbolTable::follow_ref(&value, session, None, false, false, None, None).iter().find_map(|target| {
+            let Some(SymbolKey::Class(class)) = target.upgrade_weak(session.st()) else { return None };
+            if session.st()[class].name != "SQL" {
+                None
+            } else if is_in_file(session, class, &["odoo/tools/sql"]) {
+                Some(QueryCall::Sql)
+            } else {
+                is_in_file(session, class, &["psycopg2/sql"]).then_some(QueryCall::PsycopgSql)
+            }
         })
     })
+}
+
+pub(super) fn is_query_name(name: &str) -> bool {
+    matches!(name, "execute" | "executemany" | "execute_values" | "mogrify" | "SQL")
 }
 
 /// The kind of `call` if it takes the text of a query, and the index of the text among the arguments.
@@ -80,7 +106,7 @@ pub(super) fn query_call(session: &mut SessionInfo, call: &ExprCall, scope: Symb
         "executemany" => QueryCall::ExecuteMany,
         "execute_values" => QueryCall::ExecuteValues,
         "mogrify" => QueryCall::Mogrify,
-        "SQL" => return is_sql_class(session, &call.func, scope).then_some((QueryCall::Sql, 0)),
+        "SQL" => return sql_class(session, &call.func, scope).map(|kind| (kind, 0)),
         _ => return None,
     };
     if let Some(receiver) = receiver
@@ -226,7 +252,7 @@ pub(super) fn check_parameters(session: &mut SessionInfo, expr: &Expr, scope: Sy
         if !call.arguments.args.iter().take(2).any(Expr::is_string_literal_expr) {
             continue;
         }
-        let Some((kind, index)) = query_call(session, call, scope) else { continue };
+        let Some((kind, index)) = query_call(session, call, scope).filter(|(kind, _)| *kind != QueryCall::PsycopgSql) else { continue };
         if let Some((problem, range)) = wrong_parameters(session, kind, call, index) {
             diagnostics.extend(create_diag(session, DiagnosticCode::OLS03047, &[&problem], range));
         }

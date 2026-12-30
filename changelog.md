@@ -4,6 +4,10 @@
 
 ### Server
 
+- Values put into the text of an SQL query, where a quote in them changes the query, are reported, not in tests:
+  - a text field of a record (OLS03048): `cr.execute(f"... '{self.name}'")`. Fields whose values Odoo checks, as `ir.model.model`, are safe;
+  - what the browser sent (OLS03049): the parameters of a method with `@route`, `request.params`, `request.httprequest.args`... `<int:id>` in the address, `int(q)` and a check among constants before the query (`if q not in ("asc", "desc"): raise`) make it safe;
+  - variables, `append`, `join`, `+=` and the branches of the function are followed. `# pylint: disable=sql-injection` and `# noqa: S608` turn both off for a line, or, on a line of their own, for the rest of the block.
 - The parameters written in a call of a query are checked against the placeholders of its text (OLS03047): `cr.execute("... %s ... %s", (a,))`, a missing `%(name)s`, each row of `executemany`, more than one `%s` in `execute_values`, and `SQL(...)` of Odoo. Nothing is said when the text or the parameters are not written there, nor under `assertRaises`.
 - Texts that Odoo cannot translate are reported. Not in tests:
   - a value put into the text before the translation is looked up: `_(f"Hello {name}")` (OLS03040), `_("Hello %s" % name)` (OLS03041), `_("Hello {}".format(name))` (OLS03042), `_("Hello " + name)` (OLS03043), and `_("Yes" if ok else "No")` (OLS03044). `_("Hello %s", name)` is right;
