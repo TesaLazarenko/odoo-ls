@@ -50,6 +50,12 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.version }}
           targets: ${{ matrix.target }}
 
+      # Some files of ruff have paths over the 260 characters of Windows in the folder of cargo; cargo 1.100 does not
+      # turn long paths on by itself
+      - name: Allow long paths
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - name: Build
         working-directory: server
         env:
@@ -58,7 +64,12 @@ jobs:
           JEMALLOC_SYS_WITH_LG_PAGE: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '16' || '' }}
         run: |
           [ -n "$JEMALLOC_SYS_WITH_LG_PAGE" ] || unset JEMALLOC_SYS_WITH_LG_PAGE
-          cargo build --locked --release --bin odoo_ls_server --target ${{ matrix.target }}
+          cargo build --locked --release --bin odoo_ls_server --target ${{ matrix.target }} 2>&1 | tee "$RUNNER_TEMP/build.log" || {
+            # the reason as an annotation of the run: the log itself needs a login
+            text=$(sed 's/\x1b\[[0-9;]*m//g; s/%/%25/g' "$RUNNER_TEMP/build.log" | grep -v '^ *Compiling' | tail -n 30 | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Build of ${{ matrix.name }}::$text"
+            exit 1
+          }
 
       - name: Collect the package
         run: |
