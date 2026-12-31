@@ -70,7 +70,7 @@ jobs:
           path: community
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          # the only addons we need are base and web (tsserver reads web from disk)
+          # the only addons we need are base and web (TypeScript reads web from disk)
           sparse-checkout: |
             /odoo/
             !/odoo/addons/*/
@@ -78,7 +78,10 @@ jobs:
             /addons/web/
 
       - name: Install TypeScript
-        run: npm install --global typescript@6
+        # the tests need the full path: they look for the processes of this installation
+        run: |
+          npm install --global typescript@7.1.2
+          echo "TYPESCRIPT_COMMAND=$(command -v tsc)" >> "$GITHUB_ENV"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -91,7 +94,6 @@ jobs:
       - name: Run tests
         env:
           COMMUNITY_PATH: ${{ github.workspace }}/community
-          TSSERVER: tsserver
         run: cargo nextest run --profile ci
 
       - name: Upload test logs
