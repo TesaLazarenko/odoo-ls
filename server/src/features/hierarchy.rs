@@ -412,6 +412,9 @@ impl HierarchyFeature {
             }
             let Some(reference_file) = opened_file(session, &reference.uri) else { continue };
             let Some(file_symbol) = reference_file.symbol else { continue };
+            if session.file_mgr()[reference_file.info].file_info_ast.ast.as_py_ast().is_none() {
+                continue; // a button of a view, a CSV or a JS file: in no function of Python
+            }
             let offset = session.file_mgr()[reference_file.info].position_to_offset(reference.range.start.line, reference.range.start.character, session.sync_odoo.encoding);
             let mut scope = session.st().get_scope_symbol(file_symbol, offset as u32, false);
             // a comprehension is run by the function it is in

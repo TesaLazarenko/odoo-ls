@@ -129,6 +129,7 @@ fn test_arch_eval_hooks() {
         &test_env_attributes::test_document_symbols_select_names,
         &test_hierarchy::test_implementation_and_type_hierarchy,
         &test_hierarchy::test_call_hierarchy,
+        &test_hierarchy::test_incoming_calls_of_button_method,
         &test_hierarchy::test_inlay_hints,
         &test_hierarchy::test_code_lens,
         &|mut s| test_request_type_hover(&mut s),

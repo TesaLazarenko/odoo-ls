@@ -8,6 +8,7 @@
 
 ### Server
 
+- "Find callers" (`callHierarchy/incomingCalls`) on a method that a button of a view calls no longer ends the server. The callers are the Python functions; Find References shows the button too.
 - Values put into the text of an SQL query, where a quote in them changes the query, are reported, not in tests:
   - a text field of a record (OLS03048): `cr.execute(f"... '{self.name}'")`. Fields whose values Odoo checks, as `ir.model.model`, are safe;
   - what the browser sent (OLS03049): the parameters of a method with `@route`, `request.params`, `request.httprequest.args`... `<int:id>` in the address, `int(q)` and a check among constants before the query (`if q not in ("asc", "desc"): raise`) make it safe;

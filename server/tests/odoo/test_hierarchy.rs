@@ -67,6 +67,25 @@ pub fn test_call_hierarchy(mut session: SessionInfo) {
     assert!(incoming.iter().any(|call| call.from.uri.to_string().ends_with("module_2/models/base_test_models.py") && call.from.name == "_compute_something"), "{incoming:?}");
 }
 
+/// A method that a button of a view calls: the place in the XML is in no function, and is no caller.
+pub fn test_incoming_calls_of_button_method(mut session: SessionInfo) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/addons/module_xml_lsp/models/view_cases.py").sanitize();
+    let position = at(&mut session, &path, "def mixgo", 4);
+    let uri = position.text_document.uri.clone();
+    let file = odoo_ls_server::features::lsp_requests::opened_file(&mut session, &uri).expect("the file");
+    let references = odoo_ls_server::features::references::ReferenceFeature::get_references(
+        &mut session, file.symbol.unwrap(), file.info, position.position.line, position.position.character).unwrap();
+    assert!(references.iter().any(|place| place.uri.to_string().ends_with("xml_lsp_view_cases.xml")), "the button: {references:?}");
+    let items = HierarchyFeature::prepare_call_hierarchy(&mut session, lsp_types::CallHierarchyPrepareParams {
+        text_document_position_params: position,
+        work_done_progress_params: Default::default(),
+    }).expect("the method");
+    let incoming = HierarchyFeature::incoming_calls(&mut session, lsp_types::CallHierarchyIncomingCallsParams {
+        item: items[0].clone(), work_done_progress_params: Default::default(), partial_result_params: Default::default(),
+    }).expect("an answer");
+    assert!(incoming.iter().all(|call| call.from.uri.to_string().ends_with(".py")), "{incoming:?}");
+}
+
 /// The type of a variable after its name when the value does not show it.
 pub fn test_inlay_hints(mut session: SessionInfo) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/addons/module_1/models/env_ref_probe.py").sanitize();
